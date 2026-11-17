@@ -40,3 +40,5 @@ node_modules/
 .scratch/
 wayfinder-bodies/
 *.tmp
+# JetBrains IDEs
+.idea/
