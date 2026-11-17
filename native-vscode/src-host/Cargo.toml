@@ -1,0 +1,8 @@
+[package]
+name = "native-vscode-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wry = "0.57"
+winit = "0.30"
