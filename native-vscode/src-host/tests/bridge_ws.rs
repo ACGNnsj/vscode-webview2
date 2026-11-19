@@ -1,7 +1,12 @@
+#![cfg(windows)]
 #[path = "../src/bridge_ws.rs"]
 mod bridge_ws;
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
+#[path = "../src/eh_pipe.rs"]
+mod eh_pipe;
+#[path = "../src/relay.rs"]
+mod relay;
 #[path = "../src/vsda.rs"]
 mod vsda;
 
@@ -48,9 +53,14 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
             let (client, server) = duplex(8192);
             let mut helper = Command::new(&node);
             helper.arg(&script).arg(&addon);
+            let server_vendor = vendor.clone();
             let server = tokio::spawn(async move {
                 let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
-                bridge_ws::authenticate(&mut socket, helper, Duration::from_secs(3)).await
+                let role = bridge_ws::authenticate(&mut socket, helper, Duration::from_secs(3)).await?;
+                if role == bridge_ws::Role::ExtensionHost {
+                    bridge_ws::serve_extension_host(socket, &server_vendor).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(role)
             });
             let mut req = "ws://localhost:8015/".into_client_request().unwrap();
             req.headers_mut().insert("origin", ORIGIN.parse().unwrap());
@@ -67,6 +77,19 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
                 .output().await.unwrap();
             assert!(signed.status.success());
             socket.send(control(json!({"type":"connectionType", "desiredConnectionType":role, "signedData":String::from_utf8(signed.stdout).unwrap()}))).await.unwrap();
+            if valid && role == 2 {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    let first = socket.next().await.unwrap().unwrap().into_data();
+                    let frame = eh_frame::decode(&first).unwrap().unwrap().0;
+                    assert_eq!((frame.kind, frame.payload), (2, &b"{}"[..]));
+                    loop {
+                        let bytes = socket.next().await.unwrap().unwrap().into_data();
+                        let frame = eh_frame::decode(&bytes).unwrap().unwrap().0;
+                        if frame.kind == 1 && frame.payload == [2] { break; }
+                    }
+                    socket.close(None).await.unwrap();
+                }).await.unwrap();
+            }
             let result = server.await.unwrap();
             if valid { assert_eq!(result.unwrap(), if role == 1 { bridge_ws::Role::Management } else { bridge_ws::Role::ExtensionHost }); }
             else { assert!(result.is_err()); }

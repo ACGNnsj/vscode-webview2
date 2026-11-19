@@ -136,3 +136,30 @@ fn invalid() -> io::Error {
         "invalid extension host control message",
     )
 }
+
+#[cfg(windows)]
+pub async fn serve_extension_host<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: WebSocketStream<S>,
+    vendor: &std::path::Path,
+) -> Result<()> {
+    timeout(
+        Duration::from_secs(5),
+        socket.send(Message::Binary(
+            eh_frame::encode(Frame {
+                kind: 2,
+                id: 0,
+                ack: 0,
+                payload: b"{}",
+            })?
+            .into(),
+        )),
+    )
+    .await??;
+    let crate::eh_pipe::ExtensionHost { pipe, mut child } =
+        crate::eh_pipe::ExtensionHost::start(vendor, Duration::from_secs(5)).await?;
+    let result = crate::relay::run(socket, pipe).await;
+    if child.try_wait()?.is_none() {
+        timeout(Duration::from_secs(1), child.kill()).await??;
+    }
+    result
+}
