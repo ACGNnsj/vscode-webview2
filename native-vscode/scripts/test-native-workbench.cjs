@@ -1,0 +1,141 @@
+'use strict';
+// Prepare a disposable workspace, then attach to the real WebView2 host on :9227.
+// VSCODE_WORKSPACE selects the fixture; VSCODE_REFERENCE supplies existing Playwright.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const workspace = process.env.VSCODE_WORKSPACE;
+assert(workspace, 'Set VSCODE_WORKSPACE to a disposable test directory');
+const before = "function   hello(  name  )  {\nconsole.log(  'hi '+name  )\n}\nhello(  'world'  )\n";
+const expected = 'function hello(name) {\n  console.log("hi " + name);\n}\nhello("world");\n';
+const mode = process.argv[2] || 'smoke';
+if (mode === 'prepare') {
+  fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, '.vscode/settings.json'), JSON.stringify({
+    'editor.defaultFormatter': 'esbenp.prettier-vscode', 'editor.formatOnSave': false,
+    'workbench.startupEditor': 'none', 'security.workspace.trust.enabled': false
+  }));
+  fs.writeFileSync(path.join(workspace, 'test.js'), before);
+  const size = 50 * 1024 * 1024;
+  const large = Buffer.alloc(size, 32);
+  const line = Buffer.from('native shared-buffer data\n');
+  for (let i = 0; i + line.length <= size; i += line.length) line.copy(large, i);
+  fs.writeFileSync(path.join(workspace, 'large.txt'), large);
+  fs.writeFileSync(path.join(workspace, 'drop.txt'), 'native external drop\n');
+  console.log(JSON.stringify({ prepared: workspace, largeBytes: size }));
+} else {
+  main().catch(error => { console.error(error); process.exitCode = 1; });
+}
+async function main() {
+  const { chromium } = require(path.join(process.env.VSCODE_REFERENCE, 'node_modules/playwright'));
+  const browser = await chromium.connectOverCDP(process.env.VSCODE_CDP || 'http://127.0.0.1:9227');
+  try {
+    const page = browser.contexts().flatMap(c => c.pages()).find(p => /^http:\/\/localhost:\d+\/$/.test(p.url()));
+    assert(page, 'Native Workbench page missing');
+    page.setDefaultTimeout(30000);
+    const cdp = await page.context().newCDPSession(page);
+    const { windowId } = await cdp.send('Browser.getWindowForTarget');
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'maximized' } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', event => { if (/native|prettier|fmt-|cfg n=/.test(event.text())) console.log(event.text()); });
+    if (mode === 'reload') await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('.monaco-workbench').waitFor();
+    const open = file => page.locator('.explorer-viewlet .monaco-list-row').filter({ hasText: file }).first().dblclick();
+    const editor = page.locator('.editor-group-container.active .editor-instance');
+    if (mode === 'dirty-close') {
+      assert.match(process.env.VSCODE_HOST_PID || '', /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host');
+      await open('drop.txt');
+      await editor.locator('.view-lines').first().click();
+      await page.keyboard.press('End');
+      await page.keyboard.type('unsaved edit');
+      const edit = editor.locator('.view-lines').filter({ hasText: /unsaved.edit/ }).first();
+      await edit.waitFor();
+      await page.evaluate(() => { window.onbeforeunload = event => event.preventDefault(); });
+      const dialog = page.waitForEvent('dialog');
+      const result = require('node:child_process').spawnSync('pwsh.exe', ['-NoProfile', '-Command',
+        '$p = Get-Process -Id $env:VSCODE_HOST_PID; if ($p.ProcessName -ne "native-vscode-host" -or !$p.CloseMainWindow()) { exit 1 }'
+      ], { windowsHide: true, timeout: 5000 });
+      assert.equal(result.status, 0, String(result.stderr || result.error));
+      const prompt = await dialog;
+      assert.equal(prompt.type(), 'beforeunload');
+      await prompt.dismiss();
+      await edit.waitFor();
+      await page.evaluate(() => { window.onbeforeunload = null; });
+      assert.equal(fs.readFileSync(path.join(workspace, 'drop.txt'), 'utf8'), 'native external drop' + String.fromCharCode(10));
+      await page.keyboard.press('Control+z');
+      await edit.waitFor({ state: 'hidden' });
+      console.log(JSON.stringify({ mode, vetoed: true }));
+      return;
+    }
+    if (mode === 'drop') {
+      await open('test.js');
+      const box = await editor.boundingBox();
+      assert(box, 'Editor drop target missing');
+      const data = { items: [], files: [path.resolve(workspace, 'drop.txt')], dragOperationsMask: 1 };
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await cdp.send('Input.dispatchDragEvent', { type, x: box.x + box.width / 2, y: box.y + box.height / 2, data });
+      }
+      await page.locator('.tabs-container .tab.active').filter({ hasText: 'drop.txt' }).waitFor();
+      await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.replaceAll(String.fromCharCode(160), ' ').includes('native external drop')));
+      console.log(JSON.stringify({ mode, file: 'drop.txt', errors }));
+      return;
+    }
+    if (mode === 'tabs') {
+      await open('test.js');
+      await open('drop.txt');
+      const tabs = page.locator('.editor-group-container.active .tabs-container .tab');
+      const left = tabs.filter({ hasText: 'test.js' });
+      const right = tabs.filter({ hasText: 'drop.txt' });
+      const source = await right.boundingBox();
+      const target = await left.boundingBox();
+      assert(source && target, 'Tabs missing');
+      const order = async () => (await tabs.allTextContents()).filter(text => text.includes('test.js') || text.includes('drop.txt'));
+      if ((await order())[0].includes('drop.txt')) {
+        await left.dragTo(right, { targetPosition: { x: 2, y: target.height / 2 } });
+      }
+      await right.dragTo(left, { targetPosition: { x: 2, y: target.height / 2 } });
+      await page.waitForFunction(() => [...document.querySelectorAll('.editor-group-container.active .tabs-container .tab')].filter(e => /test.js|drop.txt/.test(e.textContent))[0]?.textContent.includes('drop.txt'));
+      console.log(JSON.stringify({ mode, order: await order(), errors }));
+      return;
+    }
+    const file = mode === 'large' ? 'large.txt' : 'test.js';
+    if (mode === 'large') {
+      await page.evaluate(() => {
+        window.nativeProbeBytes = 0;
+        window.chrome.webview.addEventListener('sharedbufferreceived', event => {
+          window.nativeProbeBytes = event.additionalData?.bytes || 0;
+        }, { capture: true, once: true });
+      });
+    }
+    await page.keyboard.press('Escape');
+    await open(file);
+    await page.keyboard.press('Control+1');
+    await page.keyboard.press('Control+Home');
+    await page.waitForFunction(text => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes(text)),
+      mode === 'large' ? 'native shared-buffer data' : 'function', { timeout: 60000 });
+    if (mode === 'large') assert.equal(await page.evaluate(() => window.nativeProbeBytes), fs.statSync(path.join(workspace, file)).size);
+    if (mode === 'format') {
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+1');
+      await page.keyboard.press('Shift+Alt+f');
+      await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes('console.log("hi')),
+        null, { timeout: 45000 });
+      await page.keyboard.press('Control+s');
+      await new Promise((resolve, reject) => {
+        const deadline = Date.now() + 10000;
+        function check() {
+          if (fs.readFileSync(path.join(workspace, 'test.js'), 'utf8').replace(/\r\n/g, '\n') === expected) return resolve();
+          if (Date.now() > deadline) return reject(Error('Formatted editor content was not saved to disk'));
+          setTimeout(check, 100);
+        }
+        check();
+      });
+      assert.equal(fs.readFileSync(path.join(workspace, 'test.js'), 'utf8').replace(/\r\n/g, '\n'), expected);
+    }
+    console.log(JSON.stringify({ mode, url: page.url(), editor: await page.locator('.view-lines').allTextContents(), errors }));
+    if (process.env.VSCODE_SCREENSHOT) await page.screenshot({ path: process.env.VSCODE_SCREENSHOT });
+  } finally {
+    await browser.close();
+  }
+}

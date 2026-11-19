@@ -1,6 +1,11 @@
 use crate::{bridge_ws, management, service_data::Data, workbench_http};
 use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, process::Command, sync::oneshot, task::JoinSet};
+use tokio::{
+    net::TcpListener,
+    process::Command,
+    sync::{oneshot, watch, Semaphore},
+    task::JoinSet,
+};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub async fn run(
@@ -9,6 +14,7 @@ pub async fn run(
     authority: String,
     vendor: PathBuf,
     signer_script: PathBuf,
+    extension: Option<Arc<str>>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() || !upstream.ip().is_loopback() {
@@ -20,6 +26,8 @@ pub async fn run(
     }
     let data = Arc::new(Data::load(&vendor, &authority)?);
     let mut tasks = JoinSet::new();
+    let (stop, stopped) = watch::channel(false);
+    let sessions = Arc::new(Semaphore::new(16));
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -29,21 +37,30 @@ pub async fn run(
             accepted=listener.accept(), if tasks.len()<16 => {
                 let (io,_)=accepted?;
                 let vendor=vendor.clone();let script=signer_script.clone();let data=data.clone();let authority=authority.clone();
+                let stopped = stopped.clone(); let sessions = sessions.clone();
+                let extension = extension.clone();
                 tasks.spawn(async move {
-                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
+                        let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
+                            if *stopped.borrow() { return; }
+                            let Ok(_permit) = sessions.try_acquire_owned() else { return; };
                             let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
-                            helper.arg(script).arg(vendor.join("vscode-server/node_modules/vsda"));
-                            let result:Result<()> = async {
+                            helper.env_remove("NODE_OPTIONS").arg(script).arg(vendor.join("vscode-server/node_modules/vsda"));
+                            let connection = async {
                                 match bridge_ws::authenticate(&mut socket,helper,Duration::from_secs(5)).await? {
-                                    bridge_ws::Role::Management => management::serve(socket,move |channel,method| {
+                                    bridge_ws::Role::Management => management::serve(socket,move |channel,method,args| {
                                         eprintln!("management {channel}.{method}");
-                                        data.route(channel,method)
+                                        data.route(channel,method,args)
                                     }).await,
                                     bridge_ws::Role::ExtensionHost => bridge_ws::serve_extension_host(socket,&vendor).await,
                                 }
-                            }.await;
+                            };
+                            let result: Result<()> = tokio::select! {
+                                _ = stopped.changed() => Ok(()),
+                                result = connection => result,
+                            };
                             if let Err(error)=result {eprintln!("bridge connection: {error}");}
                         }
                     }).await;
@@ -52,6 +69,10 @@ pub async fn run(
             }
         }
     }
+    stop.send_replace(true);
     tasks.shutdown().await;
+    // All upgraded sessions must drop their pipes and Job handles before returning.
+    let _drained =
+        tokio::time::timeout(Duration::from_secs(1), sessions.acquire_many_owned(16)).await??;
     Ok(())
 }

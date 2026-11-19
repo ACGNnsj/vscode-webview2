@@ -3,6 +3,8 @@
 mod eh_frame;
 #[path = "../src/eh_pipe.rs"]
 mod eh_pipe;
+#[path = "../src/process_tree.rs"]
+mod process_tree;
 
 use std::{path::PathBuf, time::Duration};
 use tokio::{

@@ -14,13 +14,14 @@ type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(io, upstream, authority, |_| async {}).await
+    serve_with_upgrade(io, upstream, authority, None, |_| async {}).await
 }
 
 pub async fn serve_with_upgrade<F, Fut>(
     io: TcpStream,
     upstream: SocketAddr,
     authority: &str,
+    extension: Option<&str>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -51,7 +52,7 @@ where
                     if req.headers().contains_key(header::UPGRADE) {
                         return Ok::<_, Infallible>(upgrade(&mut req, authority, handler));
                     }
-                    let response = match proxy(req, upstream, authority).await {
+                    let response = match proxy(req, upstream, authority, extension).await {
                         Ok(response) => response,
                         Err(_) => reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable"),
                     };
@@ -68,13 +69,15 @@ async fn proxy(
     mut req: Request<Incoming>,
     upstream: SocketAddr,
     authority: &str,
+    extension: Option<&str>,
 ) -> Result<Response<Body>, ErrorBox> {
-    if req
+    let public_host = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        != Some(authority)
-    {
+        .map(str::to_owned)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing Host"))?;
+    if !valid_public_host(&public_host, authority) {
         return Ok(reply(
             StatusCode::FORBIDDEN,
             "Unexpected Workbench authority",
@@ -86,14 +89,61 @@ async fn proxy(
             "Workbench HTTP is read-only",
         ));
     }
+    if let Some(script) = extension.filter(|_| {
+        public_host == authority
+            && req.uri().path() == "/static/extensions/fs/dist/fsExtensionMain.js"
+    }) {
+        if req.headers().get(header::ORIGIN).is_some_and(|origin| {
+            !origin
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("http://"))
+                .is_some_and(|host| valid_public_host(host, authority))
+        }) {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                "Unexpected extension script origin",
+            ));
+        }
+        let mut response = Response::new(if req.method() == Method::HEAD {
+            full(Bytes::new())
+        } else {
+            full(script.to_owned())
+        });
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/javascript; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        response.headers_mut().insert(
+            "cross-origin-resource-policy",
+            header::HeaderValue::from_static("cross-origin"),
+        );
+        if let Some(origin) = req.headers().get(header::ORIGIN).filter(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("http://"))
+                .is_some_and(|host| valid_public_host(host, authority))
+        }) {
+            response
+                .headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            response
+                .headers_mut()
+                .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        }
+        return Ok(response);
+    }
     let target = req.uri().path_and_query().map_or("/", |v| v.as_str());
-    let rewrite = req.method() == Method::GET && req.uri().path() == "/";
+    let rewrite =
+        req.method() == Method::GET && req.uri().path() == "/" && public_host == authority;
     *req.uri_mut() = target.parse::<Uri>()?;
     scrub(req.headers_mut());
-    req.headers_mut().insert(
-        header::HOST,
-        format!("localhost:{}", upstream.port()).parse()?,
-    );
+    req.headers_mut().insert(header::HOST, public_host.parse()?);
     if rewrite {
         for name in [
             header::ACCEPT_ENCODING,
@@ -139,6 +189,22 @@ async fn proxy(
         parts.headers.remove(name);
     }
     Ok(Response::from_parts(parts, full(text)))
+}
+
+fn valid_public_host(host: &str, authority: &str) -> bool {
+    if host == authority {
+        return true;
+    }
+    let Some(prefix) = host.strip_suffix(&format!(".{authority}")) else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.len() <= 63
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !prefix.starts_with('-')
+        && !prefix.ends_with('-')
 }
 
 fn scrub(headers: &mut header::HeaderMap) {
@@ -221,7 +287,7 @@ where
     let upgraded = hyper::upgrade::on(req);
     tokio::spawn(async move {
         if let Ok(Ok(io)) = timeout(Duration::from_secs(5), upgraded).await {
-            let max = 32 * 1024 * 1024 + 13;
+            let max = crate::eh_frame::MAX_PAYLOAD + crate::eh_frame::HEADER_LEN;
             let config = WebSocketConfig::default()
                 .max_message_size(Some(max))
                 .max_frame_size(Some(max));

@@ -3,7 +3,8 @@
 use std::io::{Error, ErrorKind, Result};
 
 pub const HEADER_LEN: usize = 13;
-pub const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
+// A 50 MiB document plus line-array RPC metadata must fit in one EH message.
+pub const MAX_PAYLOAD: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {

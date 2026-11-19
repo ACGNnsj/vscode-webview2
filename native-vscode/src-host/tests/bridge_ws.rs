@@ -5,6 +5,8 @@ mod bridge_ws;
 mod eh_frame;
 #[path = "../src/eh_pipe.rs"]
 mod eh_pipe;
+#[path = "../src/process_tree.rs"]
+mod process_tree;
 #[path = "../src/relay.rs"]
 mod relay;
 #[path = "../src/vsda.rs"]
