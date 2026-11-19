@@ -1,0 +1,1031 @@
+//! Native workspace I/O. Register before building Wry and retain Registration on the UI thread.
+use serde_json::{json, Value};
+use std::{
+    borrow::Cow,
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    mem::{offset_of, size_of, size_of_val},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::UNIX_EPOCH,
+};
+use webview2_com::{
+    take_pwstr, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
+};
+use windows::{
+    core::{Interface, HSTRING, PWSTR},
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE,
+            FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
+            NTCREATEFILE_CREATE_OPTIONS,
+        },
+    },
+    Win32::{
+        Foundation::{
+            RtlNtStatusToDosError, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            FileDispositionInfo, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
+            FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE, VOLUME_NAME_DOS,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
+use wry::{
+    http::{Request, Response, StatusCode},
+    WebView, WebViewBuilder, WebViewExtWindows,
+};
+
+const SMALL: u64 = 64 * 1024;
+const MAX_TRANSFER: u64 = 64 * 1024 * 1024;
+const MAX_METADATA: usize = 16 * 1024;
+pub const MAX_PROTOCOL_BODY: usize = MAX_TRANSFER as usize + MAX_METADATA + 4;
+const SCRIPT: &str = include_str!("../../scripts/native-io.js");
+
+#[derive(Clone)]
+pub struct NativeIo {
+    root: Arc<PathBuf>,
+    root_handle: Arc<File>,
+    origin: String,
+    channel: String,
+    script: String,
+    transfers: Arc<tokio::sync::Semaphore>,
+}
+
+pub(crate) struct LockedPath {
+    path: PathBuf,
+    dirs: Vec<File>,
+}
+
+impl LockedPath {
+    pub(crate) fn new(path: &Path, create_parents: bool) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Self {
+            path: path.to_owned(),
+            dirs: Self::directory(parent, create_parents)?,
+        })
+    }
+
+    // Keep every ancestor pinned until the operation completes, including directories
+    // created relative to a checked parent. A junction is never traversed.
+    pub(crate) fn directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
+        let mut ancestors: Vec<_> = path.ancestors().filter(|p| p.has_root()).collect();
+        let mut dirs = Vec::with_capacity(ancestors.len());
+        while let Some(path) = ancestors.pop() {
+            let dir = match open_dir(path) {
+                Ok(dir) => dir,
+                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                    let parent = dirs.last().ok_or(io::ErrorKind::NotFound)?;
+                    match create_child(
+                        parent,
+                        path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+                        SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+                        FILE_DIRECTORY_FILE,
+                    ) {
+                        Ok(dir) => dir,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            open_dir(path)?
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            dirs.push(dir);
+        }
+        if dirs.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(dirs)
+    }
+
+    fn parent(&self) -> &File {
+        self.dirs.last().unwrap()
+    }
+}
+
+impl NativeIo {
+    pub fn new(workspace: impl AsRef<Path>, origin: &str) -> io::Result<Self> {
+        let uri: wry::http::Uri = origin.parse().map_err(io::Error::other)?;
+        if uri.scheme_str() != Some("http")
+            || uri.host() != Some("localhost")
+            || uri.port_u16().is_none()
+        {
+            return Err(io::Error::other(
+                "native I/O requires the localhost Workbench origin",
+            ));
+        }
+        let origin = format!("http://localhost:{}", uri.port_u16().unwrap());
+        let root_handle = open_dir(workspace.as_ref())?;
+        let root = final_path(&root_handle)?;
+        let channel = format!("native-io-{:032x}", rand::random::<u128>());
+        let script = SCRIPT
+            .replace("__NATIVE_IO_CHANNEL__", &channel)
+            .replace("__NATIVE_IO_ORIGIN__", &origin);
+        Ok(Self {
+            root: Arc::new(root),
+            root_handle: Arc::new(root_handle),
+            origin,
+            channel,
+            script,
+            transfers: Arc::new(tokio::sync::Semaphore::new(16)),
+        })
+    }
+
+    pub fn extension_script(&self) -> &str {
+        &self.script
+    }
+
+    pub fn register<'a>(&self, builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
+        let state = self.clone();
+        builder
+            .with_asynchronous_custom_protocol("nativeio".into(), move |_, request, responder| {
+                let Ok(permit) = state.transfers.clone().try_acquire_owned() else {
+                    responder.respond(
+                        Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header("access-control-allow-origin", &state.origin)
+                            .body(Vec::<u8>::new())
+                            .unwrap(),
+                    );
+                    return;
+                };
+                let state = state.clone();
+                thread::spawn(move || {
+                    let _permit = permit;
+                    responder.respond(state.protocol(request));
+                });
+            })
+            .with_initialization_script_for_main_only(self.script.clone(), false)
+    }
+
+    fn allowed_source(&self, source: &str) -> bool {
+        source.parse::<wry::http::Uri>().ok().is_some_and(|u| {
+            u.scheme_str() == Some("http")
+                && u.authority()
+                    .is_some_and(|a| format!("http://{a}") == self.origin)
+        })
+    }
+
+    // Hold every directory in the absolute walk without delete sharing.
+    // Newly created leaves use CREATE_NEW; existing leaves open without following
+    // reparse points and are checked by handle, not by a separate canonicalize.
+    fn locked(&self, relative: &str, allow_root: bool) -> io::Result<LockedPath> {
+        let mut path = self.root.as_ref().clone();
+        if relative.is_empty() {
+            if !allow_root {
+                return Err(denied("cannot mutate the workspace root"));
+            }
+        } else {
+            for name in relative.split('/') {
+                validate_name(name)?;
+                path.push(name);
+            }
+        }
+        let parent = if relative.is_empty() {
+            path.as_path()
+        } else {
+            path.parent().unwrap()
+        };
+        let mut ancestors: Vec<_> = parent.ancestors().filter(|p| p.has_root()).collect();
+        let mut dirs = Vec::with_capacity(ancestors.len());
+        while let Some(dir) = ancestors.pop() {
+            dirs.push(open_dir(dir)?);
+        }
+        if final_path(&self.root_handle)? != *self.root {
+            return Err(denied("selected workspace moved"));
+        }
+        Ok(LockedPath { path, dirs })
+    }
+
+    fn open_leaf(&self, path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+        let file = open_no_follow(path, options.share_mode(FILE_SHARE_READ.0))?;
+        if !final_path(&file)?.starts_with(self.root.as_path()) {
+            return Err(denied("opened path is outside selected workspace"));
+        }
+        Ok(file)
+    }
+
+    fn read(&self, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+        let entry = self.locked(relative, true)?;
+        let file = self.open_leaf(&entry.path, OpenOptions::new().read(true))?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        if metadata.len() > max {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        Ok((bytes.len() as u64 <= max).then_some(bytes))
+    }
+
+    pub(crate) fn write(
+        entry: &LockedPath,
+        payload: &[u8],
+        create: bool,
+        overwrite: bool,
+    ) -> io::Result<bool> {
+        let created = match leaf_metadata(&entry.path) {
+            Ok(m) if m.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
+            Ok(_) if !overwrite => return Err(io::ErrorKind::AlreadyExists.into()),
+            Ok(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => true,
+            Err(e) => return Err(e),
+        };
+        // Commit only fully written bytes; a failed save leaves the old file alone.
+        // The rename never follows the destination leaf, even if another process swaps it.
+        let name = format!(".native-io-{:032x}.tmp", rand::random::<u128>());
+        let mut staged = create_child(
+            entry.parent(),
+            name.as_ref(),
+            FILE_GENERIC_WRITE | DELETE,
+            FILE_NON_DIRECTORY_FILE,
+        )?;
+        let result = (|| {
+            staged.write_all(payload)?;
+            staged.sync_all()?;
+            rename_handle(&staged, entry, !created)
+        })();
+        if result.is_err() {
+            if let Err(error) = mark_delete(&staged) {
+                eprintln!("native write cleanup: {error}");
+            }
+        }
+        result.map(|()| created)
+    }
+
+    pub fn protocol(&self, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+        let reply = |status, bytes, content_type| {
+            Response::builder()
+                .status(status)
+                .header("access-control-allow-origin", &self.origin)
+                .header("access-control-allow-methods", "POST, OPTIONS")
+                .header("access-control-allow-headers", "content-type")
+                .header("cache-control", "no-store")
+                .header("content-type", content_type)
+                .body(Cow::Owned(bytes))
+                .expect("valid native response")
+        };
+        let error = |status: StatusCode, text: &str| {
+            reply(
+                status,
+                text.as_bytes().to_vec(),
+                "text/plain; charset=utf-8",
+            )
+        };
+        if request
+            .headers()
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            != Some(self.origin.as_str())
+            || request.uri().path().strip_prefix("/io/") != Some(self.channel.as_str())
+        {
+            return error(
+                StatusCode::FORBIDDEN,
+                "native I/O origin or capability denied",
+            );
+        }
+        if request.method() == "OPTIONS" {
+            return reply(StatusCode::NO_CONTENT, Vec::new(), "text/plain");
+        }
+        if request.method() != "POST" {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "expected POST");
+        }
+        let binary = request
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            == Some("application/octet-stream");
+        let Some((metadata, bytes)) = split_body(request.body(), binary) else {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid or oversized native transfer",
+            );
+        };
+        let Ok(data) = serde_json::from_slice::<Value>(metadata) else {
+            return error(StatusCode::BAD_REQUEST, "invalid native I/O metadata");
+        };
+        let op = data["op"].as_str();
+        if binary != (op == Some("write")) || data["path"].as_str().is_none() {
+            return error(StatusCode::BAD_REQUEST, "invalid native operation or path");
+        }
+        let path = data["path"].as_str().unwrap();
+        if op == Some("read") {
+            return match self.read(path, SMALL) {
+                Ok(Some(bytes)) => reply(StatusCode::OK, bytes, "application/octet-stream"),
+                Ok(None) => error(StatusCode::PAYLOAD_TOO_LARGE, "use shared buffer"),
+                Err(e) => error(status(&e), &e.to_string()),
+            };
+        }
+        match self
+            .operation(op, path, &data, bytes)
+            .and_then(|v| Ok(serde_json::to_vec(&v)?))
+        {
+            Ok(bytes) => reply(StatusCode::OK, bytes, "application/json"),
+            Err(e) => error(status(&e), &e.to_string()),
+        }
+    }
+
+    fn operation(
+        &self,
+        op: Option<&str>,
+        path: &str,
+        data: &Value,
+        bytes: &[u8],
+    ) -> io::Result<Value> {
+        let flag = |name: &str| {
+            data[name]
+                .as_bool()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+        };
+        let entry = self.locked(path, matches!(op, Some("stat" | "readdir")))?;
+        match op {
+            Some("stat") => {
+                let file = self.open_leaf(
+                    &entry.path,
+                    OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0),
+                )?;
+                let m = file.metadata()?;
+                let millis = |t: io::Result<_>| {
+                    t.ok()
+                        .and_then(|t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |t| t.as_millis())
+                };
+                Ok(
+                    json!({"type": if m.is_dir() {2} else {1}, "ctime": millis(m.created()), "mtime": millis(m.modified()), "size": m.len()}),
+                )
+            }
+            Some("readdir") => {
+                let _dir = self.open_leaf(&entry.path, OpenOptions::new().read(true))?;
+                if !_dir.metadata()?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                let mut entries = Vec::new();
+                for entry in fs::read_dir(&entry.path)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str().filter(|n| validate_name(n).is_ok()) else {
+                        continue;
+                    };
+                    match leaf_metadata(&entry.path()) {
+                        Ok(m) => entries.push(json!([name, if m.is_dir() { 2 } else { 1 }])),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(json!(entries))
+            }
+            Some("mkdir") => match create_child(
+                entry.parent(),
+                entry.path.file_name().unwrap(),
+                SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                FILE_DIRECTORY_FILE,
+            ) {
+                Ok(_) => Ok(json!(true)),
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && leaf_metadata(&entry.path)?.is_dir() =>
+                {
+                    Ok(json!(false))
+                }
+                Err(e) => Err(e),
+            },
+            Some("write") => Ok(json!(Self::write(
+                &entry,
+                bytes,
+                flag("create")?,
+                flag("overwrite")?
+            )?)),
+            Some("rename") => {
+                let to = data["to"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+                let dest = self.locked(to, false)?;
+                let source = self.open_leaf(
+                    &entry.path,
+                    OpenOptions::new().access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0),
+                )?;
+                if path == to {
+                    return Ok(json!(false));
+                }
+                match leaf_metadata(&dest.path) {
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+                rename_handle(&source, &dest, flag("overwrite")?)?;
+                Ok(json!(true))
+            }
+            Some("delete") => {
+                delete_locked(&entry.path, flag("recursive")?)?;
+                Ok(Value::Null)
+            }
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    pub fn attach(
+        &self,
+        webview: &WebView,
+        deliver: impl Fn(LargeRead) + Clone + Send + 'static,
+    ) -> windows::core::Result<Registration> {
+        let state = self.clone();
+        let environment: ICoreWebView2Environment12 = webview.environment().cast()?;
+        // SAFETY: Wry created the controller on this UI apartment; this method and
+        // its callback remain on that apartment and retain all COM owners.
+        let core = unsafe { webview.controller().CoreWebView2()? };
+        let mut token = 0;
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+            let (Some(sender), Some(args)) = (sender, args) else {
+                return Ok(());
+            };
+            let mut source = PWSTR::null();
+            // SAFETY: output is initialized, WebView2 owns the returned COM allocation.
+            unsafe {
+                args.Source(&mut source)?;
+            }
+            if !state.allowed_source(&take_pwstr(source)) {
+                return Ok(());
+            }
+            let mut text = PWSTR::null();
+            // SAFETY: same output allocation contract as Source.
+            unsafe {
+                args.WebMessageAsJson(&mut text)?;
+            }
+            let Ok(data) = serde_json::from_str::<Value>(&take_pwstr(text)) else {
+                return Ok(());
+            };
+            if data["channel"].as_str() != Some(&state.channel) {
+                return Ok(());
+            }
+            let kind = data["kind"].as_str().unwrap_or("");
+            if kind == "native-io-drop" {
+                let result = state.drop_paths(&args).map(|paths| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths}));
+                match result {
+                    Ok(value) => post(&sender, &value)?,
+                    Err(e) => eprintln!("native drop: {e}"),
+                }
+            } else if kind == "native-io-read" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                let Some(path) = data["path"].as_str() else {
+                    return Ok(());
+                };
+                let Ok(permit) = state.transfers.clone().try_acquire_owned() else {
+                    return post(
+                        &sender,
+                        &json!({"kind": "native-io-error", "channel": state.channel, "id": id, "error": "Native I/O is busy"}),
+                    );
+                };
+                let (id, path) = (id.to_owned(), path.to_owned());
+                let state = state.clone();
+                let deliver = deliver.clone();
+                thread::spawn(move || {
+                    let result = state.read(&path, MAX_TRANSFER).and_then(|bytes| {
+                        bytes.ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::FileTooLarge,
+                                "file exceeds native transfer limit",
+                            )
+                        })
+                    });
+                    deliver(LargeRead {
+                        id,
+                        result,
+                        _permit: permit,
+                    });
+                });
+            }
+            Ok(())
+        }));
+        // SAFETY: callback ownership retained by WebView2 until removal in Drop.
+        unsafe {
+            core.add_WebMessageReceived(&handler, &mut token)?;
+        }
+        Ok(Registration {
+            core,
+            token,
+            environment,
+            state: self.clone(),
+        })
+    }
+
+    fn drop_paths(
+        &self,
+        args: &ICoreWebView2WebMessageReceivedEventArgs,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let args: ICoreWebView2WebMessageReceivedEventArgs2 = args.cast()?;
+        // SAFETY: WebView2-provided collection and initialized outputs, UI apartment.
+        let objects = unsafe { args.AdditionalObjects()? };
+        let mut count = 0;
+        unsafe {
+            objects.Count(&mut count)?;
+        }
+        if count > 256 {
+            return Err("too many dropped files".into());
+        }
+        let mut paths = Vec::new();
+        for i in 0..count {
+            // SAFETY: i is bounded by the observed collection count.
+            let file: ICoreWebView2File = unsafe { objects.GetValueAtIndex(i)? }.cast()?;
+            let mut path = PWSTR::null();
+            // SAFETY: initialized output, freed exactly once by take_pwstr.
+            unsafe {
+                file.Path(&mut path)?;
+            }
+            let path = PathBuf::from(take_pwstr(path));
+            let Ok(file) = self.open_leaf(&path, OpenOptions::new().read(true)) else {
+                continue;
+            };
+            if !file.metadata()?.is_file() {
+                continue;
+            }
+            let absolute = final_path(&file)?;
+            let relative = absolute.strip_prefix(self.root.as_path())?;
+            let Some(relative) = relative.to_str().map(|p| p.replace('\\', "/")) else {
+                continue;
+            };
+            if self.locked(&relative, false).is_ok() {
+                paths.push(relative);
+            }
+        }
+        Ok(paths)
+    }
+}
+
+fn denied(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+pub(crate) fn validate_name(name: &str) -> io::Result<()> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    if reserved
+        || name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c < ' ' || "\\:<>|*?\"".contains(c))
+    {
+        Err(denied("invalid workspace-relative path"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn open_no_follow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    let file = options
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?;
+    reject_reparse(&file.metadata()?)?;
+    Ok(file)
+}
+
+fn reject_reparse(m: &fs::Metadata) -> io::Result<()> {
+    if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        Err(denied("workspace reparse points are not allowed"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn leaf_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let m = fs::symlink_metadata(path)?;
+    reject_reparse(&m)?;
+    Ok(m)
+}
+
+pub(crate) fn open_dir(path: &Path) -> io::Result<File> {
+    let file = open_no_follow(
+        path,
+        OpenOptions::new()
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0),
+    )?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(file)
+}
+
+fn handle(file: &File) -> HANDLE {
+    HANDLE(file.as_raw_handle())
+}
+
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    let mut buf = vec![0; 260];
+    loop {
+        // SAFETY: live file handle and initialized writable wide buffer.
+        let len =
+            unsafe { GetFinalPathNameByHandleW(handle(file), &mut buf, VOLUME_NAME_DOS) } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            return Ok(OsString::from_wide(&buf[..len]).into());
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+fn win_error(e: windows::core::Error) -> io::Error {
+    let hr = e.code().0 as u32;
+    if hr >> 16 == 0x8007 {
+        io::Error::from_raw_os_error((hr & 0xffff) as i32)
+    } else {
+        io::Error::other(e)
+    }
+}
+
+fn check_status(status: NTSTATUS) -> io::Result<()> {
+    if status.0 >= 0 {
+        return Ok(());
+    }
+    // SAFETY: conversion takes an NTSTATUS value and touches no caller memory.
+    Err(io::Error::from_raw_os_error(
+        unsafe { RtlNtStatusToDosError(status) } as i32,
+    ))
+}
+
+fn create_child(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    kind: NTCREATEFILE_CREATE_OPTIONS,
+) -> io::Result<File> {
+    let mut name: Vec<_> = name.encode_wide().collect();
+    let length = u16::try_from(size_of_val(name.as_slice())).map_err(io::Error::other)?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(name.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: handle(parent),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut file = HANDLE::default();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: buffers and the checked parent handle stay live through this
+    // synchronous call. CREATE cannot open an existing name or follow a reparse point.
+    unsafe {
+        check_status(NtCreateFile(
+            &mut file,
+            access,
+            &attributes,
+            &mut io_status,
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        ))?;
+        Ok(File::from_raw_handle(file.0))
+    }
+}
+
+pub(crate) fn rename_handle(file: &File, to: &LockedPath, overwrite: bool) -> io::Result<()> {
+    let name: Vec<_> = to.path.file_name().unwrap().encode_wide().collect();
+    let size = (offset_of!(FILE_RENAME_INFO, FileName) + size_of_val(name.as_slice()))
+        .max(size_of::<FILE_RENAME_INFO>());
+    // A u64 buffer provides Windows' required struct alignment and zeroed padding.
+    let mut storage = vec![0u64; size.div_ceil(size_of::<u64>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: the name fits the trailing field, the checked destination directory
+    // remains live, and our synchronous file handle keeps the call non-pending.
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = overwrite;
+        (*info).RootDirectory = handle(to.parent());
+        (*info).FileNameLength = size_of_val(name.as_slice()) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+        let status = NtSetInformationFile(
+            handle(file),
+            &mut io_status,
+            info.cast(),
+            size as u32,
+            FileRenameInformation,
+        );
+        check_status(status)
+    }
+}
+
+pub(crate) fn open_for_change(path: &Path) -> io::Result<File> {
+    open_no_follow(
+        path,
+        OpenOptions::new()
+            .share_mode(FILE_SHARE_READ.0)
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_LIST_DIRECTORY.0),
+    )
+}
+
+// The caller pins the parent; recursion holds each opened directory until done.
+pub(crate) fn delete_locked(path: &Path, recursive: bool) -> io::Result<()> {
+    let file = open_for_change(path)?;
+    if file.metadata()?.is_dir() && recursive {
+        for entry in fs::read_dir(path)? {
+            delete_locked(&entry?.path(), true)?;
+        }
+    }
+    mark_delete(&file)
+}
+
+fn mark_delete(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: live handle with DELETE access; the call consumes info synchronously.
+    unsafe {
+        SetFileInformationByHandle(
+            handle(file),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    }
+    .map_err(win_error)
+}
+
+fn split_body(body: &[u8], binary: bool) -> Option<(&[u8], &[u8])> {
+    if !binary {
+        return (body.len() <= MAX_METADATA).then_some((body, &[]));
+    }
+    let size = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
+    if size > MAX_METADATA {
+        return None;
+    }
+    let (metadata, bytes) = body.get(4..)?.split_at_checked(size)?;
+    (bytes.len() as u64 <= MAX_TRANSFER).then_some((metadata, bytes))
+}
+
+fn status(e: &io::Error) -> StatusCode {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+        io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        io::ErrorKind::IsADirectory => StatusCode::UNPROCESSABLE_ENTITY,
+        io::ErrorKind::NotADirectory => StatusCode::FAILED_DEPENDENCY,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn post(core: &ICoreWebView2, value: &Value) -> windows::core::Result<()> {
+    // SAFETY: serialized JSON and live apartment-bound WebView2 instance.
+    unsafe { core.PostWebMessageAsJson(&HSTRING::from(value.to_string())) }
+}
+
+pub struct LargeRead {
+    id: String,
+    result: io::Result<Vec<u8>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+pub struct Registration {
+    core: ICoreWebView2,
+    token: i64,
+    environment: ICoreWebView2Environment12,
+    state: NativeIo,
+}
+
+impl Registration {
+    pub fn deliver(&self, read: LargeRead) -> windows::core::Result<()> {
+        let mut source = PWSTR::null();
+        // SAFETY: the live view is owned by this UI apartment.
+        unsafe {
+            self.core.Source(&mut source)?;
+        }
+        if !self.state.allowed_source(&take_pwstr(source)) {
+            return Ok(());
+        }
+        let id = &read.id;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let bytes = read.result?;
+            if bytes.is_empty() {
+                post(
+                    &self.core,
+                    &json!({"kind": "native-io-empty", "channel": self.state.channel, "id": id}),
+                )?;
+                return Ok(());
+            }
+            // SAFETY: allocation size is exact, pointer checked before copy, no
+            // script can see or mutate this mapping until the copy finishes.
+            let buffer = unsafe { self.environment.CreateSharedBuffer(bytes.len() as u64)? };
+            let result = (|| -> windows::core::Result<()> {
+                let mut target = std::ptr::null_mut();
+                // SAFETY: buffer remains live through the copy and post.
+                unsafe {
+                    buffer.Buffer(&mut target)?;
+                }
+                if target.is_null() {
+                    return Err(windows::core::Error::new(
+                        windows::core::HRESULT(0x80004003u32 as i32),
+                        "null shared buffer",
+                    ));
+                }
+                // SAFETY: distinct live allocations, target has bytes.len() bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+                }
+                let metadata = HSTRING::from(
+                            json!({"kind": "native-io-read", "channel": self.state.channel, "id": id, "bytes": bytes.len()})
+                                .to_string(),
+                        );
+                let view: ICoreWebView2_17 = self.core.cast()?;
+                // SAFETY: read-only script access, well-formed JSON, UI apartment.
+                unsafe {
+                    view.PostSharedBufferToScript(
+                        &buffer,
+                        COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+                        &metadata,
+                    )
+                }
+            })();
+            // WebView2 keeps the script mapping alive until releaseBuffer.
+            // SAFETY: host copy and post finished; no host pointer escapes.
+            let closed = unsafe { buffer.Close() };
+            result?;
+            closed?;
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            post(
+                &self.core,
+                &json!({"kind": "native-io-error", "channel": self.state.channel, "id": id, "error": error.to_string()}),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // SAFETY: registration removed on its owning UI thread before WebView drop.
+        if let Err(error) = unsafe { self.core.remove_WebMessageReceived(self.token) } {
+            eprintln!("native I/O detach: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_writes_and_bounds_workspace_protocol() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("native-io-{}", rand::random::<u64>()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let io = NativeIo::new(&root, "http://localhost:12345/")?;
+            let request = |origin: &str, channel: &str, metadata: Value, payload: Option<&[u8]>| {
+                let metadata = serde_json::to_vec(&metadata).unwrap();
+                let (ty, body) = match payload {
+                    Some(bytes) => (
+                        "application/octet-stream",
+                        [
+                            (metadata.len() as u32).to_le_bytes().as_slice(),
+                            &metadata,
+                            bytes,
+                        ]
+                        .concat(),
+                    ),
+                    None => ("application/json", metadata),
+                };
+                io.protocol(
+                    Request::post(format!("/io/{channel}"))
+                        .header("origin", origin)
+                        .header("content-type", ty)
+                        .body(body)
+                        .unwrap(),
+                )
+            };
+            let call = |value, bytes| request(&io.origin, &io.channel, value, bytes);
+            let empty = call(json!({"op":"readdir","path":""}), None);
+            assert_eq!(empty.body().as_ref(), b"[]");
+            let write = |path, create, overwrite| json!({"op":"write","path":path,"create":create,"overwrite":overwrite});
+            let bytes: &[u8] = &[0, 0xff, 0x80];
+            assert_eq!(
+                call(write("test.bin", false, true), Some(bytes)).status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                call(write("test.bin", true, false), Some(bytes))
+                    .body()
+                    .as_ref(),
+                b"true"
+            );
+            assert_eq!(
+                call(write("test.bin", true, false), Some(bytes)).status(),
+                StatusCode::CONFLICT
+            );
+            let read = || call(json!({"op":"read","path":"test.bin"}), None);
+            assert_eq!(read().body().as_ref(), bytes);
+            assert_eq!(
+                call(write("test.bin", false, true), Some(&[8]))
+                    .body()
+                    .as_ref(),
+                b"false"
+            );
+            assert_eq!(read().body().as_ref(), &[8]);
+            assert_eq!(
+                call(json!({"op":"mkdir","path":"d"}), None).status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(
+                    json!({"op":"rename","path":"test.bin","to":"d/moved.bin","overwrite":false}),
+                    None
+                )
+                .status(),
+                StatusCode::OK
+            );
+            assert!(root.join("d/moved.bin").is_file());
+            assert_eq!(
+                call(json!({"op":"delete","path":"d","recursive":true}), None).status(),
+                StatusCode::OK
+            );
+            assert!(!root.join("d").exists());
+            for path in [
+                "../other",
+                "/other",
+                "C:/other",
+                "a\\b",
+                "test.bin:stream",
+                "d/..",
+                "aux.txt",
+            ] {
+                assert_eq!(
+                    call(write(path, true, true), Some(bytes)).status(),
+                    StatusCode::FORBIDDEN,
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                request(
+                    "http://v--abc.localhost:12345",
+                    &io.channel,
+                    write("test.bin", true, true),
+                    Some(bytes)
+                )
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                request(
+                    &io.origin,
+                    "wrong",
+                    write("test.bin", true, true),
+                    Some(bytes)
+                )
+                .status(),
+                StatusCode::FORBIDDEN
+            );
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(root);
+        result.and(cleanup)
+    }
+}

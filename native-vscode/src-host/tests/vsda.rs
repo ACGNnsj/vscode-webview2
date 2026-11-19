@@ -1,3 +1,5 @@
+#[path = "../src/process_tree.rs"]
+mod process_tree;
 #[path = "../src/vsda.rs"]
 mod vsda;
 

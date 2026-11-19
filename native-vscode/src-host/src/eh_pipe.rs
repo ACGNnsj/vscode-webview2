@@ -7,13 +7,13 @@ use std::{
 };
 use tokio::{
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
-    process::{Child, Command},
+    process::Command,
     time::timeout,
 };
 
 pub struct ExtensionHost {
     pub pipe: NamedPipeServer,
-    pub child: Child,
+    pub child: crate::process_tree::ChildTree,
 }
 
 impl ExtensionHost {
@@ -45,7 +45,7 @@ impl ExtensionHost {
         ] {
             command.env_remove(name);
         }
-        let mut child = command
+        command
             .current_dir(&out)
             .arg(out.join("bootstrap-fork.js"))
             .args(["--type=extensionHost", "--transformURIs", "--logsPath"])
@@ -59,8 +59,8 @@ impl ExtensionHost {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        let mut child = crate::process_tree::spawn(&mut command)?;
         timeout(budget, async {
             tokio::select! {
                 result = pipe.connect() => result,

@@ -1,11 +1,17 @@
 #[cfg(windows)]
 pub mod bridge;
 mod bridge_ws;
+#[cfg(windows)]
+pub mod desktop;
 mod eh_frame;
 #[cfg(windows)]
 mod eh_pipe;
 mod management;
+#[cfg(windows)]
+pub mod native_io;
+mod process_tree;
 mod relay;
+#[cfg(windows)]
 mod service_data;
 mod vsda;
 mod workbench_html;

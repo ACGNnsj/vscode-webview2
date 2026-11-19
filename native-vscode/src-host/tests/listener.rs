@@ -25,7 +25,7 @@ async fn tcp_listener_authenticates_then_returns_remote_environment() {
         let address=listener.local_addr().unwrap();
         let authority=format!("localhost:{}",address.port());
         let (tx,rx)=tokio::sync::oneshot::channel();
-        let service=tokio::spawn(native_vscode_host::bridge::run(listener, "127.0.0.1:8012".parse().unwrap(), authority.clone(), vendor.clone(),script,rx));
+        let service=tokio::spawn(native_vscode_host::bridge::run(listener, "127.0.0.1:8012".parse().unwrap(), authority.clone(), vendor.clone(),script,None,rx));
         let mut req=format!("ws://{authority}/").into_client_request().unwrap();
         req.headers_mut().insert("origin",format!("http://{authority}").parse().unwrap());
         let (mut socket,_) =connect_async(req).await.unwrap();
@@ -46,6 +46,7 @@ async fn tcp_listener_authenticates_then_returns_remote_environment() {
         let data=socket.next().await.unwrap().unwrap().into_data();
         assert_eq!(&data[13..20],&[4,2,6,201,1,6,7]);
         assert!(data.windows(b"workspaceStorageHome".len()).any(|part| part == b"workspaceStorageHome"));
-        socket.close(None).await.unwrap();tx.send(()).unwrap();service.await.unwrap().unwrap();
+        tx.send(()).unwrap();service.await.unwrap().unwrap();
+            assert!(socket.next().await.is_none_or(|m| m.is_err() || m.is_ok_and(|v| v.is_close())));
     }).await.unwrap();
 }

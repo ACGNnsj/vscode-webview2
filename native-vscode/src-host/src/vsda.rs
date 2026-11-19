@@ -6,14 +6,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, Command},
+    process::{ChildStdin, Command},
     time::{timeout_at, Instant},
 };
 
 const LIMIT: usize = 16 * 1024;
 
 pub struct Session {
-    child: Child,
+    child: crate::process_tree::ChildTree,
     input: ChildStdin,
     deadline: Instant,
 }
@@ -49,14 +49,14 @@ impl Session {
     ) -> Result<(Self, Reply)> {
         let request = line(peer_challenge)?;
         let deadline = Instant::now() + budget;
-        let mut child = command
+        command
             .env_remove("NODE_OPTIONS")
             .env_remove("ELECTRON_RUN_AS_NODE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        let mut child = crate::process_tree::spawn(&mut command)?;
         let mut input = child
             .stdin
             .take()

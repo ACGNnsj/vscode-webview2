@@ -47,3 +47,18 @@ fn rejects_oversized_length_before_waiting_for_payload() {
     header[9..13].copy_from_slice(&u32::try_from(MAX_PAYLOAD + 1).unwrap().to_be_bytes());
     assert!(decode(&header).is_err());
 }
+
+#[test]
+fn accepts_a_fifty_mib_document_with_rpc_metadata() {
+    let payload = vec![b'x'; 60 * 1024 * 1024];
+    let encoded = encode(Frame {
+        kind: 1,
+        id: 7,
+        ack: 0,
+        payload: &payload,
+    })
+    .unwrap();
+    let (frame, rest) = decode(&encoded).unwrap().unwrap();
+    assert_eq!(frame.payload, payload);
+    assert!(rest.is_empty());
+}
