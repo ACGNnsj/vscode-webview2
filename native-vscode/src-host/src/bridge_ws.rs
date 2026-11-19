@@ -1,0 +1,138 @@
+use crate::{
+    eh_frame::{self, Frame},
+    vsda,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::{error::Error, io, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    process::Command,
+    time::{timeout, timeout_at, Instant},
+};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::{
+        handshake::server::{Request, Response},
+        http::{header::ORIGIN, StatusCode},
+        protocol::WebSocketConfig,
+        Message,
+    },
+    WebSocketStream,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const CONTROL_LIMIT: usize = 16 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Role {
+    Management,
+    ExtensionHost,
+}
+
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    io: S,
+    origin: &str,
+) -> Result<WebSocketStream<S>> {
+    let max = eh_frame::MAX_PAYLOAD + eh_frame::HEADER_LEN;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(max))
+        .max_frame_size(Some(max));
+    let check_origin = |req: &Request, response: Response| {
+        let mut origins = req.headers().get_all(ORIGIN).iter();
+        if origins.next().and_then(|v| v.to_str().ok()) == Some(origin) && origins.next().is_none()
+        {
+            Ok(response)
+        } else {
+            Err(Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(None)
+                .expect("fixed HTTP response"))
+        }
+    };
+    Ok(timeout(
+        Duration::from_secs(5),
+        accept_hdr_async_with_config(io, check_origin, Some(config)),
+    )
+    .await??)
+}
+
+pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    helper: Command,
+    budget: Duration,
+) -> Result<Role> {
+    let deadline = Instant::now() + budget;
+    timeout_at(deadline, async {
+        let auth = control(socket, "auth").await?;
+        let challenge = auth["data"].as_str().ok_or_else(invalid)?;
+        let (session, reply) = vsda::Session::begin(
+            helper,
+            challenge,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await?;
+        let payload = serde_json::to_vec(
+            &json!({"type":"sign", "data":reply.challenge, "signedData":reply.signature}),
+        )?;
+        socket
+            .send(Message::Binary(
+                eh_frame::encode(Frame {
+                    kind: 2,
+                    id: 0,
+                    ack: 0,
+                    payload: &payload,
+                })?
+                .into(),
+            ))
+            .await?;
+        let connect = control(socket, "connectionType").await?;
+        let role = match connect["desiredConnectionType"].as_u64() {
+            Some(1) => Role::Management,
+            Some(2) => Role::ExtensionHost,
+            _ => return Err(invalid().into()),
+        };
+        let signature = connect["signedData"].as_str().ok_or_else(invalid)?;
+        if !session.verify(signature).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "extension host signature rejected",
+            )
+            .into());
+        }
+        Ok(role)
+    })
+    .await?
+}
+
+async fn control<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    kind: &str,
+) -> Result<Value> {
+    loop {
+        match socket.next().await.transpose()? {
+            Some(Message::Binary(data)) if data.len() <= CONTROL_LIMIT + eh_frame::HEADER_LEN => {
+                let (frame, remaining) = eh_frame::decode(&data)?.ok_or_else(invalid)?;
+                if frame.kind != 2 || !remaining.is_empty() {
+                    return Err(invalid().into());
+                }
+                let value: Value = serde_json::from_slice(frame.payload)?;
+                return if value["type"].as_str() == Some(kind) {
+                    Ok(value)
+                } else {
+                    Err(invalid().into())
+                };
+            }
+            Some(Message::Ping(_)) => socket.flush().await?,
+            Some(Message::Pong(_)) => (),
+            _ => return Err(invalid().into()),
+        }
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid extension host control message",
+    )
+}
