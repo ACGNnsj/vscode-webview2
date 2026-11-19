@@ -75,3 +75,89 @@ pub fn response(id: u32, body: Option<&serde_json::Value>) -> Result<Vec<u8>> {
     }
     Ok(output)
 }
+
+pub async fn serve<S, F>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    route: F,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(&str, &str) -> Result<Option<serde_json::Value>>,
+{
+    use crate::eh_frame::{self, Frame, HEADER_LEN, MAX_PAYLOAD};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let wire = |kind, id, ack, payload: &[u8]| {
+        eh_frame::encode(Frame {
+            kind,
+            id,
+            ack,
+            payload,
+        })
+        .map(|v| Message::Binary(v.into()))
+    };
+    socket.send(wire(2, 0, 0, br#"{"type":"ok"}"#)?).await?;
+    let init = eh_frame::encode(Frame {
+        kind: 1,
+        id: 1,
+        ack: 0,
+        payload: &[4, 1, 6, 200, 1],
+    })?;
+    socket.send(Message::Binary(init.clone().into())).await?;
+    let mut outbox = std::collections::VecDeque::from([(1u32, init)]);
+    let mut next_id = 2u32;
+    let mut ack = 0u32;
+    let mut pending = Vec::new();
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
+    keepalive.tick().await;
+    loop {
+        tokio::select! {
+            _ = keepalive.tick() => socket.send(wire(9, 0, ack, &[])?).await?,
+            message = socket.next() => {
+                match message.transpose()? {
+                    Some(Message::Binary(data)) => {
+                        if pending.len() + data.len() > MAX_PAYLOAD + HEADER_LEN { return Err(invalid().into()); }
+                        pending.extend_from_slice(&data);
+                    }
+                    Some(Message::Close(_)) | None => return Ok(()),
+                    Some(Message::Ping(_)) => {socket.flush().await?; continue;}
+                    Some(Message::Pong(_)) => continue,
+                    _ => return Err(invalid().into()),
+                }
+                let mut consumed = 0;
+                while let Some((frame, rest)) = eh_frame::decode(&pending[consumed..])? {
+                    let used = HEADER_LEN + frame.payload.len();
+                    while outbox.front().is_some_and(|(id, _)| *id <= frame.ack) { outbox.pop_front(); }
+                    match frame.kind {
+                        1 => {
+                            if frame.id > ack + 1 { return Err(invalid().into()); }
+                            socket.send(wire(3, 0, ack.max(frame.id), &[])?).await?;
+                            if frame.id > ack {
+                                ack = frame.id;
+                                // Event subscriptions and disposals have no synchronous reply.
+                                let subscription = frame.payload.get(..4).is_some_and(|v| v == [4,4,6,102] || v == [4,2,6,103]);
+                                if !frame.payload.is_empty() && !subscription {
+                                    let (id, channel, method) = request(frame.payload)?;
+                                    let body = route(channel, method)?;
+                                    let response = response(id, body.as_ref())?;
+                                    if outbox.len() >= 256 { return Err(Error::other("management reply backlog exceeded").into()); }
+                                    let bytes = eh_frame::encode(Frame {kind:1, id:next_id, ack, payload:&response})?;
+                                    socket.send(Message::Binary(bytes.clone().into())).await?;
+                                    outbox.push_back((next_id, bytes));
+                                    next_id = next_id.checked_add(1).ok_or_else(invalid)?;
+                                }
+                            }
+                        }
+                        6 => for (_, bytes) in &outbox { socket.send(Message::Binary(bytes.clone().into())).await?; },
+                        5 => return Ok(()),
+                        3 | 9 => (),
+                        _ => return Err(invalid().into()),
+                    }
+                    consumed += used;
+                    if rest.is_empty() {break;}
+                }
+                pending.drain(..consumed);
+            }
+        }
+    }
+}
