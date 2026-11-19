@@ -14,6 +14,22 @@ type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
+    serve_with_upgrade(io, upstream, authority, |_| async {}).await
+}
+
+pub async fn serve_with_upgrade<F, Fut>(
+    io: TcpStream,
+    upstream: SocketAddr,
+    authority: &str,
+    handler: F,
+) -> Result<(), ErrorBox>
+where
+    F: Fn(tokio_tungstenite::WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Fut
+        + Clone
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     if !upstream.ip().is_loopback()
         || !io.local_addr()?.ip().is_loopback()
         || !io.peer_addr()?.ip().is_loopback()
@@ -29,14 +45,21 @@ pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Resu
         .header_read_timeout(Duration::from_secs(5))
         .serve_connection(
             TokioIo::new(io),
-            service_fn(|req| async move {
-                let response = match proxy(req, upstream, authority).await {
-                    Ok(response) => response,
-                    Err(_) => reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable"),
-                };
-                Ok::<_, Infallible>(response)
+            service_fn(|mut req: Request<Incoming>| {
+                let handler = handler.clone();
+                async move {
+                    if req.headers().contains_key(header::UPGRADE) {
+                        return Ok::<_, Infallible>(upgrade(&mut req, authority, handler));
+                    }
+                    let response = match proxy(req, upstream, authority).await {
+                        Ok(response) => response,
+                        Err(_) => reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable"),
+                    };
+                    Ok::<_, Infallible>(response)
+                }
             }),
         )
+        .with_upgrades()
         .await?;
     Ok(())
 }
@@ -153,5 +176,61 @@ fn full(text: impl Into<Bytes>) -> Body {
 fn reply(status: StatusCode, text: &'static str) -> Response<Body> {
     let mut response = Response::new(full(text));
     *response.status_mut() = status;
+    response
+}
+
+fn upgrade<F, Fut>(req: &mut Request<Incoming>, authority: &str, handler: F) -> Response<Body>
+where
+    F: FnOnce(tokio_tungstenite::WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use tokio_tungstenite::{
+        tungstenite::{
+            handshake::server::create_response_with_body,
+            protocol::{Role, WebSocketConfig},
+        },
+        WebSocketStream,
+    };
+    let origin = format!("http://{authority}");
+    let exact = |name, expected: &str| {
+        let mut values = req.headers().get_all(name).iter();
+        values.next().and_then(|v| v.to_str().ok()) == Some(expected) && values.next().is_none()
+    };
+    if !exact(header::HOST, authority) || !exact(header::ORIGIN, &origin) {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "Unexpected Workbench authority or origin",
+        );
+    }
+    let connection = req
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.trim().eq_ignore_ascii_case("upgrade"));
+    if !connection {
+        return reply(StatusCode::BAD_REQUEST, "Missing connection upgrade");
+    }
+    let response = match create_response_with_body(req, || full(Bytes::new())) {
+        Ok(response) => response,
+        Err(_) => return reply(StatusCode::BAD_REQUEST, "Invalid WebSocket upgrade"),
+    };
+    let upgraded = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        if let Ok(Ok(io)) = timeout(Duration::from_secs(5), upgraded).await {
+            let max = 32 * 1024 * 1024 + 13;
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(max))
+                .max_frame_size(Some(max));
+            handler(
+                WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config))
+                    .await,
+            )
+            .await;
+        }
+    });
     response
 }

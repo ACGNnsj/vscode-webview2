@@ -60,3 +60,36 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn upgrades_only_the_workbench_origin() {
+    use tokio_tungstenite::{client_async, tungstenite::client::IntoClientRequest};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authority = format!("localhost:{}", addr.port());
+    let server_authority = authority.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (io, _) = listener.accept().await.unwrap();
+            workbench_http::serve_with_upgrade(io, addr, &server_authority, |_| async {})
+                .await
+                .unwrap();
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        for (origin, expected) in [
+            ("https://example.invalid".to_string(), false),
+            (format!("http://{authority}"), true),
+        ] {
+            let mut request = format!("ws://{authority}/").into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            let io = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(client_async(request, io).await.is_ok(), expected);
+        }
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
