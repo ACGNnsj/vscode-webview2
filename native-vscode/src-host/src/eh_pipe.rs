@@ -1,0 +1,72 @@
+use serde_json::json;
+use std::{
+    io::{self, Error},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    net::windows::named_pipe::{NamedPipeServer, ServerOptions},
+    process::{Child, Command},
+    time::timeout,
+};
+
+pub struct ExtensionHost {
+    pub pipe: NamedPipeServer,
+    pub child: Child,
+}
+
+impl ExtensionHost {
+    pub async fn start(vendor: &Path, budget: Duration) -> io::Result<Self> {
+        let server = vendor.join("vscode-server");
+        let out = server.join("out");
+        let logs = vendor.join("../.srv-data/eh-logs");
+        std::fs::create_dir_all(&logs)?;
+        let slash = char::from(92);
+        let pipe_name = format!(
+            "{slash}{slash}.{slash}pipe{slash}native-vscode-{:032x}",
+            rand::random::<u128>()
+        );
+        let pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)?;
+        let nls = json!({
+            "locale": "en", "availableLanguages": {}, "userLocale": "en", "osLocale": "en",
+            "resolvedLanguage": "en", "defaultMessagesFile": out.join("nls.messages.json")
+        });
+        let mut command = Command::new(server.join("node.exe"));
+        for name in [
+            "NODE_OPTIONS",
+            "NODE_CHANNEL_FD",
+            "ELECTRON_RUN_AS_NODE",
+            "VSCODE_EXTHOST_IPC_SOCKET",
+            "VSCODE_WILL_SEND_MESSAGE_PORT",
+        ] {
+            command.env_remove(name);
+        }
+        let mut child = command
+            .current_dir(&out)
+            .arg(out.join("bootstrap-fork.js"))
+            .args(["--type=extensionHost", "--transformURIs", "--logsPath"])
+            .arg(logs)
+            .env(
+                "VSCODE_ESM_ENTRYPOINT",
+                "vs/workbench/api/node/extensionHostProcess",
+            )
+            .env("VSCODE_EXTHOST_IPC_HOOK", &pipe_name)
+            .env("VSCODE_NLS_CONFIG", nls.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        timeout(budget, async {
+            tokio::select! {
+                result = pipe.connect() => result,
+                status = child.wait() => Err(Error::other(format!("Extension Host exited before pipe connect: {}", status?))),
+            }
+        }).await??;
+        Ok(Self { pipe, child })
+    }
+}
