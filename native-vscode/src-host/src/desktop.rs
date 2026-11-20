@@ -1,6 +1,6 @@
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     process::Stdio,
     sync::mpsc,
     thread,
@@ -24,6 +24,9 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn start(vendor: PathBuf, workspace: PathBuf, reference: PathBuf) -> Result<Self> {
+        reject_unc_workspace(&workspace)?;
+        let workspace = workspace.canonicalize()?;
+        reject_unc_workspace(&workspace)?;
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts");
         let (shutdown, stopped) = oneshot::channel();
         let (ready, received) = mpsc::sync_channel(1);
@@ -82,6 +85,7 @@ impl Desktop {
                     vendor,
                     scripts.join("vsda-stdio.cjs"),
                     Some(extension),
+                    Some(workspace),
                     stopped,
                 )
                 .await;
@@ -113,6 +117,19 @@ impl Desktop {
             }
         }
     }
+}
+
+fn reject_unc_workspace(workspace: &Path) -> io::Result<()> {
+    // ponytail: UNC needs a URI round trip through the renderer and Node extension host.
+    if matches!(workspace.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UNC workspaces are not supported",
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for Desktop {

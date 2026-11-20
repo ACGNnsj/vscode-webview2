@@ -14,7 +14,7 @@ type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(io, upstream, authority, None, None, |_| async {}).await
+    serve_with_upgrade(io, upstream, authority, None, None, None, |_| async {}).await
 }
 
 pub async fn serve_with_upgrade<F, Fut>(
@@ -23,6 +23,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     authority: &str,
     extension: Option<&str>,
     gallery: Option<&serde_json::Value>,
+    workspace: Option<&std::path::Path>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -53,7 +54,11 @@ where
                     if req.headers().contains_key(header::UPGRADE) {
                         return Ok::<_, Infallible>(upgrade(&mut req, authority, handler));
                     }
-                    let response = match proxy(req, upstream, authority, extension, gallery).await {
+                    let response = match proxy(
+                        req, upstream, authority, extension, gallery, workspace,
+                    )
+                    .await
+                    {
                         Ok(response) => response,
                         Err(_) => reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable"),
                     };
@@ -72,6 +77,7 @@ async fn proxy(
     authority: &str,
     extension: Option<&str>,
     gallery: Option<&serde_json::Value>,
+    workspace: Option<&std::path::Path>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -141,8 +147,11 @@ async fn proxy(
         return Ok(response);
     }
     let target = req.uri().path_and_query().map_or("/", |v| v.as_str());
-    let rewrite =
-        req.method() == Method::GET && req.uri().path() == "/" && public_host == authority;
+    let head = req.method() == Method::HEAD;
+    let bundle = extension.is_some()
+        && req.uri().path() == "/static/build/out/vs/workbench/workbench.web.main.internal.js"
+        && public_host == authority;
+    let rewrite = bundle || !head && req.uri().path() == "/" && public_host == authority;
     *req.uri_mut() = target.parse::<Uri>()?;
     scrub(req.headers_mut());
     req.headers_mut().insert(header::HOST, public_host.parse()?);
@@ -171,18 +180,6 @@ async fn proxy(
             body.map_err(Into::into).boxed_unsync(),
         ));
     }
-    let html = timeout(
-        Duration::from_secs(5),
-        Limited::new(body, 8 * 1024 * 1024).collect(),
-    )
-    .await??
-    .to_bytes();
-    let text = crate::workbench_html::rewrite_with_gallery(
-        std::str::from_utf8(&html)?,
-        &format!("localhost:{}", upstream.port()),
-        authority,
-        gallery,
-    )?;
     for name in [
         header::CONTENT_LENGTH,
         header::CONTENT_ENCODING,
@@ -191,6 +188,38 @@ async fn proxy(
     ] {
         parts.headers.remove(name);
     }
+    parts.headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    if head {
+        return Ok(Response::from_parts(parts, full(Bytes::new())));
+    }
+    let html = timeout(
+        Duration::from_secs(5),
+        Limited::new(
+            body,
+            if bundle {
+                32 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024
+            },
+        )
+        .collect(),
+    )
+    .await??
+    .to_bytes();
+    let text = if bundle {
+        crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?
+    } else {
+        crate::workbench_html::rewrite_native(
+            std::str::from_utf8(&html)?,
+            &format!("localhost:{}", upstream.port()),
+            authority,
+            gallery,
+            workspace,
+        )?
+    };
     Ok(Response::from_parts(parts, full(text)))
 }
 

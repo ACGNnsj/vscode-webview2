@@ -1,5 +1,17 @@
 use std::io::{Error, ErrorKind, Result};
 
+pub fn rewrite_native_bundle(script: &str) -> Result<String> {
+    // ponytail: pinned 69047191 Workbench seam; reverify this match when updating VS Code.
+    let seam = "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench provider seam",
+        ));
+    }
+    Ok(script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i))))", 1))
+}
+
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
 pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
     rewrite_with_gallery(html, upstream, authority, None)
@@ -10,6 +22,16 @@ pub fn rewrite_with_gallery(
     upstream: &str,
     authority: &str,
     gallery: Option<&serde_json::Value>,
+) -> Result<String> {
+    rewrite_native(html, upstream, authority, gallery, None)
+}
+
+pub fn rewrite_native(
+    html: &str,
+    upstream: &str,
+    authority: &str,
+    gallery: Option<&serde_json::Value>,
+    workspace: Option<&std::path::Path>,
 ) -> Result<String> {
     let invalid = || {
         Error::new(
@@ -37,6 +59,17 @@ pub fn rewrite_with_gallery(
         .insert("remoteAuthority".into(), authority.into());
     if let Some(gallery) = gallery {
         config["productConfiguration"]["extensionsGallery"] = gallery.clone();
+    }
+    if let Some(workspace) = workspace {
+        let path = workspace.to_string_lossy().replace(char::from(92), "/");
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        let path = if path.as_bytes().get(1) == Some(&b':') {
+            format!("/{}{}", path[..1].to_lowercase(), &path[1..])
+        } else {
+            path.to_owned()
+        };
+        config["folderUri"] =
+            serde_json::json!({"scheme":"vscode-remote","authority":authority,"path":path});
     }
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")

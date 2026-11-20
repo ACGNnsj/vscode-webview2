@@ -42,7 +42,19 @@ async function main() {
     if (mode === 'reload') await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('.monaco-workbench').waitFor();
     await page.keyboard.press('Control+Shift+e');
-    const open = file => page.locator('.explorer-viewlet .monaco-list-row').filter({ hasText: file }).first().dblclick();
+    const open = async file => {
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+p');
+      const input = page.locator('.quick-input-widget input:visible');
+      await input.fill(file);
+      const result = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: file }).first();
+      await result.waitFor({state:'visible'});
+      await page.keyboard.press('Enter');
+      await page.locator('.tabs-container .tab.active').filter({ hasText: file }).waitFor();
+      await page.locator('.editor-group-container.active .view-lines').first().click();
+      await page.keyboard.press('Control+k');
+      await page.keyboard.press('Enter'); // Keep the editor open so tab drag tests have two tabs.
+    };
     const editor = page.locator('.editor-group-container.active .editor-instance');
     if (mode === 'dirty-close') {
       assert.match(process.env.VSCODE_HOST_PID || '', /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host');
@@ -110,7 +122,12 @@ async function main() {
       });
     }
     await page.keyboard.press('Escape');
-    await open(file);
+    if (mode === 'large') {
+      // Quick Open can omit the large fixture when it is gitignored.
+      await page.locator('.explorer-viewlet .monaco-list-row').filter({ hasText: file }).dblclick();
+    } else {
+      await open(file);
+    }
     await page.keyboard.press('Control+1');
     await page.keyboard.press('Control+Home');
     await page.waitForFunction(text => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes(text)),
@@ -119,6 +136,18 @@ async function main() {
     if (mode === 'format') {
       await page.keyboard.press('Escape');
       await page.keyboard.press('Control+1');
+      await page.keyboard.press('Control+Home');
+      await page.keyboard.press('Control+Shift+End');
+      // Paste one edit so Monaco does not auto-indent or auto-close the fixture's brackets.
+      await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+      const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+      try {
+        await page.evaluate(text => navigator.clipboard.writeText(text), before);
+        await page.keyboard.press('Control+v');
+      } finally {
+        await page.evaluate(text => navigator.clipboard.writeText(text), clipboard);
+      }
+      await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes('function   hello')));
       await page.keyboard.press('Shift+Alt+f');
       await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes('console.log("hi')),
         null, { timeout: 45000 });
