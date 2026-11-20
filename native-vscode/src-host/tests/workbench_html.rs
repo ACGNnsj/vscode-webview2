@@ -8,6 +8,28 @@ fn rewrites_only_workbench_configuration() {
     assert!(result.contains("&quot;remoteAuthority&quot;:&quot;localhost:8015&quot;"));
     assert!(result.contains("http://localhost:8015/callback"));
     assert!(result.contains("A&amp;B"));
+    let gallery = serde_json::json!({"serviceUrl":"https://registry.example/gallery","resourceUrlTemplate":"https://registry.example/{path}"});
+    let configured = workbench_html::rewrite_with_gallery(
+        html,
+        "localhost:8012",
+        "localhost:8015",
+        Some(&gallery),
+    )
+    .unwrap();
+    let settings = configured
+        .split("data-settings=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(
+        settings["productConfiguration"]["extensionsGallery"],
+        gallery
+    );
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
 }

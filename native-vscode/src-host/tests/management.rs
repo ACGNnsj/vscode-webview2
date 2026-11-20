@@ -171,3 +171,144 @@ async fn real_client_preamble_and_rpc_error_preserve_the_connection() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn events_and_independent_calls_do_not_block_transport() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        tungstenite::{protocol::Role, Message},
+        WebSocketStream,
+    };
+    let (client, server) = tokio::io::duplex(16384);
+    let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let (events, receiver) = tokio::sync::broadcast::channel(16);
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = std::sync::Mutex::new(blocked);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let route_started = started.clone();
+    let task = tokio::spawn(management::serve_with_events(
+        server,
+        move |_, name, _| {
+            if name == "slow" {
+                route_started.notify_one();
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Ok(Some(serde_json::json!(name).into()))
+        },
+        receiver,
+    ));
+    tokio::time::timeout(Duration::from_secs(8), async {
+        client.next().await.unwrap().unwrap();
+        client.next().await.unwrap().unwrap();
+        let mut frame_id = 0;
+        // Real IPC headers have four items; the argument is serialized after the header.
+        let request = |kind: u8, id: u8, name: &str| {
+            let mut bytes = vec![4, 4, 6, kind, 6, id, 1, 4];
+            bytes.extend(b"test");
+            bytes.extend([1, name.len() as u8]);
+            bytes.extend(name.as_bytes());
+            bytes.extend([4, 1, 1, 3, b'a', b'r', b'g']);
+            bytes
+        };
+        async fn send(
+            client: &mut WebSocketStream<tokio::io::DuplexStream>,
+            frame_id: &mut u32,
+            payload: &[u8],
+        ) {
+            *frame_id += 1;
+            let bytes = eh_frame::encode(eh_frame::Frame {
+                kind: 1,
+                id: *frame_id,
+                ack: 1,
+                payload,
+            })
+            .unwrap();
+            client.send(Message::Binary(bytes.into())).await.unwrap();
+            let data = client.next().await.unwrap().unwrap().into_data();
+            let frame = eh_frame::decode(&data).unwrap().unwrap().0;
+            assert_eq!((frame.kind, frame.ack), (3, *frame_id));
+        }
+        send(&mut client, &mut frame_id, &request(102, 10, "changed")).await;
+        events
+            .send(management::Event {
+                channel: "test".into(),
+                name: "changed".into(),
+                body: serde_json::json!({"v":1}),
+            })
+            .unwrap();
+        let data = client.next().await.unwrap().unwrap().into_data();
+        let frame = eh_frame::decode(&data).unwrap().unwrap().0;
+        assert_eq!(frame.kind, 1);
+        assert_eq!(&frame.payload[..7], &[4, 2, 6, 204, 1, 6, 10]);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.payload[9..]).unwrap(),
+            serde_json::json!({"v":1})
+        );
+        // A retransmit must include the event in the normal reliable outbox.
+        let retry = eh_frame::encode(eh_frame::Frame {
+            kind: 6,
+            id: 0,
+            ack: 1,
+            payload: &[],
+        })
+        .unwrap();
+        client.send(Message::Binary(retry.into())).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap().into_data(), data);
+        let mut malformed = request(102, 15, "changed");
+        malformed.pop();
+        send(&mut client, &mut frame_id, &malformed).await;
+        let error = client.next().await.unwrap().unwrap().into_data();
+        assert_eq!(
+            &eh_frame::decode(&error).unwrap().unwrap().0.payload[..7],
+            &[4, 2, 6, 202, 1, 6, 15]
+        );
+        send(&mut client, &mut frame_id, &request(102, 11, "marker")).await;
+        send(&mut client, &mut frame_id, &[4, 2, 6, 103, 6, 10, 0]).await;
+        events
+            .send(management::Event {
+                channel: "test".into(),
+                name: "changed".into(),
+                body: serde_json::json!({"v":2}),
+            })
+            .unwrap();
+        // Broadcast ordering makes this marker fence the canceled event without a sleep.
+        events
+            .send(management::Event {
+                channel: "test".into(),
+                name: "marker".into(),
+                body: serde_json::json!({"v":3}),
+            })
+            .unwrap();
+        let data = client.next().await.unwrap().unwrap().into_data();
+        assert_eq!(
+            &eh_frame::decode(&data).unwrap().unwrap().0.payload[..7],
+            &[4, 2, 6, 204, 1, 6, 11]
+        );
+        send(&mut client, &mut frame_id, &request(100, 20, "slow")).await;
+        started.notified().await;
+        send(&mut client, &mut frame_id, &request(100, 21, "fast")).await;
+        let data = client.next().await.unwrap().unwrap().into_data();
+        assert_eq!(
+            eh_frame::decode(&data).unwrap().unwrap().0.payload,
+            management::response(21, Some(&serde_json::json!("fast").into())).unwrap()
+        );
+        // The five-second timer and close must both advance while the route is blocked.
+        let data = client.next().await.unwrap().unwrap().into_data();
+        assert_eq!(eh_frame::decode(&data).unwrap().unwrap().0.kind, 9);
+        client.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+    })
+    .await
+    .unwrap();
+}

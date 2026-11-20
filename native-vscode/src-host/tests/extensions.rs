@@ -1,0 +1,156 @@
+#![cfg(windows)]
+#[path = "../src/extensions.rs"]
+mod extensions;
+#[path = "../src/native_io.rs"]
+mod native_io;
+
+use extensions::Extensions;
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf};
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
+    let root = Fixture(std::env::temp_dir().join(format!("extensions-{}", rand::random::<u64>())));
+    let vendor = root.0.join("vendor");
+    let state = root.0.join("state");
+    let directory = state.join("extensions");
+    fs::create_dir_all(&vendor)?;
+    fs::create_dir_all(&directory)?;
+    let inventory = Extensions::new(&vendor, &state, "localhost:8015")?;
+    assert_eq!(inventory.installed()?, json!([]));
+    assert_eq!(inventory.scanned()?, json!([]));
+
+    let package = |path: PathBuf, manifest: Value| -> std::io::Result<()> {
+        fs::create_dir_all(&path)?;
+        fs::write(path.join("package.json"), manifest.to_string())
+    };
+    let prettier = |version| json!({"publisher":"esbenp","name":"prettier-vscode","version":version,"activationEvents":["onLanguage:json"]});
+    package(
+        vendor.join("extensions/prettier-vscode/extension"),
+        prettier("3.0.0"),
+    )?;
+    assert_eq!(
+        inventory.scanned()?,
+        json!([]),
+        "legacy vendor slot must be ignored"
+    );
+    package(
+        directory.join("esbenp.prettier-vscode-2.0.0"),
+        prettier("2.0.0"),
+    )?;
+    package(
+        directory.join("esbenp.prettier-vscode-1.0.0"),
+        prettier("1.0.0"),
+    )?;
+    package(
+        directory.join("example.other-1.0.0-win32-x64"),
+        json!({"publisher":"Example","name":"other","version":"1.0.0","__metadata":{"id":"gallery-id","targetPlatform":"win32-x64","installedTimestamp":20,"size":30}}),
+    )?;
+    let first = json!({"identifier":{"id":"esbenp.prettier-vscode"},"relativeLocation":"esbenp.prettier-vscode-1.0.0","version":"1.0.0"});
+    let other = json!({"identifier":{"id":"example.other","uuid":"gallery-id"},"relativeLocation":"example.other-1.0.0-win32-x64","version":"1.0.0","metadata":{"id":"gallery-id","isApplicationScoped":true,"isMachineScoped":true,"isPreReleaseVersion":true,"preRelease":true,"pinned":true,"installedTimestamp":10}});
+    let write_index =
+        |entries: Value| fs::write(directory.join("extensions.json"), entries.to_string());
+    write_index(json!([first, other]))?;
+    let installed = inventory.installed()?;
+    assert_eq!(installed.as_array().unwrap().len(), 2);
+    assert_eq!(installed[0]["manifest"]["version"], "1.0.0");
+    assert_eq!(installed[1]["identifier"]["uuid"], "gallery-id");
+    assert_eq!(installed[1]["targetPlatform"], "win32-x64");
+    assert_eq!(installed[1]["installedTimestamp"], 10);
+    assert_eq!(installed[1]["metadata"]["size"], 30);
+    for field in [
+        "isApplicationScoped",
+        "isMachineScoped",
+        "isPreReleaseVersion",
+        "preRelease",
+        "pinned",
+        "isValid",
+    ] {
+        assert_eq!(installed[1][field], true, "{field}");
+    }
+    assert_eq!(installed[1]["validations"], json!([]));
+    assert!(installed[1]["manifest"].get("__metadata").is_none());
+    let scanned = inventory.scanned()?;
+    assert_eq!(scanned[0]["activationEvents"], json!(["onLanguage:json"]));
+    assert!(scanned[1].get("activationEvents").is_none());
+    let uri = scanned[1]["extensionLocation"]["path"].as_str().unwrap();
+    assert!(uri.as_bytes()[1].is_ascii_lowercase());
+    assert!(uri.ends_with("/state/extensions/example.other-1.0.0-win32-x64"));
+
+    let mut updated = first.clone();
+    updated["relativeLocation"] = json!("esbenp.prettier-vscode-2.0.0");
+    updated["version"] = json!("2.0.0");
+    write_index(json!([updated]))?;
+    assert_eq!(inventory.scanned()?[0]["version"], "2.0.0");
+    assert_eq!(inventory.installed()?.as_array().unwrap().len(), 1);
+    write_index(json!([]))?;
+    assert_eq!(
+        inventory.installed()?,
+        json!([]),
+        "uninstall must not resurrect legacy packages"
+    );
+    let mut bad = updated.clone();
+    bad["version"] = json!("1.0.0");
+    write_index(json!([bad]))?;
+    assert_eq!(
+        inventory.scanned().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    write_index(json!([updated, first]))?;
+    assert_eq!(
+        inventory.installed().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let mut wrong_uuid = other.clone();
+    wrong_uuid["identifier"]["uuid"] = json!("different-id");
+    write_index(json!([first, wrong_uuid]))?;
+    assert!(inventory
+        .installed()
+        .unwrap_err()
+        .to_string()
+        .contains("UUID"));
+
+    for path in [
+        "../outside",
+        "sub/directory",
+        "sub\\directory",
+        "X:stream",
+        "CON",
+        "trailing.",
+    ] {
+        bad = updated.clone();
+        bad["relativeLocation"] = json!(path);
+        write_index(json!([bad]))?;
+        assert!(inventory.installed().is_err(), "{path}");
+    }
+
+    let junction = directory.join("redirected");
+    let target = directory.join("esbenp.prettier-vscode-2.0.0");
+    let windows_path = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+    let link = std::process::Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(windows_path(&junction))
+        .arg(windows_path(&target))
+        .output()?;
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    updated["relativeLocation"] = json!("redirected");
+    write_index(json!([updated]))?;
+    let redirected = inventory.scanned();
+    fs::remove_dir(junction)?;
+    assert_eq!(
+        redirected.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    Ok(())
+}

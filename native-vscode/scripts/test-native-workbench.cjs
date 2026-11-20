@@ -41,6 +41,7 @@ async function main() {
     page.on('console', event => { if (/native|prettier|fmt-|cfg n=/.test(event.text())) console.log(event.text()); });
     if (mode === 'reload') await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('.monaco-workbench').waitFor();
+    await page.keyboard.press('Control+Shift+e');
     const open = file => page.locator('.explorer-viewlet .monaco-list-row').filter({ hasText: file }).first().dblclick();
     const editor = page.locator('.editor-group-container.active .editor-instance');
     if (mode === 'dirty-close') {

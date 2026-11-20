@@ -1,10 +1,16 @@
 #![cfg(windows)]
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
+#[path = "../src/extension_cli.rs"]
+mod extension_cli;
+#[path = "../src/extensions.rs"]
+mod extensions;
 #[path = "../src/management.rs"]
 mod management;
 #[path = "../src/native_io.rs"]
 mod native_io;
+#[path = "../src/process_tree.rs"]
+mod process_tree;
 #[path = "../src/service_data.rs"]
 mod service_data;
 
@@ -41,6 +47,153 @@ mod safety {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn get_installed_selects_type_and_rejects_foreign_profiles() {
+        use management::Value;
+        use std::io::ErrorKind;
+
+        let fixture = Fixture::new();
+        let extensions = fixture.0.join(".srv-data/rust-host/extensions");
+        fs::create_dir_all(extensions.join("esbenp.prettier-vscode-1.0.0")).unwrap();
+        fs::write(
+            extensions.join("esbenp.prettier-vscode-1.0.0/package.json"),
+            br#"{"name":"prettier-vscode","publisher":"esbenp","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(extensions.join("extensions.json"), json!([{"identifier":{"id":"esbenp.prettier-vscode"},"version":"1.0.0","relativeLocation":"esbenp.prettier-vscode-1.0.0"}]).to_string()).unwrap();
+        let data = fixture.load().unwrap();
+        let env = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap();
+        let profile = env.json().unwrap()["profiles"]["all"][0]["extensionsResource"].clone();
+        let installed = |args| data.route("extensions", "getInstalled", &Value::Array(args));
+        let users = installed(vec![json!(1).into(), profile.clone().into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(users.json().unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            users.json().unwrap()[0]["identifier"]["id"],
+            "esbenp.prettier-vscode"
+        );
+        assert_eq!(users.json().unwrap()[0]["type"], 1);
+        assert_eq!(
+            installed(vec![json!(0).into(), profile.clone().into()])
+                .unwrap()
+                .unwrap()
+                .json()
+                .unwrap(),
+            &json!([])
+        );
+        for args in [vec![], vec![Value::Undefined], vec![json!(null).into()]] {
+            assert_eq!(installed(args).unwrap().unwrap(), users);
+        }
+        for kind in [json!(2), json!(-1), json!("1")] {
+            assert_eq!(
+                installed(vec![kind.into()]).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let mut foreign = profile.clone();
+        foreign["path"] = json!(format!("{}/other", profile["path"].as_str().unwrap()));
+        assert_eq!(
+            installed(vec![json!(1).into(), foreign.into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let mut foreign = profile;
+        foreign["authority"] = json!("foreign:8015");
+        assert_eq!(
+            installed(vec![Value::Undefined, foreign.into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn batch_uninstall_errors_are_reported_and_retry_releases_the_operation_lock() {
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap(); // closed shutdown sender cancels before spawning
+        let mut events = data.events();
+        for _ in 0..2 {
+            let error = data
+                .route(
+                    "extensions",
+                    "uninstallExtensions",
+                    &management::Value::Array(vec![
+                        json!([{"extension":{"identifier":{"id":"example.test"}}}]).into(),
+                    ]),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("cancelled"), "{error}");
+            assert_eq!(events.try_recv().unwrap().name, "onUninstallExtension");
+            let finished = events.try_recv().unwrap();
+            assert_eq!(finished.name, "onDidUninstallExtension");
+            assert!(finished.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled"));
+        }
+    }
+
+    #[test]
+    fn gallery_batches_decode_nested_items_and_validate_before_cli() {
+        use management::Value;
+        use std::io::ErrorKind;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let mut events = data.events();
+        for (items, expected) in [
+            (json!([]), ErrorKind::InvalidInput),
+            (
+                json!([{"extension": {"version": "1.0.0"}}]),
+                ErrorKind::InvalidInput,
+            ),
+            (
+                json!([{"extension": {"identifier": {"id": "example.test"}}}]),
+                ErrorKind::InvalidInput,
+            ),
+            (
+                json!([{"extension": {"identifier": {"id": "example.test"}, "version": "1.0.0"}, "options": {"profileLocation": {"scheme": "vscode-remote", "authority": "foreign:8015", "path": "/other/extensions.json"}}}]),
+                ErrorKind::Unsupported,
+            ),
+        ] {
+            let nested = Value::Array(
+                items
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Value::from)
+                    .collect(),
+            );
+            for source in [Value::from(items), nested] {
+                let error = data
+                    .route(
+                        "extensions",
+                        "installGalleryExtensions",
+                        &Value::Array(vec![source]),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.kind(), expected, "{error}");
+                assert!(
+                    matches!(
+                        events.try_recv(),
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                    ),
+                    "invalid requests must not start a CLI operation"
+                );
+            }
         }
     }
 
@@ -142,12 +295,17 @@ fn exposes_real_prettier_manifest_and_consistent_remote_locations() {
         .unwrap()
         .unwrap();
     let scan = scan.json().unwrap();
-    assert_eq!(scan[0]["identifier"]["value"], "esbenp.prettier-vscode");
-    assert_eq!(scan[0]["main"], "./dist/extension.js");
-    assert!(scan[0]["extensionLocation"]["path"]
+    let prettier = scan
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["identifier"]["value"] == "esbenp.prettier-vscode")
+        .expect("install Prettier into the official extension index first");
+    assert_eq!(prettier["main"], "./dist/extension.js");
+    assert!(prettier["extensionLocation"]["path"]
         .as_str()
         .unwrap()
-        .ends_with("/prettier-vscode/extension"));
+        .contains("/extensions/esbenp.prettier-vscode-"));
     let manifest = data
         .route(
             "extensions",

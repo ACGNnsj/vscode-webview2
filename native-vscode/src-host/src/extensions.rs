@@ -1,0 +1,254 @@
+use crate::native_io::{open_no_follow, validate_name, LockedPath};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::HashSet,
+    fs::OpenOptions,
+    io::{self, Error, ErrorKind, Read},
+    path::{Path, PathBuf},
+};
+
+const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+pub struct Extensions {
+    directory: PathBuf,
+    authority: String,
+}
+
+impl Extensions {
+    pub fn new(_vendor: &Path, state: &Path, authority: &str) -> io::Result<Self> {
+        Ok(Self {
+            directory: std::path::absolute(state)?.join("extensions"),
+            authority: authority.to_owned(),
+        })
+    }
+
+    pub fn installed(&self) -> io::Result<Value> {
+        Ok(Value::Array(self.inventory()?))
+    }
+
+    pub fn scanned(&self) -> io::Result<Value> {
+        let mut result = self.inventory()?;
+        for extension in &mut result {
+            let mut manifest = extension["manifest"].take();
+            manifest["id"] = extension["identifier"]["id"].clone();
+            manifest["identifier"] = extension["identifier"].clone();
+            manifest["isBuiltin"] = json!(extension["type"] == 0);
+            manifest["isUserBuiltin"] =
+                json!(extension["type"] == 1 && extension["isBuiltin"] == true);
+            manifest["isUnderDevelopment"] = json!(false);
+            for key in [
+                "extensionLocation",
+                "targetPlatform",
+                "preRelease",
+                "publisherDisplayName",
+            ] {
+                if let Some(value) = extension.get(key) {
+                    manifest[key] = value.clone();
+                }
+            }
+            if let Some(uuid) = extension["identifier"].get("uuid") {
+                manifest["uuid"] = uuid.clone();
+            }
+            *extension = manifest;
+        }
+        Ok(Value::Array(result))
+    }
+
+    fn inventory(&self) -> io::Result<Vec<Value>> {
+        let index = self.directory.join("extensions.json");
+        let mut budget = 64 * 1024 * 1024;
+        let rows = match read_json(&index, &mut budget) {
+            Ok(Value::Array(rows)) => rows,
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "{}: expected a JSON array",
+                    index.display()
+                )))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let mut seen = HashSet::new();
+        let mut result = Vec::with_capacity(rows.len());
+        for (i, row) in rows.into_iter().enumerate() {
+            let invalid_field =
+                |error| invalid(format!("{} entry {}: {error}", index.display(), i + 1));
+            let id = required_string(&row["identifier"]["id"], "identifier.id")
+                .map_err(invalid_field)?
+                .to_ascii_lowercase();
+            let version = required_string(&row["version"], "version").map_err(invalid_field)?;
+            let relative = required_string(&row["relativeLocation"], "relativeLocation")
+                .map_err(invalid_field)?;
+            if relative.contains('/') || validate_name(relative).is_err() {
+                return Err(invalid(format!(
+                    "{}: invalid relativeLocation {relative:?}",
+                    index.display()
+                )));
+            }
+            if !seen.insert(id.clone()) {
+                return Err(invalid(format!(
+                    "{}: duplicate extension ID {id}",
+                    index.display()
+                )));
+            }
+            let directory = self.directory.join(relative);
+            let manifest: Value = read_json(&directory.join("package.json"), &mut budget)?;
+            result.push(self.describe(&directory, manifest, &id, Some(version), &row)?);
+        }
+        Ok(result)
+    }
+
+    fn describe(
+        &self,
+        directory: &Path,
+        mut manifest: Value,
+        id: &str,
+        version: Option<&str>,
+        row: &Value,
+    ) -> io::Result<Value> {
+        let problem = |message: &str| {
+            invalid(format!(
+                "{}: {message}",
+                directory.join("package.json").display()
+            ))
+        };
+        let fields = manifest
+            .as_object_mut()
+            .ok_or_else(|| problem("manifest must be an object"))?;
+        let publisher = fields
+            .get("publisher")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| problem("publisher missing"))?;
+        let name = fields
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| problem("name missing"))?;
+        if !id.eq_ignore_ascii_case(&format!("{publisher}.{name}")) {
+            return Err(problem("extension ID does not match manifest"));
+        }
+        if version
+            .is_some_and(|version| fields.get("version").and_then(Value::as_str) != Some(version))
+        {
+            return Err(problem("extension version does not match manifest"));
+        }
+        let embedded = fields.remove("__metadata").unwrap_or(Value::Null);
+        let package = metadata(&embedded).map_err(|_| problem("__metadata must be an object"))?;
+        let profile = metadata(&row["metadata"])
+            .map_err(|_| problem("profile metadata must be an object"))?;
+        let mut uuid = None;
+        for value in [
+            &row["identifier"]["uuid"],
+            profile.get("id").unwrap_or(&Value::Null),
+            package.get("id").unwrap_or(&Value::Null),
+        ] {
+            if !value.is_null() {
+                let value = required_string(value, "UUID")
+                    .map_err(|_| problem("invalid extension UUID"))?;
+                if uuid.is_some_and(|previous: &str| !previous.eq_ignore_ascii_case(value)) {
+                    return Err(problem("extension UUID does not match metadata"));
+                }
+                uuid = Some(value);
+            }
+        }
+        let mut identifier = json!({"id":id,"value":id,"_lower":id});
+        if let Some(uuid) = uuid {
+            identifier["uuid"] = json!(uuid);
+        }
+        let mut metadata = package;
+        metadata.extend(profile);
+        let target = match metadata.get("targetPlatform") {
+            Some(value) => required_string(value, "targetPlatform")
+                .map_err(|_| problem("invalid targetPlatform"))?,
+            None if version.is_none() => "universal",
+            None => "undefined",
+        };
+        let location = uri(directory, &self.authority);
+        let system = metadata.get("isSystem") == Some(&Value::Bool(true));
+        let source = if identifier.get("uuid").is_some() {
+            "gallery"
+        } else {
+            "vsix"
+        };
+        let mut local = json!({
+            "type": if system { 0 } else { 1 }, "isBuiltin": system || metadata.get("isBuiltin") == Some(&Value::Bool(true)),
+            "identifier": identifier, "manifest": manifest, "location": location, "extensionLocation": location,
+            "targetPlatform": target, "isWorkspaceScoped": false, "isValid": true, "validations": [],
+            "publisherId": metadata.get("publisherId"),
+            "source": metadata.get("source").and_then(Value::as_str).unwrap_or(source),
+            "size": metadata.get("size").and_then(Value::as_u64).unwrap_or(0),
+        });
+        for key in [
+            "isMachineScoped",
+            "isApplicationScoped",
+            "isPreReleaseVersion",
+            "hasPreReleaseVersion",
+            "preRelease",
+            "pinned",
+            "updated",
+            "forceAutoUpdate",
+            "private",
+        ] {
+            local[key] = json!(metadata.get(key).and_then(Value::as_bool).unwrap_or(false));
+        }
+        for key in ["publisherDisplayName", "installedTimestamp"] {
+            if let Some(value) = metadata.get(key) {
+                local[key] = value.clone();
+            }
+        }
+        local["metadata"] = Value::Object(metadata);
+        Ok(local)
+    }
+}
+
+fn metadata(value: &Value) -> io::Result<Map<String, Value>> {
+    match value {
+        Value::Null => Ok(Map::new()),
+        Value::Object(fields) => Ok(fields.clone()),
+        _ => Err(invalid("metadata must be an object")),
+    }
+}
+
+fn required_string<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid(format!("invalid or missing {name}")))
+}
+
+fn read_json(path: &Path, budget: &mut u64) -> io::Result<Value> {
+    let read = || -> io::Result<Vec<u8>> {
+        let _locked = LockedPath::new(path, false)?;
+        let file = open_no_follow(path, OpenOptions::new().read(true))?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("expected a regular file"));
+        }
+        let limit = MAX_JSON_BYTES.min(*budget);
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes)
+    };
+    let bytes =
+        read().map_err(|error| Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    *budget -= bytes.len() as u64;
+    serde_json::from_slice(&bytes).map_err(|error| invalid(format!("{}: {error}", path.display())))
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    Error::new(ErrorKind::InvalidData, message.into())
+}
+
+fn uri(path: &Path, authority: &str) -> Value {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = if text.as_bytes().get(1) == Some(&b':') {
+        format!("/{}{}", text[..1].to_ascii_lowercase(), &text[1..])
+    } else {
+        text.to_owned()
+    };
+    json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
+}

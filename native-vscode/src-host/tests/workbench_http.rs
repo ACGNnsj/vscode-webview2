@@ -86,9 +86,16 @@ async fn upgrades_only_the_workbench_origin() {
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let (io, _) = listener.accept().await.unwrap();
-            workbench_http::serve_with_upgrade(io, addr, &server_authority, None, |_| async {})
-                .await
-                .unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                addr,
+                &server_authority,
+                None,
+                None,
+                |_| async {},
+            )
+            .await
+            .unwrap();
         }
     });
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
