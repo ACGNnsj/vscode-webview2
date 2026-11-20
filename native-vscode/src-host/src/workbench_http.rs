@@ -14,7 +14,7 @@ type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(io, upstream, authority, None, |_| async {}).await
+    serve_with_upgrade(io, upstream, authority, None, None, |_| async {}).await
 }
 
 pub async fn serve_with_upgrade<F, Fut>(
@@ -22,6 +22,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     upstream: SocketAddr,
     authority: &str,
     extension: Option<&str>,
+    gallery: Option<&serde_json::Value>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -52,7 +53,7 @@ where
                     if req.headers().contains_key(header::UPGRADE) {
                         return Ok::<_, Infallible>(upgrade(&mut req, authority, handler));
                     }
-                    let response = match proxy(req, upstream, authority, extension).await {
+                    let response = match proxy(req, upstream, authority, extension, gallery).await {
                         Ok(response) => response,
                         Err(_) => reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable"),
                     };
@@ -70,6 +71,7 @@ async fn proxy(
     upstream: SocketAddr,
     authority: &str,
     extension: Option<&str>,
+    gallery: Option<&serde_json::Value>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -175,10 +177,11 @@ async fn proxy(
     )
     .await??
     .to_bytes();
-    let text = crate::workbench_html::rewrite(
+    let text = crate::workbench_html::rewrite_with_gallery(
         std::str::from_utf8(&html)?,
         &format!("localhost:{}", upstream.port()),
         authority,
+        gallery,
     )?;
     for name in [
         header::CONTENT_LENGTH,

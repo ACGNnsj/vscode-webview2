@@ -115,7 +115,22 @@ pub fn request(mut input: &[u8]) -> Result<(u32, &str, &str, Value)> {
     Ok((id, channel, method, args))
 }
 
-fn notification(mut input: &[u8], first: bool) -> Result<bool> {
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub channel: String,
+    pub name: String,
+    pub body: serde_json::Value,
+}
+
+enum Incoming {
+    Call(u32, Result<(String, String, Value)>),
+    Listen(u32, Result<(String, String)>),
+    Dispose(u32),
+    Notification,
+}
+
+fn incoming(mut input: &[u8], first: bool) -> Result<Incoming> {
+    let original = input;
     if input.first() == Some(&5) && first {
         byte(&mut input)?;
         let size = varint(&mut input)? as usize;
@@ -126,27 +141,56 @@ fn notification(mut input: &[u8], first: bool) -> Result<bool> {
         if !context["remoteAuthority"].is_string() || !context["clientId"].is_string() {
             return Err(invalid());
         }
-        return Ok(true);
+        return Ok(Incoming::Notification);
     }
     expect(&mut input, 4)?;
     let size = varint(&mut input)?;
     expect(&mut input, 6)?;
-    match (varint(&mut input)?, size) {
-        (100, 4) => return Ok(false),
-        (200, 1) => (),
+    let kind = varint(&mut input)?;
+    if matches!((kind, size), (100 | 102, 4)) {
+        expect(&mut input, 6)?;
+        let id = varint(&mut input)?;
+        if kind == 100 {
+            return Ok(Incoming::Call(
+                id,
+                request(original).map(|(_, channel, method, args)| {
+                    (channel.to_owned(), method.to_owned(), args)
+                }),
+            ));
+        }
+        let subscription = (|| {
+            let channel = string(&mut input)?.to_owned();
+            let name = string(&mut input)?.to_owned();
+            // The four-item header is followed by the serialized event arguments.
+            value(&mut input, 0, &mut 65536)?;
+            if !input.is_empty() {
+                return Err(invalid());
+            }
+            Ok((channel, name))
+        })();
+        return Ok(Incoming::Listen(id, subscription));
+    }
+    let notification = match (kind, size) {
+        (200, 1) => Incoming::Notification,
         (101 | 103, 2) => {
             expect(&mut input, 6)?;
-            varint(&mut input)?;
-        }
-        (102, 4) => {
-            expect(&mut input, 6)?;
-            varint(&mut input)?;
-            string(&mut input)?;
-            string(&mut input)?;
+            let id = varint(&mut input)?;
+            if kind == 103 {
+                Incoming::Dispose(id)
+            } else {
+                Incoming::Notification
+            }
         }
         _ => return Err(invalid()),
+    };
+    // Older peers omit the undefined body on notifications.
+    if !input.is_empty() {
+        expect(&mut input, 0)?;
     }
-    Ok(true)
+    if !input.is_empty() {
+        return Err(invalid());
+    }
+    Ok(notification)
 }
 
 fn write_varint(output: &mut Vec<u8>, mut value: u32) {
@@ -190,9 +234,63 @@ fn reply(id: u32, kind: u8, body: Option<&Value>) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+fn error_response(id: u32, error: Error) -> Result<Vec<u8>> {
+    let name = match error.kind() {
+        ErrorKind::NotFound => "EntryNotFound (FileSystemError)",
+        ErrorKind::AlreadyExists => "EntryExists (FileSystemError)",
+        ErrorKind::PermissionDenied => "NoPermissions (FileSystemError)",
+        ErrorKind::IsADirectory => "EntryIsADirectory (FileSystemError)",
+        ErrorKind::NotADirectory => "EntryNotADirectory (FileSystemError)",
+        ErrorKind::FileTooLarge => "EntryTooLarge (FileSystemError)",
+        ErrorKind::Unsupported => "Unsupported",
+        _ => "Error",
+    };
+    reply(
+        id,
+        202,
+        Some(&Value::Json(serde_json::json!({
+            "name":name, "message":error.to_string(), "stack":[]
+        }))),
+    )
+}
+
+fn enqueue(
+    outbox: &mut std::collections::VecDeque<(u32, Vec<u8>)>,
+    next_id: &mut u32,
+    ack: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    if outbox.len() >= 256 {
+        return Err(Error::other("management reply backlog exceeded"));
+    }
+    let following = next_id.checked_add(1).ok_or_else(invalid)?;
+    let bytes = crate::eh_frame::encode(crate::eh_frame::Frame {
+        kind: 1,
+        id: *next_id,
+        ack,
+        payload,
+    })?;
+    outbox.push_back((*next_id, bytes.clone()));
+    *next_id = following;
+    Ok(bytes)
+}
+
 pub async fn serve<S, F>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    route: F,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(&str, &str, &Value) -> Result<Option<Value>> + Send + Sync + 'static,
+{
+    let (_, events) = tokio::sync::broadcast::channel(1);
+    serve_with_events(socket, route, events).await
+}
+
+pub async fn serve_with_events<S, F>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     route: F,
+    mut events: tokio::sync::broadcast::Receiver<Event>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -223,11 +321,43 @@ where
     let mut ack = 0u32;
     let mut pending = Vec::new();
     let route = std::sync::Arc::new(route);
+    let mut calls: tokio::task::JoinSet<(u32, Result<Option<Value>>)> = tokio::task::JoinSet::new();
+    let mut subscriptions = std::collections::HashMap::new();
+    let mut events_open = true;
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
     keepalive.tick().await;
     loop {
         tokio::select! {
             _ = keepalive.tick() => socket.send(wire(9, 0, ack, &[])?).await?,
+            completed = calls.join_next(), if !calls.is_empty() => {
+                let (id, result) = completed.ok_or_else(invalid)??;
+                let payload = match result {
+                    Ok(body) => response(id, body.as_ref()).or_else(|error| error_response(id, error))?,
+                    Err(error) => error_response(id, error)?,
+                };
+                socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
+            }
+            event = events.recv(), if events_open => {
+                match event {
+                    Ok(event) => {
+                        for (&id, (channel, name)) in &subscriptions {
+                            if *channel == event.channel && *name == event.name {
+                                let payload = reply(id, 204, Some(&Value::Json(event.body.clone())))
+                                    .or_else(|error| error_response(id, error))?;
+                                socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        for (&id, _) in &subscriptions {
+                            let payload = error_response(id, Error::other("management event receiver lagged"))?;
+                            socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
+                        }
+                        subscriptions.clear();
+                    }
+                }
+            }
             message = socket.next() => {
                 match message.transpose()? {
                     Some(Message::Binary(data)) => {
@@ -245,47 +375,33 @@ where
                     while outbox.front().is_some_and(|(id, _)| *id <= frame.ack) { outbox.pop_front(); }
                     match frame.kind {
                         1 => {
-                            if frame.id > ack + 1 { return Err(invalid().into()); }
+                            if frame.id > ack.checked_add(1).ok_or_else(invalid)? { return Err(invalid().into()); }
                             socket.send(wire(3, 0, ack.max(frame.id), &[])?).await?;
                             if frame.id > ack {
                                 ack = frame.id;
-                                if !notification(frame.payload, frame.id == 1)? {
-                                    // A malformed body still has a request id: reject this RPC, not the connection.
-                                    let mut header = frame.payload;
-                                    for tag in [4, 4, 6, 100, 6] { expect(&mut header, tag)?; }
-                                    let id = varint(&mut header)?;
-                                    let result = match request(frame.payload) {
-                                        Ok((_, channel, method, args)) => {
-                                            let route = route.clone();
-                                            let channel = channel.to_owned();
-                                            let method = method.to_owned();
-                                            tokio::task::spawn_blocking(move || route(&channel, &method, &args)).await?
+                                let failure = match incoming(frame.payload, frame.id == 1)? {
+                                    Incoming::Call(id, Ok((channel, method, args))) if calls.len() < 32 => {
+                                        let route = route.clone();
+                                        // ponytail: 32 blocking calls per connection; running routes require cooperative cancellation.
+                                        calls.spawn_blocking(move || (id, route(&channel, &method, &args)));
+                                        None
+                                    }
+                                    Incoming::Call(id, Ok(_)) => Some((id, Error::other("management RPC concurrency limit exceeded"))),
+                                    Incoming::Call(id, Err(error)) | Incoming::Listen(id, Err(error)) => Some((id, error)),
+                                    Incoming::Listen(id, Ok(subscription)) => {
+                                        if subscriptions.len() >= 256 && !subscriptions.contains_key(&id) {
+                                            Some((id, Error::other("management subscription limit exceeded")))
+                                        } else {
+                                            subscriptions.insert(id, subscription);
+                                            None
                                         }
-                                        Err(error) => Err(error),
-                                    };
-                                    let response = match result {
-                                        Ok(body) => response(id, body.as_ref())?,
-                                        Err(error) => {
-                                            let name = match error.kind() {
-                                                ErrorKind::NotFound => "EntryNotFound (FileSystemError)",
-                                                ErrorKind::AlreadyExists => "EntryExists (FileSystemError)",
-                                                ErrorKind::PermissionDenied => "NoPermissions (FileSystemError)",
-                                                ErrorKind::IsADirectory => "EntryIsADirectory (FileSystemError)",
-                                                ErrorKind::NotADirectory => "EntryNotADirectory (FileSystemError)",
-                                                ErrorKind::FileTooLarge => "EntryTooLarge (FileSystemError)",
-                                                ErrorKind::Unsupported => "Unsupported",
-                                                _ => "Error",
-                                            };
-                                            reply(id, 202, Some(&Value::Json(serde_json::json!({
-                                                "name":name, "message":error.to_string(), "stack":[]
-                                            }))))?
-                                        }
-                                    };
-                                    if outbox.len() >= 256 { return Err(Error::other("management reply backlog exceeded").into()); }
-                                    let bytes = eh_frame::encode(Frame {kind:1, id:next_id, ack, payload:&response})?;
-                                    socket.send(Message::Binary(bytes.clone().into())).await?;
-                                    outbox.push_back((next_id, bytes));
-                                    next_id = next_id.checked_add(1).ok_or_else(invalid)?;
+                                    }
+                                    Incoming::Dispose(id) => { subscriptions.remove(&id); None }
+                                    Incoming::Notification => None,
+                                };
+                                if let Some((id, error)) = failure {
+                                    let payload = error_response(id, error)?;
+                                    socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
                                 }
                             }
                         }

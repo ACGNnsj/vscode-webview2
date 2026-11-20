@@ -2,6 +2,15 @@ use std::io::{Error, ErrorKind, Result};
 
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
 pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
+    rewrite_with_gallery(html, upstream, authority, None)
+}
+
+pub fn rewrite_with_gallery(
+    html: &str,
+    upstream: &str,
+    authority: &str,
+    gallery: Option<&serde_json::Value>,
+) -> Result<String> {
     let invalid = || {
         Error::new(
             ErrorKind::InvalidData,
@@ -26,6 +35,9 @@ pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
         .as_object_mut()
         .ok_or_else(invalid)?
         .insert("remoteAuthority".into(), authority.into());
+    if let Some(gallery) = gallery {
+        config["productConfiguration"]["extensionsGallery"] = gallery.clone();
+    }
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")
         .replace('"', "&quot;")

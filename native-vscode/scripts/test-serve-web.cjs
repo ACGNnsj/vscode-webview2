@@ -42,7 +42,7 @@ async function main() {
     assert.equal(config.folderUri.authority, 'mount');
     assert.equal(config.productConfiguration.enableTelemetry, false);
     assert(config.additionalBuiltinExtensions.some(extension => extension.path === '/static/extensions/fs'));
-    assert(config.additionalBuiltinExtensions.some(extension => extension.path === '/static/extensions/0'));
+    assert(!config.additionalBuiltinExtensions.some(extension => extension.path === '/static/extensions/0'));
     assert.match(html, /workbench\.web\.main\.internal\.js/);
     for (const name of ['vsda.js', 'vsda_bg.wasm']) {
       const asset = `/static/build/node_modules/vsda/rust/web/${name}`;
@@ -59,7 +59,7 @@ async function main() {
     const entries = await (await fetch(base + '/static/mount/?readdir')).json();
     assert(entries.some(entry => entry.name === 'hello world.txt' && entry.type === 1));
     assert.equal((await fetch(base + '/static/extensions/fs/package.json')).status, 200);
-    assert.equal((await fetch(base + '/static/extensions/0/package.json')).status, 200);
+    assert.equal((await fetch(base + '/static/extensions/0/package.json')).status, 404);
     assert.equal(stdout, first + '\n', 'stdout must contain only readiness');
     // Rust drops its pipe after readiness: request logs must still go to stderr.
     child.stdout.destroy();

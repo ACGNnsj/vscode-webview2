@@ -6,6 +6,10 @@ pub mod desktop;
 mod eh_frame;
 #[cfg(windows)]
 mod eh_pipe;
+#[cfg(windows)]
+mod extension_cli;
+#[cfg(windows)]
+mod extensions;
 mod management;
 #[cfg(windows)]
 pub mod native_io;

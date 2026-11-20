@@ -19,8 +19,7 @@ async function main() {
   const workspace = path.resolve(workspaceArg);
   const reference = path.resolve(referenceArg);
   const build = path.join(vendor, 'vscode-web');
-  const prettier = path.join(vendor, 'extensions/prettier-vscode/extension');
-  for (const directory of [build, workspace, reference, prettier]) {
+  for (const directory of [build, workspace, reference]) {
     if (!(await fs.stat(directory)).isDirectory()) throw new Error(`Not a directory: ${directory}`);
   }
   for (const file of ['package.json', 'out/vs/workbench/workbench.web.main.internal.js',
@@ -32,7 +31,7 @@ async function main() {
     build: { type: 'static', location: build, quality: 'stable', version: '69047191fc427f2f92828279aae1d90d8eeda7ab' },
     folderUri: undefined,
     folderMountPath: workspace,
-    extensionPaths: [prettier],
+    extensionPaths: [],
     extensionDevelopmentPath: undefined,
     extensionIds: undefined,
     printServerLog: true

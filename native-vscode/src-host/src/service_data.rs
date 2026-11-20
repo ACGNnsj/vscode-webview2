@@ -17,8 +17,10 @@ use std::{
 
 pub struct Data {
     environment: Value,
-    installed: Value,
-    scanned: Value,
+    extensions: crate::extensions::Extensions,
+    operations: std::sync::Mutex<()>,
+    events: tokio::sync::broadcast::Sender<crate::management::Event>,
+    stopped: tokio::sync::watch::Receiver<bool>,
     state: PathBuf,
     _state_dirs: Vec<File>,
     vendor: PathBuf,
@@ -38,46 +40,16 @@ fn uri(path: &Path, authority: &str) -> Value {
 
 impl Data {
     pub fn load(vendor: &Path, authority: &str) -> Result<Self> {
+        let (_, stopped) = tokio::sync::watch::channel(false);
+        Self::load_with_shutdown(vendor, authority, stopped)
+    }
+
+    pub fn load_with_shutdown(
+        vendor: &Path,
+        authority: &str,
+        stopped: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Self> {
         let vendor = vendor.canonicalize()?;
-        let extension = vendor
-            .join("extensions/prettier-vscode/extension")
-            .canonicalize()?;
-        let manifest: Value =
-            serde_json::from_slice(&std::fs::read(extension.join("package.json"))?)?;
-        let name = manifest["name"]
-            .as_str()
-            .ok_or_else(|| Error::other("extension name missing"))?;
-        let publisher = manifest["publisher"]
-            .as_str()
-            .ok_or_else(|| Error::other("extension publisher missing"))?;
-        let id = format!("{publisher}.{name}");
-        let identifier = json!({"id":id,"value":id,"_lower":id.to_lowercase()});
-        let location = uri(&extension, authority);
-        let installed = json!([{"type":1,"isBuiltin":false,"identifier":identifier,"manifest":manifest,"location":location,"extensionLocation":location,"targetPlatform":"universal","isWorkspaceScoped":false,"isMachineScoped":false,"isApplicationScoped":false,"isPreReleaseVersion":false,"hasPreReleaseVersion":false,"preRelease":false,"pinned":false}]);
-        let mut flat = manifest.clone();
-        let fields = flat
-            .as_object_mut()
-            .ok_or_else(|| Error::other("invalid extension manifest"))?;
-        for (key, value) in [
-            ("id", json!(id)),
-            ("identifier", identifier),
-            ("isBuiltin", json!(false)),
-            ("isUserBuiltin", json!(false)),
-            ("isUnderDevelopment", json!(false)),
-            ("extensionLocation", location),
-            ("targetPlatform", json!("universal")),
-            ("preRelease", json!(false)),
-        ] {
-            fields.insert(key.into(), value);
-        }
-        let mut events = manifest["activationEvents"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if !events.contains(&json!("onStartupFinished")) {
-            events.push(json!("onStartupFinished"));
-        }
-        fields.insert("activationEvents".into(), json!(events));
         let state = vendor
             .parent()
             .ok_or(ErrorKind::InvalidInput)?
@@ -110,7 +82,7 @@ impl Data {
             ("tasksResource", "profiles/default/tasks.json"),
             ("snippetsHome", "profiles/default/snippets"),
             ("promptsHome", "profiles/default/prompts"),
-            ("extensionsResource", "extensions"),
+            ("extensionsResource", "extensions/extensions.json"),
             ("mcpResource", "profiles/default/mcp.json"),
             (
                 "languageModelsResource",
@@ -138,8 +110,10 @@ impl Data {
         }
         Ok(Self {
             environment,
-            installed,
-            scanned: json!([flat]),
+            extensions: crate::extensions::Extensions::new(&vendor, &state, authority)?,
+            operations: std::sync::Mutex::new(()),
+            events: tokio::sync::broadcast::channel(128).0,
+            stopped,
             state,
             _state_dirs: state_dirs,
             vendor,
@@ -156,10 +130,12 @@ impl Data {
         if channel == "remoteFilesystem" {
             return self.filesystem(method, args);
         }
+        if channel == "extensions" {
+            return self.extension_call(method, args);
+        }
         let value = match (channel, method) {
             ("remoteextensionsenvironment", "getEnvironmentData") => self.environment.clone(),
-            ("remoteExtensionsScanner", "scanExtensions") => self.scanned.clone(),
-            ("extensions", "getInstalled") => self.installed.clone(),
+            ("remoteExtensionsScanner", "scanExtensions") => self.extensions.scanned()?,
             (_, "getInstalled") | (_, "getRegisteredLoggers") => json!([]),
             (_, "getExtensionsControlManifest") => {
                 json!({"malicious":[],"deprecated":{},"search":[]})
@@ -175,6 +151,272 @@ impl Data {
             }
         };
         Ok(Some(value.into()))
+    }
+
+    pub fn events(&self) -> tokio::sync::broadcast::Receiver<crate::management::Event> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, name: &str, body: Value) {
+        let _ = self.events.send(crate::management::Event {
+            channel: "extensions".into(),
+            name: name.into(),
+            body,
+        });
+    }
+
+    fn extension_call(&self, method: &str, args: &WireValue) -> Result<Option<WireValue>> {
+        let invalid = || {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "invalid extension management arguments",
+            )
+        };
+        match method {
+            "getInstalled" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                if let Some(resource) = args
+                    .get(1)
+                    .and_then(|v| v.json().ok())
+                    .filter(|v| !v.is_null())
+                {
+                    if self.path(&resource.clone().into(), false)?
+                        != self.state.join("extensions/extensions.json")
+                    {
+                        return Err(Error::new(
+                            ErrorKind::Unsupported,
+                            "Only the default extension profile is supported",
+                        ));
+                    }
+                }
+                let kind = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .filter(|v| !v.is_null());
+                return match kind.and_then(Value::as_u64) {
+                    Some(0) => Ok(Some(json!([]).into())),
+                    Some(1) | None if kind.is_none() || kind == Some(&json!(1)) => {
+                        Ok(Some(self.extensions.installed()?.into()))
+                    }
+                    _ => Err(invalid()),
+                };
+            }
+            "getTargetPlatform" => return Ok(Some(json!("win32-x64").into())),
+            "getExtensionsControlManifest" => {
+                return Ok(Some(
+                    json!({"malicious":[],"deprecated":{},"search":[]}).into(),
+                ))
+            }
+            "installFromGallery"
+            | "installGalleryExtensions"
+            | "uninstall"
+            | "uninstallExtensions" => (),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("unsupported extensions operation: {method}"),
+                ))
+            }
+        }
+        let WireValue::Array(args) = args else {
+            return Err(invalid());
+        };
+        let source = args.first().ok_or_else(invalid)?;
+        let installing = method.starts_with("install");
+        let batch = method.ends_with("Extensions");
+        let items = if batch {
+            match source {
+                WireValue::Array(items) => items
+                    .iter()
+                    .map(|v| v.json().cloned())
+                    .collect::<Result<Vec<_>>>()?,
+                WireValue::Json(Value::Array(items)) => items.clone(),
+                _ => return Err(invalid()),
+            }
+        } else {
+            vec![
+                json!({"extension":source.json()?,"options":args.get(1).and_then(|v| v.json().ok()).cloned().unwrap_or(Value::Null)}),
+            ]
+        };
+        if items.is_empty() || items.len() > 64 {
+            return Err(invalid());
+        }
+        // ponytail: serialize installs in this profile; queue only if parallel downloads become necessary.
+        let _operation = self.operations.try_lock().map_err(|_| {
+            Error::new(
+                ErrorKind::WouldBlock,
+                "Another extension operation is running; retry when it completes",
+            )
+        })?;
+        let profile = uri(
+            &self.state.join("extensions/extensions.json"),
+            &self.authority,
+        );
+        let mut results = Vec::new();
+        for item in items {
+            let extension = &item["extension"];
+            let options = &item["options"];
+            if options.get("profileLocation").is_some_and(|p| {
+                !p.is_null()
+                    && (p["scheme"] != profile["scheme"]
+                        || p["authority"] != profile["authority"]
+                        || !p["path"].as_str().is_some_and(|path| {
+                            path.eq_ignore_ascii_case(profile["path"].as_str().unwrap_or(""))
+                        }))
+            }) {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "Only the default extension profile is supported",
+                ));
+            }
+            let identifier = &extension["identifier"];
+            let id = identifier["id"].as_str().ok_or_else(invalid)?;
+            let version = if installing {
+                Some(extension["version"].as_str().ok_or_else(invalid)?)
+            } else {
+                None
+            };
+            let before = self.extensions.installed()?;
+            let existing = before.as_array().ok_or_else(invalid)?.iter().any(|e| {
+                e["identifier"]["id"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(id))
+            });
+            let operation = if existing { 3 } else { 2 };
+            self.emit(
+                if installing {
+                    "onInstallExtension"
+                } else {
+                    "onUninstallExtension"
+                },
+                json!({"identifier":identifier,"source":extension,"profileLocation":profile}),
+            );
+            let cli = crate::extension_cli::run(
+                &self.vendor,
+                &self.state,
+                if installing { "install" } else { "uninstall" },
+                id,
+                version.filter(|_| options["installGivenVersion"] == true),
+                options["installPreReleaseVersion"] == true,
+                self.stopped.clone(),
+            );
+            let after = self.extensions.installed()?;
+            let mut notifications = Vec::new();
+            if installing {
+                for local in after.as_array().ok_or_else(invalid)? {
+                    if local["identifier"]["id"]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(id))
+                    {
+                        continue;
+                    }
+                    let previous = before
+                        .as_array()
+                        .ok_or_else(invalid)?
+                        .iter()
+                        .find(|old| old["identifier"]["id"] == local["identifier"]["id"]);
+                    if previous.is_none_or(|old| {
+                        old["manifest"]["version"] != local["manifest"]["version"]
+                    }) {
+                        notifications.push(json!({"identifier":local["identifier"],"source":local["location"],"local":local,"operation":if previous.is_some(){3}else{2},"profileLocation":profile}));
+                    }
+                }
+            } else {
+                for local in before.as_array().ok_or_else(invalid)? {
+                    if !after
+                        .as_array()
+                        .ok_or_else(invalid)?
+                        .iter()
+                        .any(|remaining| remaining["identifier"]["id"] == local["identifier"]["id"])
+                    {
+                        self.emit(
+                            "onDidUninstallExtension",
+                            json!({"identifier":local["identifier"],"profileLocation":profile}),
+                        );
+                    }
+                }
+            }
+            let outcome = cli.and_then(|_| {
+                if installing {
+                    after
+                        .as_array()
+                        .ok_or_else(invalid)?
+                        .iter()
+                        .find(|e| {
+                            e["identifier"]["id"]
+                                .as_str()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(id))
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::other("Installed extension missing from official index")
+                        })
+                } else if after.as_array().ok_or_else(invalid)?.iter().any(|e| {
+                    e["identifier"]["id"]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(id))
+                }) {
+                    Err(Error::other(
+                        "Uninstalled extension remains in official index",
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
+            });
+            let mut result = json!({"identifier":identifier,"source":extension,"operation":operation,"profileLocation":profile});
+            match outcome {
+                Ok(local) => {
+                    if installing {
+                        result["local"] = local;
+                    }
+                }
+                Err(error) => {
+                    result["error"] =
+                        json!({"name":"ExtensionManagementError","message":error.to_string()});
+                    notifications.push(result.clone());
+                    self.emit(
+                        if installing {
+                            "onDidInstallExtensions"
+                        } else {
+                            "onDidUninstallExtension"
+                        },
+                        if installing {
+                            json!(notifications)
+                        } else {
+                            result.clone()
+                        },
+                    );
+                    if !batch {
+                        return Err(error);
+                    }
+                    results.push(result);
+                    continue;
+                }
+            }
+            notifications.push(result.clone());
+            if installing {
+                self.emit("onDidInstallExtensions", json!(notifications));
+            }
+            results.push(result);
+        }
+        if !installing {
+            if let Some(failure) = results.iter().find_map(|result| result.get("error")) {
+                return Err(Error::other(
+                    failure["message"]
+                        .as_str()
+                        .unwrap_or("Extension uninstall failed"),
+                ));
+            }
+        }
+        if batch && installing {
+            Ok(Some(json!(results).into()))
+        } else if installing {
+            Ok(Some(results.remove(0)["local"].clone().into()))
+        } else {
+            Ok(None)
+        }
     }
 
     fn path(&self, resource: &WireValue, write: bool) -> Result<PathBuf> {

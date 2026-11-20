@@ -24,9 +24,17 @@ pub async fn run(
         )
         .into());
     }
-    let data = Arc::new(Data::load(&vendor, &authority)?);
-    let mut tasks = JoinSet::new();
     let (stop, stopped) = watch::channel(false);
+    let data = Arc::new(Data::load_with_shutdown(
+        &vendor,
+        &authority,
+        stopped.clone(),
+    )?);
+    let product: serde_json::Value = serde_json::from_reader(std::fs::File::open(
+        vendor.join("vscode-server/product.json"),
+    )?)?;
+    let gallery = Arc::new(product["extensionsGallery"].clone());
+    let mut tasks = JoinSet::new();
     let sessions = Arc::new(Semaphore::new(16));
     loop {
         tokio::select! {
@@ -39,8 +47,9 @@ pub async fn run(
                 let vendor=vendor.clone();let script=signer_script.clone();let data=data.clone();let authority=authority.clone();
                 let stopped = stopped.clone(); let sessions = sessions.clone();
                 let extension = extension.clone();
+                let gallery = gallery.clone();
                 tasks.spawn(async move {
-                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&gallery),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
@@ -50,10 +59,13 @@ pub async fn run(
                             helper.env_remove("NODE_OPTIONS").arg(script).arg(vendor.join("vscode-server/node_modules/vsda"));
                             let connection = async {
                                 match bridge_ws::authenticate(&mut socket,helper,Duration::from_secs(5)).await? {
-                                    bridge_ws::Role::Management => management::serve(socket,move |channel,method,args| {
+                                    bridge_ws::Role::Management => {
+                                        let events = data.events();
+                                        management::serve_with_events(socket,move |channel,method,args| {
                                         eprintln!("management {channel}.{method}");
                                         data.route(channel,method,args)
-                                    }).await,
+                                    }, events).await
+                                    },
                                     bridge_ws::Role::ExtensionHost => bridge_ws::serve_extension_host(socket,&vendor).await,
                                 }
                             };
