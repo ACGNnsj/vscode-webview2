@@ -30,6 +30,23 @@ fn rewrites_only_workbench_configuration() {
         settings["productConfiguration"]["extensionsGallery"],
         gallery
     );
+    let configured = workbench_html::rewrite_native(
+        html,
+        "localhost:8012",
+        "localhost:8015",
+        None,
+        Some(std::path::Path::new("D:/Native Workspace")),
+    )
+    .unwrap();
+    assert!(configured.contains("/d:/Native Workspace"));
+    assert!(configured.contains("&quot;scheme&quot;:&quot;vscode-remote&quot;"));
+    let native = workbench_html::rewrite_native_bundle(
+        "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))",
+    )
+    .unwrap();
+    assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i))"));
+    assert!(workbench_html::rewrite_native_bundle("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_bundle("e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))").is_err());
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
 }

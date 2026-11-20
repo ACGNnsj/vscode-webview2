@@ -20,10 +20,14 @@ async function main() {
     assert(page, 'Native Workbench missing');
     page.setDefaultTimeout(30000);
     async function search(extension) {
-      await page.keyboard.press('Control+Shift+x');
-      await page.getByRole('textbox', {name:'Search Extensions in Marketplace',exact:true}).focus();
+      await page.keyboard.press('Escape');
+      const extensionsAction = page.locator('.activitybar [aria-label^=\"Extensions (Ctrl+Shift+X)\"]:visible').first();
+      await extensionsAction.click({ force: true });
+      const searchBox = page.locator('[role=\"textbox\"][aria-label=\"Search Extensions in Marketplace\"]:visible').last();
+      await searchBox.waitFor({state:'visible'});
+      await searchBox.focus();
       await page.keyboard.press('Control+a');
-      await page.keyboard.type('@id:' + extension);
+      await page.keyboard.insertText('@id:' + extension);
       await page.waitForFunction(extension => [...document.querySelectorAll('.extensions-list .monaco-list-row')].some(e =>
         e.getAttribute('data-extension-id')?.toLowerCase() === extension.toLowerCase()), extension);
       const found = page.locator('.extensions-list .monaco-list-row[data-extension-id=' + JSON.stringify(extension) + ' i]');
@@ -38,11 +42,13 @@ async function main() {
     await search(id);
     if (mode === 'install') {
       await page.getByRole('button', { name: 'Install', exact: true }).first().click();
-      await page.waitForFunction(() => document.body.innerText.includes('Do you trust') ||
-        [...document.querySelectorAll('[role=button]')].some(e => e.getAttribute('aria-label') === 'Uninstall'));
-      const trust = page.getByRole('button', { name: 'Trust Publisher & Install', exact: true });
-      if (await trust.isVisible()) await trust.click();
-      await page.getByRole('button', { name: 'Uninstall', exact: true }).waitFor({timeout:180000});
+      const deadline = Date.now() + 180000;
+      while (!installed().some(e => e.identifier.id.toLowerCase() === id.toLowerCase())) {
+        if (Date.now() > deadline) throw Error('Extension install did not reach the official index: ' + id);
+        const trust = page.getByRole('button', { name: 'Trust Publisher & Install', exact: true });
+        if (await trust.isVisible()) await trust.click();
+        await page.waitForTimeout(200);
+      }
       const local = installed().find(e => e.identifier.id.toLowerCase() === id.toLowerCase());
       assert(local, 'Missing from remote official index');
       assert.notEqual(local.metadata?.pinned, true, 'Ordinary install must remain auto-updatable');

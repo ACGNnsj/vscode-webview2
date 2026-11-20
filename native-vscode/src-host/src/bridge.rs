@@ -15,6 +15,7 @@ pub async fn run(
     vendor: PathBuf,
     signer_script: PathBuf,
     extension: Option<Arc<str>>,
+    workspace: Option<PathBuf>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() || !upstream.ip().is_loopback() {
@@ -48,8 +49,9 @@ pub async fn run(
                 let stopped = stopped.clone(); let sessions = sessions.clone();
                 let extension = extension.clone();
                 let gallery = gallery.clone();
+                let workspace = workspace.clone();
                 tasks.spawn(async move {
-                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&gallery),move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&gallery),workspace.as_deref(),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {

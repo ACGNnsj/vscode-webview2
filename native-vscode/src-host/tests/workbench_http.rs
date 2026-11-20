@@ -15,9 +15,17 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
     let expected_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
     let observed_port = expected_port.clone();
     let task = tokio::spawn(async move {
-        for body in [
-            r#"<div id="vscode-workbench-web-configuration" data-settings="{}"></div>"#,
-            "asset bytes",
+        for (method, body) in [
+            (
+                "get",
+                r#"<div id="vscode-workbench-web-configuration" data-settings="{}"></div>"#,
+            ),
+            ("get", "asset bytes"),
+            (
+                "get",
+                "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))",
+            ),
+            ("head", ""),
         ] {
             let (mut io, _) = upstream.accept().await.unwrap();
             let mut data = [0; 1024];
@@ -32,10 +40,11 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                 )),
                 "{request}"
             );
+            assert!(request.starts_with(method), "{request}");
             io.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"original\"\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n{body}",
+                    if method == "head" { 123 } else { body.len() }
                 )
                 .as_bytes(),
             )
@@ -48,17 +57,37 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
     expected_port.store(port, std::sync::atomic::Ordering::SeqCst);
     let authority = format!("localhost:{port}");
     let proxy = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (io, _) = bridge.accept().await.unwrap();
-            workbench_http::serve(io, addr, &authority).await.unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                addr,
+                &authority,
+                Some("native script"),
+                None,
+                Some(std::path::Path::new("D:/Native Workspace")),
+                |_| async {},
+            )
+            .await
+            .unwrap();
         }
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        for (path, expected) in [("/", "remoteAuthority"), ("/asset.js?x=1", "asset bytes")] {
+        let bundle = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
+        for (method, path, expected) in [
+            ("GET", "/", "/d:/Native Workspace"),
+            ("GET", "/asset.js?x=1", "asset bytes"),
+            (
+                "GET",
+                bundle,
+                "globalThis.__nativeWorkspaceProvider(new s(a,i))",
+            ),
+            ("HEAD", bundle, ""),
+        ] {
             let mut io = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             io.write_all(
                 format!(
-                    "GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+                    "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -67,7 +96,17 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
             let mut response = String::new();
             io.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-            assert!(response.contains(expected), "{response}");
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(body.contains(expected), "{response}");
+            if path == bundle {
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains("cache-control: no-store"), "{response}");
+                assert!(!headers.contains("etag:"), "{response}");
+                if method == "HEAD" {
+                    assert!(!headers.contains("content-length:"), "{response}");
+                    assert!(body.is_empty(), "{response}");
+                }
+            }
         }
         proxy.await.unwrap();
         task.await.unwrap();
@@ -90,6 +129,7 @@ async fn upgrades_only_the_workbench_origin() {
                 io,
                 addr,
                 &server_authority,
+                None,
                 None,
                 None,
                 |_| async {},

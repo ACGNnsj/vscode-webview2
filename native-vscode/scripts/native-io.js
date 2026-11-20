@@ -23,84 +23,15 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports.activate = function (context) {
       const vscode = require('vscode');
-      const { FileChangeType, FileSystemError } = vscode;
       const channel = new BroadcastChannel(channelName);
-      const changes = new vscode.EventEmitter();
-      const pending = new Map();
-      const workerId = crypto.randomUUID();
-      let sequence = 0;
-      let closed = false;
-      function request(op, path, options) {
-        if (closed) return Promise.reject(FileSystemError.Unavailable('Native I/O is closed'));
-        const id = workerId + '-' + ++sequence;
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            pending.delete(id);
-            reject(FileSystemError.Unavailable('Native I/O timed out'));
-          }, timeout);
-          pending.set(id, { resolve, reject, timer });
-          channel.postMessage(message('request', { ...options, id, op, path }));
-        });
-      }
       channel.onmessage = ({ data }) => {
-        if (matches(data, 'drop')) {
-          if (!data.paths.length) void vscode.window.showWarningMessage('Drop an existing file from the current workspace.');
-          for (const path of data.paths) {
-            const uri = vscode.Uri.from({ scheme: 'vscode-test-web', authority: 'mount', path: '/' + path });
-            void vscode.commands.executeCommand('vscode.open', uri);
-          }
-          return;
-        }
-        if (!matches(data, 'response')) return;
-        const item = pending.get(data.id);
-        if (!item) return;
-        pending.delete(data.id);
-        clearTimeout(item.timer);
-        if (!data.error) { item.resolve(data.value); return; }
-        const names = { 403: 'NoPermissions', 404: 'FileNotFound', 409: 'FileExists',
-          422: 'FileIsADirectory', 424: 'FileNotADirectory' };
-        item.reject(FileSystemError[names[data.status] || 'Unavailable'](data.error));
+        if (!matches(data, 'drop')) return;
+        if (!data.paths.length) void vscode.window.showWarningMessage('Drop an existing file from the current workspace.');
+        if (!data.folderUri) return;
+        const root = vscode.Uri.from(data.folderUri);
+        for (const path of data.paths) void vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(root, path));
       };
-      const path = uri => {
-        if (uri.scheme !== 'vscode-test-web' || uri.authority !== 'mount' || !uri.path.startsWith('/')) {
-          throw FileSystemError.NoPermissions(uri);
-        }
-        return uri.path.slice(1);
-      };
-      const changed = (type, uri) => ({ type, uri });
-      context.subscriptions.push(changes, { dispose() {
-        closed = true;
-        channel.close();
-        for (const item of pending.values()) {
-          clearTimeout(item.timer);
-          item.reject(FileSystemError.Unavailable('Native I/O is closed'));
-        }
-        pending.clear();
-      } }, vscode.workspace.registerFileSystemProvider('vscode-test-web', {
-        onDidChangeFile: changes.event,
-        // ponytail: emit our own successful edits only; add a native watcher for external edits.
-        watch: () => ({ dispose() {} }),
-        stat: uri => request('stat', path(uri)),
-        readDirectory: uri => request('readdir', path(uri)),
-        readFile: async uri => new Uint8Array(await request('read', path(uri))),
-        async writeFile(uri, bytes, { create, overwrite }) {
-          if (bytes.byteLength > maxWrite) throw FileSystemError.Unavailable('File exceeds native write limit');
-          const created = await request('write', path(uri), { bytes, create, overwrite });
-          changes.fire([changed(created ? FileChangeType.Created : FileChangeType.Changed, uri)]);
-        },
-        async rename(from, to, { overwrite }) {
-          const moved = await request('rename', path(from), { to: path(to), overwrite });
-          if (moved) changes.fire([changed(FileChangeType.Deleted, from), changed(FileChangeType.Created, to)]);
-        },
-        async delete(uri, { recursive }) {
-          await request('delete', path(uri), { recursive });
-          changes.fire([changed(FileChangeType.Deleted, uri)]);
-        },
-        async createDirectory(uri) {
-          const created = await request('mkdir', path(uri));
-          if (created) changes.fire([changed(FileChangeType.Created, uri)]);
-        }
-      }, { isCaseSensitive: false, isReadonly: false }));
+      context.subscriptions.push({ dispose() { channel.close(); } });
     };
     return;
   }
@@ -140,7 +71,7 @@
     if (matches(data, 'native-io-error')) takeLarge(data.id)?.(undefined, data.error, data.status);
     if (matches(data, 'native-io-empty')) takeLarge(data.id)?.(new ArrayBuffer(0));
     if (matches(data, 'native-io-drop')) {
-      for (const { source, target } of frames()) source.postMessage(message('drop', { paths: data.paths }), target);
+      for (const { source, target } of frames()) source.postMessage(message('drop', { paths: data.paths, folderUri: workspaceRoot() }), target);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {
@@ -154,14 +85,15 @@
     } catch (error) { reply?.(undefined, String(error)); }
     finally { webview.releaseBuffer(buffer); }
   });
-  addEventListener('message', async event => {
-    const { data, source, origin: target } = event;
-    if (!matches(data, 'request') || typeof data.id !== 'string' || data.id.length >= 128 ||
-        !frames().some(frame => frame.source === source && frame.target === target)) return;
-    event.stopImmediatePropagation();
-    const { id, op, path, bytes, to, create, overwrite, recursive } = data;
-    const reply = (value, error, status) => source.postMessage(message('response', { id, value, error, status }),
-      target, value instanceof ArrayBuffer ? [value] : []);
+  function providerError(text, status) {
+    const code = { 403: 'NoPermissions', 404: 'EntryNotFound', 409: 'EntryExists',
+      422: 'EntryIsADirectory', 424: 'EntryNotADirectory' }[status] || 'Unavailable';
+    return Object.assign(new Error(text), { name: code + ' (FileSystemError)' });
+  }
+  function workspaceRoot() {
+    return JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri;
+  }
+  async function request(op, path, { bytes, to, create, overwrite, recursive } = {}) {
     try {
       const metadata = JSON.stringify({ op, path, to, create, overwrite, recursive });
       let body = metadata;
@@ -175,17 +107,90 @@
         contentType = 'application/octet-stream';
       }
       const response = await fetch('http://nativeio.localhost/io/' + channelName, {
-        method: 'POST', headers: { 'Content-Type': contentType }, body
+        method: 'POST', headers: { 'Content-Type': contentType }, body, signal: AbortSignal.timeout(timeout)
       });
       if (response.status === 413 && op === 'read') {
-        if (large.has(id)) return;
-        const timer = setTimeout(() => takeLarge(id)?.(undefined, 'Native I/O timed out'), timeout);
-        large.set(id, { reply, timer });
-        try { webview.postMessage(message('native-io-read', { id, path })); }
-        catch (error) { takeLarge(id)?.(undefined, String(error)); }
-      } else if (!response.ok) reply(undefined, await response.text(), response.status);
-      else reply(op === 'read' ? await response.arrayBuffer() : await response.json());
-    } catch (error) { reply(undefined, String(error)); }
+        const id = crypto.randomUUID();
+        return await new Promise((resolve, reject) => {
+          const reply = (value, error, status) => error ? reject(providerError(error, status)) : resolve(value);
+          const timer = setTimeout(() => takeLarge(id)?.(undefined, 'Native I/O timed out'), timeout);
+          large.set(id, { reply, timer });
+          try { webview.postMessage(message('native-io-read', { id, path })); }
+          catch (error) { takeLarge(id)?.(undefined, String(error)); }
+        });
+      }
+      if (!response.ok) throw providerError(await response.text(), response.status);
+      return op === 'read' ? await response.arrayBuffer() : await response.json();
+    } catch (error) {
+      if (error.name.endsWith(' (FileSystemError)')) throw error;
+      throw providerError(String(error));
+    }
+  }
+
+  // Pinned internal embedding seam: called before the stock remote provider is registered.
+  globalThis.__nativeWorkspaceProvider = original => {
+    const root = workspaceRoot();
+    if (root?.scheme !== 'vscode-remote' || root.authority !== authority || !root.path.startsWith('/')) {
+      throw new Error('Invalid native workspace URI');
+    }
+    const rootPath = root.path.replace(/\/+$/, '');
+    const folded = rootPath.toLowerCase();
+    const relative = uri => {
+      if (uri.scheme !== root.scheme || uri.authority !== root.authority) return undefined;
+      const path = uri.path.toLowerCase();
+      return path === folded ? '' : path.startsWith(folded + '/') ? uri.path.slice(rootPath.length + 1) : undefined;
+    };
+    const listeners = new Set();
+    const emit = changes => { for (const { listener, thisArgs } of listeners) listener.call(thisArgs, changes); };
+    const mutate = async (op, uri, options, type) => {
+      const result = await request(op, relative(uri), options);
+      emit([{ resource: uri, type: typeof type === 'function' ? type(result) : type }]);
+    };
+    return {
+      capabilities: 2, // FileReadWrite: reads must use the native SharedBuffer path, including large files.
+      onDidChangeCapabilities: original.onDidChangeCapabilities,
+      onDidChangeFile(listener, thisArgs, disposables) {
+        const entry = { listener, thisArgs };
+        listeners.add(entry);
+        const remote = original.onDidChangeFile(listener, thisArgs);
+        const subscription = { dispose() { listeners.delete(entry); remote.dispose(); } };
+        disposables?.push(subscription);
+        return subscription;
+      },
+      // ponytail: native watches emit our edits only; add a native watcher for external edits.
+      watch(uri, options) { return relative(uri) === undefined ? original.watch(uri, options) : { dispose() {} }; },
+      stat(uri) { return relative(uri) === undefined ? original.stat(uri) : request('stat', relative(uri)); },
+      readdir(uri) { return relative(uri) === undefined ? original.readdir(uri) : request('readdir', relative(uri)); },
+      async readFile(uri, options) {
+        return relative(uri) === undefined ? original.readFile(uri, options) : new Uint8Array(await request('read', relative(uri)));
+      },
+      writeFile(uri, bytes, options) {
+        return relative(uri) === undefined ? original.writeFile(uri, bytes, options)
+          : mutate('write', uri, { bytes, create: options.create, overwrite: options.overwrite }, created => created ? 1 : 0);
+      },
+      mkdir(uri) { return relative(uri) === undefined ? original.mkdir(uri) : mutate('mkdir', uri, {}, 1); },
+      delete(uri, options) {
+        return relative(uri) === undefined ? original.delete(uri, options) : mutate('delete', uri, { recursive: options.recursive }, 2);
+      },
+      async rename(from, to, options) {
+        const source = relative(from), target = relative(to);
+        if (source === undefined && target === undefined) return original.rename(from, to, options);
+        if (source === undefined || target === undefined) throw providerError('Cannot rename across the native workspace boundary', 403);
+        if (await request('rename', source, { to: target, overwrite: options.overwrite })) {
+          emit([{ resource: from, type: 2 }, { resource: to, type: 1 }]);
+        }
+      }
+    };
+  };
+  addEventListener('message', async event => {
+    const { data, source, origin: target } = event;
+    if (!matches(data, 'request') || typeof data.id !== 'string' || data.id.length >= 128 ||
+        !frames().some(frame => frame.source === source && frame.target === target)) return;
+    event.stopImmediatePropagation();
+    const reply = (value, error) => source.postMessage(message('response', { id: data.id, value, error }),
+      target, value instanceof ArrayBuffer ? [value] : []);
+    try { reply(await request(data.op, data.path, data)); }
+    catch (error) { reply(undefined, String(error)); }
   }, true);
 
   // External Files only. Workbench's internal tab drags remain entirely HTML DnD.

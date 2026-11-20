@@ -1,4 +1,22 @@
 #![cfg(windows)]
+
+#[test]
+fn desktop_rejects_unc_workspaces_before_starting_node() {
+    for workspace in [
+        r"\\server\share\workspace",
+        r"\\?\UNC\server\share\workspace",
+    ] {
+        let error = native_vscode_host::desktop::Desktop::start(
+            Default::default(),
+            workspace.into(),
+            Default::default(),
+        )
+        .err()
+        .expect("UNC workspaces must be rejected");
+        assert_eq!(error.to_string(), "UNC workspaces are not supported");
+    }
+}
+
 #[test]
 #[ignore = "requires VSCODE_VENDOR and VSCODE_REFERENCE"]
 fn desktop_owns_the_static_server_and_bridge_lifetime() {
