@@ -23,6 +23,10 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。Rust 在 HTTP 响应中适配上述固定版本的 Workbench 文件提供器，让编辑器继续通过原生文件通道读写工作区；原始 vendor 文件保持不变。该接缝是固定版本的内部实现，升级时必须重新验证，找不到唯一匹配时拒绝加载。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径。仅通知编辑器内的原生文件修改，尚无外部磁盘变更监听。
 
+## 窗口操作
+
+宿主使用无边框窗口，在 Workbench 原有标题栏右侧提供最小化、最大化/还原和关闭按钮。标题栏空白处可拖动，双击切换最大化；四边与四角提供 5px 缩放区域，最大化时隐藏。关闭按钮与系统关闭均先交给 WebView2 执行 Workbench 卸载检查，允许取消关闭。
+
 ## 插件管理
 
 扩展页直接使用官方构建中的 Marketplace 配置。可搜索、安装、选择历史版本和卸载；Rust 通过官方 Server CLI 写入 vendor 同级的专用 `.srv-data/rust-host/extensions` 目录，工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
@@ -46,6 +50,7 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 - Rust：配置上述 vendor/reference 后运行 `cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml -- --include-ignored`。
 - JS 协议和静态服务：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs` 与 `scripts/test-serve-web.cjs`（后者参数为 vendor、reference）。
 - 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
+- 窗口控件：启动带调试端口的原生宿主后运行 `scripts/test-window-chrome.cjs`，检查按钮布局、最大化/还原、重载状态和八处缩放命中区；设置 `VSCODE_HOST_PID` 后加 `close`，检查未保存编辑下按钮/系统关闭可取消，并在还原测试编辑后真正关闭宿主。脚本只用于一次性测试窗口。
 - 真机：用 `scripts/test-native-workbench.cjs prepare` 创建一次性工作区，以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，再分别运行 `format`、`drop`、`tabs`、`large`。测试会修改 fixture；`dirty-close` 模式另需 `VSCODE_HOST_PID`，验证 WebView2 卸载可以取消。
 
 调试端口只用于验收，正常启动不要设置。测试目录必须可写；受限环境可将 `TEMP` 和 `TMP` 指向自己的测试目录。
