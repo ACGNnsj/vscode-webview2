@@ -10,6 +10,7 @@ async function main() {
     assert(page, 'Native Workbench page missing');
     page.setDefaultTimeout(10000);
     await page.locator('.native-window-controls button').first().waitFor();
+    assert.equal(await page.locator('.part.titlebar [role=menubar]').count(), 1, 'Native Workbench must retain its top menu bar');
     const controls = page.locator('.part.titlebar .window-controls-container button');
     assert.equal(await controls.count(), 3, 'Workbench must contain the three native window controls');
     for (const control of await controls.all()) {
@@ -23,6 +24,12 @@ async function main() {
     await maximize.click();
     const restore = page.getByRole('button', { name: 'Restore', exact: true });
     await restore.waitFor({ timeout: 5000 });
+    const fileMenu = page.locator('.part.titlebar').getByRole('menuitem', { name: 'File', exact: true });
+    await fileMenu.click();
+    await page.getByRole('menu').first().waitFor();
+    console.log('Top File menu opened');
+    if (process.env.VSCODE_SCREENSHOT) await page.screenshot({ path: process.env.VSCODE_SCREENSHOT });
+    await page.keyboard.press('Escape');
     assert.equal(await page.locator('.native-window-edge:visible').count(), 0);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await restore.waitFor();
@@ -36,7 +43,6 @@ async function main() {
       assert(box && box.width > 0 && box.height > 0, 'Resize handle needs a hit area');
     }
     console.log('Native controls fit, maximize/restore, reload state and eight resize hit areas passed');
-    if (process.env.VSCODE_SCREENSHOT) await page.screenshot({ path: process.env.VSCODE_SCREENSHOT });
     if (process.argv[2] === 'close') {
       assert.match(process.env.VSCODE_HOST_PID || '', /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host');
       await page.keyboard.press('Control+n');
