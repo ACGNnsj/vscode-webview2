@@ -93,7 +93,14 @@ impl Extensions {
             }
             let directory = self.directory.join(relative);
             let manifest: Value = read_json(&directory.join("package.json"), &mut budget)?;
-            result.push(self.describe(&directory, manifest, &id, Some(version), &row)?);
+            let mut extension = self.describe(&directory, manifest, &id, Some(version), &row)?;
+            match read_json(&directory.join("package.nls.json"), &mut budget) {
+                Ok(messages) => localize_manifest(&mut extension["manifest"], &messages),
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(error),
+                Err(error) => eprintln!("extension manifest localization: {error}"),
+            }
+            result.push(extension);
         }
         Ok(result)
     }
@@ -199,6 +206,34 @@ impl Extensions {
         }
         local["metadata"] = Value::Object(metadata);
         Ok(local)
+    }
+}
+
+fn localize_manifest(value: &mut Value, messages: &Value) {
+    match value {
+        Value::String(text) => {
+            let key = text
+                .strip_prefix('%')
+                .and_then(|text| text.strip_suffix('%'));
+            if let Some(message) = key
+                .and_then(|key| messages.get(key))
+                .and_then(|entry| entry.as_str().or_else(|| entry.get("message")?.as_str()))
+                .filter(|message| !message.is_empty())
+            {
+                *text = message.to_owned();
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                localize_manifest(value, messages);
+            }
+        }
+        Value::Object(fields) => {
+            for value in fields.values_mut() {
+                localize_manifest(value, messages);
+            }
+        }
+        _ => (),
     }
 }
 

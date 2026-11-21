@@ -7,14 +7,24 @@ use hyper::{
     Method, Request, Response, StatusCode, Uri,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{convert::Infallible, error::Error, net::SocketAddr, time::Duration};
+use std::{
+    convert::Infallible,
+    error::Error,
+    fs,
+    io::Read,
+    net::SocketAddr,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 use tokio::{net::TcpStream, time::timeout};
 
 type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(io, upstream, authority, None, None, None, |_| async {}).await
+    serve_with_upgrade(io, upstream, authority, None, None, None, None, |_| async {
+    })
+    .await
 }
 
 pub async fn serve_with_upgrade<F, Fut>(
@@ -24,6 +34,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     extension: Option<&str>,
     gallery: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
+    resource_root: Option<&Path>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -55,7 +66,13 @@ where
                         return Ok::<_, Infallible>(upgrade(&mut req, authority, handler));
                     }
                     let response = match proxy(
-                        req, upstream, authority, extension, gallery, workspace,
+                        req,
+                        upstream,
+                        authority,
+                        extension,
+                        gallery,
+                        workspace,
+                        resource_root,
                     )
                     .await
                     {
@@ -78,6 +95,7 @@ async fn proxy(
     extension: Option<&str>,
     gallery: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
+    resource_root: Option<&Path>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -85,7 +103,11 @@ async fn proxy(
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing Host"))?;
-    if !valid_public_host(&public_host, authority) {
+    let resource_host = format!(
+        "vscode-remote+{}.vscode-resource.vscode-cdn.net",
+        authority.replace(':', "-003a")
+    );
+    if !valid_public_host(&public_host, authority) && public_host != resource_host {
         return Ok(reply(
             StatusCode::FORBIDDEN,
             "Unexpected Workbench authority",
@@ -96,6 +118,12 @@ async fn proxy(
             StatusCode::METHOD_NOT_ALLOWED,
             "Workbench HTTP is read-only",
         ));
+    }
+    if let Some(root) = resource_root.filter(|_| {
+        (public_host == authority || public_host == resource_host)
+            && is_remote_resource_path(req.uri().path())
+    }) {
+        return Ok(serve_remote_resource(&req, root));
     }
     if let Some(script) = extension.filter(|_| {
         public_host == authority
@@ -221,6 +249,199 @@ async fn proxy(
         )?
     };
     Ok(Response::from_parts(parts, full(text)))
+}
+
+fn is_remote_resource_path(path: &str) -> bool {
+    const RESOURCE_PATH: &str = "/vscode-remote-resource";
+    if path == RESOURCE_PATH {
+        return true;
+    }
+    let Some(commit) = path
+        .strip_prefix("/stable-")
+        .and_then(|path| path.strip_suffix(RESOURCE_PATH))
+    else {
+        return false;
+    };
+    commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn resource_relative_path(root: &Path, requested: &str) -> Option<PathBuf> {
+    let root = root.to_string_lossy().replace('\\', "/");
+    let root = root.strip_prefix("//?/").unwrap_or(&root);
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    let requested = requested.replace('\\', "/");
+    let requested = requested
+        .strip_prefix('/')
+        .filter(|path| {
+            let bytes = path.as_bytes();
+            bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                && bytes.get(1) == Some(&b':')
+                && bytes.get(2) == Some(&b'/')
+        })
+        .unwrap_or(&requested);
+    if !requested
+        .get(..root.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root))
+    {
+        return None;
+    }
+    let suffix = requested.get(root.len()..)?.strip_prefix('/')?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let relative = Path::new(suffix);
+    relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+        .then(|| relative.to_owned())
+}
+
+fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body> {
+    let Some(path) = req.uri().query().and_then(query_path) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "Missing or invalid remote resource path",
+        );
+    };
+    let Some(relative) = resource_relative_path(root, &path) else {
+        return reply(StatusCode::FORBIDDEN, "Remote resource outside state");
+    };
+    let target = root.join(relative);
+    let Ok(_locked) = crate::native_io::LockedPath::new(&target, false) else {
+        return reply(StatusCode::NOT_FOUND, "Remote resource not found");
+    };
+    let Ok(file) =
+        crate::native_io::open_no_follow(&target, &mut fs::OpenOptions::new().read(true))
+    else {
+        return reply(StatusCode::NOT_FOUND, "Remote resource not found");
+    };
+    let Ok(metadata) = file.metadata() else {
+        return reply(StatusCode::NOT_FOUND, "Remote resource not found");
+    };
+    if !metadata.is_file() {
+        return reply(StatusCode::NOT_FOUND, "Remote resource not found");
+    }
+    const MAX_RESOURCE_BYTES: u64 = 32 * 1024 * 1024;
+    if metadata.len() > MAX_RESOURCE_BYTES {
+        return reply(StatusCode::PAYLOAD_TOO_LARGE, "Remote resource too large");
+    }
+    let bytes = if req.method() == Method::HEAD {
+        Bytes::new()
+    } else {
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        if file
+            .take(MAX_RESOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return reply(StatusCode::NOT_FOUND, "Remote resource not found");
+        }
+        if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+            return reply(StatusCode::PAYLOAD_TOO_LARGE, "Remote resource too large");
+        }
+        Bytes::from(bytes)
+    };
+    let length = if req.method() == Method::HEAD {
+        metadata.len()
+    } else {
+        bytes.len() as u64
+    };
+    let mut response = Response::new(full(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type(&target)),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resource_relative_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resource_paths_are_confined_before_filesystem_access() {
+        let root = Path::new(r"D:\extensions");
+        assert_eq!(
+            resource_relative_path(root, r"/d:/extensions/publisher/welcome.webp"),
+            Some(PathBuf::from("publisher/welcome.webp"))
+        );
+        assert_eq!(
+            resource_relative_path(
+                Path::new(r"\\?\D:\extensions"),
+                r"/d:/extensions/publisher/welcome.webp"
+            ),
+            Some(PathBuf::from("publisher/welcome.webp"))
+        );
+        for path in [
+            r"\\server\share\secret",
+            r"\\?\C:\secret",
+            r"D:\outside\secret",
+            r"D:\extensions\..\secret",
+            "é:/extensions/secret",
+        ] {
+            assert!(resource_relative_path(root, path).is_none(), "{path:?}");
+        }
+    }
+}
+
+fn query_path(query: &str) -> Option<String> {
+    let mut path = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if key == "path" {
+            if path.is_some() {
+                return None;
+            }
+            path = Some(percent_decode(value)?);
+        }
+    }
+    path
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex(*bytes.get(index + 1)?)?;
+            let low = hex(*bytes.get(index + 2)?)?;
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
 }
 
 fn valid_public_host(host: &str, authority: &str) -> bool {
