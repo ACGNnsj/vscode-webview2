@@ -53,6 +53,20 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
         directory.join("example.other-1.0.0-win32-x64"),
         json!({"publisher":"Example","name":"other","version":"1.0.0","__metadata":{"id":"gallery-id","targetPlatform":"win32-x64","installedTimestamp":20,"size":30}}),
     )?;
+    let localized = directory.join("example.other-1.0.0-win32-x64");
+    let manifest_path = localized.join("package.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    manifest["contributes"]["walkthroughs"] = json!([{
+        "title": "%welcome.title%", "description": "%unknown%",
+        "steps": [{"title": "%welcome.step%", "id": "literal"}]
+    }]);
+    fs::write(manifest_path, manifest.to_string())?;
+    fs::write(
+        localized.join("package.nls.json"),
+        br#"{
+        "welcome.title": "Welcome", "welcome.step": {"message": "Get started", "comment": []}
+    }"#,
+    )?;
     let first = json!({"identifier":{"id":"esbenp.prettier-vscode"},"relativeLocation":"esbenp.prettier-vscode-1.0.0","version":"1.0.0"});
     let other = json!({"identifier":{"id":"example.other","uuid":"gallery-id"},"relativeLocation":"example.other-1.0.0-win32-x64","version":"1.0.0","metadata":{"id":"gallery-id","isApplicationScoped":true,"isMachineScoped":true,"isPreReleaseVersion":true,"preRelease":true,"pinned":true,"installedTimestamp":10}});
     let write_index =
@@ -80,6 +94,15 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
     let scanned = inventory.scanned()?;
     assert_eq!(scanned[0]["activationEvents"], json!(["onLanguage:json"]));
     assert!(scanned[1].get("activationEvents").is_none());
+    let walkthroughs = json!([{
+        "title": "Welcome", "description": "%unknown%",
+        "steps": [{"title": "Get started", "id": "literal"}]
+    }]);
+    assert_eq!(scanned[1]["contributes"]["walkthroughs"], walkthroughs);
+    assert_eq!(
+        installed[1]["manifest"]["contributes"]["walkthroughs"],
+        walkthroughs
+    );
     let uri = scanned[1]["extensionLocation"]["path"].as_str().unwrap();
     assert!(uri.as_bytes()[1].is_ascii_lowercase());
     assert!(uri.ends_with("/state/extensions/example.other-1.0.0-win32-x64"));

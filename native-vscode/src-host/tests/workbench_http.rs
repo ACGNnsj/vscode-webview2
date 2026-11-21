@@ -1,5 +1,7 @@
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
+#[path = "../src/native_io.rs"]
+mod native_io;
 #[path = "../src/workbench_html.rs"]
 mod workbench_html;
 #[path = "../src/workbench_http.rs"]
@@ -66,6 +68,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                 Some("native script"),
                 None,
                 Some(std::path::Path::new("D:/Native Workspace")),
+                None,
                 |_| async {},
             )
             .await
@@ -129,6 +132,7 @@ async fn upgrades_only_the_workbench_origin() {
                 io,
                 addr,
                 &server_authority,
+                None,
                 None,
                 None,
                 None,
@@ -212,4 +216,199 @@ Connection: close
     }
     proxy.await.unwrap();
     origin.await.unwrap();
+}
+
+#[tokio::test]
+async fn serves_only_files_inside_the_extension_resource_root() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("native-resource-{}-{nonce}", std::process::id()));
+    let root = base.join("rust-host").join("extensions");
+    std::fs::create_dir_all(root.join("publisher.extension")).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let resource = root.join("publisher.extension/welcome.webp");
+    std::fs::write(&resource, b"image-data").unwrap();
+    let localization = root.join("publisher.extension/package.nls.json");
+    std::fs::write(&localization, br#"{"walkthrough.title":"Welcome"}"#).unwrap();
+    let outside = base.join("outside.json");
+    std::fs::write(&outside, b"outside").unwrap();
+
+    let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = bridge.local_addr().unwrap().port();
+    let authority = format!("localhost:{port}");
+    let synthetic_host = format!(
+        "vscode-remote+{}.vscode-resource.vscode-cdn.net",
+        authority.replace(':', "-003a")
+    );
+    let root_for_server = root.clone();
+    let server_authority = authority.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..7 {
+            let (io, _) = bridge.accept().await.unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                "127.0.0.1:1".parse().unwrap(),
+                &server_authority,
+                None,
+                None,
+                None,
+                Some(&root_for_server),
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        }
+    });
+
+    fn encode_path(path: &std::path::Path) -> String {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.strip_prefix("//?/").unwrap_or(&text);
+        let text = if text.as_bytes().get(1) == Some(&b':') {
+            format!("/{}{}", text[..1].to_ascii_lowercase(), &text[1..])
+        } else {
+            text.to_owned()
+        };
+        let mut encoded = String::new();
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(byte as char);
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
+    }
+    async fn request(
+        port: u16,
+        host: &str,
+        method: &str,
+        route: &str,
+        path: &std::path::Path,
+    ) -> Vec<u8> {
+        let mut io = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        io.write_all(
+            format!(
+                "{method} {route}?path={} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+                encode_path(path)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut response = Vec::new();
+        io.read_to_end(&mut response).await.unwrap();
+        response
+    }
+
+    let get = request(
+        port,
+        &synthetic_host,
+        "GET",
+        "/vscode-remote-resource",
+        &resource,
+    )
+    .await;
+    let get = String::from_utf8(get).unwrap();
+    assert!(get.starts_with("HTTP/1.1 200"), "{get}");
+    assert!(
+        get.to_ascii_lowercase()
+            .contains("content-type: image/webp"),
+        "{get}"
+    );
+    assert!(get.ends_with("image-data"), "{get}");
+
+    let prefixed = request(
+        port,
+        &authority,
+        "GET",
+        "/stable-0123456789abcdef0123456789abcdef01234567/vscode-remote-resource",
+        &resource,
+    )
+    .await;
+    assert!(
+        prefixed.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&prefixed)
+    );
+    assert!(prefixed.ends_with(b"image-data"), "{prefixed:?}");
+
+    let nls = request(
+        port,
+        &synthetic_host,
+        "GET",
+        "/vscode-remote-resource",
+        &localization,
+    )
+    .await;
+    let nls = String::from_utf8(nls).unwrap();
+    assert!(nls.starts_with("HTTP/1.1 200"), "{nls}");
+    assert!(
+        nls.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{nls}"
+    );
+    assert!(nls.ends_with(r#"{"walkthrough.title":"Welcome"}"#), "{nls}");
+
+    let head = request(
+        port,
+        &synthetic_host,
+        "HEAD",
+        "/vscode-remote-resource",
+        &resource,
+    )
+    .await;
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 10"),
+        "{head}"
+    );
+    assert!(head.ends_with("\r\n\r\n"), "{head}");
+
+    let traversal = request(
+        port,
+        &synthetic_host,
+        "GET",
+        "/vscode-remote-resource",
+        &outside,
+    )
+    .await;
+    assert!(
+        traversal.starts_with(b"HTTP/1.1 403"),
+        "{}",
+        String::from_utf8_lossy(&traversal)
+    );
+
+    let missing = request(
+        port,
+        &synthetic_host,
+        "GET",
+        "/vscode-remote-resource",
+        &root.join("missing.png"),
+    )
+    .await;
+    assert!(
+        missing.starts_with(b"HTTP/1.1 404"),
+        "{}",
+        String::from_utf8_lossy(&missing)
+    );
+
+    let unicode = request(
+        port,
+        &synthetic_host,
+        "GET",
+        "/vscode-remote-resource",
+        std::path::Path::new("é:/missing.png"),
+    )
+    .await;
+    assert!(
+        unicode.starts_with(b"HTTP/1.1 403"),
+        "{}",
+        String::from_utf8_lossy(&unicode)
+    );
+
+    server.await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
 }

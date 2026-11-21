@@ -31,6 +31,12 @@ pub async fn run(
         &authority,
         stopped.clone(),
     )?);
+    let resource_root = vendor
+        .parent()
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "vendor has no parent")
+        })?
+        .join(".srv-data/rust-host/extensions");
     let product: serde_json::Value = serde_json::from_reader(std::fs::File::open(
         vendor.join("vscode-server/product.json"),
     )?)?;
@@ -50,8 +56,9 @@ pub async fn run(
                 let extension = extension.clone();
                 let gallery = gallery.clone();
                 let workspace = workspace.clone();
+                let resource_root = resource_root.clone();
                 tasks.spawn(async move {
-                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&gallery),workspace.as_deref(),move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&gallery),workspace.as_deref(),Some(&resource_root),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
