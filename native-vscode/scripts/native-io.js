@@ -67,7 +67,9 @@
     large.delete(id);
     return item.reply;
   }
+  let receiveChanges;
   webview.addEventListener('message', ({ data }) => {
+    if (matches(data, 'native-io-changes')) receiveChanges?.(data.changes);
     if (matches(data, 'native-io-error')) takeLarge(data.id)?.(undefined, data.error, data.status);
     if (matches(data, 'native-io-empty')) takeLarge(data.id)?.(new ArrayBuffer(0));
     if (matches(data, 'native-io-drop')) {
@@ -128,7 +130,7 @@
   }
 
   // Pinned internal embedding seam: called before the stock remote provider is registered.
-  globalThis.__nativeWorkspaceProvider = original => {
+  globalThis.__nativeWorkspaceProvider = (original, parseGlob) => {
     const root = workspaceRoot();
     if (root?.scheme !== 'vscode-remote' || root.authority !== authority || !root.path.startsWith('/')) {
       throw new Error('Invalid native workspace URI');
@@ -141,7 +143,37 @@
       return path === folded ? '' : path.startsWith(folded + '/') ? uri.path.slice(rootPath.length + 1) : undefined;
     };
     const listeners = new Set();
+    const watches = new Set();
     const emit = changes => { for (const { listener, thisArgs } of listeners) listener.call(thisArgs, changes); };
+    const compile = (base, patterns) => patterns?.map(pattern => parseGlob(
+      typeof pattern === 'string' && !pattern.startsWith('**') && !/^(?:[a-z]:)?[\\/]/i.test(pattern)
+        ? { base, pattern } : pattern, { ignoreCase: true }));
+    receiveChanges = entries => {
+      if (!watches.size || !Array.isArray(entries)) return;
+      const batches = new Map();
+      for (const entry of entries) {
+        if (!Array.isArray(entry)) continue;
+        const [path, type] = entry;
+        if (![0, 1, 2].includes(type) || typeof path !== 'string' ||
+            path.split('/').some(part => !part || part === '.' || part === '..' || /[\x00\\:]/.test(part))) continue;
+        const candidate = path.toLowerCase();
+        const matched = new Set();
+        for (const watch of watches) {
+          const prefix = watch.path ? watch.path + '/' : '';
+          if (candidate !== watch.path && (!candidate.startsWith(prefix) ||
+              (!watch.recursive && candidate.slice(prefix.length).includes('/')))) continue;
+          const { cId, filter, excludes, includes } = watch;
+          if (matched.has(cId) || (filter !== undefined && !(filter & (2 << type)))) continue;
+          const resource = watch.uri.with({ path: rootPath + '/' + path, query: '', fragment: '' });
+          if (excludes?.some(match => match(resource.fsPath)) ||
+              (includes && !includes.some(match => match(resource.fsPath)))) continue;
+          matched.add(cId);
+          if (!batches.has(cId)) batches.set(cId, []);
+          batches.get(cId).push({ resource, type, cId });
+        }
+      }
+      for (const batch of batches.values()) emit(batch);
+    };
     const mutate = async (op, uri, options, type) => {
       const result = await request(op, relative(uri), options);
       emit([{ resource: uri, type: typeof type === 'function' ? type(result) : type }]);
@@ -157,8 +189,15 @@
         disposables?.push(subscription);
         return subscription;
       },
-      // ponytail: native watches emit our edits only; add a native watcher for external edits.
-      watch(uri, options) { return relative(uri) === undefined ? original.watch(uri, options) : { dispose() {} }; },
+      watch(uri, options) {
+        const path = relative(uri);
+        if (path === undefined) return original.watch(uri, options);
+        const watch = { uri, path: path.toLowerCase(), recursive: options.recursive,
+          cId: options.correlationId, filter: options.filter,
+          excludes: compile(uri.fsPath, options.excludes), includes: compile(uri.fsPath, options.includes) };
+        watches.add(watch);
+        return { dispose() { watches.delete(watch); } };
+      },
       stat(uri) { return relative(uri) === undefined ? original.stat(uri) : request('stat', relative(uri)); },
       readdir(uri) { return relative(uri) === undefined ? original.readdir(uri) : request('readdir', relative(uri)); },
       async readFile(uri, options) {

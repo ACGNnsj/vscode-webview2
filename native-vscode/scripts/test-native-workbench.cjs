@@ -56,6 +56,38 @@ async function main() {
       await page.keyboard.press('Enter'); // Keep the editor open so tab drag tests have two tabs.
     };
     const editor = page.locator('.editor-group-container.active .editor-instance');
+    if (mode === 'watch') {
+      await open('drop.txt');
+      const initial = 'watch-original.txt';
+      const renamed = 'watch-renamed.txt';
+      const file = name => path.join(workspace, name);
+      const row = name => page.locator('.explorer-viewlet .monaco-list-row').filter({ hasText: name });
+      const text = marker => editor.locator('.view-lines').filter({ hasText: marker });
+      fs.writeFileSync(file(initial), 'WATCH_FIRST', { flag: 'wx' });
+      await row(initial).waitFor();
+      await row(initial).dblclick();
+      await text('WATCH_FIRST').waitFor();
+      fs.writeFileSync(file(initial), 'WATCH_CHANGED_ON_DISK');
+      await text('WATCH_CHANGED_ON_DISK').waitFor();
+      fs.renameSync(file(initial), file(renamed));
+      await row(initial).waitFor({ state: 'hidden' });
+      await row(renamed).waitFor();
+      await row(renamed).dblclick();
+      const line = text('WATCH_CHANGED_ON_DISK');
+      await line.click();
+      await page.keyboard.press('End');
+      await page.keyboard.type('_UNSAVED');
+      await text('WATCH_CHANGED_ON_DISK_UNSAVED').waitFor();
+      fs.writeFileSync(file(renamed), 'WATCH_CHANGED_AGAIN_ON_DISK');
+      await page.keyboard.press('Control+s');
+      await page.getByText('Compare', { exact: true }).filter({ visible: true }).waitFor();
+      assert.equal(fs.readFileSync(file(renamed), 'utf8'), 'WATCH_CHANGED_AGAIN_ON_DISK');
+      await text('WATCH_CHANGED_ON_DISK_UNSAVED').waitFor();
+      fs.unlinkSync(file(renamed));
+      await row(renamed).waitFor({ state: 'hidden' });
+      console.log('PASS workspace watch: create, reload, rename, dirty save conflict and delete');
+      return;
+    }
     if (mode === 'dirty-close') {
       assert.match(process.env.VSCODE_HOST_PID || '', /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host');
       await open('drop.txt');

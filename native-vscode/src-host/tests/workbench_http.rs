@@ -25,7 +25,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
             ("get", "asset bytes"),
             (
                 "get",
-                "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))",
+                "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))",
             ),
             ("head", ""),
         ] {
@@ -83,7 +83,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
             (
                 "GET",
                 bundle,
-                "globalThis.__nativeWorkspaceProvider(new s(a,i))",
+                "globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)",
             ),
             ("HEAD", bundle, ""),
         ] {

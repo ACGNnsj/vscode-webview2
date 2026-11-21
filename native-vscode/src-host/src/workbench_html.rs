@@ -3,13 +3,13 @@ use std::io::{Error, ErrorKind, Result};
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     // ponytail: pinned 69047191 Workbench seam; reverify this match when updating VS Code.
     let seam = "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))";
-    if script.matches(seam).count() != 1 {
+    if script.matches(seam).count() != 1 || !script.contains("function Iy(s,o={}){") {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported native Workbench provider seam",
         ));
     }
-    Ok(script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i))))", 1))
+    Ok(script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)))", 1))
 }
 
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
