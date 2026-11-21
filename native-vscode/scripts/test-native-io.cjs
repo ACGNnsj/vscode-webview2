@@ -76,7 +76,12 @@ async function main() {
   for (const method of ['stat', 'readdir', 'readFile', 'writeFile', 'mkdir', 'rename', 'delete', 'watch']) {
     original[method] = (...args) => { delegated.push([method, ...args]); return method === 'watch' ? { dispose() {} } : 'remote'; };
   }
-  const provider = sandbox.__nativeWorkspaceProvider(original);
+  const patterns = [];
+  const provider = sandbox.__nativeWorkspaceProvider(original, (pattern, options) => {
+    assert.equal(options.ignoreCase, true);
+    patterns.push(pattern);
+    return path => path.endsWith(pattern.pattern === '*.log' ? '.log' : '.txt');
+  });
   const uri = path => ({ ...root, path: root.path + path });
   const subscription = provider.onDidChangeFile(value => events.push(...value));
   assert.equal(provider.capabilities, 2);
@@ -109,7 +114,30 @@ async function main() {
   await provider.delete(uri('/new'), { recursive: true });
   assert.equal(calls.at(-1).recursive, true);
   const nativeCalls = calls.length;
-  provider.watch(uri(''), {}).dispose();
+  const watch = provider.watch({ ...uri(''), with(change) { return { ...uri(''), ...change }; } }, { recursive: true });
+  const deliverChanges = changes => webviewListeners.message({ data: { kind: 'native-io-changes', channel, changes } });
+  const beforeChanges = events.length;
+  deliverChanges([['nested/new.txt', 1], ['nested/new.txt', 0], ['nested/new.txt', 2], ['../outside', 0]]);
+  assert.deepEqual(events.slice(beforeChanges).map(({ resource, type }) => [resource.path, type]), [
+    [root.path + '/nested/new.txt', 1], [root.path + '/nested/new.txt', 0], [root.path + '/nested/new.txt', 2]
+  ]);
+  watch.dispose();
+  deliverChanges([['ignored.txt', 1]]);
+  assert.equal(events.length, beforeChanges + 3);
+  const watchUri = { ...uri('/nested'), get fsPath() { return this.path.slice(1); }, with(change) { return Object.assign(Object.create(this), change); } };
+  const global = provider.watch(watchUri, { recursive: false, excludes: ['*.log'] });
+  const scoped = provider.watch(watchUri, { recursive: false, correlationId: 0, includes: ['*.txt'], filter: 4 });
+  const other = provider.watch(watchUri, { recursive: true, correlationId: 3, filter: 2 });
+  const batches = [];
+  const batchListener = provider.onDidChangeFile(batch => batches.push(Array.from(batch, ({ resource, type, cId }) => [resource.path, type, cId])));
+  deliverChanges([['nested/a.txt', 1], ['nested/b.log', 1], ['nested/a.txt', 0], ['nested/deep/c.txt', 0]]);
+  assert.deepEqual(batches, [
+    [[root.path + '/nested/a.txt', 1, undefined], [root.path + '/nested/a.txt', 0, undefined]],
+    [[root.path + '/nested/a.txt', 1, 0]],
+    [[root.path + '/nested/a.txt', 0, 3], [root.path + '/nested/deep/c.txt', 0, 3]]
+  ]);
+  assert.deepEqual(patterns.map(p => [p.base, p.pattern]), [['d:/workspace/nested', '*.log'], ['d:/workspace/nested', '*.txt']]);
+  for (const item of [global, scoped, other, batchListener]) item.dispose();
   provider.watch(uri('-sibling'), {}).dispose();
   assert.equal(calls.length, nativeCalls);
   for (const listener of remoteListeners) listener([{ resource: uri('-sibling'), type: 0 }]);

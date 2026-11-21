@@ -10,6 +10,7 @@ use wry::{PageLoadEvent, WebViewBuilder, WebViewBuilderExtWindows};
 
 enum AppEvent {
     Read(LargeRead),
+    FilesChanged(Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage,
     ChromeReady,
     Minimize,
@@ -87,6 +88,14 @@ impl ApplicationHandler<AppEvent> for App {
                         eprintln!("native I/O delivery: {error}");
                     }
                 }
+            }
+            AppEvent::FilesChanged(changes, ack) => {
+                if let Some(registration) = &self.native_io {
+                    if let Err(error) = registration.deliver_changes(changes) {
+                        eprintln!("workspace watch delivery: {error}");
+                    }
+                }
+                let _ = ack.send(());
             }
             AppEvent::ClosedPage if self.closing => {
                 self.native_io.take();
@@ -169,12 +178,23 @@ impl ApplicationHandler<AppEvent> for App {
         self.native_io = Some(
             self.backend
                 .native_io
-                .attach(&webview, {
-                    let events = self.events.clone();
-                    move |read| {
-                        let _ = events.send_event(AppEvent::Read(read));
-                    }
-                })
+                .attach(
+                    &webview,
+                    {
+                        let events = self.events.clone();
+                        move |read| {
+                            let _ = events.send_event(AppEvent::Read(read));
+                        }
+                    },
+                    {
+                        let events = self.events.clone();
+                        move |changes, ack| {
+                            events
+                                .send_event(AppEvent::FilesChanged(changes, ack))
+                                .is_ok()
+                        }
+                    },
+                )
                 .expect("attach native I/O"),
         );
         self.webview = Some(webview);

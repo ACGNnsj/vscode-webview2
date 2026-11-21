@@ -1,4 +1,6 @@
 //! Native workspace I/O. Register before building Wry and retain Registration on the UI thread.
+#[path = "native_watch.rs"]
+mod native_watch;
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -448,6 +450,7 @@ impl NativeIo {
         &self,
         webview: &WebView,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
+        changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
     ) -> windows::core::Result<Registration> {
         let state = self.clone();
         let environment: ICoreWebView2Environment12 = webview.environment().cast()?;
@@ -523,7 +526,28 @@ impl NativeIo {
         unsafe {
             core.add_WebMessageReceived(&handler, &mut token)?;
         }
+        let watch = native_watch::Watch::start(&self.root, move |batch, stop| {
+            let (ack, delivered) = std::sync::mpsc::channel();
+            if !changes(batch, ack) {
+                return false;
+            }
+            // Wait for the UI to consume the batch before posting another one.
+            loop {
+                match delivered.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(()) => return true,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        if !stop.load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        ()
+                    }
+                    Err(_) => return false,
+                }
+            }
+        })
+        .map_err(|error| eprintln!("workspace watch unavailable: {error}"))
+        .ok();
         Ok(Registration {
+            _watch: watch,
             core,
             token,
             environment,
@@ -824,6 +848,7 @@ pub struct LargeRead {
 }
 
 pub struct Registration {
+    _watch: Option<native_watch::Watch>,
     core: ICoreWebView2,
     token: i64,
     environment: ICoreWebView2Environment12,
@@ -831,13 +856,27 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub fn deliver(&self, read: LargeRead) -> windows::core::Result<()> {
+    pub fn deliver_changes(&self, changes: Vec<(String, u8)>) -> windows::core::Result<()> {
+        if self.allowed_source()? {
+            post(
+                &self.core,
+                &json!({"kind": "native-io-changes", "channel": self.state.channel, "changes": changes}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn allowed_source(&self) -> windows::core::Result<bool> {
         let mut source = PWSTR::null();
         // SAFETY: the live view is owned by this UI apartment.
         unsafe {
             self.core.Source(&mut source)?;
         }
-        if !self.state.allowed_source(&take_pwstr(source)) {
+        Ok(self.state.allowed_source(&take_pwstr(source)))
+    }
+
+    pub fn deliver(&self, read: LargeRead) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
             return Ok(());
         }
         let id = &read.id;
