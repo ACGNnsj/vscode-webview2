@@ -340,8 +340,10 @@ mod tests {
 
     #[test]
     fn recovers_changes_lost_on_overflow() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!("watch-overflow-{}", rand::random::<u64>()));
-        std::fs::create_dir(&root)?;
+        let root = super::super::tests::scratch_root(&format!(
+            "watch-overflow-{}",
+            rand::random::<u64>()
+        ));
         let result = (|| {
             std::fs::write(root.join("deleted"), b"old")?;
             std::fs::write(root.join("updated"), b"old")?;

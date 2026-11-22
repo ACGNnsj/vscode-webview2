@@ -224,7 +224,20 @@ async fn serves_only_files_inside_the_extension_resource_root() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base = std::env::temp_dir().join(format!("native-resource-{}-{nonce}", std::process::id()));
+    // The system temp directory can be unwritable under a sandbox; fall back to
+    // a scratch directory inside the build tree.
+    let scratch = {
+        let candidate = std::env::temp_dir();
+        if std::fs::write(candidate.join(".native-vscode-probe"), b"").is_ok() {
+            let _ = std::fs::remove_file(candidate.join(".native-vscode-probe"));
+            candidate
+        } else {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+    };
+    let base = scratch.join(format!("native-resource-{}-{nonce}", std::process::id()));
     let root = base.join("rust-host").join("extensions");
     std::fs::create_dir_all(root.join("publisher.extension")).unwrap();
     let root = std::fs::canonicalize(root).unwrap();

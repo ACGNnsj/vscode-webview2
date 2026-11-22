@@ -954,10 +954,25 @@ impl Drop for Registration {
 mod tests {
     use super::*;
 
+    // The system temp directory can be unwritable under a sandbox, so fall back
+    // to a scratch directory inside the build tree.
+    pub(super) fn scratch_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => dir,
+            Err(_) => {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/tmp")
+                    .join(name);
+                fs::create_dir_all(&dir).expect("scratch directory");
+                dir
+            }
+        }
+    }
+
     #[test]
     fn reads_writes_and_bounds_workspace_protocol() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!("native-io-{}", rand::random::<u64>()));
-        fs::create_dir(&root)?;
+        let root = scratch_root(&format!("native-io-{}", rand::random::<u64>()));
         let result = (|| {
             let io = NativeIo::new(&root, "http://localhost:12345/")?;
             let request = |origin: &str, channel: &str, metadata: Value, payload: Option<&[u8]>| {
