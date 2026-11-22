@@ -240,6 +240,66 @@ mod safety {
     }
 
     #[test]
+    fn filesystem_serves_webview_resource_requests() {
+        use management::Value;
+
+        // Webview sub-resources arrive as path "/vscode-resource" with the real
+        // path in the query, exactly as upstream normalizeResourcePath emits it.
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let env = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap();
+        let index = env.json().unwrap()["profiles"]["all"][0]["extensionsResource"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let directory = index.strip_suffix("/extensions.json").unwrap();
+        fs::write(
+            fixture.0.join(".srv-data/rust-host/extensions/probe.txt"),
+            b"resource-bytes\n",
+        )
+        .unwrap();
+        let requested = format!("{directory}/probe.txt");
+        let resource = json!({
+            "$mid": 1,
+            "scheme": "vscode-remote",
+            "authority": "localhost:8015",
+            "path": "/vscode-resource",
+            "query": json!({"requestResourcePath": requested}).to_string(),
+            "fragment": "",
+        });
+        let read = |resource: serde_json::Value| {
+            data.route(
+                "remoteFilesystem",
+                "readFile",
+                &Value::Array(vec![resource.into(), Value::Undefined]),
+            )
+        };
+        match read(resource).unwrap().unwrap() {
+            Value::Buffer(bytes) => assert_eq!(bytes, b"resource-bytes\n"),
+            other => panic!("expected buffer, got {other:?}"),
+        }
+        let denied = json!({
+            "$mid": 1,
+            "scheme": "vscode-remote",
+            "authority": "localhost:8015",
+            "path": "/vscode-resource",
+            "query": json!({"requestResourcePath": "/d:/elsewhere/probe.txt"}).to_string(),
+            "fragment": "",
+        });
+        assert_eq!(
+            read(denied).map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+        );
+    }
+
+    #[test]
     fn load_rejects_redirected_storage_ancestor() {
         let fixture = Fixture::new();
         let outside = Fixture::new();
