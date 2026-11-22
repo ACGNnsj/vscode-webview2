@@ -39,7 +39,7 @@ fn rewrites_only_workbench_configuration() {
     )
     .unwrap();
     assert!(configured.contains("/d:/Native Workspace"));
-    assert!(configured.contains("&quot;window.menuBarVisibility&quot;:&quot;classic&quot;"));
+    assert!(configured.contains("&quot;window.menuBarVisibility&quot;:&quot;visible&quot;"));
     assert!(configured.contains("&quot;scheme&quot;:&quot;vscode-remote&quot;"));
     let native = workbench_html::rewrite_native_bundle(
         "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))",

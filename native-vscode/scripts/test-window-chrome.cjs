@@ -34,6 +34,7 @@ async function main() {
     await page.reload({ waitUntil: 'domcontentloaded' });
     await restore.waitFor();
     assert.equal(await controls.count(), 3, 'Reload must not duplicate window controls');
+    await fileMenu.waitFor({ state: 'visible' });
     await restore.click();
     await maximize.waitFor({ timeout: 5000 });
     const edges = page.locator('.native-window-edge');
