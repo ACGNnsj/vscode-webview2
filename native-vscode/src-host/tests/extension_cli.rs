@@ -68,8 +68,20 @@ fn cancelling_running_cli_kills_process_tree_promptly() {
         System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     };
 
-    let ready =
-        std::env::temp_dir().join(format!("native-vscode-cli-{:032x}", rand::random::<u128>()));
+    // The system temp directory can be unwritable under a sandbox; fall back to
+    // a scratch directory inside the build tree.
+    let scratch = {
+        let candidate = std::env::temp_dir();
+        if std::fs::write(candidate.join(".native-vscode-probe"), b"").is_ok() {
+            let _ = std::fs::remove_file(candidate.join(".native-vscode-probe"));
+            candidate
+        } else {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+    };
+    let ready = scratch.join(format!("native-vscode-cli-{:032x}", rand::random::<u128>()));
     let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "cli_process_fixture"])
         .env(READY_PATH, &ready)

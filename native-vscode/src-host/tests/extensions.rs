@@ -8,6 +8,19 @@ use extensions::Extensions;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 
+fn scratch(prefix: &str) -> PathBuf {
+    let candidate = std::env::temp_dir();
+    let dir = if fs::write(candidate.join(".native-vscode-probe"), b"").is_ok() {
+        let _ = fs::remove_file(candidate.join(".native-vscode-probe"));
+        candidate
+    } else {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    dir.join(format!("{prefix}-{}", rand::random::<u64>()))
+}
+
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -17,7 +30,9 @@ impl Drop for Fixture {
 
 #[test]
 fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
-    let root = Fixture(std::env::temp_dir().join(format!("extensions-{}", rand::random::<u64>())));
+    // The system temp directory can be unwritable under a sandbox; fall back to
+    // a scratch directory inside the build tree.
+    let root = Fixture(scratch("extensions"));
     let vendor = root.0.join("vendor");
     let state = root.0.join("state");
     let directory = state.join("extensions");
