@@ -300,6 +300,83 @@ mod safety {
     }
 
     #[test]
+    fn filesystem_watch_reports_changes_until_unwatched() {
+        use management::Value;
+        use std::time::{Duration, Instant};
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let env = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap();
+        let index = env.json().unwrap()["profiles"]["all"][0]["extensionsResource"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let directory = index.strip_suffix("/extensions.json").unwrap().to_owned();
+        let resource = json!({
+            "$mid": 1,
+            "scheme": "vscode-remote",
+            "authority": "localhost:8015",
+            "path": directory,
+            "query": "",
+            "fragment": "",
+        });
+        let call = |method: &str, args: Vec<Value>| {
+            data.route("remoteFilesystem", method, &Value::Array(args))
+                .map(|_| ())
+        };
+        let mut events = data.events();
+        call(
+            "watch",
+            vec![
+                json!("session").into(),
+                json!("request").into(),
+                resource.into(),
+                json!({"recursive": false, "excludes": []}).into(),
+            ],
+        )
+        .unwrap();
+        // The watch thread arms ReadDirectoryChangesW asynchronously, so keep
+        // rewriting the probe until the notification lands.
+        let probe = fixture.0.join(".srv-data/rust-host/extensions/probe.txt");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut found = false;
+        let mut attempt = 0u32;
+        while Instant::now() < deadline && !found {
+            attempt += 1;
+            fs::write(&probe, format!("watch {attempt}
+")).unwrap();
+            match events.try_recv() {
+                Ok(event) => {
+                    assert_eq!(event.channel, "remoteFilesystem");
+                    assert_eq!(event.name, "fileChange");
+                    for change in event.body.as_array().unwrap() {
+                        let kind = change["type"].as_u64().unwrap_or(9);
+                        assert!(kind <= 1, "unexpected change kind {kind}");
+                        assert!(change["resource"]["path"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with("/extensions/probe.txt"));
+                        found = true;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("watch event stream failed: {error}"),
+            }
+        }
+        assert!(found, "no file change reported for a watched directory");
+        call("unwatch", vec![json!("session").into(), json!("request").into()]).unwrap();
+    }
+
+    #[test]
     fn load_rejects_redirected_storage_ancestor() {
         let fixture = Fixture::new();
         let outside = Fixture::new();

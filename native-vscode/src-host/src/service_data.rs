@@ -1,5 +1,5 @@
 use crate::{
-    management::Value as WireValue,
+    management::{Event, Value as WireValue},
     native_io::{
         delete_locked, leaf_metadata, open_for_change, open_no_follow, rename_handle,
         validate_name, LockedPath, NativeIo,
@@ -7,8 +7,10 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::Read,
+    sync::Mutex,
 };
 use std::{
     io::{Error, ErrorKind, Result},
@@ -18,7 +20,8 @@ use std::{
 pub struct Data {
     environment: Value,
     extensions: crate::extensions::Extensions,
-    operations: std::sync::Mutex<()>,
+    operations: Mutex<()>,
+    watches: Mutex<HashMap<String, crate::native_io::Watch>>,
     events: tokio::sync::broadcast::Sender<crate::management::Event>,
     stopped: tokio::sync::watch::Receiver<bool>,
     state: PathBuf,
@@ -121,7 +124,8 @@ impl Data {
         Ok(Self {
             environment,
             extensions: crate::extensions::Extensions::new(&vendor, &state, authority)?,
-            operations: std::sync::Mutex::new(()),
+            operations: Mutex::new(()),
+            watches: Mutex::new(HashMap::new()),
             events: tokio::sync::broadcast::channel(128).0,
             stopped,
             state,
@@ -504,6 +508,70 @@ impl Data {
         let WireValue::Array(args) = args else {
             return Err(invalid());
         };
+        if method == "watch" || method == "unwatch" {
+            let text = |index: usize| -> Result<String> {
+                args.get(index)
+                    .and_then(|value| value.json().ok())
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+                    .ok_or_else(invalid)
+            };
+            let key = format!("{}/{}", text(0)?, text(1)?);
+            if method == "unwatch" {
+                self.watches.lock().unwrap().remove(&key);
+                return Ok(None);
+            }
+            let options = args
+                .get(3)
+                .and_then(|value| value.json().ok())
+                .cloned()
+                .unwrap_or(Value::Null);
+            let recursive = options["recursive"].as_bool().unwrap_or(false);
+            let path = self.path(&args[2], false)?;
+            // A watched file is observed through its directory; anything that
+            // does not exist yet is watched at the parent, like upstream does.
+            let existing = matches!(leaf_metadata(&path), Ok(metadata) if metadata.is_dir());
+            let directory = if existing {
+                path.clone()
+            } else {
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "watch root missing"))?
+            };
+            let filter = (!existing).then(|| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let (sender, authority) = (self.events.clone(), self.authority.clone());
+            let watched = directory.clone();
+            let watch = crate::native_io::Watch::start(&directory, recursive, move |batch, _| {
+                let changes = batch
+                    .iter()
+                    .filter(|(name, _)| filter.as_deref().is_none_or(|only| only == name))
+                    .map(|(name, kind)| {
+                        json!({"resource": uri(&watched.join(name), &authority), "type": kind})
+                    })
+                    .collect::<Vec<_>>();
+                if !changes.is_empty() {
+                    let _ = sender.send(Event {
+                        channel: "remoteFilesystem".into(),
+                        name: "fileChange".into(),
+                        body: json!(changes),
+                    });
+                }
+                true
+            })
+            .map_err(|error| {
+                Error::new(ErrorKind::Other, format!("file watch unavailable: {error}"))
+            })?;
+            // ponytail: events go to every "fileChange" subscription on this
+            // bridge, not only the watching session, and excludes are ignored.
+            // Both are harmless duplicates for one window; add the session id
+            // to the dispatch filter if multi-window becomes a real case.
+            self.watches.lock().unwrap().insert(key, watch);
+            return Ok(None);
+        }
         let count = match method {
             "stat" | "readdir" | "mkdir" => 1,
             "readFile" | "delete" => 2,

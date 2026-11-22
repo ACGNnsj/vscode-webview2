@@ -1,6 +1,7 @@
 //! Native workspace I/O. Register before building Wry and retain Registration on the UI thread.
 #[path = "native_watch.rs"]
 mod native_watch;
+pub(crate) use native_watch::Watch;
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -526,7 +527,7 @@ impl NativeIo {
         unsafe {
             core.add_WebMessageReceived(&handler, &mut token)?;
         }
-        let watch = native_watch::Watch::start(&self.root, move |batch, stop| {
+        let watch = Watch::start(&self.root, true, move |batch, stop| {
             let (ack, delivered) = std::sync::mpsc::channel();
             if !changes(batch, ack) {
                 return false;
