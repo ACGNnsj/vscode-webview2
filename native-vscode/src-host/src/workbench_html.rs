@@ -70,7 +70,7 @@ pub fn rewrite_native(
         };
         config["folderUri"] =
             serde_json::json!({"scheme":"vscode-remote","authority":authority,"path":path});
-        config["configurationDefaults"]["window.menuBarVisibility"] = "classic".into();
+        config["configurationDefaults"]["window.menuBarVisibility"] = "visible".into();
     }
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")
