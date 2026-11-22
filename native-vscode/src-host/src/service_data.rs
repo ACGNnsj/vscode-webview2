@@ -27,6 +27,16 @@ pub struct Data {
     authority: String,
 }
 
+/// Upstream sends a webview sub-resource as path "/vscode-resource" plus the
+/// JSON query {"requestResourcePath": "..."}; this decodes the real path back.
+fn request_resource_path(query: &str) -> Option<String> {
+    serde_json::from_str::<Value>(query)
+        .ok()?
+        .get("requestResourcePath")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn uri(path: &Path, authority: &str) -> Value {
     let text = path.to_string_lossy().replace(char::from(92), "/");
     let text = text.strip_prefix("//?/").unwrap_or(&text);
@@ -429,14 +439,25 @@ impl Data {
         };
         if resource["scheme"] != "vscode-remote"
             || resource["authority"] != self.authority
-            || resource.get("query").is_some_and(|v| v != "")
             || resource.get("fragment").is_some_and(|v| v != "")
         {
             return Err(denied());
         }
+        // Upstream normalizeResourcePath sends webview sub-resources as path
+        // "/vscode-resource" with the real path in the query; decode it back.
         let path = resource["path"]
             .as_str()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "URI path missing"))?;
+        let query = resource.get("query").and_then(Value::as_str).unwrap_or("");
+        let decoded;
+        let path = if query.is_empty() {
+            path
+        } else if path == "/vscode-resource" {
+            decoded = request_resource_path(query).ok_or_else(denied)?;
+            decoded.as_str()
+        } else {
+            return Err(denied());
+        };
         for root in [&self.state, &self.vendor] {
             let root_uri = uri(root, &self.authority);
             let prefix = root_uri["path"].as_str().ok_or_else(denied)?;
