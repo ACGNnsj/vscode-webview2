@@ -17,6 +17,8 @@ mod process_tree;
 mod relay;
 #[cfg(windows)]
 mod service_data;
+#[cfg(windows)]
+mod terminal;
 mod vsda;
 mod workbench_html;
 mod workbench_http;

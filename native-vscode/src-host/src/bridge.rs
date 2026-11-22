@@ -65,15 +65,16 @@ pub async fn run(
                             if *stopped.borrow() { return; }
                             let Ok(_permit) = sessions.try_acquire_owned() else { return; };
                             let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
-                            helper.env_remove("NODE_OPTIONS").arg(script).arg(vendor.join("vscode-server/node_modules/vsda"));
+                            helper.env_remove("NODE_OPTIONS").arg(&script).arg(vendor.join("vscode-server/node_modules/vsda"));
                             let connection = async {
                                 match bridge_ws::authenticate(&mut socket,helper,Duration::from_secs(5)).await? {
                                     bridge_ws::Role::Management => {
                                         let events = data.events();
-                                        management::serve_with_events(socket,move |channel,method,args| {
+                                        let terminal = crate::terminal::connect(&vendor, script.with_file_name("terminal-host.cjs"));
+                                        management::serve_with_forward(socket,move |channel,method,args| {
                                         eprintln!("management {channel}.{method}");
                                         data.route(channel,method,args)
-                                    }, events).await
+                                    }, events, Some(terminal)).await
                                     },
                                     bridge_ws::Role::ExtensionHost => bridge_ws::serve_extension_host(socket,&vendor).await,
                                 }
