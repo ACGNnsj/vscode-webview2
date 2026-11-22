@@ -312,3 +312,71 @@ async fn events_and_independent_calls_do_not_block_transport() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn terminal_burst_keeps_management_connected() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_tungstenite::{
+        tungstenite::{protocol::Role, Message},
+        WebSocketStream,
+    };
+
+    let (client, server) = tokio::io::duplex(16384);
+    let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let (_events, events) = broadcast::channel(1);
+    let (input, mut requests) = mpsc::channel(256);
+    let (replies, output) = mpsc::channel(1);
+    let task = tokio::spawn(management::serve_with_forward(
+        server,
+        |_, _, _| Ok(None),
+        events,
+        Some(management::Forward {
+            input,
+            output,
+            _workers: tokio::task::JoinSet::new(),
+        }),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        client.next().await.unwrap().unwrap();
+        client.next().await.unwrap().unwrap();
+        // Coalesced terminal input, before any helper reply has arrived.
+        let mut burst = Vec::new();
+        let mut expected = Vec::new();
+        for id in 1..=80u8 {
+            let mut payload = vec![4, 4, 6, 100, 6, id, 1, 14];
+            payload.extend(b"remoteterminal");
+            payload.extend([1, 6]);
+            payload.extend(b"$input");
+            payload.extend([4, 2, 6, 1, 1, 1, b'x']);
+            burst.extend(
+                eh_frame::encode(eh_frame::Frame {
+                    kind: 1,
+                    id: id.into(),
+                    ack: 1,
+                    payload: &payload,
+                })
+                .unwrap(),
+            );
+            expected.push(payload);
+        }
+        client.send(Message::Binary(burst.into())).await.unwrap();
+        for (id, payload) in expected.into_iter().enumerate() {
+            let ack = client.next().await.unwrap().unwrap().into_data();
+            assert_eq!(
+                eh_frame::decode(&ack).unwrap().unwrap().0.ack,
+                id as u32 + 1
+            );
+            assert_eq!(requests.recv().await, Some(payload));
+        }
+        let reply = management::response(80, None).unwrap();
+        replies.send(Ok(reply.clone())).await.unwrap();
+        let wire = client.next().await.unwrap().unwrap().into_data();
+        assert_eq!(eh_frame::decode(&wire).unwrap().unwrap().0.payload, reply);
+        client.close(None).await.unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

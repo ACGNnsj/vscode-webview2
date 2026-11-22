@@ -126,6 +126,7 @@ enum Incoming {
     Call(u32, Result<(String, String, Value)>),
     Listen(u32, Result<(String, String)>),
     Dispose(u32),
+    Cancel(u32),
     Notification,
 }
 
@@ -178,7 +179,7 @@ fn incoming(mut input: &[u8], first: bool) -> Result<Incoming> {
             if kind == 103 {
                 Incoming::Dispose(id)
             } else {
-                Incoming::Notification
+                Incoming::Cancel(id)
             }
         }
         _ => return Err(invalid()),
@@ -288,9 +289,46 @@ where
 }
 
 pub async fn serve_with_events<S, F>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    route: F,
+    events: tokio::sync::broadcast::Receiver<Event>,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(&str, &str, &Value) -> Result<Option<Value>> + Send + Sync + 'static,
+{
+    serve_with_forward(socket, route, events, None).await
+}
+
+// A paste can produce many input calls before the PTY acknowledges any of them.
+pub const TERMINAL_QUEUE: usize = 256;
+const TERMINAL_REQUEST_MAX: usize = 256 * 1024;
+
+pub struct Forward {
+    pub input: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub output: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    pub _workers: tokio::task::JoinSet<()>,
+}
+
+impl Forward {
+    fn send(&self, payload: &[u8]) -> Result<()> {
+        if payload.len() > TERMINAL_REQUEST_MAX {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "terminal request too large",
+            ));
+        }
+        self.input
+            .try_send(payload.to_vec())
+            .map_err(|_| Error::other("terminal request queue unavailable"))
+    }
+}
+
+pub async fn serve_with_forward<S, F>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     route: F,
     mut events: tokio::sync::broadcast::Receiver<Event>,
+    mut forward: Option<Forward>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -323,12 +361,34 @@ where
     let route = std::sync::Arc::new(route);
     let mut calls: tokio::task::JoinSet<(u32, Result<Option<Value>>)> = tokio::task::JoinSet::new();
     let mut subscriptions = std::collections::HashMap::new();
+    let mut forwarded_calls = std::collections::HashSet::new();
+    let mut forwarded_events = std::collections::HashSet::new();
     let mut events_open = true;
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(5));
     keepalive.tick().await;
     loop {
         tokio::select! {
             _ = keepalive.tick() => socket.send(wire(9, 0, ack, &[])?).await?,
+            packet = async { forward.as_mut().expect("forward enabled").output.recv().await }, if forward.is_some() => {
+                let payload = packet.ok_or_else(|| Error::other("terminal helper stopped"))??;
+                let mut header = payload.as_slice();
+                expect(&mut header, 4)?;
+                let size = varint(&mut header)?;
+                expect(&mut header, 6)?;
+                let kind = varint(&mut header)?;
+                if kind == 200 && size == 1 { continue; }
+                if size != 2 { return Err(invalid().into()); }
+                expect(&mut header, 6)?;
+                let id = varint(&mut header)?;
+                match kind {
+                    201..=203 if forwarded_calls.remove(&id) => (),
+                    204 if forwarded_events.contains(&id) => (),
+                    // The helper may already have written an event when the client unsubscribes.
+                    204 => continue,
+                    _ => return Err(invalid().into()),
+                }
+                socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
+            }
             completed = calls.join_next(), if !calls.is_empty() => {
                 let (id, result) = completed.ok_or_else(invalid)??;
                 let payload = match result {
@@ -380,6 +440,26 @@ where
                             if frame.id > ack {
                                 ack = frame.id;
                                 let failure = match incoming(frame.payload, frame.id == 1)? {
+                                    Incoming::Call(id, Ok((channel, _, _))) if channel == "remoteterminal" && forward.is_some() => {
+                                        if forwarded_calls.len() >= TERMINAL_QUEUE || forwarded_calls.contains(&id) || forwarded_events.contains(&id) {
+                                            Some((id, Error::other("terminal RPC concurrency limit exceeded")))
+                                        } else {
+                                            match forward.as_ref().expect("forward enabled").send(frame.payload) {
+                                                Ok(()) => { forwarded_calls.insert(id); None }
+                                                Err(error) => Some((id, error)),
+                                            }
+                                        }
+                                    }
+                                    Incoming::Listen(id, Ok((channel, _))) if channel == "remoteterminal" && forward.is_some() => {
+                                        if forwarded_events.len() >= TERMINAL_QUEUE || forwarded_events.contains(&id) || forwarded_calls.contains(&id) {
+                                            Some((id, Error::other("terminal subscription limit exceeded")))
+                                        } else {
+                                            match forward.as_ref().expect("forward enabled").send(frame.payload) {
+                                                Ok(()) => { forwarded_events.insert(id); None }
+                                                Err(error) => Some((id, error)),
+                                            }
+                                        }
+                                    }
                                     Incoming::Call(id, Ok((channel, method, args))) if calls.len() < 32 => {
                                         let route = route.clone();
                                         // ponytail: 32 blocking calls per connection; running routes require cooperative cancellation.
@@ -396,7 +476,14 @@ where
                                             None
                                         }
                                     }
-                                    Incoming::Dispose(id) => { subscriptions.remove(&id); None }
+                                    Incoming::Dispose(id) => {
+                                        if forwarded_events.remove(&id) { forward.as_ref().expect("forward enabled").send(frame.payload)?; }
+                                        subscriptions.remove(&id); None
+                                    }
+                                    Incoming::Cancel(id) => {
+                                        if forwarded_calls.contains(&id) { forward.as_ref().expect("forward enabled").send(frame.payload)?; }
+                                        None
+                                    }
                                     Incoming::Notification => None,
                                 };
                                 if let Some((id, error)) = failure {
