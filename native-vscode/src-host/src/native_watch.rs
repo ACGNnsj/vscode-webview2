@@ -40,6 +40,7 @@ pub(crate) struct Watch {
 impl Watch {
     pub(crate) fn start(
         root: &Path,
+        recursive: bool,
         deliver: impl FnMut(Changes, &AtomicBool) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let directory = OpenOptions::new()
@@ -62,7 +63,7 @@ impl Watch {
         let task = thread::Builder::new()
             .name("workspace-watch".into())
             .spawn(move || {
-                if let Err(error) = watch(&root, directory, event, &flag, deliver) {
+                if let Err(error) = watch(&root, directory, event, recursive, &flag, deliver) {
                     eprintln!("workspace watch stopped: {error}");
                 }
             })?;
@@ -84,6 +85,7 @@ fn watch(
     root: &Path,
     file: File,
     event: OwnedHandle,
+    recursive: bool,
     stop: &AtomicBool,
     mut deliver: impl FnMut(Changes, &AtomicBool) -> bool,
 ) -> io::Result<()> {
@@ -103,7 +105,7 @@ fn watch(
                 handle,
                 buffer.as_mut_ptr().cast(),
                 size_of_val(&buffer) as u32,
-                1,
+                i32::from(recursive),
                 FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -118,9 +120,13 @@ fn watch(
         }
         if initialize {
             initialize = false;
-            snapshot = Snapshot::scan(root, stop)
-                .map_err(|error| eprintln!("workspace watch recovery unavailable: {error}"))
-                .ok();
+            // ponytail: only recursive watches pay for the recovery index; a
+            // flat watch drops lost-change recovery and keeps live events.
+            if recursive {
+                snapshot = Snapshot::scan(root, stop)
+                    .map_err(|error| eprintln!("workspace watch recovery unavailable: {error}"))
+                    .ok();
+            }
         }
         let mut bytes = 0;
         loop {
