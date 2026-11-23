@@ -40,6 +40,34 @@ fn request_resource_path(query: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Extension-host URIs arrive percent-encoded ("d%3A/..." for "d:/...");
+/// decode them before matching the advertised roots. Invalid escapes stay raw.
+fn decode_percent(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = bytes
+            .get(index + 1..index + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[index], hex) {
+            (b'%', Some(byte)) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 fn uri(path: &Path, authority: &str) -> Value {
     let text = path.to_string_lossy().replace(char::from(92), "/");
     let text = text.strip_prefix("//?/").unwrap_or(&text);
@@ -156,7 +184,11 @@ impl Data {
             }
             (_, "load") | (_, "ping") => json!({}),
             (_, "whenExtensionsReady") => json!({"failed":[]}),
-            (_, "setMcpGalleryManifest") => return Ok(None),
+            // Upstream sets these once per session; a null reply is the
+            // documented "nothing to restore" answer and keeps the console clean.
+            (_, "setMcpGalleryManifest") | (_, "setExtensionGalleryManifest") | (_, "setLogLevel") => {
+                return Ok(None)
+            }
             _ => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
@@ -449,9 +481,19 @@ impl Data {
         }
         // Upstream normalizeResourcePath sends webview sub-resources as path
         // "/vscode-resource" with the real path in the query; decode it back.
-        let path = resource["path"]
+        // Extension-host URIs arrive percent-encoded ("d%3A/..." for "d:/..."),
+        // so decode before matching the advertised roots.
+        let encoded = resource["path"]
             .as_str()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "URI path missing"))?;
+        let decoded_path;
+        let path = match decode_percent(encoded) {
+            Some(decoded) => {
+                decoded_path = decoded;
+                decoded_path.as_str()
+            }
+            None => encoded,
+        };
         let query = resource.get("query").and_then(Value::as_str).unwrap_or("");
         let decoded;
         let path = if query.is_empty() {
@@ -528,19 +570,24 @@ impl Data {
                 .unwrap_or(Value::Null);
             let recursive = options["recursive"].as_bool().unwrap_or(false);
             let path = self.path(&args[2], false)?;
-            // A watched file is observed through its directory; anything that
-            // does not exist yet is watched at the parent, like upstream does.
+            // A watched file is observed through its directory. Anything that does
+            // not exist yet (a .vscode folder the workspace never created) is
+            // watched at the nearest existing ancestor, like upstream does.
             let existing = matches!(leaf_metadata(&path), Ok(metadata) if metadata.is_dir());
             let directory = if existing {
                 path.clone()
             } else {
-                path.parent()
+                path.ancestors()
+                    .skip(1)
+                    .find(|parent| matches!(leaf_metadata(parent), Ok(metadata) if metadata.is_dir()))
                     .map(Path::to_path_buf)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "watch root missing"))?
             };
             let filter = (!existing).then(|| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
+                path.strip_prefix(&directory)
+                    .ok()
+                    .and_then(|rest| rest.components().next())
+                    .map(|name| name.as_os_str().to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
             let (sender, authority) = (self.events.clone(), self.authority.clone());
