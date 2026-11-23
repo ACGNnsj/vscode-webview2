@@ -251,6 +251,68 @@ mod safety {
     }
 
     #[test]
+    fn profile_extension_installs_and_uninstalls_are_isolated() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap(); // closed shutdown sender cancels before spawning
+        let root = fixture.0.join(".srv-data/rust-host");
+        // Touching Default instead of the selected profile fails before the CLI.
+        fs::write(root.join("extensions/extensions.json"), b"{broken").unwrap();
+        let work = data
+            .route(
+                "userDataProfiles",
+                "createNamedProfile",
+                &Value::Array(vec![json!("Work").into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        let work_extensions = root.join(format!(
+            "profiles/{}/extensions",
+            work["id"].as_str().unwrap()
+        ));
+        fs::create_dir_all(&work_extensions).unwrap();
+        fs::write(work_extensions.join("extensions.json"), b"[]").unwrap();
+        let profile = work["extensionsResource"].clone();
+        let mut events = data.events();
+        for (method, started_name, finished_name) in [
+            ("installFromGallery", "onInstallExtension", "onDidInstallExtensions"),
+            ("uninstall", "onUninstallExtension", "onDidUninstallExtension"),
+        ] {
+            let error = data
+                .route(
+                    "extensions",
+                    method,
+                    &Value::Array(vec![
+                        json!({"identifier":{"id":"example.new"},"version":"1.0.0"}).into(),
+                        json!({"profileLocation":profile.clone()}).into(),
+                    ]),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("cancelled"), "{error}");
+            let started = events.try_recv().unwrap();
+            assert_eq!(started.name, started_name);
+            assert_eq!(started.body["profileLocation"], profile);
+            let finished = events.try_recv().unwrap();
+            assert_eq!(finished.name, finished_name);
+            let result = if method == "installFromGallery" {
+                &finished.body[0]
+            } else {
+                &finished.body
+            };
+            assert_eq!(result["profileLocation"], profile);
+            assert!(result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled"));
+        }
+        assert_eq!(fs::read(root.join("extensions/extensions.json")).unwrap(), b"{broken");
+    }
+
+    #[test]
     fn batch_uninstall_errors_are_reported_and_retry_releases_the_operation_lock() {
         let fixture = Fixture::new();
         let data = fixture.load().unwrap(); // closed shutdown sender cancels before spawning

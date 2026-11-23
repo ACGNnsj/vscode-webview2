@@ -12,7 +12,7 @@
 
 ## Task 2: Isolate extension writes
 
-1. RED: add `profile_extension_installs_and_uninstalls_are_isolated` using the existing real CLI fixture, plus argument coverage in `native-vscode/src-host/tests/extension_cli.rs`. Run the focused tests; Expected: failure because every CLI call targets `state/extensions`.
+1. RED: add `profile_extension_installs_and_uninstalls_are_isolated` using the cancelled-CLI service flow, plus command-argument coverage in `native-vscode/src-host/tests/extension_cli.rs`. Run the focused tests; Expected: failure because every CLI call targets `state/extensions`.
 2. GREEN: pass the resolved directory to gallery, batch, uninstall, and VSIX CLI calls. Use the same profile for before/after inventory, returned locals, and events. Expected: focused tests and `cargo test --test service_data --test extension_cli` pass.
 3. Run `cargo test`; Expected: all non-vendor tests pass. Commit `feat(native-vscode): isolate profile extension installs`.
 
