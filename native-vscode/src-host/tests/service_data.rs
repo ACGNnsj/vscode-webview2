@@ -13,6 +13,8 @@ mod native_io;
 mod process_tree;
 #[path = "../src/service_data.rs"]
 mod service_data;
+#[path = "../src/vsix.rs"]
+mod vsix;
 
 #[cfg(windows)]
 mod safety {

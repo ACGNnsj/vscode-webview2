@@ -31,7 +31,9 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 扩展页直接使用官方构建中的 Marketplace 配置。可搜索、安装、选择历史版本和卸载；Rust 通过官方 Server CLI 写入 vendor 同级的专用 `.srv-data/rust-host/extensions` 目录，工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
 
-离线 VSIX 也使用同一个官方安装索引；在宿主关闭后执行：
+`Extensions: Install from VSIX...` 直接在窗口里选中本地 .vsix 即可安装：Rust 只读取压缩包里的 `extension/package.json` 供 Workbench 预览，落盘交给官方 Server CLI，因此安装结果、索引与商店安装完全一致。安装后需重载窗口才会激活新扩展。
+
+不启动宿主时也可以直接调用同一个 CLI：
 
 ```powershell
 $vsix = (Resolve-Path ./prettier.vsix).Path
@@ -50,6 +52,7 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 - Rust：配置上述 vendor/reference 后运行 `cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml -- --include-ignored`。
 - JS 协议和静态服务：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs` 与 `scripts/test-serve-web.cjs`（后者参数为 vendor、reference）。
 - 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
+- VSIX 界面安装：以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，设置 `VSCODE_CDP`、`VSCODE_EXTENSION_INDEX`（该宿主的 `extensions/extensions.json`）和 `VSCODE_VSIX_MARKER`（样本扩展激活时写出的文件），运行 `scripts/test-native-vsix.cjs <样本.vsix>`。脚本走真实命令面板与文件选择器，依次核对安装通知、索引里的 `source: vsix` 条目、重载后的激活标记和贡献的命令。
 - 窗口控件：启动带调试端口的原生宿主后运行 `scripts/test-window-chrome.cjs`，检查顶部文件菜单展开、按钮布局、最大化/还原、重载状态和八处缩放命中区；设置 `VSCODE_HOST_PID` 后加 `close`，检查未保存编辑下按钮/系统关闭可取消，并在还原测试编辑后真正关闭宿主。脚本只用于一次性测试窗口。
 - 真机：用 `scripts/test-native-workbench.cjs prepare` 创建一次性工作区，以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，再分别运行 `format`、`drop`、`tabs`、`large`。测试会修改 fixture；`dirty-close` 模式另需 `VSCODE_HOST_PID`，验证 WebView2 卸载可以取消。
 

@@ -76,6 +76,31 @@ pub fn run(
     run_command(command, stop, Duration::from_secs(180))
 }
 
+/// Install one local VSIX. The official CLI treats an argument ending in .vsix
+/// as a path, so ID validation does not apply.
+pub fn install_vsix(
+    vendor: &Path,
+    state: &Path,
+    vsix: &Path,
+    stop: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let target = vsix
+        .to_str()
+        .filter(|path| path.to_ascii_lowercase().ends_with(".vsix"))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid VSIX path"))?;
+    let server = vendor.join("vscode-server");
+    let mut command = Command::new(server.join("node.exe"));
+    command
+        .arg(server.join("out/server-main.js"))
+        .arg("--server-data-dir")
+        .arg(state.join("extension-server"))
+        .arg("--extensions-dir")
+        .arg(state.join("extensions"))
+        .arg("--install-extension")
+        .arg(target);
+    run_command(command, stop, Duration::from_secs(180))
+}
+
 pub(super) fn run_command(
     mut command: Command,
     mut stop: watch::Receiver<bool>,

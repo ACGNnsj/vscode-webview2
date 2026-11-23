@@ -255,6 +255,16 @@ impl Data {
                     json!({"malicious":[],"deprecated":{},"search":[]}).into(),
                 ))
             }
+            // The web Workbench has no VSIX path of its own: these two calls are
+            // the whole install-from-VSIX flow.
+            "getManifest" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let vsix = self.path(args.first().ok_or_else(invalid)?, false)?;
+                return Ok(Some(crate::vsix::manifest(&vsix)?.into()));
+            }
+            "install" => return self.install_vsix(args),
             "installFromGallery"
             | "installGalleryExtensions"
             | "uninstall"
@@ -465,6 +475,98 @@ impl Data {
         }
     }
 
+    fn install_vsix(&self, args: &WireValue) -> Result<Option<WireValue>> {
+        let invalid = || Error::new(ErrorKind::InvalidInput, "invalid VSIX install arguments");
+        let WireValue::Array(args) = args else {
+            return Err(invalid());
+        };
+        let source = args.first().ok_or_else(invalid)?;
+        let vsix = self.path(source, false)?;
+        let options = args
+            .get(1)
+            .and_then(|value| value.json().ok())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let manifest = crate::vsix::manifest(&vsix)?;
+        let manifest_error = |message: &str| Error::new(ErrorKind::InvalidData, message.to_owned());
+        let id = format!(
+            "{}.{}",
+            manifest["publisher"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| manifest_error("VSIX manifest has no publisher"))?,
+            manifest["name"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| manifest_error("VSIX manifest has no name"))?
+        )
+        .to_ascii_lowercase();
+        // ponytail: one install at a time; queue if parallel VSIX installs ever matter.
+        let _operation = self.operations.try_lock().map_err(|_| {
+            Error::new(
+                ErrorKind::WouldBlock,
+                "Another extension operation is running; retry when it completes",
+            )
+        })?;
+        let profile = uri(
+            &self.state.join("extensions/extensions.json"),
+            &self.authority,
+        );
+        if options.get("profileLocation").is_some_and(|p| {
+            !p.is_null()
+                && (p["scheme"] != profile["scheme"]
+                    || p["authority"] != profile["authority"]
+                    || !p["path"].as_str().is_some_and(|path| {
+                        path.eq_ignore_ascii_case(profile["path"].as_str().unwrap_or(""))
+                    }))
+        }) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Only the default extension profile is supported",
+            ));
+        }
+        let identifier = json!({"id": id, "value": id, "_lower": id});
+        self.emit(
+            "onInstallExtension",
+            json!({"identifier": identifier, "source": source.json()?, "profileLocation": profile.clone()}),
+        );
+        let cli = crate::extension_cli::install_vsix(
+            &self.vendor,
+            &self.state,
+            &vsix,
+            self.stopped.clone(),
+        );
+        let installed = self.extensions.installed()?;
+        let local = installed
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| {
+                        row["identifier"]["id"]
+                            .as_str()
+                            .is_some_and(|value| value.eq_ignore_ascii_case(&id))
+                    })
+                    .cloned()
+            })
+            .ok_or_else(|| Error::other("Installed extension missing from official index"));
+        let result: Result<()> = match (cli, local) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(local)) => {
+                let result = json!({"identifier": local["identifier"], "source": source.json()?, "local": local,
+                    "operation": 2, "profileLocation": profile.clone()});
+                self.emit("onDidInstallExtensions", json!([result]));
+                return Ok(Some(local.into()));
+            }
+        };
+        let error = result.err().ok_or_else(invalid)?;
+        let result = json!({"identifier": identifier, "source": source.json()?, "operation": 2,
+            "profileLocation": profile,
+            "error": {"name": "ExtensionManagementError", "message": error.to_string()}});
+        self.emit("onDidInstallExtensions", json!([result]));
+        Err(error)
+    }
+
     fn path(&self, resource: &WireValue, write: bool) -> Result<PathBuf> {
         let resource = resource.json()?;
         let denied = || {
@@ -473,8 +575,10 @@ impl Data {
                 "resource outside advertised filesystem roots",
             )
         };
-        if resource["scheme"] != "vscode-remote"
-            || resource["authority"] != self.authority
+        // The web file picker can hand back either scheme for the same path.
+        let scheme = resource["scheme"].as_str().unwrap_or("");
+        if (scheme != "vscode-remote" && scheme != "file")
+            || (scheme == "vscode-remote" && resource["authority"] != self.authority)
             || resource.get("fragment").is_some_and(|v| v != "")
         {
             return Err(denied());
@@ -579,7 +683,9 @@ impl Data {
             } else {
                 path.ancestors()
                     .skip(1)
-                    .find(|parent| matches!(leaf_metadata(parent), Ok(metadata) if metadata.is_dir()))
+                    .find(
+                        |parent| matches!(leaf_metadata(parent), Ok(metadata) if metadata.is_dir()),
+                    )
                     .map(Path::to_path_buf)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "watch root missing"))?
             };
