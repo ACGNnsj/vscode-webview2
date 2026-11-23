@@ -111,12 +111,12 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::{write::DeflateEncoder, Compression};
     use std::io::Write;
 
-    fn archive(name: &str, payload: &[u8], method: u16, stored: &[u8]) -> Vec<u8> {
+    pub(crate) fn archive(name: &str, payload: &[u8], method: u16, stored: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&LOCAL);
         out.extend_from_slice(&[20, 0, 0, 0]);
