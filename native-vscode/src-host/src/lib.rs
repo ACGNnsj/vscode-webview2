@@ -20,5 +20,6 @@ mod service_data;
 #[cfg(windows)]
 mod terminal;
 mod vsda;
+mod vsix;
 mod workbench_html;
 mod workbench_http;

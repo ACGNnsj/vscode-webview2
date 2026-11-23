@@ -8,6 +8,7 @@ wry = "0.57"
 winit = "0.30"
 tokio = { version = "1.54.1", features = ["rt", "time", "process", "io-util", "net", "macros", "sync"] }
 serde_json = "1.0.154"
+flate2 = "1"
 tokio-tungstenite = "0.28.0"
 futures-util = { version = "0.3.34", features = ["sink"] }
 rand = "0.9.5"
