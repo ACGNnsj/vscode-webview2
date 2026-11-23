@@ -15,6 +15,11 @@ use tokio::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Loopback port the Workbench is served from. It has to stay the same across
+/// runs: the renderer keeps profiles, layout and other UI state in
+/// localStorage, which the browser partitions by origin.
+const BRIDGE_PORT: u16 = 51789;
+
 pub struct Desktop {
     pub url: String,
     pub native_io: crate::native_io::NativeIo,
@@ -70,7 +75,17 @@ impl Desktop {
                     Err(io::Error::other("static server exited before ready"))
                 })
                 .await??;
-                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+                // The Workbench keeps profiles, layout and every other UI setting in
+                // localStorage, which is keyed by origin. A random port would give each
+                // run a fresh origin and throw all of it away, so the bridge prefers a
+                // fixed one.
+                let listener =
+                    match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, BRIDGE_PORT)).await {
+                        Ok(listener) => listener,
+                        // ponytail: a second instance cannot share the origin; it gets an
+                        // ephemeral port and therefore its own empty localStorage.
+                        Err(_) => TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?,
+                    };
                 let authority = format!("localhost:{}", listener.local_addr()?.port());
                 let url = format!("http://{authority}/");
                 let native_io = crate::native_io::NativeIo::new(&workspace, &url)?;

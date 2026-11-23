@@ -404,6 +404,123 @@ mod safety {
         assert!(result.is_err(), "storage setup must not follow a junction");
         assert!(!outside.0.join("rust-host").exists());
     }
+
+    #[test]
+    fn profiles_created_over_the_channel_survive_a_reload() {
+        use management::Value;
+        use serde_json::json;
+        use std::io::ErrorKind;
+
+        fn call(
+            data: &service_data::Data,
+            method: &str,
+            args: Vec<Value>,
+        ) -> std::io::Result<Option<Value>> {
+            data.route("userDataProfiles", method, &Value::Array(args))
+        }
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let mut events = data.events();
+        let created = call(
+            &data,
+            "createNamedProfile",
+            vec![json!("Work").into(), Value::Undefined, Value::Undefined],
+        )
+        .unwrap()
+        .unwrap();
+        let created = created.json().unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["name"], "Work");
+        assert_eq!(created["isDefault"], false);
+        let root = fixture.0.join(".srv-data/rust-host");
+        assert!(root.join(format!("profiles/{id}/settings.json")).is_file());
+        // The remote profile client asks once per consumer; a repeat must not fail.
+        let again = call(
+            &data,
+            "createProfile",
+            vec![
+                json!(id).into(),
+                json!("Work").into(),
+                Value::Undefined,
+                Value::Undefined,
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(again.json().unwrap()["id"], id.as_str());
+        let change = events.try_recv().unwrap();
+        assert_eq!(change.channel, "userDataProfiles");
+        assert_eq!(change.name, "onDidChangeProfiles");
+        assert_eq!(change.body["all"].as_array().unwrap().len(), 2);
+        // Bad names, unknown profiles and unknown methods fail without touching disk.
+        for (method, args, kind) in [
+            (
+                "createNamedProfile",
+                vec![json!("   ").into()],
+                ErrorKind::InvalidInput,
+            ),
+            (
+                "removeProfile",
+                vec![json!({"id":"missing"}).into()],
+                ErrorKind::NotFound,
+            ),
+            (
+                "updateProfile",
+                vec![json!({"id":"missing"}).into(), json!({"name":"X"}).into()],
+                ErrorKind::NotFound,
+            ),
+            ("nope", vec![], ErrorKind::Unsupported),
+        ] {
+            assert_eq!(
+                call(&data, method, args).unwrap_err().kind(),
+                kind,
+                "{method}"
+            );
+        }
+        call(
+            &data,
+            "updateProfile",
+            vec![json!({"id":id}).into(), json!({"name":"Work 2"}).into()],
+        )
+        .unwrap();
+        drop(data);
+        // A restart reads the same list back from profiles/profiles.json.
+        let data = fixture.load().unwrap();
+        let env = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap();
+        let all = env.json().unwrap()["profiles"]["all"].clone();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        assert_eq!(all[0]["id"], "__default__");
+        assert_eq!(all[1]["name"], "Work 2");
+        assert!(all[1]["location"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/profiles/{id}")));
+        assert!(all[0]["extensionsResource"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/extensions/extensions.json"));
+        let removed = call(&data, "removeProfile", vec![json!({"id":id}).into()]).unwrap();
+        assert!(removed.is_none());
+        assert!(!root.join(format!("profiles/{id}")).exists());
+
+        let store = root.join("profiles/profiles.json");
+        fs::write(&store, b"{broken").unwrap();
+        assert_eq!(
+            call(&data, "createNamedProfile", vec![json!("Broken").into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(store).unwrap(), b"{broken");
+    }
 }
 
 #[test]

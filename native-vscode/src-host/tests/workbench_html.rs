@@ -41,9 +41,10 @@ fn rewrites_only_workbench_configuration() {
     assert!(configured.contains("/d:/Native Workspace"));
     assert!(configured.contains("&quot;window.menuBarVisibility&quot;:&quot;visible&quot;"));
     assert!(configured.contains("&quot;scheme&quot;:&quot;vscode-remote&quot;"));
-    let native = workbench_html::rewrite_native_bundle(
-        "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))",
-    )
+    let native = workbench_html::rewrite_native_bundle(concat!(
+        "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
+        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}"
+    ))
     .unwrap();
     assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)"));
     assert!(workbench_html::rewrite_native_bundle(
@@ -54,4 +55,16 @@ fn rewrites_only_workbench_configuration() {
     assert!(workbench_html::rewrite_native_bundle("function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))").is_err());
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
+}
+
+#[test]
+fn mirrors_new_local_profiles_to_the_host() {
+    let script = concat!(
+        "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
+        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}"
+    );
+    let native = workbench_html::rewrite_native_bundle(script).unwrap();
+    assert!(native.contains("for(let t of e.added)"));
+    assert!(native.contains("createProfile(t.id,t.name"));
+    assert!(native.contains("for(let t of e.removed)"));
 }

@@ -21,6 +21,7 @@ pub struct Data {
     environment: Value,
     extensions: crate::extensions::Extensions,
     operations: Mutex<()>,
+    profiles: Mutex<()>,
     watches: Mutex<HashMap<String, crate::native_io::Watch>>,
     events: tokio::sync::broadcast::Sender<crate::management::Event>,
     stopped: tokio::sync::watch::Receiver<bool>,
@@ -114,27 +115,8 @@ impl Data {
             LockedPath::directory(&state.join(directory), true)?;
         }
         let r = |p: &str| uri(&state.join(p), authority);
-        let mut profile = json!({"id":"__default__","isDefault":true,"name":"Default"});
-        for (key, file) in [
-            ("location", "profiles/default"),
-            ("globalStorageHome", "profiles/default/globalStorage"),
-            ("settingsResource", "profiles/default/settings.json"),
-            ("keybindingsResource", "profiles/default/keybindings.json"),
-            ("tasksResource", "profiles/default/tasks.json"),
-            ("snippetsHome", "profiles/default/snippets"),
-            ("promptsHome", "profiles/default/prompts"),
-            ("extensionsResource", "extensions/extensions.json"),
-            ("mcpResource", "profiles/default/mcp.json"),
-            (
-                "languageModelsResource",
-                "profiles/default/languageModels.json",
-            ),
-            ("agentPluginsHome", "profiles/default/agentPlugins"),
-            ("cacheHome", "cache"),
-        ] {
-            profile[key] = r(file);
-        }
-        let mut environment = json!({"pid":std::process::id(),"execPath":vendor.join("vscode-server/node.exe"),"os":1,"arch":std::env::consts::ARCH.replace("x86_64","x64"),"marks":[],"useHostProxy":false,"profiles":{"home":r("profiles"),"all":[profile]},"isUnsupportedGlibc":false});
+        let mut environment = json!({"pid":std::process::id(),"execPath":vendor.join("vscode-server/node.exe"),"os":1,"arch":std::env::consts::ARCH.replace("x86_64","x64"),"marks":[],"useHostProxy":false,"profiles":{"home":r("profiles"),"all":[]},"isUnsupportedGlibc":false});
+        environment["profiles"]["all"] = Value::Array(profile_list(&state, authority)?);
         environment["appRoot"] = uri(&vendor.join("vscode-server"), authority);
         for (key, file) in [
             ("tmpDir", "tmp"),
@@ -153,6 +135,7 @@ impl Data {
             environment,
             extensions: crate::extensions::Extensions::new(&vendor, &state, authority)?,
             operations: Mutex::new(()),
+            profiles: Mutex::new(()),
             watches: Mutex::new(HashMap::new()),
             events: tokio::sync::broadcast::channel(128).0,
             stopped,
@@ -175,8 +158,16 @@ impl Data {
         if channel == "extensions" {
             return self.extension_call(method, args);
         }
+        if channel == "userDataProfiles" {
+            return self.profile_call(method, args);
+        }
         let value = match (channel, method) {
-            ("remoteextensionsenvironment", "getEnvironmentData") => self.environment.clone(),
+            ("remoteextensionsenvironment", "getEnvironmentData") => {
+                // Profiles change while the window runs; rebuild them per request.
+                let mut environment = self.environment.clone();
+                environment["profiles"]["all"] = Value::Array(self.all_profiles()?);
+                environment
+            }
             ("remoteExtensionsScanner", "scanExtensions") => self.extensions.scanned()?,
             (_, "getInstalled") | (_, "getRegisteredLoggers") => json!([]),
             (_, "getExtensionsControlManifest") => {
@@ -186,9 +177,9 @@ impl Data {
             (_, "whenExtensionsReady") => json!({"failed":[]}),
             // Upstream sets these once per session; a null reply is the
             // documented "nothing to restore" answer and keeps the console clean.
-            (_, "setMcpGalleryManifest") | (_, "setExtensionGalleryManifest") | (_, "setLogLevel") => {
-                return Ok(None)
-            }
+            (_, "setMcpGalleryManifest")
+            | (_, "setExtensionGalleryManifest")
+            | (_, "setLogLevel") => return Ok(None),
             _ => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
@@ -204,11 +195,133 @@ impl Data {
     }
 
     fn emit(&self, name: &str, body: Value) {
+        self.emit_on("extensions", name, body);
+    }
+
+    fn emit_on(&self, channel: &str, name: &str, body: Value) {
         let _ = self.events.send(crate::management::Event {
-            channel: "extensions".into(),
+            channel: channel.into(),
             name: name.into(),
             body,
         });
+    }
+
+    fn all_profiles(&self) -> Result<Vec<Value>> {
+        profile_list(&self.state, &self.authority)
+    }
+
+    /// The userDataProfiles channel the web Workbench expects on a remote
+    /// connection. The argument shapes are the ones
+    /// platform/userDataProfile/common/userDataProfileIpc.ts sends: a named
+    /// profile carries only its name, so the id is minted here.
+    fn profile_call(&self, method: &str, args: &WireValue) -> Result<Option<WireValue>> {
+        let invalid = || {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "invalid userDataProfiles arguments",
+            )
+        };
+        let WireValue::Array(args) = args else {
+            return Err(invalid());
+        };
+        let dto = |index: usize| -> Option<Value> {
+            args.get(index)
+                .and_then(|value| value.json().ok())
+                .filter(|value| value.is_object())
+                .cloned()
+        };
+        let text = |index: usize| -> Option<String> {
+            args.get(index)
+                .and_then(|value| value.json().ok())
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        };
+        let _guard = self.profiles.lock().unwrap();
+        match method {
+            "createProfile" => {
+                let id = text(0).ok_or_else(invalid)?;
+                let name = text(1).ok_or_else(invalid)?;
+                self.add_profile(&id, &name)
+            }
+            "createNamedProfile" => {
+                let name = text(0).ok_or_else(invalid)?;
+                self.add_profile(&profile_id(), &name)
+            }
+            // ponytail: transient profiles are stored like any other; they only
+            // matter for the extension index, which the host serves once.
+            "createTransientProfile" => self.add_profile(&profile_id(), "Temp"),
+            "updateProfile" => {
+                let id = dto(0).ok_or_else(invalid)?["id"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned();
+                let name = dto(1).and_then(|options| options["name"].as_str().map(str::to_owned));
+                let profile = update_profile(&self.state, &self.authority, &id, name)?;
+                self.emit_on(
+                    "userDataProfiles",
+                    "onDidChangeProfiles",
+                    json!({"added":[], "removed":[], "updated":[profile], "all":self.all_profiles()?}),
+                );
+                Ok(Some(profile.into()))
+            }
+            "removeProfile" => {
+                let id = dto(0).ok_or_else(invalid)?["id"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned();
+                validate_profile_id(&id)?;
+                let profile = remove_profile(&self.state, &self.authority, &id)?;
+                self.emit_on(
+                    "userDataProfiles",
+                    "onDidChangeProfiles",
+                    json!({"added":[], "removed":[profile], "updated":[], "all":self.all_profiles()?}),
+                );
+                Ok(None)
+            }
+            // ponytail: the web window keeps its own workspace association in
+            // localStorage; this side only needs the profile to exist.
+            "setProfileForWorkspace"
+            | "resetWorkspaces"
+            | "cleanUp"
+            | "cleanUpTransientProfiles" => Ok(None),
+            _ => Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("unsupported userDataProfiles operation: {method}"),
+            )),
+        }
+    }
+
+    /// Every profile points at its own extensions.json, but the host serves one
+    /// installed-extension index; both spellings must reach the same list.
+    fn extension_index(&self, resource: &Value) -> Result<bool> {
+        // path() is what enforces the scheme, authority and storage roots.
+        let path = self.path(&resource.clone().into(), false)?;
+        if path == self.state.join("extensions/extensions.json") {
+            return Ok(true);
+        }
+        // A profile's own extensions.json is the same single index.
+        Ok(path
+            .file_name()
+            .is_some_and(|name| name == "extensions.json")
+            && path
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|home| home == self.state.join("profiles"))
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|id| validate_profile_id(&id.to_string_lossy()).is_ok()))
+    }
+
+    fn add_profile(&self, id: &str, name: &str) -> Result<Option<WireValue>> {
+        validate_profile_id(id)?;
+        let profile = create_profile(&self.state, &self.authority, id, name)?;
+        self.emit_on(
+            "userDataProfiles",
+            "onDidChangeProfiles",
+            json!({"added":[profile], "removed":[], "updated":[], "all":self.all_profiles()?}),
+        );
+        Ok(Some(profile.into()))
     }
 
     fn extension_call(&self, method: &str, args: &WireValue) -> Result<Option<WireValue>> {
@@ -228,12 +341,10 @@ impl Data {
                     .and_then(|v| v.json().ok())
                     .filter(|v| !v.is_null())
                 {
-                    if self.path(&resource.clone().into(), false)?
-                        != self.state.join("extensions/extensions.json")
-                    {
+                    if !self.extension_index(resource)? {
                         return Err(Error::new(
                             ErrorKind::Unsupported,
-                            "Only the default extension profile is supported",
+                            "Only the host extension index is supported",
                         ));
                     }
                 }
@@ -314,18 +425,15 @@ impl Data {
         for item in items {
             let extension = &item["extension"];
             let options = &item["options"];
-            if options.get("profileLocation").is_some_and(|p| {
-                !p.is_null()
-                    && (p["scheme"] != profile["scheme"]
-                        || p["authority"] != profile["authority"]
-                        || !p["path"].as_str().is_some_and(|path| {
-                            path.eq_ignore_ascii_case(profile["path"].as_str().unwrap_or(""))
-                        }))
-            }) {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "Only the default extension profile is supported",
-                ));
+            if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
+                // Installs report a wrong profile as unsupported, not as a
+                // filesystem denial: nothing was going to be written anyway.
+                if !self.extension_index(location).unwrap_or(false) {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        "Only the host extension index is supported",
+                    ));
+                }
             }
             let identifier = &extension["identifier"];
             let id = identifier["id"].as_str().ok_or_else(invalid)?;
@@ -512,18 +620,13 @@ impl Data {
             &self.state.join("extensions/extensions.json"),
             &self.authority,
         );
-        if options.get("profileLocation").is_some_and(|p| {
-            !p.is_null()
-                && (p["scheme"] != profile["scheme"]
-                    || p["authority"] != profile["authority"]
-                    || !p["path"].as_str().is_some_and(|path| {
-                        path.eq_ignore_ascii_case(profile["path"].as_str().unwrap_or(""))
-                    }))
-        }) {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "Only the default extension profile is supported",
-            ));
+        if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
+            if !self.extension_index(location).unwrap_or(false) {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "Only the host extension index is supported",
+                ));
+            }
         }
         let identifier = json!({"id": id, "value": id, "_lower": id});
         self.emit(
@@ -851,4 +954,191 @@ impl Data {
         };
         Ok(Some(result.into()))
     }
+}
+
+const DEFAULT_PROFILE_ID: &str = "__default__";
+const PROFILE_STORE: &str = "profiles/profiles.json";
+
+/// A profile id in the shape upstream mints: 8 hex digits from a random u32.
+fn profile_id() -> String {
+    format!("{:08x}", rand::random::<u32>())
+}
+
+fn validate_profile_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || id == DEFAULT_PROFILE_ID
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid profile id"));
+    }
+    Ok(())
+}
+
+/// The stored id/name pairs, in file order. Only a missing file is empty.
+fn stored_profiles(state: &Path) -> Result<Vec<(String, String)>> {
+    let bytes = match fs::read(state.join(PROFILE_STORE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let Value::Array(rows) = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?
+    else {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "profile store must be an array",
+        ));
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?.to_owned();
+            let name = row["name"].as_str()?.to_owned();
+            validate_profile_id(&id).ok().map(|()| (id, name))
+        })
+        .collect())
+}
+
+fn save_profiles(state: &Path, rows: &[(String, String)]) -> Result<()> {
+    let body = Value::Array(
+        rows.iter()
+            .map(|(id, name)| json!({"id": id, "name": name}))
+            .collect(),
+    );
+    let path = state.join(PROFILE_STORE);
+    let entry = LockedPath::new(&path, true)?;
+    NativeIo::write(&entry, body.to_string().as_bytes(), true, true)?;
+    Ok(())
+}
+
+fn profile_paths(id: &str) -> Vec<(&'static str, String)> {
+    if id == DEFAULT_PROFILE_ID {
+        // The default profile shares the one extension index the host serves;
+        // every other resource already lived under profiles/default.
+        return [
+            ("location", "profiles/default"),
+            ("globalStorageHome", "profiles/default/globalStorage"),
+            ("settingsResource", "profiles/default/settings.json"),
+            ("keybindingsResource", "profiles/default/keybindings.json"),
+            ("tasksResource", "profiles/default/tasks.json"),
+            ("snippetsHome", "profiles/default/snippets"),
+            ("promptsHome", "profiles/default/prompts"),
+            ("extensionsResource", "extensions/extensions.json"),
+            ("mcpResource", "profiles/default/mcp.json"),
+            (
+                "languageModelsResource",
+                "profiles/default/languageModels.json",
+            ),
+            ("agentPluginsHome", "profiles/default/agentPlugins"),
+            ("cacheHome", "cache"),
+        ]
+        .into_iter()
+        .map(|(key, file)| (key, file.to_owned()))
+        .collect();
+    }
+    let base = format!("profiles/{id}");
+    vec![
+        ("location", base.clone()),
+        ("globalStorageHome", format!("{base}/globalStorage")),
+        ("settingsResource", format!("{base}/settings.json")),
+        ("keybindingsResource", format!("{base}/keybindings.json")),
+        ("tasksResource", format!("{base}/tasks.json")),
+        ("snippetsHome", format!("{base}/snippets")),
+        ("promptsHome", format!("{base}/prompts")),
+        ("mcpResource", format!("{base}/mcp.json")),
+        (
+            "languageModelsResource",
+            format!("{base}/languageModels.json"),
+        ),
+        ("agentPluginsHome", format!("{base}/agentPlugins")),
+        ("extensionsResource", format!("{base}/extensions.json")),
+        ("cacheHome", format!("cache/CachedProfilesData/{id}")),
+    ]
+}
+
+fn profile_object(state: &Path, authority: &str, id: &str, name: &str) -> Value {
+    let mut profile = json!({"id": id, "name": name, "isDefault": id == DEFAULT_PROFILE_ID});
+    for (key, file) in profile_paths(id) {
+        profile[key] = uri(&state.join(file), authority);
+    }
+    profile
+}
+
+fn profile_list(state: &Path, authority: &str) -> Result<Vec<Value>> {
+    let mut profiles = vec![profile_object(
+        state,
+        authority,
+        DEFAULT_PROFILE_ID,
+        "Default",
+    )];
+    profiles.extend(
+        stored_profiles(state)?
+            .into_iter()
+            .map(|(id, name)| profile_object(state, authority, &id, &name)),
+    );
+    Ok(profiles)
+}
+
+fn create_profile(state: &Path, authority: &str, id: &str, name: &str) -> Result<Value> {
+    if name.trim().is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "profile name missing"));
+    }
+    let mut rows = stored_profiles(state)?;
+    // The Workbench asks for a remote profile once per consumer, so the same id
+    // arrives twice in one session; upstream coalesces those by name and so do we.
+    if let Some((_, existing)) = rows.iter().find(|(existing, _)| existing == id) {
+        return Ok(profile_object(state, authority, id, existing));
+    }
+    let location = state.join("profiles").join(id);
+    LockedPath::directory(&location, true)?;
+    // A profile needs its own settings file before the Workbench writes one.
+    let settings = location.join("settings.json");
+    if !settings.exists() {
+        let entry = LockedPath::new(&settings, true)?;
+        NativeIo::write(&entry, b"{}", true, true)?;
+    }
+    rows.push((id.to_owned(), name.to_owned()));
+    save_profiles(state, &rows)?;
+    Ok(profile_object(state, authority, id, name))
+}
+
+fn update_profile(state: &Path, authority: &str, id: &str, name: Option<String>) -> Result<Value> {
+    let mut rows = stored_profiles(state)?;
+    let row = rows
+        .iter_mut()
+        .find(|(existing, _)| existing == id)
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "profile does not exist"))?;
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        row.1 = name;
+    }
+    let name = row.1.clone();
+    save_profiles(state, &rows)?;
+    Ok(profile_object(state, authority, id, &name))
+}
+
+fn remove_profile(state: &Path, authority: &str, id: &str) -> Result<Value> {
+    let mut rows = stored_profiles(state)?;
+    let index = rows
+        .iter()
+        .position(|(existing, _)| existing == id)
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "profile does not exist"))?;
+    let (_, name) = rows.remove(index);
+    let profile = profile_object(state, authority, id, &name);
+    save_profiles(state, &rows)?;
+    let location = state.join("profiles").join(id);
+    match delete_locked(&location, true) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let cache = state.join("cache/CachedProfilesData").join(id);
+    match delete_locked(&cache, true) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => eprintln!("profile cache cleanup: {error}"),
+    }
+    Ok(profile)
 }
