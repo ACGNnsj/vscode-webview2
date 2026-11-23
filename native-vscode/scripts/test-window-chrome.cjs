@@ -44,6 +44,38 @@ async function main() {
       assert(box && box.width > 0 && box.height > 0, 'Resize handle needs a hit area');
     }
     console.log('Native controls fit, maximize/restore, reload state and eight resize hit areas passed');
+    if (process.argv[2] === 'newwin') {
+      const pages = () => browser.contexts().flatMap(context => context.pages()).filter(page => /^http:\/\/localhost:[0-9]+\//.test(page.url()));
+      const openSecond = async () => {
+        await page.bringToFront();
+        await page.evaluate(() => document.body.focus());
+        await page.keyboard.press('Control+Shift+P');
+        await page.waitForTimeout(700);
+        await page.keyboard.type('New Window');
+        await page.waitForTimeout(900);
+        const rows = await page.$$eval('.quick-input-list .monaco-list-row', nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
+        const index = rows.findIndex(row => row.startsWith('New Window'));
+        assert(index >= 0, 'Command palette must offer New Window: ' + JSON.stringify(rows.slice(0, 6)));
+        for (let step = 0; step < index; step++) await page.keyboard.press('ArrowDown');
+        await page.keyboard.press('Enter');
+        for (let step = 0; step < 40 && pages().length < 2; step++) await page.waitForTimeout(250);
+        return pages().find(page => page.url().includes('ew=true'));
+      };
+      const second = await openSecond();
+      assert(second, 'New Window must create a second Workbench page');
+      await second.waitForFunction(() => !!document.querySelector('.monaco-workbench'), null, { timeout: 20000 });
+      assert.equal(await second.locator('.native-window-controls button').count(), 3, 'Second window needs its own native controls');
+      console.log('File > New Window opened a second native window at ' + second.url());
+      await second.locator('[data-window-action="close"]').click();
+      for (let step = 0; step < 40 && pages().length > 1; step++) await page.waitForTimeout(250);
+      assert.equal(pages().length, 1, 'Closing the second window must leave the first one');
+      await page.bringToFront();
+      await page.keyboard.press('Control+Shift+P');
+      await page.waitForTimeout(600);
+      assert.equal(await page.locator('.quick-input-widget').count(), 1, 'First window must still answer the command palette');
+      await page.keyboard.press('Escape');
+      console.log('Closing the second window kept the first window usable');
+    }
     if (process.argv[2] === 'close') {
       assert.match(process.env.VSCODE_HOST_PID || '', /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host');
       await page.keyboard.press('Control+n');

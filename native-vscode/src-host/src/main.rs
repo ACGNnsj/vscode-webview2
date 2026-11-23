@@ -1,18 +1,27 @@
-use native_vscode_host::{desktop::Desktop, native_io::LargeRead};
-use std::path::PathBuf;
+use native_vscode_host::{
+    desktop::Desktop,
+    native_io::{LargeRead, Registration},
+};
+use std::{collections::HashMap, path::PathBuf};
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{ResizeDirection, Window, WindowId},
 };
-use wry::{PageLoadEvent, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
-enum AppEvent {
-    Read(LargeRead),
-    FilesChanged(Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
-    ClosedPage,
-    ChromeReady,
+/// One native window and the WebView2 that renders the Workbench inside it.
+struct Page {
+    window: Window,
+    webview: WebView,
+    native_io: Registration,
+    closing: bool,
+    maximized: bool,
+}
+
+enum Chrome {
+    Ready,
     Minimize,
     ToggleMaximize,
     Close,
@@ -20,61 +29,181 @@ enum AppEvent {
     Resize(ResizeDirection),
 }
 
-fn window_message(message: &str) -> Option<AppEvent> {
+enum AppEvent {
+    Read(WindowId, LargeRead),
+    FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
+    ClosedPage(WindowId),
+    Open(String),
+    Chrome(WindowId, Chrome),
+}
+
+fn window_message(message: &str) -> Option<Chrome> {
     Some(match message {
-        "window:ready" => AppEvent::ChromeReady,
-        "window:minimize" => AppEvent::Minimize,
-        "window:maximize" => AppEvent::ToggleMaximize,
-        "window:close" => AppEvent::Close,
-        "window:drag" => AppEvent::Drag,
-        "window:n" => AppEvent::Resize(ResizeDirection::North),
-        "window:ne" => AppEvent::Resize(ResizeDirection::NorthEast),
-        "window:e" => AppEvent::Resize(ResizeDirection::East),
-        "window:se" => AppEvent::Resize(ResizeDirection::SouthEast),
-        "window:s" => AppEvent::Resize(ResizeDirection::South),
-        "window:sw" => AppEvent::Resize(ResizeDirection::SouthWest),
-        "window:w" => AppEvent::Resize(ResizeDirection::West),
-        "window:nw" => AppEvent::Resize(ResizeDirection::NorthWest),
+        "window:ready" => Chrome::Ready,
+        "window:minimize" => Chrome::Minimize,
+        "window:maximize" => Chrome::ToggleMaximize,
+        "window:close" => Chrome::Close,
+        "window:drag" => Chrome::Drag,
+        "window:n" => Chrome::Resize(ResizeDirection::North),
+        "window:ne" => Chrome::Resize(ResizeDirection::NorthEast),
+        "window:e" => Chrome::Resize(ResizeDirection::East),
+        "window:se" => Chrome::Resize(ResizeDirection::SouthEast),
+        "window:s" => Chrome::Resize(ResizeDirection::South),
+        "window:sw" => Chrome::Resize(ResizeDirection::SouthWest),
+        "window:w" => Chrome::Resize(ResizeDirection::West),
+        "window:nw" => Chrome::Resize(ResizeDirection::NorthWest),
         _ => return None,
     })
 }
 
 struct App {
-    native_io: Option<native_vscode_host::native_io::Registration>,
-    webview: Option<wry::WebView>,
-    window: Option<Window>,
+    pages: HashMap<WindowId, Page>,
     backend: Desktop,
     events: EventLoopProxy<AppEvent>,
-    closing: bool,
-    maximized: bool,
 }
 
 impl App {
-    fn sync_chrome(&mut self, force: bool) {
-        if let (Some(window), Some(webview)) = (&self.window, &self.webview) {
-            let maximized = window.is_maximized();
-            if force || maximized != self.maximized {
-                self.maximized = maximized;
-                let script = format!(
-                    "document.documentElement?.toggleAttribute('data-native-maximized', {maximized});"
-                );
-                if let Err(error) = webview.evaluate_script(&script) {
-                    eprintln!("update native window controls: {error}");
-                }
+    fn sync_chrome(&mut self, id: WindowId, force: bool) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        let maximized = page.window.is_maximized();
+        if force || maximized != page.maximized {
+            page.maximized = maximized;
+            let script = format!(
+                "document.documentElement?.toggleAttribute('data-native-maximized', {maximized});"
+            );
+            if let Err(error) = page.webview.evaluate_script(&script) {
+                eprintln!("update native window controls: {error}");
             }
         }
     }
 
-    fn close(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(webview) = &self.webview {
-            // Let WebView2 run the Workbench beforeunload handlers and honor a veto.
-            self.closing = true;
-            if let Err(error) = webview.load_url("about:blank") {
-                self.closing = false;
-                eprintln!("close Workbench: {error}");
+    /// Opens a Workbench window at `url` and wires its chrome, native I/O and watch.
+    fn open(&mut self, event_loop: &ActiveEventLoop, url: &str) {
+        if !url.starts_with(&self.backend.url) {
+            eprintln!("ignore new window request outside the Workbench: {url}");
+            return;
+        }
+        // ponytail: flat window cap; the Workbench itself only opens a handful.
+        if self.pages.len() >= 16 {
+            eprintln!("ignore new window request: window limit reached");
+            return;
+        }
+        let window = match event_loop.create_window(
+            Window::default_attributes()
+                .with_title("native-vscode")
+                .with_decorations(false),
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("create native window: {error}");
+                return;
             }
-        } else {
-            event_loop.exit();
+        };
+        let id = window.id();
+        let events = self.events.clone();
+        let ipc_events = self.events.clone();
+        let source: wry::http::Uri = match self.backend.url.parse() {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("Workbench URL: {error}");
+                return;
+            }
+        };
+        let origin = self.backend.url.trim_end_matches('/');
+        let mut builder = WebViewBuilder::new()
+            .with_url(url)
+            .with_devtools(true)
+            .with_initialization_script(
+                include_str!("../../scripts/window-chrome.js")
+                    .replace("__WORKBENCH_ORIGIN__", origin),
+            )
+            .with_ipc_handler(move |request| {
+                let uri = request.uri();
+                if uri.scheme() != source.scheme()
+                    || uri.authority() != source.authority()
+                    || uri.path() != "/"
+                {
+                    return;
+                }
+                let body = request.body();
+                if let Some(target) = body.strip_prefix("window:open ") {
+                    let _ = ipc_events.send_event(AppEvent::Open(target.to_owned()));
+                } else if let Some(command) = window_message(body) {
+                    let _ = ipc_events.send_event(AppEvent::Chrome(id, command));
+                }
+            })
+            .with_on_page_load_handler(move |event, loaded| {
+                if matches!(event, PageLoadEvent::Finished) && loaded == "about:blank" {
+                    let _ = events.send_event(AppEvent::ClosedPage(id));
+                }
+            });
+        // WebView2 allows one environment per user data folder, and the debugging
+        // port belongs to it, so every later window joins the first one's environment.
+        match self.pages.values().next() {
+            Some(page) => builder = builder.with_environment(page.webview.environment()),
+            None => {
+                if let Some(port) = std::env::var_os("VSCODE_WEBVIEW2_DEBUG_PORT") {
+                    builder = builder.with_additional_browser_args(format!(
+                        "--remote-debugging-port={}",
+                        port.to_string_lossy()
+                    ));
+                }
+            }
+        }
+        let webview = match self.backend.native_io.register(builder).build(&window) {
+            Ok(webview) => webview,
+            Err(error) => {
+                eprintln!("create WebView2: {error}");
+                return;
+            }
+        };
+        let native_io = match self.backend.native_io.attach(
+            &webview,
+            {
+                let events = self.events.clone();
+                move |read| {
+                    let _ = events.send_event(AppEvent::Read(id, read));
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |changes, ack| {
+                    events
+                        .send_event(AppEvent::FilesChanged(id, changes, ack))
+                        .is_ok()
+                }
+            },
+        ) {
+            Ok(registration) => registration,
+            Err(error) => {
+                eprintln!("attach native I/O: {error}");
+                return;
+            }
+        };
+        self.pages.insert(
+            id,
+            Page {
+                window,
+                webview,
+                native_io,
+                closing: false,
+                maximized: false,
+            },
+        );
+    }
+
+    fn close(&mut self, id: WindowId) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        // Let WebView2 run the Workbench beforeunload handlers and honor a veto.
+        // A veto cancels the navigation, so a later close request retries here.
+        page.closing = true;
+        if let Err(error) = page.webview.load_url("about:blank") {
+            page.closing = false;
+            eprintln!("close Workbench: {error}");
         }
     }
 }
@@ -82,40 +211,45 @@ impl App {
 impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::Read(read) => {
-                if let Some(registration) = &self.native_io {
-                    if let Err(error) = registration.deliver(read) {
+            AppEvent::Read(id, read) => {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.native_io.deliver(read) {
                         eprintln!("native I/O delivery: {error}");
                     }
                 }
             }
-            AppEvent::FilesChanged(changes, ack) => {
-                if let Some(registration) = &self.native_io {
-                    if let Err(error) = registration.deliver_changes(changes) {
+            AppEvent::FilesChanged(id, changes, ack) => {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.native_io.deliver_changes(changes) {
                         eprintln!("workspace watch delivery: {error}");
                     }
                 }
                 let _ = ack.send(());
             }
-            AppEvent::ClosedPage if self.closing => {
-                self.native_io.take();
-                self.webview.take();
-                self.window.take();
-                event_loop.exit();
+            AppEvent::ClosedPage(id) => {
+                if !self.pages.get(&id).is_some_and(|page| page.closing) {
+                    return;
+                }
+                self.pages.remove(&id);
+                if self.pages.is_empty() {
+                    event_loop.exit();
+                }
             }
-            AppEvent::ClosedPage => (),
-            AppEvent::ChromeReady => self.sync_chrome(true),
-            AppEvent::Close => self.close(event_loop),
-            event => {
-                let Some(window) = &self.window else { return };
-                let result = match event {
-                    AppEvent::Minimize => return window.set_minimized(true),
-                    AppEvent::ToggleMaximize => {
-                        return window.set_maximized(!window.is_maximized())
+            AppEvent::Open(url) => self.open(event_loop, &url),
+            AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
+            AppEvent::Chrome(id, Chrome::Close) => self.close(id),
+            AppEvent::Chrome(id, command) => {
+                let Some(page) = &self.pages.get(&id) else {
+                    return;
+                };
+                let result = match command {
+                    Chrome::Minimize => return page.window.set_minimized(true),
+                    Chrome::ToggleMaximize => {
+                        return page.window.set_maximized(!page.window.is_maximized())
                     }
-                    AppEvent::Drag => window.drag_window(),
-                    AppEvent::Resize(direction) if !window.is_maximized() => {
-                        window.drag_resize_window(direction)
+                    Chrome::Drag => page.window.drag_window(),
+                    Chrome::Resize(direction) if !page.window.is_maximized() => {
+                        page.window.drag_resize_window(direction)
                     }
                     _ => return,
                 };
@@ -127,84 +261,16 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+        if self.pages.is_empty() {
+            let url = self.backend.url.clone();
+            self.open(event_loop, &url);
         }
-        let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_title("native-vscode")
-                    .with_decorations(false),
-            )
-            .expect("create native window");
-        let events = self.events.clone();
-        let chrome_events = self.events.clone();
-        let source: wry::http::Uri = self.backend.url.parse().expect("Workbench URL");
-        let mut builder = WebViewBuilder::new()
-            .with_url(&self.backend.url)
-            .with_devtools(true)
-            .with_initialization_script(include_str!("../../scripts/window-chrome.js").replace(
-                "__WORKBENCH_ORIGIN__",
-                self.backend.url.trim_end_matches('/'),
-            ))
-            .with_ipc_handler(move |request| {
-                let uri = request.uri();
-                if uri.scheme() == source.scheme()
-                    && uri.authority() == source.authority()
-                    && uri.path() == "/"
-                {
-                    if let Some(event) = window_message(request.body()) {
-                        let _ = chrome_events.send_event(event);
-                    }
-                }
-            })
-            .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Finished) && url == "about:blank" {
-                    let _ = events.send_event(AppEvent::ClosedPage);
-                }
-            });
-        if let Some(port) = std::env::var_os("VSCODE_WEBVIEW2_DEBUG_PORT") {
-            builder = builder.with_additional_browser_args(format!(
-                "--remote-debugging-port={}",
-                port.to_string_lossy()
-            ));
-        }
-        let webview = self
-            .backend
-            .native_io
-            .register(builder)
-            .build(&window)
-            .expect("create WebView2");
-        self.native_io = Some(
-            self.backend
-                .native_io
-                .attach(
-                    &webview,
-                    {
-                        let events = self.events.clone();
-                        move |read| {
-                            let _ = events.send_event(AppEvent::Read(read));
-                        }
-                    },
-                    {
-                        let events = self.events.clone();
-                        move |changes, ack| {
-                            events
-                                .send_event(AppEvent::FilesChanged(changes, ack))
-                                .is_ok()
-                        }
-                    },
-                )
-                .expect("attach native I/O"),
-        );
-        self.webview = Some(webview);
-        self.window = Some(window);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.close(event_loop),
-            WindowEvent::Resized(_) => self.sync_chrome(false),
+            WindowEvent::CloseRequested => self.close(id),
+            WindowEvent::Resized(_) => self.sync_chrome(id, false),
             _ => (),
         }
     }
@@ -225,13 +291,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
-        native_io: None,
-        webview: None,
-        window: None,
+        pages: HashMap::new(),
         backend,
         events: event_loop.create_proxy(),
-        closing: false,
-        maximized: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
