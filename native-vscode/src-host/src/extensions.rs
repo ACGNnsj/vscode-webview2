@@ -23,11 +23,19 @@ impl Extensions {
     }
 
     pub fn installed(&self) -> io::Result<Value> {
-        Ok(Value::Array(self.inventory()?))
+        self.installed_in(&self.directory)
+    }
+
+    pub fn installed_in(&self, directory: &Path) -> io::Result<Value> {
+        Ok(Value::Array(self.inventory(directory)?))
     }
 
     pub fn scanned(&self) -> io::Result<Value> {
-        let mut result = self.inventory()?;
+        self.scanned_in(&self.directory)
+    }
+
+    pub fn scanned_in(&self, directory: &Path) -> io::Result<Value> {
+        let mut result = self.inventory(directory)?;
         for extension in &mut result {
             let mut manifest = extension["manifest"].take();
             manifest["id"] = extension["identifier"]["id"].clone();
@@ -54,8 +62,8 @@ impl Extensions {
         Ok(Value::Array(result))
     }
 
-    fn inventory(&self) -> io::Result<Vec<Value>> {
-        let index = self.directory.join("extensions.json");
+    fn inventory(&self, directory: &Path) -> io::Result<Vec<Value>> {
+        let index = directory.join("extensions.json");
         let mut budget = 64 * 1024 * 1024;
         let rows = match read_json(&index, &mut budget) {
             Ok(Value::Array(rows)) => rows,
@@ -91,7 +99,7 @@ impl Extensions {
                     index.display()
                 )));
             }
-            let directory = self.directory.join(relative);
+            let directory = directory.join(relative);
             let manifest: Value = read_json(&directory.join("package.json"), &mut budget)?;
             let mut extension = self.describe(&directory, manifest, &id, Some(version), &row)?;
             match read_json(&directory.join("package.nls.json"), &mut budget) {

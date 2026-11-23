@@ -1,7 +1,7 @@
 # Profile Extension Isolation Design
 
 **Date:** 2026-11-23  
-**Status:** Proposed; implementation awaits design approval
+**Status:** Approved by the user on 2026-11-23
 
 ## Problem
 

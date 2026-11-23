@@ -168,7 +168,16 @@ impl Data {
                 environment["profiles"]["all"] = Value::Array(self.all_profiles()?);
                 environment
             }
-            ("remoteExtensionsScanner", "scanExtensions") => self.extensions.scanned()?,
+            ("remoteExtensionsScanner", "scanExtensions") => {
+                let directory = match args {
+                    WireValue::Array(args) => self.extension_directory(args, 1)?,
+                    _ => None,
+                };
+                match directory {
+                    Some(directory) => self.extensions.scanned_in(&directory)?,
+                    None => self.extensions.scanned()?,
+                }
+            }
             (_, "getInstalled") | (_, "getRegisteredLoggers") => json!([]),
             (_, "getExtensionsControlManifest") => {
                 json!({"malicious":[],"deprecated":{},"search":[]})
@@ -291,26 +300,31 @@ impl Data {
         }
     }
 
-    /// Every profile points at its own extensions.json, but the host serves one
-    /// installed-extension index; both spellings must reach the same list.
-    fn extension_index(&self, resource: &Value) -> Result<bool> {
-        // path() is what enforces the scheme, authority and storage roots.
+    fn extension_directory(&self, args: &[WireValue], index: usize) -> Result<Option<PathBuf>> {
+        args.get(index)
+            .and_then(|value| value.json().ok())
+            .filter(|value| !value.is_null())
+            .map(|resource| self.extension_index(resource))
+            .transpose()
+    }
+
+    fn extension_index(&self, resource: &Value) -> Result<PathBuf> {
+        // path() enforces the scheme, authority and storage roots.
         let path = self.path(&resource.clone().into(), false)?;
-        if path == self.state.join("extensions/extensions.json") {
-            return Ok(true);
+        let directory = self.state.join("extensions");
+        if path == directory.join("extensions.json") {
+            return Ok(directory);
         }
-        // A profile's own extensions.json is the same single index.
-        Ok(path
-            .file_name()
-            .is_some_and(|name| name == "extensions.json")
-            && path
-                .parent()
-                .and_then(Path::parent)
-                .is_some_and(|home| home == self.state.join("profiles"))
-            && path
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|id| validate_profile_id(&id.to_string_lossy()).is_ok()))
+        for (id, _) in stored_profiles(&self.state)? {
+            let directory = self.state.join("profiles").join(id).join("extensions");
+            if path == directory.join("extensions.json") {
+                return Ok(directory);
+            }
+        }
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "Only a known profile extension index is supported",
+        ))
     }
 
     fn add_profile(&self, id: &str, name: &str) -> Result<Option<WireValue>> {
@@ -336,18 +350,7 @@ impl Data {
                 let WireValue::Array(args) = args else {
                     return Err(invalid());
                 };
-                if let Some(resource) = args
-                    .get(1)
-                    .and_then(|v| v.json().ok())
-                    .filter(|v| !v.is_null())
-                {
-                    if !self.extension_index(resource)? {
-                        return Err(Error::new(
-                            ErrorKind::Unsupported,
-                            "Only the host extension index is supported",
-                        ));
-                    }
-                }
+                let directory = self.extension_directory(args, 1)?;
                 let kind = args
                     .first()
                     .and_then(|v| v.json().ok())
@@ -355,7 +358,11 @@ impl Data {
                 return match kind.and_then(Value::as_u64) {
                     Some(0) => Ok(Some(json!([]).into())),
                     Some(1) | None if kind.is_none() || kind == Some(&json!(1)) => {
-                        Ok(Some(self.extensions.installed()?.into()))
+                        Ok(Some(match directory {
+                            Some(directory) => self.extensions.installed_in(&directory)?,
+                            None => self.extensions.installed()?,
+                        }
+                        .into()))
                     }
                     _ => Err(invalid()),
                 };
@@ -428,7 +435,7 @@ impl Data {
             if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
                 // Installs report a wrong profile as unsupported, not as a
                 // filesystem denial: nothing was going to be written anyway.
-                if !self.extension_index(location).unwrap_or(false) {
+                if self.extension_index(location).is_err() {
                     return Err(Error::new(
                         ErrorKind::Unsupported,
                         "Only the host extension index is supported",
@@ -621,7 +628,7 @@ impl Data {
             &self.authority,
         );
         if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
-            if !self.extension_index(location).unwrap_or(false) {
+            if self.extension_index(location).is_err() {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "Only the host extension index is supported",
@@ -1054,7 +1061,10 @@ fn profile_paths(id: &str) -> Vec<(&'static str, String)> {
             format!("{base}/languageModels.json"),
         ),
         ("agentPluginsHome", format!("{base}/agentPlugins")),
-        ("extensionsResource", format!("{base}/extensions.json")),
+        (
+            "extensionsResource",
+            format!("{base}/extensions/extensions.json"),
+        ),
         ("cacheHome", format!("cache/CachedProfilesData/{id}")),
     ]
 }

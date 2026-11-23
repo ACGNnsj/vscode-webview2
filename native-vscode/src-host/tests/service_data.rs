@@ -122,6 +122,135 @@ mod safety {
     }
 
     #[test]
+    fn named_profiles_advertise_nested_extension_indexes() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let profile = data
+            .route(
+                "userDataProfiles",
+                "createNamedProfile",
+                &Value::Array(vec![json!("Work").into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        let id = profile["id"].as_str().unwrap();
+        assert!(profile["extensionsResource"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "/profiles/{id}/extensions/extensions.json"
+            )));
+    }
+
+    #[test]
+    fn profile_extension_reads_and_scans_are_isolated() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let work = data
+            .route(
+                "userDataProfiles",
+                "createNamedProfile",
+                &Value::Array(vec![json!("Work").into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        let id = work["id"].as_str().unwrap();
+        let root = fixture.0.join(".srv-data/rust-host");
+        let write_extension = |directory: PathBuf, publisher: &str, name: &str, version: &str| {
+            let extension = format!("{publisher}.{name}");
+            let relative = format!("{extension}-{version}");
+            let package = directory.join(&relative);
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                json!({"publisher":publisher,"name":name,"version":version}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                directory.join("extensions.json"),
+                json!([{"identifier":{"id":extension},"version":version,"relativeLocation":relative}])
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        write_extension(root.join("extensions"), "esbenp", "prettier-vscode", "1.0.0");
+        write_extension(
+            root.join(format!("profiles/{id}/extensions")),
+            "example",
+            "work",
+            "2.0.0",
+        );
+
+        let environment = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        let default_profile = environment["profiles"]["all"][0]["extensionsResource"].clone();
+        let installed = |profile: serde_json::Value| {
+            data.route(
+                "extensions",
+                "getInstalled",
+                &Value::Array(vec![json!(1).into(), profile.into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone()
+        };
+        let default_installed = installed(default_profile);
+        assert_eq!(default_installed.as_array().unwrap().len(), 1);
+        assert_eq!(
+            default_installed[0]["identifier"]["id"],
+            "esbenp.prettier-vscode"
+        );
+        let work_installed = installed(work["extensionsResource"].clone());
+        assert_eq!(work_installed.as_array().unwrap().len(), 1);
+        assert_eq!(work_installed[0]["identifier"]["id"], "example.work");
+        assert!(work_installed[0]["location"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "/profiles/{id}/extensions/example.work-2.0.0"
+            )));
+
+        let scanned = data
+            .route(
+                "remoteExtensionsScanner",
+                "scanExtensions",
+                &Value::Array(vec![
+                    json!(null).into(),
+                    work["extensionsResource"].clone().into(),
+                ]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(scanned.as_array().unwrap().len(), 1);
+        assert_eq!(scanned[0]["id"], "example.work");
+        assert_eq!(scanned[0]["version"], "2.0.0");
+    }
+
+    #[test]
     fn batch_uninstall_errors_are_reported_and_retry_releases_the_operation_lock() {
         let fixture = Fixture::new();
         let data = fixture.load().unwrap(); // closed shutdown sender cancels before spawning
