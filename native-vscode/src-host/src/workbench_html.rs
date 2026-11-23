@@ -9,7 +9,15 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
             "unsupported native Workbench provider seam",
         ));
     }
-    Ok(script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)))", 1))
+    let profiles = "async onDidChangeLocalProfiles(e){for(let t of e.removed)";
+    if script.matches(profiles).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench profile seam",
+        ));
+    }
+    let script = script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)))", 1);
+    Ok(script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1))
 }
 
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
