@@ -2,6 +2,36 @@
   if (window !== window.top || location.origin !== '__WORKBENCH_ORIGIN__' || location.pathname !== '/') return;
   const send = action => window.ipc.postMessage('window:' + action);
 
+  // The Workbench opens its own windows with window.open; route those to the
+  // native host so File > New Window really creates one. Same-origin only, and
+  // a deferred href lets the Workbench reserve a blank window first.
+  const nativeOpen = url => {
+    if (!url || url === 'about:blank') return;
+    if (!url.startsWith(location.origin + '/')) return;
+    send('open ' + url);
+  };
+  // WebView2 does not close its native window on window.close(); the Workbench
+  // uses it for auxiliary and chat windows.
+  window.close = () => send('close');
+  window.open = url => {
+    if (url && !url.startsWith(location.origin + '/')) return null;
+    let href = url || 'about:blank';
+    const target = {
+      closed: false,
+      opener: null,
+      focus() {},
+      // The opener's ipc channel would close the opener, so only the window
+      // itself may close; reserved blank windows never became a real window.
+      close() { this.closed = true; },
+      location: {
+        get href() { return href; },
+        set href(value) { href = value; nativeOpen(value); },
+      },
+    };
+    nativeOpen(url);
+    return target;
+  };
+
   // ponytail: pinned Workbench titlebar DOM. Recheck selectors when updating VS Code.
   const install = () => {
     const bar = document.querySelector('.part.titlebar');
