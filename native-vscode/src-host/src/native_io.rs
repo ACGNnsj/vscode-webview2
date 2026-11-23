@@ -65,7 +65,41 @@ pub struct NativeIo {
     origin: String,
     channel: String,
     script: String,
-    transfers: Arc<tokio::sync::Semaphore>,
+    transfers: Limiter,
+}
+
+/// Bounds concurrent transfers without failing the surplus. The Workbench opens
+/// dozens of them at once during startup, so a hard cap turned into HTTP 503.
+#[derive(Clone)]
+pub(crate) struct Limiter(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl Limiter {
+    fn new(permits: usize) -> Self {
+        Self(Arc::new((
+            std::sync::Mutex::new(permits),
+            std::sync::Condvar::new(),
+        )))
+    }
+
+    fn acquire(&self) -> Permit {
+        let (lock, ready) = &*self.0;
+        let mut free = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = ready.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        Permit(self.clone())
+    }
+}
+
+pub(crate) struct Permit(Limiter);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.0 .0;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        ready.notify_one();
+    }
 }
 
 pub(crate) struct LockedPath {
@@ -144,7 +178,7 @@ impl NativeIo {
             origin,
             channel,
             script,
-            transfers: Arc::new(tokio::sync::Semaphore::new(16)),
+            transfers: Limiter::new(16),
         })
     }
 
@@ -156,19 +190,11 @@ impl NativeIo {
         let state = self.clone();
         builder
             .with_asynchronous_custom_protocol("nativeio".into(), move |_, request, responder| {
-                let Ok(permit) = state.transfers.clone().try_acquire_owned() else {
-                    responder.respond(
-                        Response::builder()
-                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                            .header("access-control-allow-origin", &state.origin)
-                            .body(Vec::<u8>::new())
-                            .unwrap(),
-                    );
-                    return;
-                };
                 let state = state.clone();
+                // The Workbench opens dozens of transfers at once on startup;
+                // queue past the limit instead of failing the request.
                 thread::spawn(move || {
-                    let _permit = permit;
+                    let _permit = state.transfers.acquire();
                     responder.respond(state.protocol(request));
                 });
             })
@@ -496,16 +522,11 @@ impl NativeIo {
                 let Some(path) = data["path"].as_str() else {
                     return Ok(());
                 };
-                let Ok(permit) = state.transfers.clone().try_acquire_owned() else {
-                    return post(
-                        &sender,
-                        &json!({"kind": "native-io-error", "channel": state.channel, "id": id, "error": "Native I/O is busy"}),
-                    );
-                };
                 let (id, path) = (id.to_owned(), path.to_owned());
                 let state = state.clone();
                 let deliver = deliver.clone();
                 thread::spawn(move || {
+                    let permit = state.transfers.acquire();
                     let result = state.read(&path, MAX_TRANSFER).and_then(|bytes| {
                         bytes.ok_or_else(|| {
                             io::Error::new(
@@ -845,7 +866,7 @@ fn post(core: &ICoreWebView2, value: &Value) -> windows::core::Result<()> {
 pub struct LargeRead {
     id: String,
     result: io::Result<Vec<u8>>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: Permit,
 }
 
 pub struct Registration {

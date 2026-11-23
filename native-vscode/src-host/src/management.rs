@@ -302,6 +302,9 @@ where
 
 // A paste can produce many input calls before the PTY acknowledges any of them.
 pub const TERMINAL_QUEUE: usize = 256;
+// The Workbench fans out file probes (workspace scan, config discovery, MCP
+// manifest) in bursts well past 32; a low budget turned those into errors.
+const CALL_BUDGET: usize = 256;
 const TERMINAL_REQUEST_MAX: usize = 256 * 1024;
 
 pub struct Forward {
@@ -460,9 +463,9 @@ where
                                             }
                                         }
                                     }
-                                    Incoming::Call(id, Ok((channel, method, args))) if calls.len() < 32 => {
+                                    Incoming::Call(id, Ok((channel, method, args))) if calls.len() < CALL_BUDGET => {
                                         let route = route.clone();
-                                        // ponytail: 32 blocking calls per connection; running routes require cooperative cancellation.
+                                        // ponytail: a fixed blocking-call budget per connection; running routes require cooperative cancellation.
                                         calls.spawn_blocking(move || (id, route(&channel, &method, &args)));
                                         None
                                     }
