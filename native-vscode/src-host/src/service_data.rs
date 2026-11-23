@@ -424,24 +424,30 @@ impl Data {
                 "Another extension operation is running; retry when it completes",
             )
         })?;
-        let profile = uri(
-            &self.state.join("extensions/extensions.json"),
-            &self.authority,
-        );
         let mut results = Vec::new();
         for item in items {
             let extension = &item["extension"];
             let options = &item["options"];
-            if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
-                // Installs report a wrong profile as unsupported, not as a
-                // filesystem denial: nothing was going to be written anyway.
-                if self.extension_index(location).is_err() {
-                    return Err(Error::new(
+            let (directory, profile) = if let Some(location) =
+                options.get("profileLocation").filter(|p| !p.is_null())
+            {
+                // Report a wrong profile as unsupported: nothing will be written.
+                let directory = self.extension_index(location).map_err(|_| {
+                    Error::new(
                         ErrorKind::Unsupported,
-                        "Only the host extension index is supported",
-                    ));
-                }
-            }
+                        "Only a known profile extension index is supported",
+                    )
+                })?;
+                (directory, location.clone())
+            } else {
+                (
+                    self.state.join("extensions"),
+                    uri(
+                        &self.state.join("extensions/extensions.json"),
+                        &self.authority,
+                    ),
+                )
+            };
             let identifier = &extension["identifier"];
             let id = identifier["id"].as_str().ok_or_else(invalid)?;
             let version = if installing {
@@ -449,7 +455,7 @@ impl Data {
             } else {
                 None
             };
-            let before = self.extensions.installed()?;
+            let before = self.extensions.installed_in(&directory)?;
             let existing = before.as_array().ok_or_else(invalid)?.iter().any(|e| {
                 e["identifier"]["id"]
                     .as_str()
@@ -467,13 +473,14 @@ impl Data {
             let cli = crate::extension_cli::run(
                 &self.vendor,
                 &self.state,
+                &directory,
                 if installing { "install" } else { "uninstall" },
                 id,
                 version.filter(|_| options["installGivenVersion"] == true),
                 options["installPreReleaseVersion"] == true,
                 self.stopped.clone(),
             );
-            let after = self.extensions.installed()?;
+            let after = self.extensions.installed_in(&directory)?;
             let mut notifications = Vec::new();
             if installing {
                 for local in after.as_array().ok_or_else(invalid)? {
@@ -623,18 +630,25 @@ impl Data {
                 "Another extension operation is running; retry when it completes",
             )
         })?;
-        let profile = uri(
-            &self.state.join("extensions/extensions.json"),
-            &self.authority,
-        );
-        if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
-            if self.extension_index(location).is_err() {
-                return Err(Error::new(
+        let (directory, profile) = if let Some(location) =
+            options.get("profileLocation").filter(|p| !p.is_null())
+        {
+            let directory = self.extension_index(location).map_err(|_| {
+                Error::new(
                     ErrorKind::Unsupported,
-                    "Only the host extension index is supported",
-                ));
-            }
-        }
+                    "Only a known profile extension index is supported",
+                )
+            })?;
+            (directory, location.clone())
+        } else {
+            (
+                self.state.join("extensions"),
+                uri(
+                    &self.state.join("extensions/extensions.json"),
+                    &self.authority,
+                ),
+            )
+        };
         let identifier = json!({"id": id, "value": id, "_lower": id});
         self.emit(
             "onInstallExtension",
@@ -643,10 +657,11 @@ impl Data {
         let cli = crate::extension_cli::install_vsix(
             &self.vendor,
             &self.state,
+            &directory,
             &vsix,
             self.stopped.clone(),
         );
-        let installed = self.extensions.installed()?;
+        let installed = self.extensions.installed_in(&directory)?;
         let local = installed
             .as_array()
             .and_then(|rows| {

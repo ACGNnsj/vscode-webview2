@@ -16,6 +16,7 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 pub fn run(
     vendor: &Path,
     state: &Path,
+    extensions: &Path,
     operation: &str,
     id: &str,
     version: Option<&str>,
@@ -60,16 +61,8 @@ pub fn run(
     {
         return Err(invalid());
     }
-    let server = vendor.join("vscode-server");
-    let mut command = Command::new(server.join("node.exe"));
-    command
-        .arg(server.join("out/server-main.js"))
-        .arg("--server-data-dir")
-        .arg(state.join("extension-server"))
-        .arg("--extensions-dir")
-        .arg(state.join("extensions"))
-        .arg(flag)
-        .arg(target);
+    let mut command = command(vendor, state, extensions);
+    command.arg(flag).arg(target);
     if operation == "install" && pre_release {
         command.arg("--pre-release");
     }
@@ -81,6 +74,7 @@ pub fn run(
 pub fn install_vsix(
     vendor: &Path,
     state: &Path,
+    extensions: &Path,
     vsix: &Path,
     stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -88,6 +82,12 @@ pub fn install_vsix(
         .to_str()
         .filter(|path| path.to_ascii_lowercase().ends_with(".vsix"))
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid VSIX path"))?;
+    let mut command = command(vendor, state, extensions);
+    command.arg("--install-extension").arg(target);
+    run_command(command, stop, Duration::from_secs(180))
+}
+
+pub(crate) fn command(vendor: &Path, state: &Path, extensions: &Path) -> Command {
     let server = vendor.join("vscode-server");
     let mut command = Command::new(server.join("node.exe"));
     command
@@ -95,10 +95,8 @@ pub fn install_vsix(
         .arg("--server-data-dir")
         .arg(state.join("extension-server"))
         .arg("--extensions-dir")
-        .arg(state.join("extensions"))
-        .arg("--install-extension")
-        .arg(target);
-    run_command(command, stop, Duration::from_secs(180))
+        .arg(extensions);
+    command
 }
 
 pub(super) fn run_command(

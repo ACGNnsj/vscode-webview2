@@ -26,13 +26,28 @@ fn rejects_invalid_cli_inputs_before_spawn() {
     ] {
         let (_tx, stop) = tokio::sync::watch::channel(false);
         assert_eq!(
-            extension_cli::run(absent, absent, operation, id, version, false, stop)
+            extension_cli::run(absent, absent, absent, operation, id, version, false, stop)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput,
             "{operation} {id} {version:?}"
         );
     }
+}
+
+#[test]
+fn cli_command_uses_selected_extensions_directory() {
+    let selected = Path::new("profile-extensions");
+    let command = extension_cli::command(Path::new("vendor"), Path::new("state"), selected);
+    let args: Vec<_> = command.as_std().get_args().collect();
+    let index = args
+        .iter()
+        .position(|argument| *argument == "--extensions-dir")
+        .unwrap();
+    assert_eq!(args[index + 1], selected.as_os_str());
+    assert!(!args
+        .iter()
+        .any(|argument| *argument == Path::new("state/extensions").as_os_str()));
 }
 
 const READY_PATH: &str = "NATIVE_VSCODE_CLI_TEST_READY";
