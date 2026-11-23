@@ -278,27 +278,54 @@ mod safety {
         fs::write(work_extensions.join("extensions.json"), b"[]").unwrap();
         let profile = work["extensionsResource"].clone();
         let mut events = data.events();
-        for (method, started_name, finished_name) in [
-            ("installFromGallery", "onInstallExtension", "onDidInstallExtensions"),
-            ("uninstall", "onUninstallExtension", "onDidUninstallExtension"),
+        for method in [
+            "installFromGallery",
+            "installGalleryExtensions",
+            "uninstall",
+            "uninstallExtensions",
         ] {
-            let error = data
-                .route(
-                    "extensions",
-                    method,
-                    &Value::Array(vec![
-                        json!({"identifier":{"id":"example.new"},"version":"1.0.0"}).into(),
-                        json!({"profileLocation":profile.clone()}).into(),
-                    ]),
-                )
-                .unwrap_err();
-            assert!(error.to_string().contains("cancelled"), "{error}");
+            let extension = json!({"identifier":{"id":"example.new"},"version":"1.0.0"});
+            let options = json!({"profileLocation":profile.clone()});
+            let batch = method.ends_with("Extensions");
+            let args = if batch {
+                Value::Array(vec![Value::Array(vec![
+                    json!({"extension":extension,"options":options}).into(),
+                ])])
+            } else {
+                Value::Array(vec![extension.into(), options.into()])
+            };
+            let response = data.route("extensions", method, &args);
+            let installing = method.starts_with("install");
+            if batch && installing {
+                let results = response.unwrap().unwrap().json().unwrap().clone();
+                assert!(results[0]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cancelled"));
+            } else {
+                let error = response.unwrap_err();
+                assert!(error.to_string().contains("cancelled"), "{error}");
+            }
             let started = events.try_recv().unwrap();
-            assert_eq!(started.name, started_name);
+            assert_eq!(
+                started.name,
+                if installing {
+                    "onInstallExtension"
+                } else {
+                    "onUninstallExtension"
+                }
+            );
             assert_eq!(started.body["profileLocation"], profile);
             let finished = events.try_recv().unwrap();
-            assert_eq!(finished.name, finished_name);
-            let result = if method == "installFromGallery" {
+            assert_eq!(
+                finished.name,
+                if installing {
+                    "onDidInstallExtensions"
+                } else {
+                    "onDidUninstallExtension"
+                }
+            );
+            let result = if installing {
                 &finished.body[0]
             } else {
                 &finished.body
@@ -309,6 +336,50 @@ mod safety {
                 .unwrap()
                 .contains("cancelled"));
         }
+        let manifest = br#"{"publisher":"example","name":"vsix","version":"1.0.0"}"#;
+        fs::write(
+            root.join("profile-test.vsix"),
+            vsix::tests::archive("extension/package.json", manifest, 0, manifest),
+        )
+        .unwrap();
+        let id = work["id"].as_str().unwrap();
+        let suffix = format!("/profiles/{id}/extensions/extensions.json");
+        let state_path = profile["path"]
+            .as_str()
+            .unwrap()
+            .strip_suffix(&suffix)
+            .unwrap();
+        let source = json!({
+            "scheme":profile["scheme"],
+            "authority":profile["authority"],
+            "path":format!("{state_path}/profile-test.vsix")
+        });
+        let error = data
+            .route(
+                "extensions",
+                "install",
+                &Value::Array(vec![
+                    source.into(),
+                    json!({"profileLocation":profile.clone()}).into(),
+                ]),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert_eq!(
+            events.try_recv().unwrap().body["profileLocation"],
+            profile
+        );
+        let finished = events.try_recv().unwrap();
+        assert_eq!(finished.name, "onDidInstallExtensions");
+        assert_eq!(finished.body[0]["profileLocation"], profile);
+        assert!(finished.body[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"));
+        assert_eq!(
+            fs::read(work_extensions.join("extensions.json")).unwrap(),
+            b"[]"
+        );
         assert_eq!(fs::read(root.join("extensions/extensions.json")).unwrap(), b"{broken");
     }
 

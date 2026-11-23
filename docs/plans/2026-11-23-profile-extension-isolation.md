@@ -2,6 +2,8 @@
 
 **Done means:** named profiles list, scan, install, and uninstall extensions in their own directories; Default is unchanged; real WebView2 restart/delete checks pass; the full host suite passes; changes are committed locally without pushing.
 
+**Status:** Completed locally on 2026-11-23; not pushed.
+
 **Not doing:** shared payload deduplication, reference counting, workspace association, profile rename/transient cleanup, new dependencies, or a push.
 
 ## Task 1: Isolate extension reads and scans
@@ -21,6 +23,13 @@
 1. Build and launch the host with the established pinned vendor/reference environment. Use Playwright against the real WebView2 CDP endpoint. Expected: installing in a named profile creates only `profiles/<id>/extensions/extensions.json`; Default does not gain the extension; restart preserves the isolation; uninstall and profile deletion affect only that profile.
 2. Save probe output under `D:/vscode-webview2/.scratch`, stop owned host jobs, run `cargo test` and `git diff --check`. Expected: success and no unrelated edits.
 3. Review the complete diff from the plan base, update the design/plan status, and commit any remaining verification documentation. Do not push.
+
+## Completion evidence
+
+- Implementation commits: `87daf6a` (read/scan isolation) and `0bc971a` (write isolation).
+- Real WebView2 acceptance installed ESLint only in named profile `-781a48e4`, preserved it across a full host restart, uninstalled it without changing Default, and deleted the profile directory. Probe and measured results: `D:/vscode-webview2/.scratch/probe-extension-isolation.cjs`, `cleanup-extension-isolation.cjs`, and `profile-extension-isolation-acceptance.json`.
+- The named-profile write regression covers single and batch gallery install/uninstall plus VSIX. It proves selected-profile results/events and leaves a deliberately corrupt Default index untouched.
+- Full `cargo test`: 52 passed, 0 failed, 8 vendor-dependent ignored. `git diff --check` passed.
 
 ## Interfaces and risks
 

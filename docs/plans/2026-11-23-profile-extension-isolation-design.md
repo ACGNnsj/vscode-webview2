@@ -1,7 +1,7 @@
 # Profile Extension Isolation Design
 
 **Date:** 2026-11-23  
-**Status:** Approved by the user on 2026-11-23
+**Status:** Approved by the user on 2026-11-23; implemented and verified locally; not pushed
 
 ## Problem
 
