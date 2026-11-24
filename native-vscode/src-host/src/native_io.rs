@@ -305,17 +305,28 @@ impl NativeIo {
                 .header("access-control-allow-origin", &self.origin)
                 .header("access-control-allow-methods", "POST, OPTIONS")
                 .header("access-control-allow-headers", "content-type")
+                .header("access-control-expose-headers", "native-io-status")
                 .header("cache-control", "no-store")
                 .header("content-type", content_type)
                 .body(Cow::Owned(bytes))
                 .expect("valid native response")
         };
         let error = |status: StatusCode, text: &str| {
-            reply(
-                status,
+            let mut response = reply(
+                if status == StatusCode::NOT_FOUND {
+                    StatusCode::OK
+                } else {
+                    status
+                },
                 text.as_bytes().to_vec(),
                 "text/plain; charset=utf-8",
-            )
+            );
+            if status == StatusCode::NOT_FOUND {
+                response
+                    .headers_mut()
+                    .insert("native-io-status", "404".parse().unwrap());
+            }
+            response
         };
         if request
             .headers()
@@ -1023,9 +1034,29 @@ mod tests {
             assert_eq!(empty.body().as_ref(), b"[]");
             let write = |path, create, overwrite| json!({"op":"write","path":path,"create":create,"overwrite":overwrite});
             let bytes: &[u8] = &[0, 0xff, 0x80];
+            for op in ["read", "stat"] {
+                let missing = call(json!({"op":op,"path":"missing.txt"}), None);
+                assert_eq!(missing.status(), StatusCode::OK);
+                assert_eq!(
+                    missing
+                        .headers()
+                        .get("native-io-status")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "404"
+                );
+            }
+            let missing_write = call(write("test.bin", false, true), Some(bytes));
+            assert_eq!(missing_write.status(), StatusCode::OK);
             assert_eq!(
-                call(write("test.bin", false, true), Some(bytes)).status(),
-                StatusCode::NOT_FOUND
+                missing_write
+                    .headers()
+                    .get("native-io-status")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "404"
             );
             assert_eq!(
                 call(write("test.bin", true, false), Some(bytes))

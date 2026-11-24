@@ -111,6 +111,8 @@
       const response = await fetch('http://nativeio.localhost/io/' + channelName, {
         method: 'POST', headers: { 'Content-Type': contentType }, body, signal: AbortSignal.timeout(timeout)
       });
+      const nativeStatus = response.headers.get('native-io-status');
+      if (nativeStatus) throw providerError(await response.text(), Number(nativeStatus));
       if (response.status === 413 && op === 'read') {
         const id = crypto.randomUUID();
         return await new Promise((resolve, reject) => {

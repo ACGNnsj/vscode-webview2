@@ -59,7 +59,7 @@ async function main() {
       const request = JSON.parse(opts.body);
       calls.push(request);
       if (request.path === '../outside') return new Response('denied', { status: 403 });
-      if (request.path === 'missing') return new Response('missing', { status: 404 });
+      if (request.path === 'missing') return new Response('missing', { status: 200, headers: { 'native-io-status': '404' } });
       if (request.path === 'large.bin') return new Response(null, { status: 413 });
       const value = request.op === 'stat' ? { type: 1, ctime: 2, mtime: 3, size: 4 }
         : request.op === 'readdir' ? [['test.bin', 1]] : true;
