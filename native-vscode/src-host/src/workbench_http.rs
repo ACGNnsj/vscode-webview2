@@ -179,7 +179,10 @@ async fn proxy(
     let bundle = extension.is_some()
         && req.uri().path() == "/static/build/out/vs/workbench/workbench.web.main.internal.js"
         && public_host == authority;
-    let rewrite = bundle || !head && req.uri().path() == "/" && public_host == authority;
+    let xterm = extension.is_some()
+        && req.uri().path() == "/static/build/node_modules/@xterm/xterm/lib/xterm.js"
+        && public_host == authority;
+    let rewrite = bundle || xterm || !head && req.uri().path() == "/" && public_host == authority;
     *req.uri_mut() = target.parse::<Uri>()?;
     scrub(req.headers_mut());
     req.headers_mut().insert(header::HOST, public_host.parse()?);
@@ -239,6 +242,8 @@ async fn proxy(
     .to_bytes();
     let text = if bundle {
         crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?
+    } else if xterm {
+        crate::workbench_html::rewrite_xterm_bundle(std::str::from_utf8(&html)?)?
     } else {
         crate::workbench_html::rewrite_native(
             std::str::from_utf8(&html)?,

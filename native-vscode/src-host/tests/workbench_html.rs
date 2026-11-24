@@ -69,3 +69,17 @@ fn mirrors_new_local_profiles_to_the_host() {
     assert!(native.contains("createProfile(t.id,t.name"));
     assert!(native.contains("for(let t of e.removed)"));
 }
+
+#[test]
+fn guards_disposed_xterm_renderer() {
+    let getter = "get dimensions(){return this._renderer.value.dimensions}";
+    let script = format!("n=i(7098);{getter}");
+    let native = workbench_html::rewrite_xterm_bundle(&script).unwrap();
+    assert_eq!(
+        native,
+        "n=i(7098);get dimensions(){return this._renderer.value?.dimensions??(0,i(6181).createRenderDimensions)()}"
+    );
+    assert!(workbench_html::rewrite_xterm_bundle(&format!("n=i(7098);{script}")).is_ok());
+    assert!(workbench_html::rewrite_xterm_bundle("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_xterm_bundle(&format!("n=i(7098);{getter}{getter}")).is_err());
+}

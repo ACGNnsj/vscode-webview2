@@ -37,7 +37,7 @@ Add `configurationDefaults['chat.disableAIFeatures'] = true` alongside the exist
 
 ### xterm disposal compatibility
 
-The pinned bundle contains exactly `get dimensions(){return this._renderer.value.dimensions}`. Replace it with `get dimensions(){return this._renderer.value?.dimensions??n.createRenderDimensions()}`. Live renderers keep their real dimensions; a disposed renderer returns xterm's own zero-dimension object so an already queued viewport callback can finish harmlessly.
+The pinned bundle contains exactly `get dimensions(){return this._renderer.value.dimensions}`. Replace it with `get dimensions(){return this._renderer.value?.dimensions??(0,i(6181).createRenderDimensions)()}`. Live renderers keep their real dimensions; a disposed renderer returns xterm's own zero-dimension object so an already queued viewport callback can finish harmlessly.
 
 Apply the replacement only for the exact native xterm URL through `workbench_http.rs`. Require exactly one old getter and reject an unrecognized or changed bundle. Do not modify vendor files.
 

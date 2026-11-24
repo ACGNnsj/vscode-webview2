@@ -1,5 +1,21 @@
 use std::io::{Error, ErrorKind, Result};
 
+pub fn rewrite_xterm_bundle(script: &str) -> Result<String> {
+    // ponytail: pinned xterm 6.1.0-beta.337 disposal seam; reverify when updating xterm.
+    let seam = "get dimensions(){return this._renderer.value.dimensions}";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native xterm renderer seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "get dimensions(){return this._renderer.value?.dimensions??(0,i(6181).createRenderDimensions)()}",
+        1,
+    ))
+}
+
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     // ponytail: pinned 69047191 Workbench seam; reverify this match when updating VS Code.
     let seam = "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))";

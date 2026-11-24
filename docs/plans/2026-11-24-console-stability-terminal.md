@@ -30,7 +30,7 @@
 ## Interfaces and risks
 
 - Task 1's nativeio marker must remain distinguishable from a genuine HTTP 200 success. Early signal: missing files resolve instead of throwing, or `stat` tests fail. Reaction: restore the provider error path before changing anything else.
-- The xterm rewrite depends on the pinned minified getter and module-local `n` RendererUtils import. Early signal: zero/multiple matches or an upstream asset change. Reaction: fail closed and reassess; never rewrite an unrecognized bundle.
+- The xterm rewrite depends on the pinned minified getter and webpack `i(6181)` RendererUtils module. Early signal: zero/multiple matches or an upstream asset change. Reaction: fail closed and reassess; never rewrite an unrecognized bundle.
 - Terminal canvas text is not a reliable assertion. Use real workspace side effects and official terminal commands; do not weaken them to DOM presence alone.
 - Console capture reload can produce shutdown-only IndexedDB/lifecycle noise. Keep those separate from the three measured steady-state targets and report any new persistent page error rather than suppressing it.
 
