@@ -178,6 +178,7 @@ impl Data {
                     None => self.extensions.scanned()?,
                 }
             }
+            ("NativeMcpDiscoveryHelper", "load") => return Ok(None),
             (_, "getInstalled") | (_, "getRegisteredLoggers") => json!([]),
             (_, "getExtensionsControlManifest") => {
                 json!({"malicious":[],"deprecated":{},"search":[]})

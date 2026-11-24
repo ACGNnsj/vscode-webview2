@@ -21,7 +21,13 @@
 2. GREEN: implement the exact one-seam replacement in `workbench_html.rs` and route only the native `/static/build/node_modules/@xterm/xterm/lib/xterm.js` response through it in `workbench_http.rs`, retaining HEAD/cache/body-limit behavior. Expected: focused rewrite and existing HTTP tests pass.
 3. Rebuild and run `node D:/vscode-webview2/.scratch/probe-terminal-task-acceptance.cjs`. Expected: exit 0; `native-terminal-proof.txt` contains `NATIVE_TERMINAL_OK`, `native-task-proof.txt` contains `NATIVE_TASK_OK`, official terminal cleanup completes, and page errors contain no `dimensions` exception. Commit `fix(native-vscode): guard disposed xterm renderer`.
 
-## Task 3: Final verification and whole-branch review
+## Task 3: Return an empty native MCP discovery result
+
+1. RED: add a `service_data` route test requiring `NativeMcpDiscoveryHelper.load` to return null when no native home-directory discovery is implemented. Run `cargo test --test service_data native_mcp_discovery`; Expected: assertion failure because the generic `load` fallback returns `{}` and upstream dereferences its missing `homedir`.
+2. GREEN: handle only `NativeMcpDiscoveryHelper.load` before the generic `load` fallback with the existing null reply; leave other load/ping behavior unchanged. Expected: focused service_data tests pass.
+3. Rebuild and run the real console capture plus terminal/task probe. Expected: no `joinPath`/`path` error, no nativeio 404 or Agent Host error, and no xterm page error. Commit `fix(native-vscode): disable unsupported native MCP discovery`.
+
+## Task 4: Final verification and whole-branch review
 
 1. Run `cargo test`, JavaScript syntax checks and `git diff --check 33998b4c04b6a6217c25a030b89076e2c3b43d83..HEAD`; Expected: all non-vendor tests pass and the diff has no whitespace errors. Save outputs under `D:/vscode-webview2/.scratch`.
 2. Generate the exact branch diff and request one fresh read-only whole-branch review. Expected: no unresolved Critical/Important correctness or security finding. Any in-scope fix follows RED→GREEN and reruns the suite.

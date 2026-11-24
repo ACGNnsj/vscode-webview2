@@ -53,6 +53,18 @@ mod safety {
     }
 
     #[test]
+    fn native_mcp_discovery_is_empty_without_host_support() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        assert!(data
+            .route("NativeMcpDiscoveryHelper", "load", &Value::Undefined)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn get_installed_selects_type_and_rejects_foreign_profiles() {
         use management::Value;
         use std::io::ErrorKind;

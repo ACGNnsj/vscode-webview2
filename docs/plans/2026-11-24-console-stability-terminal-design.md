@@ -35,6 +35,10 @@ Only `io::ErrorKind::NotFound` changes wire representation: HTTP 200 with `nativ
 
 Add `configurationDefaults['chat.disableAIFeatures'] = true` alongside the existing native menu default. This uses VS Code's supported enablement path and does not add a management-call stub that falsely claims an Agent Host exists.
 
+### Native MCP discovery DTO
+
+The generic management `load => {}` fallback also matched `NativeMcpDiscoveryHelper.load`, but that channel requires `platform` and `homedir`. Upstream revived the malformed object and `URI.joinPath` threw on the missing path. Return the existing null reply for this exact channel before the generic fallback, meaning no native discovery data. Do not invent home paths or expand file access outside the workspace.
+
 ### xterm disposal compatibility
 
 The pinned bundle contains exactly `get dimensions(){return this._renderer.value.dimensions}`. Replace it with `get dimensions(){return this._renderer.value?.dimensions??(0,i(6181).createRenderDimensions)()}`. Live renderers keep their real dimensions; a disposed renderer returns xterm's own zero-dimension object so an already queued viewport callback can finish harmlessly.
