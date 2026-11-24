@@ -33,3 +33,14 @@
 - The native URL fallback is a trust boundary. Any accepted URL other than exact `about:blank` blocks completion.
 
 **Stop conditions:** no production code before observed RED; no generic popup allowlist; no Workbench fork patch; no weakened assertion, hidden red test, or push. If the approved `Allow` route cannot host the real auxiliary Workbench, stop and request a design decision.
+
+## Completion evidence (2026-11-24)
+
+- Task 1 commit: `a22fa305844bf167d41f530dc7dd03257d7111d3`.
+- Focused Rust predicate: RED before implementation, then 1 passed / 0 failed.
+- Browser popup gate: `test-window-chrome.cjs aux` and `newwin` both exited 0 against rebuilt assets.
+- Task 2 native acceptance: `D:/vscode-webview2/.scratch/probe-native-editor-drag.cjs` exited 0 after real Win32 drag-out/back, dirty-state preservation, auxiliary close, responsive main palette, and disposable-content cleanup.
+- Native evidence: `D:/vscode-webview2/.scratch/native-editor-drag-acceptance.json`, `native-drag-auxiliary.png`, `native-drag-returned.png`, and `host-cross-window-drag.log`.
+- Full suite: 53 passed, 0 failed, 8 vendor-dependent ignored; output is in `D:/vscode-webview2/.scratch/cross-window-editor-drag-cargo-test.txt`.
+- Exact reviewed diff: `D:/vscode-webview2/.scratch/cross-window-editor-drag-review.diff`.
+- Independent review: no Critical or Important finding; one Minor close-listener race in `test-window-chrome.cjs` was fixed. Fresh host verification then passed both `aux` and `newwin` (exit 0).

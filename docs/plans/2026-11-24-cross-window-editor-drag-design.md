@@ -1,6 +1,6 @@
 # Cross-Window Editor Drag Design
 
-**Date:** 2026-11-24  
+**Date:** 2026-11-24
 **Status:** Approved by the user on 2026-11-24 (方案 A：原生辅助弹窗)
 
 ## Problem
@@ -47,3 +47,11 @@ Emulate an auxiliary window in the existing page or manufacture a richer fake ta
 - Same-window drag/drop changes or a new editor serialization format.
 - External-link opening, general-purpose popup support, or arbitrary native URL allowance.
 - Cross-device Settings Sync or unrelated roadmap items.
+
+## Completion evidence (2026-11-24)
+
+- `window-chrome.js` passes only exact `about:blank` to the captured browser primitive; `main.rs` allows only that same URL in `NewWindowRequested` and denies every other native popup request.
+- The rebuilt `aux` probe proved a writable second native DOM and independent close; `newwin` proved the existing explicit native window bridge still works.
+- Real per-monitor-v2 Win32 `SendInput` moved a dirty untitled editor containing `NATIVE_DRAG_TOKEN_20261124_SIMPLE` to an auxiliary Workbench and back, preserved its content and dirty marker, closed the auxiliary after transfer, and left the main Workbench responsive. The successful probe and its JSON/screenshots are under `D:/vscode-webview2/.scratch/`.
+- Full Rust verification finished with 53 passed, 0 failed, and 8 vendor-dependent ignored tests.
+- Independent whole-branch review found no Critical or Important issue. Its sole Minor close-listener ordering finding was fixed; the real `aux` and `newwin` probes were rerun against a fresh host and both exited 0.

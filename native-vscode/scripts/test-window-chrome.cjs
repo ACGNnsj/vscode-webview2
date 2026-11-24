@@ -64,11 +64,12 @@ async function main() {
       assert(child, 'Auxiliary window must create a second native CDP target');
       await child.locator('#native-auxiliary-probe').waitFor();
       assert.equal(await child.locator('#native-auxiliary-probe').textContent(), 'native auxiliary DOM');
+      const closed = child.waitForEvent('close');
       await page.evaluate(() => {
         window.__nativeAuxiliaryChild.close();
         delete window.__nativeAuxiliaryChild;
       });
-      await child.waitForEvent('close');
+      await closed;
       assert.equal(await page.locator('.monaco-workbench').count(), 1, 'Closing the child must preserve the main Workbench');
       console.log('Auxiliary popup exposed a writable child DOM and closed independently');
     }

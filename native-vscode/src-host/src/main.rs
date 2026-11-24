@@ -329,7 +329,10 @@ mod tests {
             "https://example.com/",
             "http://localhost:51789/",
         ] {
-            assert!(!allow_auxiliary_popup(url), "unexpected native popup: {url}");
+            assert!(
+                !allow_auxiliary_popup(url),
+                "unexpected native popup: {url}"
+            );
         }
     }
 }
