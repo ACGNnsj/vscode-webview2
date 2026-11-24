@@ -44,6 +44,34 @@ async function main() {
       assert(box && box.width > 0 && box.height > 0, 'Resize handle needs a hit area');
     }
     console.log('Native controls fit, maximize/restore, reload state and eight resize hit areas passed');
+    if (process.argv[2] === 'aux') {
+      const pages = () => browser.contexts().flatMap(context => context.pages());
+      const opened = await page.evaluate(() => {
+        const child = window.open('about:blank', undefined, 'popup=yes,width=640,height=480');
+        window.__nativeAuxiliaryChild = child;
+        return { returned: !!child, hasDocument: !!child?.document };
+      });
+      assert(opened.returned, 'Auxiliary window.open must return a child');
+      assert(opened.hasDocument, 'Auxiliary child must expose a real same-origin document');
+      await page.evaluate(() => {
+        window.__nativeAuxiliaryChild.document.body.innerHTML = '<h1 id="native-auxiliary-probe">native auxiliary DOM</h1>';
+      });
+      let child;
+      for (let step = 0; step < 40 && !child; step++) {
+        child = pages().find(candidate => candidate !== page && candidate.url() === 'about:blank');
+        if (!child) await page.waitForTimeout(250);
+      }
+      assert(child, 'Auxiliary window must create a second native CDP target');
+      await child.locator('#native-auxiliary-probe').waitFor();
+      assert.equal(await child.locator('#native-auxiliary-probe').textContent(), 'native auxiliary DOM');
+      await page.evaluate(() => {
+        window.__nativeAuxiliaryChild.close();
+        delete window.__nativeAuxiliaryChild;
+      });
+      await child.waitForEvent('close');
+      assert.equal(await page.locator('.monaco-workbench').count(), 1, 'Closing the child must preserve the main Workbench');
+      console.log('Auxiliary popup exposed a writable child DOM and closed independently');
+    }
     if (process.argv[2] === 'newwin') {
       const pages = () => browser.contexts().flatMap(context => context.pages()).filter(page => /^http:\/\/localhost:[0-9]+\//.test(page.url()));
       const openSecond = async () => {

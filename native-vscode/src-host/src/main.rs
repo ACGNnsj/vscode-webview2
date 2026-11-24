@@ -9,7 +9,10 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{ResizeDirection, Window, WindowId},
 };
-use wry::{PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+use wry::{
+    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows,
+};
 
 /// One native window and the WebView2 that renders the Workbench inside it.
 struct Page {
@@ -54,6 +57,10 @@ fn window_message(message: &str) -> Option<Chrome> {
         "window:nw" => Chrome::Resize(ResizeDirection::NorthWest),
         _ => return None,
     })
+}
+
+fn allow_auxiliary_popup(url: &str) -> bool {
+    url == "about:blank"
 }
 
 struct App {
@@ -119,6 +126,13 @@ impl App {
                 include_str!("../../scripts/window-chrome.js")
                     .replace("__WORKBENCH_ORIGIN__", origin),
             )
+            .with_new_window_req_handler(|url, _features| {
+                if allow_auxiliary_popup(&url) {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
+                }
+            })
             .with_ipc_handler(move |request| {
                 let uri = request.uri();
                 if uri.scheme() != source.scheme()
@@ -297,4 +311,25 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auxiliary_popup_requires_exact_about_blank() {
+        assert!(allow_auxiliary_popup("about:blank"));
+        for url in [
+            "",
+            "ABOUT:BLANK",
+            "about:blank?query",
+            "about:blank#fragment",
+            "about:blank-extra",
+            "https://example.com/",
+            "http://localhost:51789/",
+        ] {
+            assert!(!allow_auxiliary_popup(url), "unexpected native popup: {url}");
+        }
+    }
 }

@@ -1,6 +1,7 @@
 (() => {
   if (window !== window.top || location.origin !== '__WORKBENCH_ORIGIN__' || location.pathname !== '/') return;
   const send = action => window.ipc.postMessage('window:' + action);
+  const browserOpen = window.open.bind(window);
 
   // The Workbench opens its own windows with window.open; route those to the
   // native host so File > New Window really creates one. Same-origin only, and
@@ -13,7 +14,8 @@
   // WebView2 does not close its native window on window.close(); the Workbench
   // uses it for auxiliary and chat windows.
   window.close = () => send('close');
-  window.open = url => {
+  window.open = (url, targetName, features) => {
+    if (url === 'about:blank') return browserOpen(url, targetName, features);
     if (url && !url.startsWith(location.origin + '/')) return null;
     let href = url || 'about:blank';
     const target = {
