@@ -45,3 +45,16 @@
 ## Review focus
 
 Review expected-miss semantics versus genuine transport failures, configuration override behavior, exact xterm URL/rewrite gating, HEAD and cache behavior, and whether real acceptance can miss an asynchronous disposal exception.
+
+## Completion evidence
+
+- All focused tests were watched RED before implementation and GREEN afterward. The original console regression command now exits 0; real terminal and Shell-task acceptance also exits 0 with both workspace proof tokens, official cleanup, and no captured errors.
+- Full `cargo test`: 55 passed, 0 failed, 8 vendor-dependent tests ignored. JavaScript syntax and whole-branch `diff --check` pass.
+- Independent review returned **Yes** with no Critical/Important finding. Minor follow-ups concern additional xterm asset guards, direct xterm HTTP route-matrix coverage, and a longer asynchronous probe observation window; they are deferred below.
+- Evidence: `D:/vscode-webview2/.scratch/workbench-console-capture.json`, `D:/vscode-webview2/.scratch/terminal-task-acceptance.json`, and `D:/vscode-webview2/.scratch/console-stability-cargo-test.txt`.
+
+## Deferred minors
+
+- Add a module-6181 factory/export negative guard when the pinned xterm bundle changes. The current asset and real disposal path are verified; without the extra guard, a future asset could retain the getter while losing the factory.
+- Add direct xterm GET/HEAD/cache route-matrix cases when that route or response policy changes. Current HTTP tests and end-to-end acceptance pass; until then, a route regression has less focused unit coverage.
+- Extend the disposable terminal probe's post-cleanup observation window and assert its console array when terminal lifecycle coverage expands. The current run asserts zero page errors and recorded both arrays empty, but a later asynchronous error could escape its short observation window.

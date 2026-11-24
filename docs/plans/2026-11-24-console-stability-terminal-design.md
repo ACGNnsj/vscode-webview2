@@ -57,3 +57,10 @@ Apply the replacement only for the exact native xterm URL through `workbench_htt
 - Implementing Agent Host, Settings Sync, or another roadmap feature.
 - Rewriting terminal/task infrastructure that already passed real acceptance.
 - Hiding arbitrary console errors, accepting shutdown noise as steady-state success, or patching upstream/reference source.
+
+## Completion evidence
+
+- Task commits: `cb1f710d62e9a1798912ea0008e5dd2ae585f2dc`, `e9ffa190c8d54366ca4c8f9f064d3571a55c6083`, and `1ca2d535196915d98a06078adc3d92ae7c997ea2`.
+- The original console capture exits 0 with `nativeIo404=0` and `agentHost=0`. A fresh terminal/task run recreates both proof tokens, closes terminals through the official command, and records empty page-error and console-error arrays. The MCP `joinPath` exception is absent.
+- Full Cargo suite: 55 passed, 0 failed, 8 vendor-dependent tests ignored. JavaScript syntax checks and the whole-branch whitespace check pass.
+- Fresh independent whole-branch review: **Yes**, with no Critical or Important finding. Three Minor hardening suggestions are deferred in the plan; none identifies a current correctness or security failure.
