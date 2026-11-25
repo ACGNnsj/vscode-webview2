@@ -27,7 +27,8 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                 "get",
                 concat!(
                     "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
-                    "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}"
+                    "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
+                    "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();"
                 ),
             ),
             ("head", ""),

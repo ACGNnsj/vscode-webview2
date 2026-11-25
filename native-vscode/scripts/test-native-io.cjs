@@ -28,13 +28,19 @@ async function main() {
     }, ...extra
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
-  const calls = [], delegated = [], events = [], opened = [], warnings = [];
+  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [];
+  const pickerResults = [];
   const webviewListeners = {};
   let released = 0;
   top.chrome = { webview: {
     addEventListener(name, fn) { webviewListeners[name] = fn; },
     postMessage(data) {
       assert.equal(data.channel, channel);
+      if (data.kind === 'native-io-open-files') {
+        pickerCalls.push(data);
+        webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
+        return;
+      }
       assert.equal(data.kind, 'native-io-read');
       const buffer = new ArrayBuffer(65537);
       new Uint8Array(buffer)[65536] = 255;
@@ -68,6 +74,10 @@ async function main() {
   });
   runInNewContext(source, sandbox);
   runInNewContext(source, makeContext(frameUrl, { window: frame, parent: top, addEventListener: (name, fn) => listeners[1][name] = fn }));
+  pickerResults.push([root], []);
+  assert.deepEqual(await sandbox.__nativeOpenFiles(true), [root]);
+  assert.equal(await sandbox.__nativeOpenFiles(false), undefined);
+  assert.deepEqual(pickerCalls.map(call => call.multiple), [true, false]);
   const remoteListeners = new Set();
   const original = {
     onDidChangeCapabilities() { return { dispose() {} }; },

@@ -241,7 +241,8 @@ async fn proxy(
     .await??
     .to_bytes();
     let text = if bundle {
-        crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?
+        let script = crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?;
+        crate::workbench_html::rewrite_native_file_dialog(&script)?
     } else if xterm {
         crate::workbench_html::rewrite_xterm_bundle(std::str::from_utf8(&html)?)?
     } else {

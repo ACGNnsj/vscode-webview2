@@ -83,3 +83,14 @@ fn guards_disposed_xterm_renderer() {
     assert!(workbench_html::rewrite_xterm_bundle("unrecognized build").is_err());
     assert!(workbench_html::rewrite_xterm_bundle(&format!("n=i(7098);{getter}{getter}")).is_err());
 }
+
+#[test]
+fn rewrites_only_the_pinned_native_file_dialog() {
+    let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
+    let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();
+    assert!(native.contains("if(o.canSelectFiles&&globalThis.__nativeOpenFiles)"));
+    assert!(native.contains("return a?.map(A.revive)"));
+    assert!(native.contains("let t=this.getFilePickerWindow();"));
+    assert!(workbench_html::rewrite_native_file_dialog("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_file_dialog(&seam.repeat(2)).is_err());
+}

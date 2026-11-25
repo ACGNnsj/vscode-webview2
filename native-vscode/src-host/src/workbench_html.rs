@@ -16,6 +16,18 @@ pub fn rewrite_xterm_bundle(script: &str) -> Result<String> {
     ))
 }
 
+pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
+    // ponytail: pinned 69047191 file-dialog seam; reverify when updating VS Code.
+    let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench file-dialog seam",
+        ));
+    }
+    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(A.revive)}let t=this.getFilePickerWindow();", 1))
+}
+
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     // ponytail: pinned 69047191 Workbench seam; reverify this match when updating VS Code.
     let seam = "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))";

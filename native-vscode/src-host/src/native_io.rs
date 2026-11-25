@@ -44,7 +44,11 @@ use windows::{
             FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
             FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE, VOLUME_NAME_DOS,
         },
-        System::IO::IO_STATUS_BLOCK,
+        System::{Com::{CoCreateInstance, CLSCTX_INPROC_SERVER}, IO::IO_STATUS_BLOCK},
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
+        },
     },
 };
 use wry::{
@@ -517,6 +521,7 @@ impl NativeIo {
         // SAFETY: Wry created the controller on this UI apartment; this method and
         // its callback remain on that apartment and retain all COM owners.
         let core = unsafe { webview.controller().CoreWebView2()? };
+        let controller = webview.controller().clone();
         let mut token = 0;
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
             let (Some(sender), Some(args)) = (sender, args) else {
@@ -542,7 +547,26 @@ impl NativeIo {
                 return Ok(());
             }
             let kind = data["kind"].as_str().unwrap_or("");
-            if kind == "native-io-drop" {
+            if kind == "native-io-open-files" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                let result = state
+                    .select_files(&controller, data["multiple"].as_bool().unwrap_or(false))
+                    .and_then(|paths| {
+                        let authority = state.origin.trim_start_matches("http://");
+                        paths
+                            .iter()
+                            .map(|path| state.register_external_file(path, authority))
+                            .collect::<io::Result<Vec<_>>>()
+                            .map_err(Into::into)
+                    });
+                let value = match result {
+                    Ok(resources) => json!({"kind":"native-io-open-files-result","channel":state.channel,"id":id,"resources":resources}),
+                    Err(error) => json!({"kind":"native-io-open-files-result","channel":state.channel,"id":id,"error":error.to_string()}),
+                };
+                post(&sender, &value)?;
+            } else if kind == "native-io-drop" {
                 let result = state.drop_paths(&args).map(|paths| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths}));
                 match result {
                     Ok(value) => post(&sender, &value)?,
@@ -610,6 +634,51 @@ impl NativeIo {
         })
     }
 
+    fn select_files(
+        &self,
+        controller: &ICoreWebView2Controller,
+        multiple: bool,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        // SAFETY: the WebMessage callback and dialog share the WebView's UI apartment.
+        let dialog: IFileOpenDialog = unsafe {
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?
+        };
+        let mut options = FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
+        if multiple {
+            options |= FOS_ALLOWMULTISELECT;
+        }
+        let mut owner = Default::default();
+        unsafe {
+            dialog.SetOptions(options)?;
+            controller.ParentWindow(&mut owner)?;
+            if let Err(error) = dialog.Show(Some(owner)) {
+                if picker_cancelled(&error) {
+                    return Ok(Vec::new());
+                }
+                return Err(error.into());
+            }
+        }
+        let items = unsafe {
+            if multiple {
+                let items = dialog.GetResults()?;
+                let count = items.GetCount()?;
+                (0..count)
+                    .map(|index| items.GetItemAt(index))
+                    .collect::<windows::core::Result<Vec<_>>>()?
+            } else {
+                vec![dialog.GetResult()?]
+            }
+        };
+        items
+            .iter()
+            .map(|item| {
+                // SAFETY: the shell returns an initialized, owned path string.
+                let path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+                Ok(PathBuf::from(take_pwstr(path)))
+            })
+            .collect()
+    }
+
     fn drop_paths(
         &self,
         args: &ICoreWebView2WebMessageReceivedEventArgs,
@@ -662,6 +731,10 @@ pub(crate) fn uri(path: &Path, authority: &str) -> Value {
         text.to_owned()
     };
     json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
+}
+
+fn picker_cancelled(error: &windows::core::Error) -> bool {
+    error.code().0 == 0x800704C7u32 as i32
 }
 
 fn denied(message: &'static str) -> io::Error {
@@ -1069,6 +1142,18 @@ mod tests {
         })();
         let cleanup = fs::remove_dir_all(&root).and_then(|_| fs::remove_dir_all(&external));
         result.and(cleanup)
+    }
+
+    #[test]
+    fn recognizes_only_picker_cancellation() {
+        assert!(picker_cancelled(&windows::core::Error::new(
+            windows::core::HRESULT(0x800704C7u32 as i32),
+            "cancelled",
+        )));
+        assert!(!picker_cancelled(&windows::core::Error::new(
+            windows::core::HRESULT(0x80004005u32 as i32),
+            "failure",
+        )));
     }
 
     #[test]

@@ -72,6 +72,7 @@
     if (matches(data, 'native-io-changes')) receiveChanges?.(data.changes);
     if (matches(data, 'native-io-error')) takeLarge(data.id)?.(undefined, data.error, data.status);
     if (matches(data, 'native-io-empty')) takeLarge(data.id)?.(new ArrayBuffer(0));
+    if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
     if (matches(data, 'native-io-drop')) {
       for (const { source, target } of frames()) source.postMessage(message('drop', { paths: data.paths, folderUri: workspaceRoot() }), target);
     }
@@ -130,6 +131,14 @@
       throw providerError(String(error));
     }
   }
+
+  globalThis.__nativeOpenFiles = multiple => new Promise((resolve, reject) => {
+    const id = crypto.randomUUID();
+    // A native modal picker has no renderer-side deadline; the page owns cancellation.
+    large.set(id, { reply: (resources, error) => error ? reject(new Error(error)) : resolve(resources?.length ? resources : undefined), timer: 0 });
+    try { webview.postMessage(message('native-io-open-files', { id, multiple: !!multiple })); }
+    catch (error) { takeLarge(id)?.(undefined, String(error)); }
+  });
 
   // Pinned internal embedding seam: called before the stock remote provider is registered.
   globalThis.__nativeWorkspaceProvider = (original, parseGlob) => {
