@@ -65,6 +65,172 @@ mod safety {
     }
 
     #[test]
+    fn external_grants_allow_only_exact_file_read_save_and_watch() {
+        use management::Value;
+        use std::io::ErrorKind;
+
+        let fixture = Fixture::new();
+        let workspace = fixture.0.join("workspace");
+        let external = fixture.0.canonicalize().unwrap().join("external");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&external).unwrap();
+        let selected = external.join("selected.txt");
+        let sibling = external.join("sibling.txt");
+        fs::write(&selected, b"before").unwrap();
+        fs::write(&sibling, b"sibling").unwrap();
+        let io = native_io::NativeIo::new(&workspace, "http://localhost:8015/").unwrap();
+        let resource = io
+            .register_external_file(&selected, "localhost:8015")
+            .unwrap();
+        let call = |data: &service_data::Data, method, args| {
+            data.route("remoteFilesystem", method, &Value::Array(args))
+        };
+        let mut data = fixture.load().unwrap();
+        assert_eq!(
+            call(
+                &data,
+                "readFile",
+                vec![resource.clone().into(), Value::Undefined]
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+        data.set_external_files(io.external_files());
+        let read = call(
+            &data,
+            "readFile",
+            vec![resource.clone().into(), Value::Undefined],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read, Value::Buffer(b"before".to_vec()));
+        let stat = call(&data, "stat", vec![resource.clone().into()])
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(stat["type"], 1);
+        let options = json!({"create":true,"overwrite":true,"atomic":false,"unlock":false});
+        call(
+            &data,
+            "writeFile",
+            vec![
+                resource.clone().into(),
+                Value::Buffer(b"after".to_vec()),
+                options.clone().into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&selected).unwrap(), b"after");
+        call(
+            &data,
+            "watch",
+            vec![
+                json!("session").into(),
+                json!("request").into(),
+                resource.clone().into(),
+                json!({"recursive":false}).into(),
+            ],
+        )
+        .unwrap();
+        call(
+            &data,
+            "unwatch",
+            vec![json!("session").into(), json!("request").into()],
+        )
+        .unwrap();
+
+        let mut sibling_resource = resource.clone();
+        sibling_resource["path"] = json!(resource["path"]
+            .as_str()
+            .unwrap()
+            .replace("selected.txt", "sibling.txt"));
+        let mut parent_resource = resource.clone();
+        parent_resource["path"] = json!(resource["path"]
+            .as_str()
+            .unwrap()
+            .replace("/selected.txt", ""));
+        assert_eq!(
+            call(
+                &data,
+                "readFile",
+                vec![sibling_resource.clone().into(), Value::Undefined]
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            call(
+                &data,
+                "writeFile",
+                vec![
+                    sibling_resource.into(),
+                    Value::Buffer(b"denied".to_vec()),
+                    options.into()
+                ]
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            call(&data, "readdir", vec![parent_resource.into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            call(&data, "mkdir", vec![resource.clone().into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            call(
+                &data,
+                "delete",
+                vec![
+                    resource.clone().into(),
+                    json!({"recursive":false,"atomic":false,"useTrash":false}).into()
+                ]
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            call(
+                &data,
+                "rename",
+                vec![
+                    resource.clone().into(),
+                    resource.clone().into(),
+                    json!({"overwrite":false}).into()
+                ]
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+        let new_data = fixture.load().unwrap();
+        assert_eq!(
+            call(
+                &new_data,
+                "readFile",
+                vec![resource.into(), Value::Undefined]
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::PermissionDenied,
+            "grants must not survive a new host Data instance"
+        );
+    }
+
+    #[test]
     fn get_installed_selects_type_and_rejects_foreign_profiles() {
         use management::Value;
         use std::io::ErrorKind;

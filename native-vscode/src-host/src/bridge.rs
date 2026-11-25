@@ -16,6 +16,7 @@ pub async fn run(
     signer_script: PathBuf,
     extension: Option<Arc<str>>,
     workspace: Option<PathBuf>,
+    external: crate::native_io::ExternalFiles,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() || !upstream.ip().is_loopback() {
@@ -26,11 +27,9 @@ pub async fn run(
         .into());
     }
     let (stop, stopped) = watch::channel(false);
-    let data = Arc::new(Data::load_with_shutdown(
-        &vendor,
-        &authority,
-        stopped.clone(),
-    )?);
+    let mut loaded = Data::load_with_shutdown(&vendor, &authority, stopped.clone())?;
+    loaded.set_external_files(external);
+    let data = Arc::new(loaded);
     let resource_root = vendor
         .parent()
         .ok_or_else(|| {

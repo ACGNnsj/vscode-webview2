@@ -66,7 +66,10 @@ pub struct NativeIo {
     channel: String,
     script: String,
     transfers: Limiter,
+    external: ExternalFiles,
 }
+
+pub type ExternalFiles = Arc<std::sync::Mutex<Vec<PathBuf>>>;
 
 /// Bounds concurrent transfers without failing the surplus. The Workbench opens
 /// dozens of them at once during startup, so a hard cap turned into HTTP 503.
@@ -179,7 +182,26 @@ impl NativeIo {
             channel,
             script,
             transfers: Limiter::new(16),
+            external: ExternalFiles::default(),
         })
+    }
+
+    pub fn external_files(&self) -> ExternalFiles {
+        self.external.clone()
+    }
+
+    pub fn register_external_file(&self, path: &Path, authority: &str) -> io::Result<Value> {
+        let _locked = LockedPath::new(path, false)?;
+        let file = open_no_follow(path, OpenOptions::new().read(true))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = final_path(&file)?;
+        let mut grants = self.external.lock().unwrap();
+        if !grants.contains(&path) {
+            grants.push(path.clone());
+        }
+        Ok(uri(&path, authority))
     }
 
     pub fn extension_script(&self) -> &str {
@@ -631,6 +653,17 @@ impl NativeIo {
     }
 }
 
+pub(crate) fn uri(path: &Path, authority: &str) -> Value {
+    let text = path.to_string_lossy().replace(char::from(92), "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = if text.as_bytes().get(1) == Some(&b':') {
+        format!("/{}{}", text[..1].to_lowercase(), &text[1..])
+    } else {
+        text.to_owned()
+    };
+    json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
+}
+
 fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
@@ -1000,6 +1033,42 @@ mod tests {
                 dir
             }
         }
+    }
+
+    #[test]
+    fn registers_only_exact_regular_files() -> io::Result<()> {
+        let root = scratch_root(&format!("native-grant-{}", rand::random::<u64>()));
+        let external = root.with_extension("external");
+        let result = (|| {
+            fs::create_dir(&external)?;
+            let selected = external.join("selected.txt");
+            fs::write(&selected, b"selected")?;
+            fs::create_dir(external.join("directory"))?;
+            let io = NativeIo::new(&root, "http://localhost:12345/")?;
+            let resource = io.register_external_file(&selected, "localhost:12345")?;
+            assert_eq!(resource["scheme"], "vscode-remote");
+            assert_eq!(resource["authority"], "localhost:12345");
+            assert!(resource["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/selected.txt"));
+            assert_eq!(io.external.lock().unwrap().len(), 1);
+            io.register_external_file(&selected, "localhost:12345")?;
+            assert_eq!(io.external.lock().unwrap().len(), 1, "duplicate grant");
+            assert!(io
+                .register_external_file(&external, "localhost:12345")
+                .is_err());
+            assert!(io
+                .register_external_file(&external.join("directory"), "localhost:12345")
+                .is_err());
+            assert!(io
+                .register_external_file(&external.join("missing.txt"), "localhost:12345")
+                .is_err());
+            assert_eq!(io.external.lock().unwrap().len(), 1);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root).and_then(|_| fs::remove_dir_all(&external));
+        result.and(cleanup)
     }
 
     #[test]

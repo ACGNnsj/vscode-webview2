@@ -90,6 +90,7 @@ impl Desktop {
                 let url = format!("http://{authority}/");
                 let native_io = crate::native_io::NativeIo::new(&workspace, &url)?;
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
+                let external = native_io.external_files();
                 ready
                     .send(Ok((url, native_io)))
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
@@ -101,6 +102,7 @@ impl Desktop {
                     scripts.join("vsda-stdio.cjs"),
                     Some(extension),
                     Some(workspace),
+                    external,
                     stopped,
                 )
                 .await;

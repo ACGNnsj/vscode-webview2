@@ -2,7 +2,7 @@ use crate::{
     management::{Event, Value as WireValue},
     native_io::{
         delete_locked, leaf_metadata, open_for_change, open_no_follow, rename_handle,
-        validate_name, LockedPath, NativeIo,
+        uri, validate_name, ExternalFiles, LockedPath, NativeIo,
     },
 };
 use serde_json::{json, Value};
@@ -29,6 +29,7 @@ pub struct Data {
     _state_dirs: Vec<File>,
     vendor: PathBuf,
     authority: String,
+    external: ExternalFiles,
 }
 
 /// Upstream sends a webview sub-resource as path "/vscode-resource" plus the
@@ -67,17 +68,6 @@ fn decode_percent(value: &str) -> Option<String> {
         }
     }
     String::from_utf8(decoded).ok()
-}
-
-fn uri(path: &Path, authority: &str) -> Value {
-    let text = path.to_string_lossy().replace(char::from(92), "/");
-    let text = text.strip_prefix("//?/").unwrap_or(&text);
-    let text = if text.as_bytes().get(1) == Some(&b':') {
-        format!("/{}{}", text[..1].to_lowercase(), &text[1..])
-    } else {
-        text.to_owned()
-    };
-    json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
 }
 
 impl Data {
@@ -143,7 +133,12 @@ impl Data {
             _state_dirs: state_dirs,
             vendor,
             authority: authority.to_owned(),
+            external: ExternalFiles::default(),
         })
+    }
+
+    pub fn set_external_files(&mut self, external: ExternalFiles) {
+        self.external = external;
     }
 
     pub fn route(
@@ -311,7 +306,7 @@ impl Data {
 
     fn extension_index(&self, resource: &Value) -> Result<PathBuf> {
         // path() enforces the scheme, authority and storage roots.
-        let path = self.path(&resource.clone().into(), false)?;
+        let path = self.path(&resource.clone().into(), false, false)?;
         let directory = self.state.join("extensions");
         if path == directory.join("extensions.json") {
             return Ok(directory);
@@ -380,7 +375,7 @@ impl Data {
                 let WireValue::Array(args) = args else {
                     return Err(invalid());
                 };
-                let vsix = self.path(args.first().ok_or_else(invalid)?, false)?;
+                let vsix = self.path(args.first().ok_or_else(invalid)?, false, false)?;
                 return Ok(Some(crate::vsix::manifest(&vsix)?.into()));
             }
             "install" => return self.install_vsix(args),
@@ -604,7 +599,7 @@ impl Data {
             return Err(invalid());
         };
         let source = args.first().ok_or_else(invalid)?;
-        let vsix = self.path(source, false)?;
+        let vsix = self.path(source, false, false)?;
         let options = args
             .get(1)
             .and_then(|value| value.json().ok())
@@ -693,7 +688,7 @@ impl Data {
         Err(error)
     }
 
-    fn path(&self, resource: &WireValue, write: bool) -> Result<PathBuf> {
+    fn path(&self, resource: &WireValue, write: bool, external_write: bool) -> Result<PathBuf> {
         let resource = resource.json()?;
         let denied = || {
             Error::new(
@@ -761,6 +756,21 @@ impl Data {
             }
             return Ok(target);
         }
+        for grant in self.external.lock().unwrap().iter() {
+            let grant_uri = uri(grant, &self.authority);
+            let grant_path = grant_uri["path"].as_str().ok_or_else(denied)?;
+            let matches = if cfg!(windows) {
+                path.eq_ignore_ascii_case(grant_path)
+            } else {
+                path == grant_path
+            };
+            if matches {
+                if write && !external_write {
+                    return Err(denied());
+                }
+                return Ok(grant.clone());
+            }
+        }
         Err(denied())
     }
 
@@ -799,7 +809,7 @@ impl Data {
                 .cloned()
                 .unwrap_or(Value::Null);
             let recursive = options["recursive"].as_bool().unwrap_or(false);
-            let path = self.path(&args[2], false)?;
+            let path = self.path(&args[2], false, false)?;
             // A watched file is observed through its directory. Anything that does
             // not exist yet (a .vscode folder the workspace never created) is
             // watched at the nearest existing ancestor, like upstream does.
@@ -861,7 +871,7 @@ impl Data {
             return Err(invalid());
         }
         let write = matches!(method, "writeFile" | "mkdir" | "rename" | "delete");
-        let path = self.path(&args[0], write)?;
+        let path = self.path(&args[0], write, method == "writeFile")?;
         let locked = || LockedPath::new(&path, false);
         let boolean = |value: &Value, key: &str| value[key].as_bool().ok_or_else(invalid);
         let result = match method {
@@ -942,7 +952,7 @@ impl Data {
                 return Ok(None);
             }
             "rename" => {
-                let target = self.path(&args[1], true)?;
+                let target = self.path(&args[1], true, false)?;
                 let overwrite = boolean(args[2].json()?, "overwrite")?;
                 if path == target {
                     return Ok(None);
