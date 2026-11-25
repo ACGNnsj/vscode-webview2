@@ -158,19 +158,22 @@ async function main() {
   await provider.rename(uri('-sibling/a'), uri('-sibling/b'), {});
   assert.equal(delegated.at(-1)[0], 'rename');
   const module = { exports: {} };
-  const vscode = { Uri: { from: value => value, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }) },
+  const fromCalls = [];
+  const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }) },
     commands: { executeCommand(name, value) { assert.equal(name, 'vscode.open'); opened.push(value); } },
     window: { showWarningMessage(text) { warnings.push(text); } },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode }));
   const context = { subscriptions: [] };
   module.exports.activate(context);
-  webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: ['test.bin'] } });
+  const external = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/outside.txt' };
+  webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: ['test.bin'], resources: [external] } });
   await new Promise(queueMicrotask);
-  assert.deepEqual(opened[0], uri('/test.bin'));
-  webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: [] } });
+  assert.deepEqual(opened.slice(0, 2), [uri('/test.bin'), external]);
+  assert(fromCalls.includes(external));
+  webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: [], resources: [] } });
   await new Promise(queueMicrotask);
-  assert.match(warnings[0], /workspace/);
+  assert.match(warnings[0], /existing file/);
   for (const item of context.subscriptions) item.dispose();
   console.log('Native composite provider, SharedBuffer, boundary, delegation, events and drop checks passed');
 }

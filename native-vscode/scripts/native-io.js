@@ -26,10 +26,13 @@
       const channel = new BroadcastChannel(channelName);
       channel.onmessage = ({ data }) => {
         if (!matches(data, 'drop')) return;
-        if (!data.paths.length) void vscode.window.showWarningMessage('Drop an existing file from the current workspace.');
-        if (!data.folderUri) return;
-        const root = vscode.Uri.from(data.folderUri);
-        for (const path of data.paths) void vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(root, path));
+        const resources = Array.isArray(data.resources) ? data.resources : [];
+        if (!data.paths.length && !resources.length) void vscode.window.showWarningMessage('Drop an existing file.');
+        if (data.folderUri) {
+          const root = vscode.Uri.from(data.folderUri);
+          for (const path of data.paths) void vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(root, path));
+        }
+        for (const resource of resources) void vscode.commands.executeCommand('vscode.open', vscode.Uri.from(resource));
       };
       context.subscriptions.push({ dispose() { channel.close(); } });
     };
@@ -74,7 +77,7 @@
     if (matches(data, 'native-io-empty')) takeLarge(data.id)?.(new ArrayBuffer(0));
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
     if (matches(data, 'native-io-drop')) {
-      for (const { source, target } of frames()) source.postMessage(message('drop', { paths: data.paths, folderUri: workspaceRoot() }), target);
+      for (const { source, target } of frames()) source.postMessage(message('drop', { paths: data.paths, resources: data.resources || [], folderUri: workspaceRoot() }), target);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {

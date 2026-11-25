@@ -567,7 +567,7 @@ impl NativeIo {
                 };
                 post(&sender, &value)?;
             } else if kind == "native-io-drop" {
-                let result = state.drop_paths(&args).map(|paths| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths}));
+                let result = state.drop_paths(&args).map(|(paths, resources)| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources}));
                 match result {
                     Ok(value) => post(&sender, &value)?,
                     Err(e) => eprintln!("native drop: {e}"),
@@ -679,10 +679,34 @@ impl NativeIo {
             .collect()
     }
 
+    fn drop_path(
+        &self,
+        path: &Path,
+        authority: &str,
+    ) -> io::Result<(Option<String>, Option<Value>)> {
+        let _locked = LockedPath::new(path, false)?;
+        let file = open_no_follow(path, OpenOptions::new().read(true))?;
+        if !file.metadata()?.is_file() {
+            return Ok((None, None));
+        }
+        let absolute = final_path(&file)?;
+        if let Ok(relative) = absolute.strip_prefix(self.root.as_path()) {
+            let Some(relative) = relative.to_str().map(|p| p.replace(char::from(92), "/")) else {
+                return Ok((None, None));
+            };
+            return Ok(if self.locked(&relative, false).is_ok() {
+                (Some(relative), None)
+            } else {
+                (None, None)
+            });
+        }
+        Ok((None, Some(self.register_external_file(path, authority)?)))
+    }
+
     fn drop_paths(
         &self,
         args: &ICoreWebView2WebMessageReceivedEventArgs,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    ) -> Result<(Vec<String>, Vec<Value>), Box<dyn std::error::Error>> {
         let args: ICoreWebView2WebMessageReceivedEventArgs2 = args.cast()?;
         // SAFETY: WebView2-provided collection and initialized outputs, UI apartment.
         let objects = unsafe { args.AdditionalObjects()? };
@@ -694,6 +718,8 @@ impl NativeIo {
             return Err("too many dropped files".into());
         }
         let mut paths = Vec::new();
+        let mut resources = Vec::new();
+        let authority = self.origin.trim_start_matches("http://");
         for i in 0..count {
             // SAFETY: i is bounded by the observed collection count.
             let file: ICoreWebView2File = unsafe { objects.GetValueAtIndex(i)? }.cast()?;
@@ -703,22 +729,13 @@ impl NativeIo {
                 file.Path(&mut path)?;
             }
             let path = PathBuf::from(take_pwstr(path));
-            let Ok(file) = self.open_leaf(&path, OpenOptions::new().read(true)) else {
-                continue;
-            };
-            if !file.metadata()?.is_file() {
-                continue;
-            }
-            let absolute = final_path(&file)?;
-            let relative = absolute.strip_prefix(self.root.as_path())?;
-            let Some(relative) = relative.to_str().map(|p| p.replace('\\', "/")) else {
-                continue;
-            };
-            if self.locked(&relative, false).is_ok() {
-                paths.push(relative);
+            match self.drop_path(&path, authority) {
+                Ok((Some(path), None)) => paths.push(path),
+                Ok((None, Some(resource))) => resources.push(resource),
+                _ => {}
             }
         }
-        Ok(paths)
+        Ok((paths, resources))
     }
 }
 
@@ -1154,6 +1171,33 @@ mod tests {
             windows::core::HRESULT(0x80004005u32 as i32),
             "failure",
         )));
+    }
+
+    #[test]
+    fn separates_workspace_and_external_drops() -> io::Result<()> {
+        let root = scratch_root(&format!("native-drop-{}", rand::random::<u64>()));
+        let external = root.with_extension("external");
+        let result = (|| {
+            fs::create_dir(&external)?;
+            let inside = root.join("inside.txt");
+            let selected = external.join("selected.txt");
+            fs::write(&inside, b"inside")?;
+            fs::write(&selected, b"selected")?;
+            let io = NativeIo::new(&root, "http://localhost:12345/")?;
+            let (path, resource) = io.drop_path(&inside, "localhost:12345")?;
+            assert_eq!(path.as_deref(), Some("inside.txt"));
+            assert!(resource.is_none());
+            let (path, resource) = io.drop_path(&selected, "localhost:12345")?;
+            assert!(path.is_none());
+            assert!(resource.unwrap()["path"].as_str().unwrap().ends_with("/selected.txt"));
+            let (path, resource) = io.drop_path(&external, "localhost:12345")?;
+            assert!(path.is_none() && resource.is_none());
+            assert!(io.drop_path(&external.join("missing.txt"), "localhost:12345").is_err());
+            assert_eq!(io.external.lock().unwrap().len(), 1);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root).and_then(|_| fs::remove_dir_all(&external));
+        result.and(cleanup)
     }
 
     #[test]
