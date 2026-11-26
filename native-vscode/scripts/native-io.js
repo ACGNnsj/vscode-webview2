@@ -30,11 +30,12 @@
         if (!data.paths.length && !resources.length) void vscode.window.showWarningMessage('Drop an existing file.');
         if (data.folderUri) {
           const root = vscode.Uri.from(data.folderUri);
-          for (const path of data.paths) void vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(root, path));
+          for (const path of data.paths) void vscode.commands.executeCommand('vscode.open', vscode.Uri.joinPath(root, path), { preview: false });
         }
-        for (const resource of resources) void vscode.commands.executeCommand('vscode.open', vscode.Uri.from(resource));
+        for (const resource of resources) void vscode.commands.executeCommand('vscode.open', vscode.Uri.from(resource), { preview: false });
       };
-      context.subscriptions.push({ dispose() { channel.close(); } });
+      channel.postMessage(message('ready'));
+      context.subscriptions.push({ dispose() { channel.postMessage(message('dispose')); channel.close(); } });
     };
     return;
   }
@@ -46,7 +47,7 @@
     // frame relays requests across the origin boundary, to the Workbench parent.
     const channel = new BroadcastChannel(channelName);
     channel.onmessage = ({ data }) => {
-      if (matches(data, 'request')) parent.postMessage(data, origin);
+        if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose')) parent.postMessage(data, origin);
     };
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
@@ -60,6 +61,8 @@
   if (location.origin !== origin || !window.chrome?.webview) return;
   const webview = window.chrome.webview;
   const large = new Map();
+  const pendingDrops = [];
+  let dropRelay;
   const frames = () => Array.from(document.querySelectorAll('iframe'), frame => ({
     source: frame.contentWindow, target: workerUrl(frame.src)?.origin
   })).filter(frame => frame.source && frame.target);
@@ -77,7 +80,10 @@
     if (matches(data, 'native-io-empty')) takeLarge(data.id)?.(new ArrayBuffer(0));
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
     if (matches(data, 'native-io-drop')) {
-      for (const { source, target } of frames()) source.postMessage(message('drop', { paths: data.paths, resources: data.resources || [], folderUri: workspaceRoot() }), target);
+      const drop = message('drop', { paths: data.paths, resources: data.resources || [], folderUri: workspaceRoot() });
+      if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
+      if (dropRelay) dropRelay.source.postMessage(drop, dropRelay.target);
+      else pendingDrops.push(drop);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {
@@ -123,7 +129,7 @@
           const reply = (value, error, status) => error ? reject(providerError(error, status)) : resolve(value);
           const timer = setTimeout(() => takeLarge(id)?.(undefined, 'Native I/O timed out'), timeout);
           large.set(id, { reply, timer });
-          try { webview.postMessage(message('native-io-read', { id, path })); }
+          try { webview.postMessage(JSON.stringify(message('native-io-read', { id, path }))); }
           catch (error) { takeLarge(id)?.(undefined, String(error)); }
         });
       }
@@ -139,7 +145,7 @@
     const id = crypto.randomUUID();
     // A native modal picker has no renderer-side deadline; the page owns cancellation.
     large.set(id, { reply: (resources, error) => error ? reject(new Error(error)) : resolve(resources?.length ? resources : undefined), timer: 0 });
-    try { webview.postMessage(message('native-io-open-files', { id, multiple: !!multiple })); }
+    try { webview.postMessage(JSON.stringify(message('native-io-open-files', { id, multiple: !!multiple }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
   });
 
@@ -237,6 +243,20 @@
   };
   addEventListener('message', async event => {
     const { data, source, origin: target } = event;
+    if (matches(data, 'dispose')) {
+      if (dropRelay?.source === source && dropRelay.target === target) {
+        event.stopImmediatePropagation();
+        dropRelay = undefined;
+      }
+      return;
+    }
+    if (matches(data, 'ready')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      dropRelay = { source, target };
+      for (const drop of pendingDrops.splice(0)) source.postMessage(drop, target);
+      return;
+    }
     if (!matches(data, 'request') || typeof data.id !== 'string' || data.id.length >= 128 ||
         !frames().some(frame => frame.source === source && frame.target === target)) return;
     event.stopImmediatePropagation();
@@ -251,6 +271,8 @@
     const files = Array.from(event.dataTransfer?.files || []);
     if (!files.length || !webview.postMessageWithAdditionalObjects) return;
     event.preventDefault(); event.stopImmediatePropagation();
-    webview.postMessageWithAdditionalObjects(message('native-io-drop'), files);
+    webview.postMessageWithAdditionalObjects(JSON.stringify(message('native-io-drop')), files);
+    // The capture listener prevents the overlay's own drop handler; use its official dragend cleanup.
+    document.getElementById('monaco-workbench-editor-drop-overlay')?.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: event.dataTransfer }));
   }, true);
 })();

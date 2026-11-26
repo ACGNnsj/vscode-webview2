@@ -192,3 +192,26 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn scanned_native_fs_activates_drop_relay() -> std::io::Result<()> {
+    let root = Fixture(scratch("native-fs-extension"));
+    let state = root.0.join("state");
+    let directory = state.join("extensions");
+    let package = directory.join("vscode.vscode-test-web-fs-0.0.1");
+    fs::create_dir_all(&package)?;
+    fs::write(
+        package.join("package.json"),
+        json!({"publisher":"vscode","name":"vscode-test-web-fs","version":"0.0.1","activationEvents":["onFileSystem:vscode-test-web"]}).to_string(),
+    )?;
+    fs::write(
+        directory.join("extensions.json"),
+        json!([{"identifier":{"id":"vscode.vscode-test-web-fs"},"relativeLocation":"vscode.vscode-test-web-fs-0.0.1","version":"0.0.1"}]).to_string(),
+    )?;
+    let inventory = Extensions::new(&root.0.join("vendor"), &state, "localhost:8015")?;
+    assert_eq!(
+        inventory.scanned()?[0]["activationEvents"],
+        json!(["onFileSystem:vscode-test-web", "*"])
+    );
+    Ok(())
+}

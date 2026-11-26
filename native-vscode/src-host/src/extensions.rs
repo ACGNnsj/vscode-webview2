@@ -9,6 +9,12 @@ use std::{
 
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) fn native_drop_activation(events: &mut Vec<Value>) {
+    if !events.iter().any(|event| event == "*") {
+        events.push(Value::String("*".to_owned()));
+    }
+}
+
 pub struct Extensions {
     directory: PathBuf,
     authority: String,
@@ -39,6 +45,12 @@ impl Extensions {
         for extension in &mut result {
             let mut manifest = extension["manifest"].take();
             manifest["id"] = extension["identifier"]["id"].clone();
+            if manifest["id"] == "vscode.vscode-test-web-fs" {
+                let events = manifest["activationEvents"]
+                    .as_array_mut()
+                    .ok_or_else(|| invalid("native fs activationEvents must be an array"))?;
+                native_drop_activation(events);
+            }
             manifest["identifier"] = extension["identifier"].clone();
             manifest["isBuiltin"] = json!(extension["type"] == 0);
             manifest["isUserBuiltin"] =

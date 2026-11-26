@@ -25,7 +25,7 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
             "unsupported native Workbench file-dialog seam",
         ));
     }
-    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(A.revive)}let t=this.getFilePickerWindow();", 1))
+    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(A.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
 }
 
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {

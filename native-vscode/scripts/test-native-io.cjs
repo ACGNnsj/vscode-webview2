@@ -13,6 +13,9 @@ async function main() {
     .replace('__NATIVE_IO_ORIGIN__', origin).replace('__NATIVE_IO_CHANNEL__', channel);
   const frameUrl = workerOrigin + '/static/build/out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html?parentOrigin=' + encodeURIComponent(origin);
   const listeners = [{}, {}];
+  const documentListeners = {};
+  let overlayDisposed = false;
+  const overlay = { dispatchEvent(event) { if (event.type === 'dragend') overlayDisposed = true; } };
   const send = (index, data, source, origin) => listeners[index].message?.({ data, source, origin, stopImmediatePropagation() {} });
   const top = { postMessage(data, target) { assert.equal(target, origin); send(0, data, frame, workerOrigin); } };
   const frame = { postMessage(data, target) { assert.equal(target, workerOrigin); send(1, data, top, origin); } };
@@ -28,13 +31,15 @@ async function main() {
     }, ...extra
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
-  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [];
+  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
   const pickerResults = [];
   const webviewListeners = {};
   let released = 0;
   top.chrome = { webview: {
     addEventListener(name, fn) { webviewListeners[name] = fn; },
     postMessage(data) {
+      assert.equal(typeof data, 'string');
+      data = JSON.parse(data);
       assert.equal(data.channel, channel);
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
@@ -46,12 +51,14 @@ async function main() {
       new Uint8Array(buffer)[65536] = 255;
       webviewListeners.sharedbufferreceived({ additionalData: data, getBuffer: () => buffer });
     },
+    postMessageWithAdditionalObjects(data, files) { assert.equal(typeof data, 'string'); assert.equal(files.length, 1); },
     releaseBuffer(buffer) { ++released; new Uint8Array(buffer).fill(0); }
   } };
   const sandbox = makeContext(origin, {
     window: top, parent: top, addEventListener: (name, fn) => listeners[0][name] = fn,
-    document: { addEventListener() {}, querySelectorAll: () => [{ contentWindow: frame, src: frameUrl }],
-      getElementById(id) { assert.equal(id, 'vscode-workbench-web-configuration'); return { getAttribute: () => JSON.stringify({ folderUri: root }) }; } },
+    DragEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
+    document: { addEventListener(name, fn) { documentListeners[name] = fn; }, querySelectorAll: () => [{ contentWindow: frame, src: frameUrl }],
+      getElementById(id) { if (id === 'monaco-workbench-editor-drop-overlay') return overlay; assert.equal(id, 'vscode-workbench-web-configuration'); return { getAttribute: () => JSON.stringify({ folderUri: root }) }; } },
     async fetch(url, opts) {
       assert.equal(url, 'http://nativeio.localhost/io/' + channel);
       assert.equal(opts.method, 'POST');
@@ -157,24 +164,41 @@ async function main() {
   for (const method of ['stat', 'readdir', 'writeFile', 'mkdir', 'delete']) await provider[method](uri('-sibling'), bytes, {});
   await provider.rename(uri('-sibling/a'), uri('-sibling/b'), {});
   assert.equal(delegated.at(-1)[0], 'rename');
+  const earlyExternal = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/early.txt' };
+  webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: ['early.bin'], resources: [earlyExternal] } });
+  await new Promise(queueMicrotask);
+  assert.deepEqual(opened, []);
   const module = { exports: {} };
   const fromCalls = [];
   const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }) },
-    commands: { executeCommand(name, value) { assert.equal(name, 'vscode.open'); opened.push(value); } },
+    commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); } },
     window: { showWarningMessage(text) { warnings.push(text); } },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode }));
   const context = { subscriptions: [] };
   module.exports.activate(context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened.slice(0, 2), [uri('/early.bin'), earlyExternal]);
   const external = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/outside.txt' };
   webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: ['test.bin'], resources: [external] } });
   await new Promise(queueMicrotask);
-  assert.deepEqual(opened.slice(0, 2), [uri('/test.bin'), external]);
+  assert.deepEqual(opened.slice(2, 4), [uri('/test.bin'), external]);
+  assert(openOptions.every(options => options?.preview === false), 'mixed drops must not replace each other in a preview tab');
   assert(fromCalls.includes(external));
   webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: [], resources: [] } });
   await new Promise(queueMicrotask);
   assert.match(warnings[0], /existing file/);
+  documentListeners.drop({ dataTransfer: { files: [{}] }, preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(overlayDisposed, true, 'native drop must run the official overlay cleanup');
   for (const item of context.subscriptions) item.dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  const restartedExternal = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/restart.txt' };
+  webviewListeners.message({ data: { kind: 'native-io-drop', channel, paths: ['restart.bin'], resources: [restartedExternal] } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened.length, 4, 'a disposed extension must not receive a stale-relay drop');
+  module.exports.activate(context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened.slice(4), [uri('/restart.bin'), restartedExternal], 'a drop queued during extension restart must open after the next ready');
   console.log('Native composite provider, SharedBuffer, boundary, delegation, events and drop checks passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

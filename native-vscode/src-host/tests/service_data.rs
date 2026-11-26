@@ -124,6 +124,51 @@ mod safety {
         )
         .unwrap();
         assert_eq!(fs::read(&selected).unwrap(), b"after");
+        let mut file_resource = resource.clone();
+        file_resource["scheme"] = json!("file");
+        file_resource["authority"] = json!("foreign");
+        for (method, args) in [
+            (
+                "readFile",
+                vec![file_resource.clone().into(), Value::Undefined],
+            ),
+            ("stat", vec![file_resource.clone().into()]),
+            (
+                "writeFile",
+                vec![
+                    file_resource.clone().into(),
+                    Value::Buffer(b"denied".to_vec()),
+                    options.clone().into(),
+                ],
+            ),
+            (
+                "watch",
+                vec![
+                    json!("foreign-session").into(),
+                    json!("foreign-request").into(),
+                    file_resource.clone().into(),
+                    json!({"recursive":false}).into(),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                call(&data, method, args).unwrap_err().kind(),
+                ErrorKind::PermissionDenied,
+                "file grants must reject a foreign authority for {method}"
+            );
+        }
+        file_resource["authority"] = json!("");
+        assert_eq!(
+            call(
+                &data,
+                "readFile",
+                vec![file_resource.into(), Value::Undefined]
+            )
+            .unwrap()
+            .unwrap(),
+            Value::Buffer(b"after".to_vec()),
+            "an authority-less file URI retains the existing local-file behavior"
+        );
         call(
             &data,
             "watch",
@@ -227,6 +272,52 @@ mod safety {
             .kind(),
             ErrorKind::PermissionDenied,
             "grants must not survive a new host Data instance"
+        );
+    }
+
+    #[test]
+    fn replaced_external_grant_cannot_expose_a_directory() {
+        use management::Value;
+        use std::io::ErrorKind;
+
+        let fixture = Fixture::new();
+        let workspace = fixture.0.join("workspace");
+        let external = fixture.0.canonicalize().unwrap().join("external");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&external).unwrap();
+        let selected = external.join("selected.txt");
+        fs::write(&selected, b"before").unwrap();
+        let io = native_io::NativeIo::new(&workspace, "http://localhost:8015/").unwrap();
+        let resource = io
+            .register_external_file(&selected, "localhost:8015")
+            .unwrap();
+        let mut data = fixture.load().unwrap();
+        data.set_external_files(io.external_files());
+        fs::remove_file(&selected).unwrap();
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("descendant.txt"), b"not granted").unwrap();
+        let call = |method, args| {
+            data.route("remoteFilesystem", method, &Value::Array(args))
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(
+            call("readdir", vec![resource.clone().into()]),
+            ErrorKind::PermissionDenied,
+            "a file grant must not become a directory grant"
+        );
+        assert_eq!(
+            call(
+                "watch",
+                vec![
+                    json!("session").into(),
+                    json!("request").into(),
+                    resource.into(),
+                    json!({"recursive":true}).into(),
+                ],
+            ),
+            ErrorKind::PermissionDenied,
+            "a file grant must not watch descendants after replacement"
         );
     }
 

@@ -47,7 +47,7 @@ Alternative B, drag-only authorization, remains smaller but leaves Ctrl+O unable
 
 The pinned Workbench already routes SimpleFileDialog's Show Local action through fileDialogService.showOpenDialog and then through its normal editor-open path (reference/vscode/src/vs/workbench/services/dialogs/browser/simpleFileDialog.ts:376-385 and :423-442).
 
-workbench_html.rs will rewrite one unique, pinned showOpenDialog bundle seam after shouldUseSimplified and before the browser showOpenFilePicker path:
+workbench_html.rs will rewrite one unique, pinned showOpenDialog bundle seam before shouldUseSimplified and the browser showOpenFilePicker path. Show Local uses the remote schema, which would otherwise select the simplified dialog before reaching the native branch:
 
 - only canSelectFiles calls enter the native branch;
 - the branch calls the injected __nativeOpenFiles bridge;
@@ -134,3 +134,13 @@ Save the native picker, drag, and returned-editor evidence under D:/vscode-webvi
 - Fresh read-only whole-branch review covers the complete diff and explicitly lists declined-to-judge items.
 - Update this design with actual evidence, commit locally in focused tasks, and leave the tracked tree clean.
 - No push or tracker mutation without explicit user authorization.
+
+## Implementation evidence — 2026-11-26
+
+- Real acceptance: D:/vscode-webview2/.scratch/probe-external-file-acceptance.cjs completed opened, saved, picker-cancelled, and mixed-drop-opened with console=[] and pageerrors=[] against a fresh host. A separate CDP Runtime capture also had acceptanceConsoleStacks=[] for events timestamped after the fixture reset; older replayed startup denials were not counted as new acceptance events. D:/vscode-webview2/.scratch/external-file-acceptance.png shows selected.txt, inside.txt, and dropped.txt open together, with dropped.txt containing NATIVE_EXTERNAL_FILE_DROPPED. The selected external file was saved in place and its fixture restored.
+- Authorization: a temporary ExtensionHostWorker-only reference to the real vscode API observed selected.txt readable, while sibling.txt returned NoPermissions (FileSystemError): resource outside advertised filesystem roots. After a host restart, selected.txt returned the same denial. The diagnostic reference was removed before the final acceptance run.
+- UNC: runtime acceptance is not verified. Independent std::fs and OpenOptions probes failed for the pre-existing \\localhost\D$ fixture with os error 65 ("拒绝网络访问。") outside this product. No share was created and no UNC success is claimed.
+- Review hardening: Data::path rejects file URIs with a non-empty authority and rechecks that an exactly matched grant still names a regular file. The drop relay discards a disposed worker and revalidates its frame before forwarding. Regression tests cover wrong-authority operations, file-to-directory replacement, and dispose/drop/reactivate ordering.
+- Full suite: cargo test --locked completed with 77 passed, 0 failed, and 8 vendor/environment tests ignored. node native-vscode/scripts/test-native-io.cjs, node --check native-vscode/scripts/native-io.js, cargo build --locked, and git diff --check passed.
+- Formatting: all changed Rust files except native-vscode/src-host/src/service_data.rs and native-vscode/src-host/tests/service_data.rs pass rustfmt --edition 2021 --check --config skip_children=true. The baseline versions of those two files fail the same whole-file check, so their drift was not reformatted as part of this task. Repository-wide cargo fmt --all -- --check also reports pre-existing drift in unchanged native-vscode/src-host/src/native_watch.rs.
+- Independent whole-diff review: READY, with zero Critical and zero Important findings. Residual Minor limits accepted for this delivery: picker source is not revalidated after the modal dialog; pendingDrops is unbounded and abnormal renderer teardown can leave a stale relay; grant leaf-type revalidation has a local TOCTOU window before descendant metadata/watch use.

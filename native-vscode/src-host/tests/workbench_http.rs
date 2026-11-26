@@ -1,5 +1,7 @@
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
+#[path = "../src/extensions.rs"]
+mod extensions;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/workbench_html.rs"]

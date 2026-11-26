@@ -700,6 +700,7 @@ impl Data {
         let scheme = resource["scheme"].as_str().unwrap_or("");
         if (scheme != "vscode-remote" && scheme != "file")
             || (scheme == "vscode-remote" && resource["authority"] != self.authority)
+            || (scheme == "file" && resource["authority"] != "")
             || resource.get("fragment").is_some_and(|v| v != "")
         {
             return Err(denied());
@@ -765,6 +766,9 @@ impl Data {
                 path == grant_path
             };
             if matches {
+                if !leaf_metadata(grant)?.is_file() {
+                    return Err(denied());
+                }
                 if write && !external_write {
                     return Err(denied());
                 }

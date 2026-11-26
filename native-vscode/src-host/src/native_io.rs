@@ -44,7 +44,10 @@ use windows::{
             FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
             FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE, VOLUME_NAME_DOS,
         },
-        System::{Com::{CoCreateInstance, CLSCTX_INPROC_SERVER}, IO::IO_STATUS_BLOCK},
+        System::{
+            Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+            IO::IO_STATUS_BLOCK,
+        },
         UI::Shell::{
             FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
             FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
@@ -456,7 +459,7 @@ impl NativeIo {
                                 io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
                             ) =>
                         {
-                            continue
+                            continue;
                         }
                         Err(e) => return Err(e),
                     }
@@ -514,6 +517,7 @@ impl NativeIo {
         &self,
         webview: &WebView,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
+        open_files: impl Fn(String, bool) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
     ) -> windows::core::Result<Registration> {
         let state = self.clone();
@@ -532,7 +536,8 @@ impl NativeIo {
             unsafe {
                 args.Source(&mut source)?;
             }
-            if !state.allowed_source(&take_pwstr(source)) {
+            let source = take_pwstr(source);
+            if !state.allowed_source(&source) {
                 return Ok(());
             }
             let mut text = PWSTR::null();
@@ -540,7 +545,8 @@ impl NativeIo {
             unsafe {
                 args.WebMessageAsJson(&mut text)?;
             }
-            let Ok(data) = serde_json::from_str::<Value>(&take_pwstr(text)) else {
+            let text = take_pwstr(text);
+            let Some(data) = parse_web_message(&text) else {
                 return Ok(());
             };
             if data["channel"].as_str() != Some(&state.channel) {
@@ -551,21 +557,9 @@ impl NativeIo {
                 let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
                     return Ok(());
                 };
-                let result = state
-                    .select_files(&controller, data["multiple"].as_bool().unwrap_or(false))
-                    .and_then(|paths| {
-                        let authority = state.origin.trim_start_matches("http://");
-                        paths
-                            .iter()
-                            .map(|path| state.register_external_file(path, authority))
-                            .collect::<io::Result<Vec<_>>>()
-                            .map_err(Into::into)
-                    });
-                let value = match result {
-                    Ok(resources) => json!({"kind":"native-io-open-files-result","channel":state.channel,"id":id,"resources":resources}),
-                    Err(error) => json!({"kind":"native-io-open-files-result","channel":state.channel,"id":id,"error":error.to_string()}),
-                };
-                post(&sender, &value)?;
+                // A modal shell dialog must not run inside WebMessageReceived:
+                // WebView2 waits for this callback before continuing its UI work.
+                open_files(id.to_owned(), data["multiple"].as_bool().unwrap_or(false));
             } else if kind == "native-io-drop" {
                 let result = state.drop_paths(&args).map(|(paths, resources)| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources}));
                 match result {
@@ -628,6 +622,7 @@ impl NativeIo {
         Ok(Registration {
             _watch: watch,
             core,
+            controller,
             token,
             environment,
             state: self.clone(),
@@ -639,10 +634,9 @@ impl NativeIo {
         controller: &ICoreWebView2Controller,
         multiple: bool,
     ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-        // SAFETY: the WebMessage callback and dialog share the WebView's UI apartment.
-        let dialog: IFileOpenDialog = unsafe {
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?
-        };
+        // SAFETY: App::user_event calls this on the WebView's UI apartment.
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
         let mut options = FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
         if multiple {
             options |= FOS_ALLOWMULTISELECT;
@@ -651,7 +645,8 @@ impl NativeIo {
         unsafe {
             dialog.SetOptions(options)?;
             controller.ParentWindow(&mut owner)?;
-            if let Err(error) = dialog.Show(Some(owner)) {
+            let shown = dialog.Show(Some(owner));
+            if let Err(error) = shown {
                 if picker_cancelled(&error) {
                     return Ok(Vec::new());
                 }
@@ -741,13 +736,20 @@ impl NativeIo {
 
 pub(crate) fn uri(path: &Path, authority: &str) -> Value {
     let text = path.to_string_lossy().replace(char::from(92), "/");
-    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = text.strip_prefix("//?/").unwrap_or(&text).to_owned();
     let text = if text.as_bytes().get(1) == Some(&b':') {
         format!("/{}{}", text[..1].to_lowercase(), &text[1..])
     } else {
         text.to_owned()
     };
     json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
+}
+
+fn parse_web_message(raw: &str) -> Option<Value> {
+    match serde_json::from_str(raw).ok()? {
+        Value::String(text) => serde_json::from_str(&text).ok(),
+        value => Some(value),
+    }
 }
 
 fn picker_cancelled(error: &windows::core::Error) -> bool {
@@ -1006,12 +1008,40 @@ pub struct LargeRead {
 pub struct Registration {
     _watch: Option<native_watch::Watch>,
     core: ICoreWebView2,
+    controller: ICoreWebView2Controller,
     token: i64,
     environment: ICoreWebView2Environment12,
     state: NativeIo,
 }
 
 impl Registration {
+    pub fn open_files(&self, id: &str, multiple: bool) -> windows::core::Result<()> {
+        let allowed = self.allowed_source()?;
+        if !allowed {
+            return Ok(());
+        }
+        let result = self
+            .state
+            .select_files(&self.controller, multiple)
+            .and_then(|paths| {
+                let authority = self.state.origin.trim_start_matches("http://");
+                paths
+                    .iter()
+                    .map(|path| self.state.register_external_file(path, authority))
+                    .collect::<io::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            });
+        let value = match result {
+            Ok(resources) => {
+                json!({"kind":"native-io-open-files-result","channel":self.state.channel,"id":id,"resources":resources})
+            }
+            Err(error) => {
+                json!({"kind":"native-io-open-files-result","channel":self.state.channel,"id":id,"error":error.to_string()})
+            }
+        };
+        post(&self.core, &value)
+    }
+
     pub fn deliver_changes(&self, changes: Vec<(String, u8)>) -> windows::core::Result<()> {
         if self.allowed_source()? {
             post(
@@ -1174,6 +1204,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_object_and_string_web_message_envelopes() {
+        for raw in [
+            r#"{"kind":"native-io-open-files"}"#,
+            r#""{\"kind\":\"native-io-open-files\"}""#,
+        ] {
+            assert_eq!(
+                parse_web_message(raw).unwrap()["kind"],
+                "native-io-open-files"
+            );
+        }
+        assert!(parse_web_message("\"not json\"").is_none());
+    }
+
+    #[test]
     fn separates_workspace_and_external_drops() -> io::Result<()> {
         let root = scratch_root(&format!("native-drop-{}", rand::random::<u64>()));
         let external = root.with_extension("external");
@@ -1189,10 +1233,15 @@ mod tests {
             assert!(resource.is_none());
             let (path, resource) = io.drop_path(&selected, "localhost:12345")?;
             assert!(path.is_none());
-            assert!(resource.unwrap()["path"].as_str().unwrap().ends_with("/selected.txt"));
+            assert!(resource.unwrap()["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/selected.txt"));
             let (path, resource) = io.drop_path(&external, "localhost:12345")?;
             assert!(path.is_none() && resource.is_none());
-            assert!(io.drop_path(&external.join("missing.txt"), "localhost:12345").is_err());
+            assert!(io
+                .drop_path(&external.join("missing.txt"), "localhost:12345")
+                .is_err());
             assert_eq!(io.external.lock().unwrap().len(), 1);
             Ok(())
         })();

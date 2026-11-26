@@ -182,7 +182,11 @@ async fn proxy(
     let xterm = extension.is_some()
         && req.uri().path() == "/static/build/node_modules/@xterm/xterm/lib/xterm.js"
         && public_host == authority;
-    let rewrite = bundle || xterm || !head && req.uri().path() == "/" && public_host == authority;
+    let manifest = extension.is_some()
+        && req.uri().path() == "/static/extensions/fs/package.json"
+        && public_host == authority;
+    let rewrite =
+        bundle || xterm || manifest || !head && req.uri().path() == "/" && public_host == authority;
     *req.uri_mut() = target.parse::<Uri>()?;
     scrub(req.headers_mut());
     req.headers_mut().insert(header::HOST, public_host.parse()?);
@@ -245,6 +249,8 @@ async fn proxy(
         crate::workbench_html::rewrite_native_file_dialog(&script)?
     } else if xterm {
         crate::workbench_html::rewrite_xterm_bundle(std::str::from_utf8(&html)?)?
+    } else if manifest {
+        rewrite_fs_manifest(std::str::from_utf8(&html)?)?
     } else {
         crate::workbench_html::rewrite_native(
             std::str::from_utf8(&html)?,
@@ -255,6 +261,15 @@ async fn proxy(
         )?
     };
     Ok(Response::from_parts(parts, full(text)))
+}
+
+fn rewrite_fs_manifest(text: &str) -> Result<String, ErrorBox> {
+    let mut manifest: serde_json::Value = serde_json::from_str(text)?;
+    let events = manifest["activationEvents"]
+        .as_array_mut()
+        .ok_or_else(|| std::io::Error::other("invalid fs extension activationEvents"))?;
+    crate::extensions::native_drop_activation(events);
+    Ok(serde_json::to_string(&manifest)?)
 }
 
 fn is_remote_resource_path(path: &str) -> bool {
@@ -368,8 +383,21 @@ fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body>
 
 #[cfg(test)]
 mod tests {
-    use super::resource_relative_path;
+    use super::{resource_relative_path, rewrite_fs_manifest};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn fs_manifest_activates_native_drop_relay() {
+        let source = r#"{"activationEvents":["onFileSystem:vscode-test-web"],"browser":"./dist/fsExtensionMain.js"}"#;
+        let rewritten = rewrite_fs_manifest(source).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            value["activationEvents"],
+            serde_json::json!(["onFileSystem:vscode-test-web", "*"])
+        );
+        assert_eq!(value["browser"], "./dist/fsExtensionMain.js");
+        assert_eq!(rewrite_fs_manifest(&rewritten).unwrap(), rewritten);
+    }
 
     #[test]
     fn resource_paths_are_confined_before_filesystem_access() {
