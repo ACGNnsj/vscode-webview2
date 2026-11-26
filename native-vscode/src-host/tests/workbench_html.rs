@@ -42,12 +42,33 @@ fn rewrites_only_workbench_configuration() {
     assert!(configured.contains("&quot;window.menuBarVisibility&quot;:&quot;visible&quot;"));
     assert!(configured.contains("&quot;chat.disableAIFeatures&quot;:true"));
     assert!(configured.contains("&quot;scheme&quot;:&quot;vscode-remote&quot;"));
-    let native = workbench_html::rewrite_native_bundle(concat!(
+    let native_settings = configured
+        .split("data-settings=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    let native_settings: serde_json::Value = serde_json::from_str(&native_settings).unwrap();
+    assert_eq!(
+        native_settings["configurationDefaults"]["workbench.editorLargeFileConfirmation"],
+        serde_json::json!(64)
+    );
+    let script = concat!(
         "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
-        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}"
-    ))
-    .unwrap();
+        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
+        "return eC(n)&&(i=n.value*Fc.MB),{size:i??t}"
+    );
+    let native = workbench_html::rewrite_native_bundle(script).unwrap();
     assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)"));
+    assert!(native.contains("return (eC(n)||this.resource.scheme===Z.vscodeRemote)&&(i=(n.value??64)*Fc.MB),{size:i??t}"));
+    assert!(!native.contains("n.defaultValue"));
+    assert!(workbench_html::rewrite_native_bundle(&format!(
+        "{script}return eC(n)&&(i=n.value*Fc.MB),{{size:i??t}}"
+    ))
+    .is_err());
     assert!(workbench_html::rewrite_native_bundle(
         "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))"
     )
@@ -62,7 +83,8 @@ fn rewrites_only_workbench_configuration() {
 fn mirrors_new_local_profiles_to_the_host() {
     let script = concat!(
         "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
-        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}"
+        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
+        "return eC(n)&&(i=n.value*Fc.MB),{size:i??t}"
     );
     let native = workbench_html::rewrite_native_bundle(script).unwrap();
     assert!(native.contains("for(let t of e.added)"));

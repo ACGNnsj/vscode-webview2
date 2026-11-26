@@ -44,8 +44,20 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
             "unsupported native Workbench profile seam",
         ));
     }
+    let large_file = "return eC(n)&&(i=n.value*Fc.MB),{size:i??t}";
+    if script.matches(large_file).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench large-file seam",
+        ));
+    }
     let script = script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)))", 1);
-    Ok(script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1))
+    let script = script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1);
+    Ok(script.replacen(
+        large_file,
+        "return (eC(n)||this.resource.scheme===Z.vscodeRemote)&&(i=(n.value??64)*Fc.MB),{size:i??t}",
+        1,
+    ))
 }
 
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
@@ -108,6 +120,7 @@ pub fn rewrite_native(
             serde_json::json!({"scheme":"vscode-remote","authority":authority,"path":path});
         config["configurationDefaults"]["window.menuBarVisibility"] = "visible".into();
         config["configurationDefaults"]["chat.disableAIFeatures"] = true.into();
+        config["configurationDefaults"]["workbench.editorLargeFileConfirmation"] = 64.into();
     }
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")

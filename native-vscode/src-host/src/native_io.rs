@@ -397,7 +397,7 @@ impl NativeIo {
         if op == Some("read") {
             return match self.read(path, SMALL) {
                 Ok(Some(bytes)) => reply(StatusCode::OK, bytes, "application/octet-stream"),
-                Ok(None) => error(StatusCode::PAYLOAD_TOO_LARGE, "use shared buffer"),
+                Ok(None) => reply(StatusCode::NO_CONTENT, Vec::new(), "text/plain"),
                 Err(e) => error(status(&e), &e.to_string()),
             };
         }
@@ -1317,6 +1317,10 @@ mod tests {
             );
             let read = || call(json!({"op":"read","path":"test.bin"}), None);
             assert_eq!(read().body().as_ref(), bytes);
+            fs::write(root.join("large.bin"), vec![0; SMALL as usize + 1])?;
+            let large = call(json!({"op":"read","path":"large.bin"}), None);
+            assert_eq!(large.status(), StatusCode::NO_CONTENT);
+            assert!(large.body().is_empty());
             assert_eq!(
                 call(write("test.bin", false, true), Some(&[8]))
                     .body()

@@ -73,7 +73,7 @@ async function main() {
       calls.push(request);
       if (request.path === '../outside') return new Response('denied', { status: 403 });
       if (request.path === 'missing') return new Response('missing', { status: 200, headers: { 'native-io-status': '404' } });
-      if (request.path === 'large.bin') return new Response(null, { status: 413 });
+      if (request.path === 'large.bin') return new Response(null, { status: 204 });
       const value = request.op === 'stat' ? { type: 1, ctime: 2, mtime: 3, size: 4 }
         : request.op === 'readdir' ? [['test.bin', 1]] : true;
       return new Response(request.op === 'read' ? bytes : JSON.stringify(value));
@@ -86,7 +86,9 @@ async function main() {
   assert.equal(await sandbox.__nativeOpenFiles(false), undefined);
   assert.deepEqual(pickerCalls.map(call => call.multiple), [true, false]);
   const remoteListeners = new Set();
+  let originalDisposals = 0;
   const original = {
+    dispose() { ++originalDisposals; },
     onDidChangeCapabilities() { return { dispose() {} }; },
     onDidChangeFile(fn, thisArgs) { const entry = value => fn.call(thisArgs, value); remoteListeners.add(entry); return { dispose() { remoteListeners.delete(entry); } }; }
   };
@@ -154,7 +156,7 @@ async function main() {
     [[root.path + '/nested/a.txt', 0, 3], [root.path + '/nested/deep/c.txt', 0, 3]]
   ]);
   assert.deepEqual(patterns.map(p => [p.base, p.pattern]), [['d:/workspace/nested', '*.log'], ['d:/workspace/nested', '*.txt']]);
-  for (const item of [global, scoped, other, batchListener]) item.dispose();
+  for (const item of [global, scoped, batchListener]) item.dispose();
   provider.watch(uri('-sibling'), {}).dispose();
   assert.equal(calls.length, nativeCalls);
   for (const listener of remoteListeners) listener([{ resource: uri('-sibling'), type: 0 }]);
@@ -199,6 +201,13 @@ async function main() {
   module.exports.activate(context);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(opened.slice(4), [uri('/restart.bin'), restartedExternal], 'a drop queued during extension restart must open after the next ready');
+  const disposedEvents = [];
+  provider.onDidChangeFile(value => disposedEvents.push(...value));
+  provider.dispose();
+  provider.dispose();
+  assert.equal(originalDisposals, 1, 'composite disposal must reach the original provider exactly once');
+  deliverChanges([['nested/disposed.txt', 0]]);
+  assert.deepEqual(disposedEvents, [], 'disposal must disconnect native change delivery');
   console.log('Native composite provider, SharedBuffer, boundary, delegation, events and drop checks passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

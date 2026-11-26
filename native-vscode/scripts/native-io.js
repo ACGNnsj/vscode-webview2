@@ -123,7 +123,7 @@
       });
       const nativeStatus = response.headers.get('native-io-status');
       if (nativeStatus) throw providerError(await response.text(), Number(nativeStatus));
-      if (response.status === 413 && op === 'read') {
+      if (response.status === 204 && op === 'read') {
         const id = crypto.randomUUID();
         return await new Promise((resolve, reject) => {
           const reply = (value, error, status) => error ? reject(providerError(error, status)) : resolve(value);
@@ -164,6 +164,7 @@
     };
     const listeners = new Set();
     const watches = new Set();
+    let disposed = false;
     const emit = changes => { for (const { listener, thisArgs } of listeners) listener.call(thisArgs, changes); };
     const compile = (base, patterns) => patterns?.map(pattern => parseGlob(
       typeof pattern === 'string' && !pattern.startsWith('**') && !/^(?:[a-z]:)?[\\/]/i.test(pattern)
@@ -200,6 +201,14 @@
     };
     return {
       capabilities: 2, // FileReadWrite: reads must use the native SharedBuffer path, including large files.
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        listeners.clear();
+        watches.clear();
+        receiveChanges = undefined;
+        original.dispose();
+      },
       onDidChangeCapabilities: original.onDidChangeCapabilities,
       onDidChangeFile(listener, thisArgs, disposables) {
         const entry = { listener, thisArgs };
