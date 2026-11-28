@@ -6,6 +6,7 @@
   const authority = new URL(origin).host;
   const iframePath = '/static/build/out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html';
   const maxWrite = 64 * 1024 * 1024;
+  const maxRead = 1024 * 1024 * 1024;
   const message = (kind, fields) => ({ ...fields, kind, channel: channelName });
   const matches = (data, kind) => data?.kind === kind && data.channel === channelName;
   const timeout = 30000;
@@ -73,11 +74,30 @@
     large.delete(id);
     return item.reply;
   }
+  function armLarge(id, item) {
+    clearTimeout(item.timer);
+    item.timer = setTimeout(() => failLarge(id, 'Native I/O timed out'), timeout);
+  }
+  function failLarge(id, error) {
+    const item = large.get(id);
+    if (!item) return;
+    if (item.read) {
+      try { webview.postMessage(JSON.stringify(message('native-io-read-cancel', { id }))); } catch { /* Preserve the original failure. */ }
+    }
+    takeLarge(id)?.(undefined, error);
+  }
+  function cancelReads(error) {
+    for (const [id, item] of large) if (item.read) failLarge(id, error);
+  }
   let receiveChanges;
   webview.addEventListener('message', ({ data }) => {
     if (matches(data, 'native-io-changes')) receiveChanges?.(data.changes);
-    if (matches(data, 'native-io-error')) takeLarge(data.id)?.(undefined, data.error, data.status);
-    if (matches(data, 'native-io-empty')) takeLarge(data.id)?.(new ArrayBuffer(0));
+    if (matches(data, 'native-io-error')) failLarge(data.id, data.error);
+    if (matches(data, 'native-io-empty')) {
+      const item = large.get(data.id);
+      if (item?.read && data.offset === 0 && data.size === 0 && data.done === true) takeLarge(data.id)?.(new ArrayBuffer(0));
+      else if (item?.read) failLarge(data.id, 'Invalid native empty read');
+    }
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths, resources: data.resources || [], folderUri: workspaceRoot() });
@@ -90,12 +110,32 @@
     const data = event.additionalData;
     if (!matches(data, 'native-io-read')) return;
     const buffer = event.getBuffer();
-    const reply = takeLarge(data.id);
+    const item = large.get(data.id);
     try {
-      // Copy before releasing the WebView2 mapping; transfer the copy to the iframe.
-      reply?.(new Uint8Array(buffer).slice().buffer);
-    } catch (error) { reply?.(undefined, String(error)); }
+      if (!item?.read) return;
+      const { offset, size, done } = data;
+      const state = item.read;
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || typeof done !== 'boolean' ||
+          offset < 0 || size < 0 || size > maxRead || buffer.byteLength > maxWrite ||
+          (state.size !== undefined && state.size !== size) || offset !== state.offset ||
+          (buffer.byteLength === 0 && size !== 0)) throw new Error('Invalid native read chunk');
+      const end = offset + buffer.byteLength;
+      if (end > size || done !== (end === size)) throw new Error('Invalid native read boundary');
+      state.size = size;
+      state.buffer ??= new Uint8Array(size);
+      state.buffer.set(new Uint8Array(buffer), offset);
+      state.offset = end;
+    } catch (error) { failLarge(data.id, String(error)); }
     finally { webview.releaseBuffer(buffer); }
+    if (!large.has(data.id)) return;
+    if (data.done) {
+      const result = item.read.buffer.buffer;
+      takeLarge(data.id)?.(result);
+      return;
+    }
+    armLarge(data.id, item);
+    try { webview.postMessage(JSON.stringify(message('native-io-read-next', { id: data.id, offset: item.read.offset }))); }
+    catch (error) { failLarge(data.id, String(error)); }
   });
   function providerError(text, status) {
     const code = { 403: 'NoPermissions', 404: 'EntryNotFound', 409: 'EntryExists',
@@ -127,10 +167,11 @@
         const id = crypto.randomUUID();
         return await new Promise((resolve, reject) => {
           const reply = (value, error, status) => error ? reject(providerError(error, status)) : resolve(value);
-          const timer = setTimeout(() => takeLarge(id)?.(undefined, 'Native I/O timed out'), timeout);
-          large.set(id, { reply, timer });
+          const item = { reply, timer: 0, read: { buffer: undefined, offset: 0, size: undefined } };
+          large.set(id, item);
+          armLarge(id, item);
           try { webview.postMessage(JSON.stringify(message('native-io-read', { id, path }))); }
-          catch (error) { takeLarge(id)?.(undefined, String(error)); }
+          catch (error) { failLarge(id, String(error)); }
         });
       }
       if (!response.ok) throw providerError(await response.text(), response.status);
@@ -207,6 +248,7 @@
         listeners.clear();
         watches.clear();
         receiveChanges = undefined;
+        cancelReads('Native I/O disposed');
         original.dispose();
       },
       onDidChangeCapabilities: original.onDidChangeCapabilities,
@@ -253,6 +295,7 @@
   addEventListener('message', async event => {
     const { data, source, origin: target } = event;
     if (matches(data, 'dispose')) {
+      cancelReads('Native I/O disposed');
       if (dropRelay?.source === source && dropRelay.target === target) {
         event.stopImmediatePropagation();
         dropRelay = undefined;
@@ -275,6 +318,7 @@
     catch (error) { reply(undefined, String(error)); }
   }, true);
 
+  addEventListener('pagehide', () => cancelReads('Native I/O navigation'));
   // External Files only. Workbench's internal tab drags remain entirely HTML DnD.
   document.addEventListener('drop', event => {
     const files = Array.from(event.dataTransfer?.files || []);

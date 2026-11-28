@@ -34,7 +34,10 @@ async function main() {
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
   const pickerResults = [];
   const webviewListeners = {};
-  let released = 0;
+  const manualReads = new Map(), controls = [], timers = new Map();
+  let released = 0, chunkedId, nextTimer = 1;
+  const fakeSetTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+  const fakeClearTimeout = id => timers.delete(id);
   top.chrome = { webview: {
     addEventListener(name, fn) { webviewListeners[name] = fn; },
     postMessage(data) {
@@ -46,16 +49,33 @@ async function main() {
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
         return;
       }
+      if (data.kind === 'native-io-read-next') {
+        controls.push(data);
+        if (data.id !== chunkedId) return;
+        assert.equal(data.offset, 2);
+        const buffer = Uint8Array.from([3, 4]).buffer;
+        webviewListeners.sharedbufferreceived({ additionalData: { kind: 'native-io-read', channel, id: data.id, offset: 2, size: 4, done: true }, getBuffer: () => buffer });
+        return;
+      }
+      if (data.kind === 'native-io-read-cancel') { controls.push(data); return; }
       assert.equal(data.kind, 'native-io-read');
+      if (data.path === 'chunked.bin') {
+        chunkedId = data.id;
+        const buffer = Uint8Array.from([1, 2]).buffer;
+        webviewListeners.sharedbufferreceived({ additionalData: { kind: 'native-io-read', channel, id: data.id, offset: 0, size: 4, done: false }, getBuffer: () => buffer });
+        return;
+      }
+      if (data.path.startsWith('chunk/')) { manualReads.set(data.path, data.id); return; }
       const buffer = new ArrayBuffer(65537);
       new Uint8Array(buffer)[65536] = 255;
-      webviewListeners.sharedbufferreceived({ additionalData: data, getBuffer: () => buffer });
+      webviewListeners.sharedbufferreceived({ additionalData: { ...data, offset: 0, size: 65537, done: true }, getBuffer: () => buffer });
     },
     postMessageWithAdditionalObjects(data, files) { assert.equal(typeof data, 'string'); assert.equal(files.length, 1); },
     releaseBuffer(buffer) { ++released; new Uint8Array(buffer).fill(0); }
   } };
   const sandbox = makeContext(origin, {
     window: top, parent: top, addEventListener: (name, fn) => listeners[0][name] = fn,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
     DragEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
     document: { addEventListener(name, fn) { documentListeners[name] = fn; }, querySelectorAll: () => [{ contentWindow: frame, src: frameUrl }],
       getElementById(id) { if (id === 'monaco-workbench-editor-drop-overlay') return overlay; assert.equal(id, 'vscode-workbench-web-configuration'); return { getAttribute: () => JSON.stringify({ folderUri: root }) }; } },
@@ -73,7 +93,7 @@ async function main() {
       calls.push(request);
       if (request.path === '../outside') return new Response('denied', { status: 403 });
       if (request.path === 'missing') return new Response('missing', { status: 200, headers: { 'native-io-status': '404' } });
-      if (request.path === 'large.bin') return new Response(null, { status: 204 });
+      if (request.path === 'large.bin' || request.path === 'chunked.bin' || request.path.startsWith('chunk/')) return new Response(null, { status: 204 });
       const value = request.op === 'stat' ? { type: 1, ctime: 2, mtime: 3, size: 4 }
         : request.op === 'readdir' ? [['test.bin', 1]] : true;
       return new Response(request.op === 'read' ? bytes : JSON.stringify(value));
@@ -81,6 +101,12 @@ async function main() {
   });
   runInNewContext(source, sandbox);
   runInNewContext(source, makeContext(frameUrl, { window: frame, parent: top, addEventListener: (name, fn) => listeners[1][name] = fn }));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const emit = (id, content, fields) => {
+    const buffer = Uint8Array.from(content).buffer;
+    webviewListeners.sharedbufferreceived({ additionalData: { kind: 'native-io-read', channel, id, offset: 0, size: content.length, done: true, ...fields }, getBuffer: () => buffer });
+  };
+  const manualId = path => { const id = manualReads.get(path); assert(id, 'missing manual read id for ' + path); return id; };
   pickerResults.push([root], []);
   assert.deepEqual(await sandbox.__nativeOpenFiles(true), [root]);
   assert.equal(await sandbox.__nativeOpenFiles(false), undefined);
@@ -108,6 +134,65 @@ async function main() {
   assert.deepEqual(await provider.readFile(uri('/test.bin')), bytes);
   assert.equal((await provider.readFile(uri('/large.bin')))[65536], 255);
   assert.equal(released, 1);
+  assert.deepEqual(await provider.readFile(uri('/chunked.bin')), new Uint8Array([1, 2, 3, 4]));
+  assert.equal(released, 3, 'both chunks must be copied and released');
+  const readA = provider.readFile(uri('/chunk/a')), readB = provider.readFile(uri('/chunk/b'));
+  await tick();
+  const a = manualId('chunk/a'), b = manualId('chunk/b');
+  emit(a, [1, 2], { size: 4, done: false });
+  emit(b, [5, 6], { size: 4, done: false });
+  emit(a, [3, 4], { offset: 2, size: 4 });
+  emit(b, [7, 8], { offset: 2, size: 4 });
+  assert.deepEqual(await readA, new Uint8Array([1, 2, 3, 4]));
+  assert.deepEqual(await readB, new Uint8Array([5, 6, 7, 8]));
+  assert.equal(controls.filter(call => call.kind === 'native-io-read-next' && call.id === a).length, 1);
+  const malformed = [
+    ['out-of-order', [[1], { offset: 1, size: 2 }]],
+    ['overlap', [[1, 2], { size: 4, done: false }, [3], { offset: 1, size: 4, done: false }]],
+    ['duplicate', [[1, 2], { size: 4, done: false }, [1, 2], { size: 4, done: false }]],
+    ['wrong-size', [[1, 2], { size: 4, done: false }, [3, 4], { offset: 2, size: 5 }]],
+    ['missing-final', [[1, 2], { size: 4, done: true }]],
+    ['over-bound', [[1, 2, 3], { size: 2, done: false }]],
+    ['too-large', [[1], { size: 1024 * 1024 * 1024 + 1, done: false }]]
+  ];
+  for (const [name, steps] of malformed) {
+    const pending = provider.readFile(uri('/chunk/' + name));
+    await tick();
+    const id = manualId('chunk/' + name), beforeRelease = released;
+    for (let index = 0; index < steps.length; index += 2) emit(id, steps[index], steps[index + 1]);
+    await assert.rejects(pending, /Invalid native read/, name);
+    assert.equal(released - beforeRelease, steps.length / 2, name + ' releases every delivered buffer');
+    assert(controls.some(call => call.kind === 'native-io-read-cancel' && call.id === id), name + ' cancels native session');
+  }
+  const failed = provider.readFile(uri('/chunk/native-error'));
+  await tick();
+  const failedId = manualId('chunk/native-error');
+  emit(failedId, [1, 2], { size: 4, done: false });
+  webviewListeners.message({ data: { kind: 'native-io-error', channel, id: failedId, error: 'injected mid-stream error', done: true } });
+  await assert.rejects(failed, /injected mid-stream error/);
+  assert(controls.some(call => call.kind === 'native-io-read-cancel' && call.id === failedId));
+  const lateBefore = released, lateControls = controls.length;
+  emit(a, [9, 9], { offset: 4, size: 4 });
+  emit('unknown-read-id', [9], { size: 1024 * 1024 * 1024 + 1, done: false });
+  assert.equal(released - lateBefore, 2, 'late and unknown buffers release without reassembly');
+  assert.equal(controls.length, lateControls, 'late and unknown ids do not recreate native sessions');
+  const expiring = provider.readFile(uri('/chunk/timeout'));
+  await tick();
+  const expiringId = manualId('chunk/timeout');
+  emit(expiringId, [1], { size: 2, done: false });
+  const active = [...timers.entries()].filter(([, timer]) => timer.ms === 30000);
+  assert.equal(active.length, 1, 'each delivered chunk rearms the idle timeout');
+  const [timerId, timer] = active[0];
+  timers.delete(timerId); timer.fn();
+  await assert.rejects(expiring, /timed out/);
+  assert(controls.some(call => call.kind === 'native-io-read-cancel' && call.id === expiringId));
+  emit(expiringId, [2], { offset: 1, size: 2 });
+  const navigating = provider.readFile(uri('/chunk/navigation'));
+  await tick();
+  const navigatingId = manualId('chunk/navigation');
+  listeners[0].pagehide();
+  await assert.rejects(navigating, /navigation/);
+  assert(controls.some(call => call.kind === 'native-io-read-cancel' && call.id === navigatingId));
   assert.deepEqual(await provider.stat(uri('')), { type: 1, ctime: 2, mtime: 3, size: 4 });
   assert.equal(calls.at(-1).path, '');
   assert.deepEqual(await provider.readdir(uri('')), [['test.bin', 1]]);
@@ -203,7 +288,13 @@ async function main() {
   assert.deepEqual(opened.slice(4), [uri('/restart.bin'), restartedExternal], 'a drop queued during extension restart must open after the next ready');
   const disposedEvents = [];
   provider.onDidChangeFile(value => disposedEvents.push(...value));
+  const disposing = provider.readFile(uri('/chunk/dispose'));
+  await tick();
+  const disposingId = manualId('chunk/dispose');
   provider.dispose();
+  await assert.rejects(disposing, /disposed/);
+  assert(controls.some(call => call.kind === 'native-io-read-cancel' && call.id === disposingId));
+  emit(disposingId, [1], { size: 1 });
   provider.dispose();
   assert.equal(originalDisposals, 1, 'composite disposal must reach the original provider exactly once');
   deliverChanges([['nested/disposed.txt', 0]]);

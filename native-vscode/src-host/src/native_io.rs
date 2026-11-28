@@ -5,6 +5,7 @@ pub(crate) use native_watch::Watch;
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
+    collections::HashMap,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -61,6 +62,8 @@ use wry::{
 
 const SMALL: u64 = 64 * 1024;
 const MAX_TRANSFER: u64 = 64 * 1024 * 1024;
+const MAX_READ: u64 = 1024 * 1024 * 1024;
+const READ_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 const MAX_METADATA: usize = 16 * 1024;
 pub const MAX_PROTOCOL_BODY: usize = MAX_TRANSFER as usize + MAX_METADATA + 4;
 const SCRIPT: &str = include_str!("../../scripts/native-io.js");
@@ -111,6 +114,107 @@ impl Drop for Permit {
         ready.notify_one();
     }
 }
+
+struct ReadSession {
+    file: File,
+    offset: u64,
+    size: u64,
+}
+
+struct ReadChunk {
+    bytes: Vec<u8>,
+    offset: u64,
+    size: u64,
+    done: bool,
+}
+
+impl ReadSession {
+    fn read_chunk(&mut self) -> io::Result<ReadChunk> {
+        let length = (self.size - self.offset).min(MAX_TRANSFER);
+        let mut bytes = Vec::with_capacity(length as usize);
+        (&self.file).take(length).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file changed during native read",
+            ));
+        }
+        let offset = self.offset;
+        self.offset += length;
+        Ok(ReadChunk {
+            bytes,
+            offset,
+            size: self.size,
+            done: self.offset == self.size,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ReadControl {
+    state: std::sync::Mutex<ReadControlState>,
+    ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ReadControlState {
+    waiting_for: Option<u64>,
+    cancelled: bool,
+}
+
+impl ReadControl {
+    fn delivered(&self, next_offset: Option<u64>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting_for = next_offset;
+    }
+
+    fn acknowledge(&self, offset: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.waiting_for != Some(offset) {
+            return false;
+        }
+        state.waiting_for = None;
+        self.ready.notify_one();
+        true
+    }
+
+    fn cancel(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled = true;
+        self.ready.notify_one();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
+    fn wait_for_next(&self) -> bool {
+        self.wait_for_next_timeout(READ_ACK_TIMEOUT)
+    }
+
+    fn wait_for_next_timeout(&self, timeout: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut state, elapsed) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| {
+                state.waiting_for.is_some() && !state.cancelled
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if elapsed.timed_out() && state.waiting_for.is_some() && !state.cancelled {
+            state.cancelled = true;
+        }
+        !state.cancelled
+    }
+}
+
+type ReadSessions = Arc<std::sync::Mutex<HashMap<String, Arc<ReadControl>>>>;
 
 pub(crate) struct LockedPath {
     path: PathBuf,
@@ -277,19 +381,39 @@ impl NativeIo {
         Ok(file)
     }
 
-    fn read(&self, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+    fn open_read(&self, relative: &str) -> io::Result<ReadSession> {
         let entry = self.locked(relative, true)?;
         let file = self.open_leaf(&entry.path, OpenOptions::new().read(true))?;
         let metadata = file.metadata()?;
         if metadata.is_dir() {
             return Err(io::ErrorKind::IsADirectory.into());
         }
-        if metadata.len() > max {
+        Ok(ReadSession {
+            file,
+            offset: 0,
+            size: metadata.len(),
+        })
+    }
+
+    fn read(&self, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+        let session = self.open_read(relative)?;
+        if session.size > max {
             return Ok(None);
         }
         let mut bytes = Vec::new();
-        file.take(max + 1).read_to_end(&mut bytes)?;
+        session.file.take(max + 1).read_to_end(&mut bytes)?;
         Ok((bytes.len() as u64 <= max).then_some(bytes))
+    }
+
+    fn read_session(&self, relative: &str) -> io::Result<ReadSession> {
+        let session = self.open_read(relative)?;
+        if session.size > MAX_READ {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "file exceeds native read limit",
+            ));
+        }
+        Ok(session)
     }
 
     pub(crate) fn write(
@@ -521,6 +645,8 @@ impl NativeIo {
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
     ) -> windows::core::Result<Registration> {
         let state = self.clone();
+        let sessions = ReadSessions::default();
+        let session_events = sessions.clone();
         let environment: ICoreWebView2Environment12 = webview.environment().cast()?;
         // SAFETY: Wry created the controller on this UI apartment; this method and
         // its callback remain on that apartment and retain all COM owners.
@@ -566,6 +692,32 @@ impl NativeIo {
                     Ok(value) => post(&sender, &value)?,
                     Err(e) => eprintln!("native drop: {e}"),
                 }
+            } else if kind == "native-io-read-next" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                let Some(offset) = data["offset"].as_u64() else {
+                    return Ok(());
+                };
+                let control = session_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .cloned();
+                if let Some(control) = control {
+                    control.acknowledge(offset);
+                }
+            } else if kind == "native-io-read-cancel" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                let control = session_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                if let Some(control) = control {
+                    control.cancel();
+                }
             } else if kind == "native-io-read" {
                 let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
                     return Ok(());
@@ -574,23 +726,76 @@ impl NativeIo {
                     return Ok(());
                 };
                 let (id, path) = (id.to_owned(), path.to_owned());
+                let control = Arc::new(ReadControl::default());
+                {
+                    let mut active = session_events.lock().unwrap_or_else(|e| e.into_inner());
+                    if active.contains_key(&id) {
+                        return Ok(());
+                    }
+                    active.insert(id.clone(), control.clone());
+                }
+                let sessions = session_events.clone();
                 let state = state.clone();
                 let deliver = deliver.clone();
                 thread::spawn(move || {
-                    let permit = state.transfers.acquire();
-                    let result = state.read(&path, MAX_TRANSFER).and_then(|bytes| {
-                        bytes.ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::FileTooLarge,
-                                "file exceeds native transfer limit",
-                            )
-                        })
-                    });
-                    deliver(LargeRead {
-                        id,
-                        result,
-                        _permit: permit,
-                    });
+                    let permit = Arc::new(state.transfers.acquire());
+                    if !control.is_cancelled() {
+                        match state.read_session(&path) {
+                            Ok(mut session) => loop {
+                                if control.is_cancelled() {
+                                    break;
+                                }
+                                match session.read_chunk() {
+                                    Ok(chunk) => {
+                                        if control.is_cancelled() {
+                                            break;
+                                        }
+                                        let done = chunk.done;
+                                        let next = (!done)
+                                            .then_some(chunk.offset + chunk.bytes.len() as u64);
+                                        control.delivered(next);
+                                        deliver(LargeRead {
+                                            id: id.clone(),
+                                            result: Ok(chunk.bytes),
+                                            offset: chunk.offset,
+                                            size: chunk.size,
+                                            done,
+                                            _permit: permit.clone(),
+                                            cancel_on_drop: Some(control.clone()),
+                                        });
+                                        if done || !control.wait_for_next() {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        deliver(LargeRead {
+                                            id: id.clone(),
+                                            result: Err(error),
+                                            offset: session.offset,
+                                            size: session.size,
+                                            done: true,
+                                            _permit: permit.clone(),
+                                            cancel_on_drop: Some(control.clone()),
+                                        });
+                                        break;
+                                    }
+                                }
+                            },
+                            Err(error) => deliver(LargeRead {
+                                id: id.clone(),
+                                result: Err(error),
+                                offset: 0,
+                                size: 0,
+                                done: true,
+                                _permit: permit.clone(),
+                                cancel_on_drop: Some(control.clone()),
+                            }),
+                        }
+                    }
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
                 });
             }
             Ok(())
@@ -626,6 +831,7 @@ impl NativeIo {
             token,
             environment,
             state: self.clone(),
+            sessions,
         })
     }
 
@@ -1002,7 +1208,20 @@ fn post(core: &ICoreWebView2, value: &Value) -> windows::core::Result<()> {
 pub struct LargeRead {
     id: String,
     result: io::Result<Vec<u8>>,
-    _permit: Permit,
+    offset: u64,
+    size: u64,
+    done: bool,
+    _permit: Arc<Permit>,
+    // Any abandoned or failed delivery must release the native ACK waiter.
+    cancel_on_drop: Option<Arc<ReadControl>>,
+}
+
+impl Drop for LargeRead {
+    fn drop(&mut self) {
+        if let Some(control) = &self.cancel_on_drop {
+            control.cancel();
+        }
+    }
 }
 
 pub struct Registration {
@@ -1012,6 +1231,7 @@ pub struct Registration {
     token: i64,
     environment: ICoreWebView2Environment12,
     state: NativeIo,
+    sessions: ReadSessions,
 }
 
 impl Registration {
@@ -1061,17 +1281,20 @@ impl Registration {
         Ok(self.state.allowed_source(&take_pwstr(source)))
     }
 
-    pub fn deliver(&self, read: LargeRead) -> windows::core::Result<()> {
+    pub fn deliver(&self, mut read: LargeRead) -> windows::core::Result<()> {
         if !self.allowed_source()? {
             return Ok(());
         }
         let id = &read.id;
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let bytes = read.result?;
+            let bytes = read
+                .result
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
             if bytes.is_empty() {
                 post(
                     &self.core,
-                    &json!({"kind": "native-io-empty", "channel": self.state.channel, "id": id}),
+                    &json!({"kind": "native-io-empty", "channel": self.state.channel, "id": id, "offset": read.offset, "size": read.size, "done": read.done}),
                 )?;
                 return Ok(());
             }
@@ -1095,7 +1318,7 @@ impl Registration {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
                 }
                 let metadata = HSTRING::from(
-                            json!({"kind": "native-io-read", "channel": self.state.channel, "id": id, "bytes": bytes.len()})
+                            json!({"kind": "native-io-read", "channel": self.state.channel, "id": id, "bytes": bytes.len(), "offset": read.offset, "size": read.size, "done": read.done})
                                 .to_string(),
                         );
                 let view: ICoreWebView2_17 = self.core.cast()?;
@@ -1119,8 +1342,10 @@ impl Registration {
         if let Err(error) = result {
             post(
                 &self.core,
-                &json!({"kind": "native-io-error", "channel": self.state.channel, "id": id, "error": error.to_string()}),
+                &json!({"kind": "native-io-error", "channel": self.state.channel, "id": id, "error": error.to_string(), "offset": read.offset, "size": read.size, "done": read.done}),
             )?;
+        } else {
+            read.cancel_on_drop = None;
         }
         Ok(())
     }
@@ -1128,6 +1353,14 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        for (_, control) in self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            control.cancel();
+        }
         // SAFETY: registration removed on its owning UI thread before WebView drop.
         if let Err(error) = unsafe { self.core.remove_WebMessageReceived(self.token) } {
             eprintln!("native I/O detach: {error}");
@@ -1385,5 +1618,201 @@ mod tests {
         })();
         let cleanup = fs::remove_dir_all(root);
         result.and(cleanup)
+    }
+
+    #[test]
+    fn chunks_at_transfer_boundaries_without_an_empty_terminator() -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let root = scratch_root(&format!("native-chunks-{}", rand::random::<u64>()));
+        let result = (|| {
+            for (name, size) in [
+                ("under.bin", MAX_TRANSFER - 1),
+                ("exact.bin", MAX_TRANSFER),
+                ("over.bin", MAX_TRANSFER + 1),
+                ("two.bin", 2 * MAX_TRANSFER),
+            ] {
+                let file = File::create(root.join(name))?;
+                file.set_len(size)?;
+                file.seek_write(b"first", 0)?;
+                if size >= MAX_TRANSFER {
+                    file.seek_write(b"d", MAX_TRANSFER - 1)?;
+                }
+                file.seek_write(b"t", size - 1)?;
+            }
+            let io = NativeIo::new(&root, "http://localhost:12345/")?;
+            let mut under = io.read_session("under.bin")?;
+            let only = under.read_chunk()?;
+            assert_eq!(only.size, MAX_TRANSFER - 1);
+            assert_eq!(only.bytes.len(), MAX_TRANSFER as usize - 1);
+            assert!(only.done);
+            let mut exact = io.read_session("exact.bin")?;
+            let first = exact.read_chunk()?;
+            assert_eq!(first.offset, 0);
+            assert_eq!(first.size, MAX_TRANSFER);
+            assert_eq!(first.bytes.len(), MAX_TRANSFER as usize);
+            assert!(first.done);
+            assert_eq!(&first.bytes[..5], b"first");
+            assert_eq!(&first.bytes[MAX_TRANSFER as usize - 1..], b"t");
+            let mut over = io.read_session("over.bin")?;
+            let first = over.read_chunk()?;
+            assert_eq!(first.offset, 0);
+            assert_eq!(first.size, MAX_TRANSFER + 1);
+            assert_eq!(first.bytes.len(), MAX_TRANSFER as usize);
+            assert!(!first.done);
+            assert_eq!(&first.bytes[MAX_TRANSFER as usize - 1..], b"d");
+            let second = over.read_chunk()?;
+            assert_eq!(second.offset, MAX_TRANSFER);
+            assert_eq!(second.size, MAX_TRANSFER + 1);
+            assert_eq!(second.bytes, b"t");
+            assert!(second.done);
+            let mut two = io.read_session("two.bin")?;
+            let first = two.read_chunk()?;
+            assert_eq!(first.bytes.len(), MAX_TRANSFER as usize);
+            assert!(!first.done);
+            let second = two.read_chunk()?;
+            assert_eq!(second.offset, MAX_TRANSFER);
+            assert_eq!(second.size, 2 * MAX_TRANSFER);
+            assert_eq!(second.bytes.len(), MAX_TRANSFER as usize);
+            assert!(second.done);
+            assert_eq!(&second.bytes[MAX_TRANSFER as usize - 1..], b"t");
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(root);
+        result.and(cleanup)
+    }
+
+    #[test]
+    fn enforces_the_logical_read_limit_before_allocating() -> io::Result<()> {
+        let root = scratch_root(&format!("native-limit-{}", rand::random::<u64>()));
+        let result = (|| {
+            for (name, size) in [("max.bin", MAX_READ), ("too-large.bin", MAX_READ + 1)] {
+                File::create(root.join(name))?.set_len(size)?;
+            }
+            let io = NativeIo::new(&root, "http://localhost:12345/")?;
+            let mut session = io.read_session("max.bin")?;
+            let first = session.read_chunk()?;
+            assert_eq!(first.size, MAX_READ);
+            assert_eq!(first.bytes.len(), MAX_TRANSFER as usize);
+            assert!(!first.done);
+            let error = match io.read_session("too-large.bin") {
+                Err(error) => error,
+                Ok(_) => panic!("read above MAX_READ unexpectedly opened"),
+            };
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(root);
+        result.and(cleanup)
+    }
+
+    #[test]
+    fn acknowledges_only_the_expected_offset_and_cancels_a_waiter() {
+        let control = ReadControl::default();
+        control.delivered(Some(MAX_TRANSFER));
+        assert!(!control.acknowledge(MAX_TRANSFER - 1));
+        assert!(control.acknowledge(MAX_TRANSFER));
+        assert!(!control.acknowledge(MAX_TRANSFER));
+        assert!(control.wait_for_next());
+
+        let waiting = Arc::new(ReadControl::default());
+        waiting.delivered(Some(MAX_TRANSFER));
+        let cancelled = waiting.clone();
+        let thread = thread::spawn(move || cancelled.wait_for_next());
+        waiting.cancel();
+        assert!(!thread.join().unwrap());
+    }
+
+    #[test]
+    fn queues_the_seventeenth_transfer_until_a_permit_is_released() {
+        let limiter = Limiter::new(16);
+        let mut permits: Vec<_> = (0..16).map(|_| limiter.acquire()).collect();
+        let queued = limiter.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _permit = queued.acquire();
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(acquired_rx.try_recv().is_err());
+        drop(permits.pop());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn keeps_the_existing_transfer_body_limit() {
+        let metadata = serde_json::to_vec(&json!({"op":"write","path":"large.bin"})).unwrap();
+        let mut body = Vec::with_capacity(MAX_PROTOCOL_BODY + 1);
+        body.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+        body.extend_from_slice(&metadata);
+        body.resize(4 + metadata.len() + MAX_TRANSFER as usize, 0);
+        assert!(split_body(&body, true).is_some());
+        body.push(0);
+        assert!(split_body(&body, true).is_none());
+    }
+
+    #[test]
+    fn missing_ack_times_out_and_releases_the_permit() {
+        let control = Arc::new(ReadControl::default());
+        control.delivered(Some(MAX_TRANSFER));
+        let limiter = Limiter::new(1);
+        let permit = limiter.acquire();
+        let queued = limiter.clone();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let queued_worker = thread::spawn(move || {
+            let _permit = queued.acquire();
+            acquired_tx.send(()).unwrap();
+        });
+        let waiting = control.clone();
+        let worker = thread::spawn(move || {
+            let _permit = permit;
+            waiting.wait_for_next_timeout(std::time::Duration::from_millis(20))
+        });
+
+        assert!(!worker.join().unwrap());
+        assert!(control.is_cancelled());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        queued_worker.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_an_undelivered_chunk_cancels_the_waiter_and_releases_the_permit() {
+        let control = Arc::new(ReadControl::default());
+        control.delivered(Some(MAX_TRANSFER));
+        let waiting = control.clone();
+        let waiter = thread::spawn(move || waiting.wait_for_next());
+
+        let limiter = Limiter::new(1);
+        let permit = Arc::new(limiter.acquire());
+        let queued = limiter.clone();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let queued_worker = thread::spawn(move || {
+            let _permit = queued.acquire();
+            acquired_tx.send(()).unwrap();
+        });
+        let read = LargeRead {
+            id: "read".to_owned(),
+            result: Ok(vec![0]),
+            offset: 0,
+            size: MAX_TRANSFER + 1,
+            done: false,
+            _permit: permit,
+            cancel_on_drop: Some(control),
+        };
+        assert!(acquired_rx.try_recv().is_err());
+
+        drop(read);
+
+        assert!(!waiter.join().unwrap());
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        queued_worker.join().unwrap();
     }
 }
