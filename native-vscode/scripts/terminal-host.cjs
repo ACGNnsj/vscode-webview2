@@ -13,7 +13,7 @@ async function load(serverRoot) {
   const req = createRequire(original);
   const source = fs.readFileSync(original, 'utf8');
   // ponytail: this seam targets the pinned server bundle; update aliases with the vendor build.
-  const marker = 'rR();Jr();qt("code/server/start")';
+  const marker = 'WR();ui();Jt("code/server/start")';
   if (source.split(marker).length !== 2) throw new Error('unsupported terminal server bundle');
   const messagesFile = path.join(root, 'out/nls.messages.json');
   process.env.VSCODE_NLS_CONFIG = JSON.stringify({ userLocale: 'en', osLocale: 'en', resolvedLanguage: 'en', defaultMessagesFile: messagesFile, locale: 'en', availableLanguages: {} });
@@ -26,7 +26,7 @@ async function load(serverRoot) {
     if (specifier.startsWith('node:') || builtinModules.includes(specifier)) return all;
     return before + quote + pathToFileURL(req.resolve(specifier)).href + quote;
   });
-  code += '\nuz();K2();Az();na();export { xw as RemoteTerminalChannel, Cp as PtyHostService, Dm as NodePtyHostStarter, x as URI, Pr as product, hb as ChannelServer, np as ChannelClient, R as Emitter, O as VSBuffer };';
+  code += '\nW$();bW();s8();ha();export { nE as RemoteTerminalChannel, zp as PtyHostService, Ym as NodePtyHostStarter, S as URI, qr as product, $b as ChannelServer, Cp as ChannelClient, R as Emitter, O as VSBuffer };';
   return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 }
 

@@ -28,7 +28,7 @@ async function main() {
   }
   const { runServer } = require(path.join(reference, 'out/server/main.js'));
   const server = await runServer('127.0.0.1', Number(portArg), {
-    build: { type: 'static', location: build, quality: 'stable', version: '69047191fc427f2f92828279aae1d90d8eeda7ab' },
+    build: { type: 'static', location: build, quality: 'stable', version: '661626d0e72f97806550790a98fb87116c9db825' },
     folderUri: undefined,
     folderMountPath: workspace,
     extensionPaths: [],

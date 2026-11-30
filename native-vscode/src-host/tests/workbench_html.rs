@@ -57,24 +57,24 @@ fn rewrites_only_workbench_configuration() {
         serde_json::json!(64)
     );
     let script = concat!(
-        "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
+        "function bw(s,o={}){};e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)));",
         "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-        "return eC(n)&&(i=n.value*Fc.MB),{size:i??t}"
+        "return Ib(n)&&(i=n.value*$a.MB),{size:i??t}"
     );
     let native = workbench_html::rewrite_native_bundle(script).unwrap();
-    assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)"));
-    assert!(native.contains("return (eC(n)||this.resource.scheme===Z.vscodeRemote)&&(i=(n.value??64)*Fc.MB),{size:i??t}"));
+    assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),bw)"));
+    assert!(native.contains("return (Ib(n)||this.resource.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}"));
     assert!(!native.contains("n.defaultValue"));
     assert!(workbench_html::rewrite_native_bundle(&format!(
-        "{script}return eC(n)&&(i=n.value*Fc.MB),{{size:i??t}}"
+        "{script}return Ib(n)&&(i=n.value*$a.MB),{{size:i??t}}"
     ))
     .is_err());
     assert!(workbench_html::rewrite_native_bundle(
-        "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))"
+        "e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))"
     )
     .is_err());
     assert!(workbench_html::rewrite_native_bundle("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_bundle("function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))").is_err());
+    assert!(workbench_html::rewrite_native_bundle("function bw(s,o={}){};e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)));e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))").is_err());
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
 }
@@ -82,9 +82,9 @@ fn rewrites_only_workbench_configuration() {
 #[test]
 fn mirrors_new_local_profiles_to_the_host() {
     let script = concat!(
-        "function Iy(s,o={}){};e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)));",
+        "function bw(s,o={}){};e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)));",
         "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-        "return eC(n)&&(i=n.value*Fc.MB),{size:i??t}"
+        "return Ib(n)&&(i=n.value*$a.MB),{size:i??t}"
     );
     let native = workbench_html::rewrite_native_bundle(script).unwrap();
     assert!(native.contains("for(let t of e.added)"));
@@ -111,7 +111,7 @@ fn rewrites_only_the_pinned_native_file_dialog() {
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();
     assert!(native.contains("if(o.canSelectFiles&&globalThis.__nativeOpenFiles)"));
-    assert!(native.contains("return a?.map(A.revive)"));
+    assert!(native.contains("return a?.map(L.revive)"));
     assert!(native.contains("let t=this.getFilePickerWindow();"));
     assert!(
         native
@@ -122,4 +122,17 @@ fn rewrites_only_the_pinned_native_file_dialog() {
     );
     assert!(workbench_html::rewrite_native_file_dialog("unrecognized build").is_err());
     assert!(workbench_html::rewrite_native_file_dialog(&seam.repeat(2)).is_err());
+}
+
+#[test]
+#[ignore = "requires VSCODE_VENDOR"]
+fn rewrites_real_v1_148_native_bundle() {
+    let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
+    let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
+    let script = std::fs::read_to_string(path).unwrap();
+    let native = workbench_html::rewrite_native_bundle(&script).unwrap();
+    assert_eq!(native.matches("globalThis.__nativeWorkspaceProvider(new s(a,i),bw)").count(), 1);
+    assert!(native.contains("(Ib(n)||this.resource.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB)"));
+    let native = workbench_html::rewrite_native_file_dialog(&native).unwrap();
+    assert!(native.contains("return a?.map(L.revive)"));
 }

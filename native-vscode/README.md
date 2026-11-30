@@ -6,7 +6,7 @@ Rust/wry 启动官方 Web Workbench，校验 Workbench 签名并按需拉起官�
 
 ## 启动
 
-准备 Windows WebView2 Runtime、Rust 工具链和以下目录。Web 与 Windows x64 Server 都使用 VS Code commit `69047191fc427f2f92828279aae1d90d8eeda7ab`。
+准备 Windows WebView2 Runtime、Rust 工具链和以下目录。Web 与 Windows x64 Server 都使用 VS Code 1.148.0 / commit `661626d0e72f97806550790a98fb87116c9db825`。
 
 - `VSCODE_VENDOR/vscode-web`：官方 Web 构建（含 VSDA WASM）。
 - `VSCODE_VENDOR/vscode-server`：官方 Server 解包目录（含 `node.exe` 和原生 VSDA）。

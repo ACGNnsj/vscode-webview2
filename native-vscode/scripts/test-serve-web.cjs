@@ -14,6 +14,11 @@ async function main() {
   assert(vendorArg && referenceArg, 'Usage: node test-serve-web.cjs <vendor> <reference>');
   const vendor = path.resolve(vendorArg);
   const reference = path.resolve(referenceArg);
+  const webPackage = JSON.parse(await fs.readFile(path.join(vendor, 'vscode-web/package.json'), 'utf8'));
+  const serverProduct = JSON.parse(await fs.readFile(path.join(vendor, 'vscode-server/product.json'), 'utf8'));
+  assert.equal(webPackage.version, '1.148.0');
+  assert.equal(serverProduct.commit, '661626d0e72f97806550790a98fb87116c9db825');
+  assert.equal(serverProduct.version, '1.148.0');
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'serve web workspace '));
   await fs.writeFile(path.join(workspace, 'hello world.txt'), 'workspace mount works\n');
   const launcher = path.join(__dirname, 'serve-web.cjs');

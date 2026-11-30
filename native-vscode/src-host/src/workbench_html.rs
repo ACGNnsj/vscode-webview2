@@ -17,7 +17,7 @@ pub fn rewrite_xterm_bundle(script: &str) -> Result<String> {
 }
 
 pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
-    // ponytail: pinned 69047191 file-dialog seam; reverify when updating VS Code.
+    // ponytail: pinned 661626d0 file-dialog seam; reverify when updating VS Code.
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     if script.matches(seam).count() != 1 {
         return Err(Error::new(
@@ -25,13 +25,13 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
             "unsupported native Workbench file-dialog seam",
         ));
     }
-    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(A.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
+    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
 }
 
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
-    // ponytail: pinned 69047191 Workbench seam; reverify this match when updating VS Code.
-    let seam = "e.registerProvider(Z.vscodeRemote,n.add(new s(a,i)))";
-    if script.matches(seam).count() != 1 || !script.contains("function Iy(s,o={}){") {
+    // ponytail: pinned 661626d0 Workbench seam; reverify this match when updating VS Code.
+    let seam = "e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))";
+    if script.matches(seam).count() != 1 || !script.contains("function bw(s,o={}){") {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported native Workbench provider seam",
@@ -44,18 +44,18 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
             "unsupported native Workbench profile seam",
         ));
     }
-    let large_file = "return eC(n)&&(i=n.value*Fc.MB),{size:i??t}";
+    let large_file = "return Ib(n)&&(i=n.value*$a.MB),{size:i??t}";
     if script.matches(large_file).count() != 1 {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported native Workbench large-file seam",
         ));
     }
-    let script = script.replacen(seam, "e.registerProvider(Z.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),Iy)))", 1);
+    let script = script.replacen(seam, "e.registerProvider(ae.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),bw)))", 1);
     let script = script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1);
     Ok(script.replacen(
         large_file,
-        "return (eC(n)||this.resource.scheme===Z.vscodeRemote)&&(i=(n.value??64)*Fc.MB),{size:i??t}",
+        "return (Ib(n)||this.resource.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}",
         1,
     ))
 }
