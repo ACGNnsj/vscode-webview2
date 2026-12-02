@@ -13,7 +13,10 @@ Rust/wry 启动官方 Web Workbench，校验 Workbench 签名并按需拉起官�
 ```powershell
 node native-vscode/scripts/build-native.cjs
 & native-vscode/dist/native-vscode.exe
+& native-vscode/dist/native-vscode.exe D:\work\my-project
 ```
+
+便携目录不带环境变量，宿主默认打开自带的 `demo-workspace`；把文件夹作为唯一参数传入即可打开自己的工作区（等价于设置 `VSCODE_WORKSPACE`）。
 
 脚本浅抓取固定 VS Code 与 vscode-test-web 提交，校验同提交官方 Server 的 SHA-256，执行 `pnpm@12.16.0 ... gulp vscode-web-min` 和 release Cargo 构建。输出为 `native-vscode/dist/` 下的独立宿主 EXE、运行脚本、Web/Server、编译后的 test-web 和示例工作区；Node 只保留在 `vendor/vscode-server/node.exe`。中间源码和缓存位于 `.scratch/native-build/`，最终产物不纳入 Git。失败不会用半成品替换已有 `dist/`。
 
@@ -30,7 +33,7 @@ $env:VSCODE_WORKSPACE = (Resolve-Path native-vscode/demo-workspace).Path
 cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 ```
 
-工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。Rust 在 HTTP 响应中适配上述固定版本的 Workbench 文件提供器，让编辑器继续通过原生文件通道读写工作区；原始 vendor 文件保持不变。该接缝是固定版本的内部实现，升级时必须重新验证，找不到唯一匹配时拒绝加载。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径。工作区内的磁盘改动由原生监听器实时通知到编辑器。
+工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。Rust 在 HTTP 响应中适配上述固定版本的 Workbench 文件提供器，让编辑器继续通过原生文件通道读写工作区；原始 vendor 文件保持不变。该接缝是固定版本的内部实现，升级时必须重新验证，找不到唯一匹配时拒绝加载。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径：官方 Node 宿主拒绝访问任何 UNC 主机路径（ERR_UNC_HOST_NOT_ALLOWED），上游 Server 无法在 UNC 上挂载工作区。工作区内的磁盘改动由原生监听器实时通知到编辑器。
 
 ## 窗口操作
 
@@ -64,6 +67,6 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 - 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
 - VSIX 界面安装：以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，设置 `VSCODE_CDP`、`VSCODE_EXTENSION_INDEX`（该宿主的 `extensions/extensions.json`）和 `VSCODE_VSIX_MARKER`（样本扩展激活时写出的文件），运行 `scripts/test-native-vsix.cjs <样本.vsix>`。脚本走真实命令面板与文件选择器，依次核对安装通知、索引里的 `source: vsix` 条目、重载后的激活标记和贡献的命令。
 - 窗口控件：启动带调试端口的原生宿主后运行 `scripts/test-window-chrome.cjs`，检查顶部文件菜单展开、按钮布局、最大化/还原、重载状态和八处缩放命中区；设置 `VSCODE_HOST_PID` 后加 `close`，检查未保存编辑下按钮/系统关闭可取消，并在还原测试编辑后真正关闭宿主。脚本只用于一次性测试窗口。
-- 真机：用 `scripts/test-native-workbench.cjs prepare` 创建一次性工作区，以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，再分别运行 `format`、`drop`、`tabs`、`large`。测试会修改 fixture；`dirty-close` 模式另需 `VSCODE_HOST_PID`，验证 WebView2 卸载可以取消。
+- 真机：用 `scripts/test-native-workbench.cjs prepare` 创建一次性工作区，以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，再分别运行 `format`、`drop`、`tabs`、`large`、`workspace`（`workspace` 模式要求宿主只带文件夹参数启动，核对工作区 URI 并打开其中的文件）。测试会修改 fixture；`dirty-close` 模式另需 `VSCODE_HOST_PID`，验证 WebView2 卸载可以取消。
 
 调试端口只用于验收，正常启动不要设置。测试目录必须可写；受限环境可将 `TEMP` 和 `TMP` 指向自己的测试目录。

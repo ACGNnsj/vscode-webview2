@@ -2,7 +2,7 @@ use native_vscode_host::{
     desktop::{default_reference, runtime_root, Desktop},
     native_io::{LargeRead, Registration},
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -312,11 +312,72 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
+const USAGE: &str = "usage: native-vscode [folder]";
+
+/// What the host was asked to do on the command line.
+enum Command {
+    /// Open the host, optionally on a workspace folder.
+    Open(Option<PathBuf>),
+    /// Print the usage text and exit.
+    Help,
+}
+
+/// Parses the host command line. The workspace folder is the only argument:
+/// one process serves one folder, like the portable package does.
+fn parse_command(args: &[OsString]) -> Result<Command, String> {
+    let mut folder = None;
+    for arg in args {
+        let text = arg.to_string_lossy();
+        if text == "--help" || text == "-h" {
+            return Ok(Command::Help);
+        }
+        if text.starts_with('-') {
+            return Err(format!("unknown option: {text}\n{USAGE}"));
+        }
+        if folder.is_some() {
+            return Err(format!("only one workspace folder can be opened\n{USAGE}"));
+        }
+        folder = Some(PathBuf::from(arg));
+    }
+    Ok(Command::Open(folder))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let command = match parse_command(&args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    let folder = match command {
+        Command::Help => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Command::Open(folder) => folder,
+    };
     let native = runtime_root()?;
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", native.join("vendor")).canonicalize()?;
-    let workspace = path("VSCODE_WORKSPACE", native.join("demo-workspace")).canonicalize()?;
+    // The command line wins over the environment: the portable package ships no
+    // environment, so a folder argument is the only way to open real work.
+    let workspace = match folder {
+        Some(folder) => {
+            if !folder.is_dir() {
+                let reason = if folder.exists() {
+                    "is not a folder"
+                } else {
+                    "does not exist"
+                };
+                eprintln!("workspace {reason}: {}", folder.display());
+                std::process::exit(2);
+            }
+            folder
+        }
+        None => path("VSCODE_WORKSPACE", native.join("demo-workspace")),
+    };
     let reference = path("VSCODE_REFERENCE", default_reference(&native)).canonicalize()?;
     let backend = Desktop::start(vendor, workspace, reference)?;
     eprintln!("native Workbench: {}", backend.url);
@@ -334,6 +395,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_selects_the_workspace_folder() {
+        assert!(matches!(parse_command(&[]), Ok(Command::Open(None))));
+        assert!(matches!(
+            parse_command(&[OsString::from("-h")]),
+            Ok(Command::Help)
+        ));
+        assert!(matches!(
+            parse_command(&[OsString::from("--help")]),
+            Ok(Command::Help)
+        ));
+        let folder = PathBuf::from("D:/work");
+        let command = parse_command(&[folder.clone().into_os_string()]).unwrap();
+        assert!(matches!(command, Command::Open(Some(ref open)) if open == &folder));
+        assert!(parse_command(&[OsString::from("--bogus")]).is_err());
+        assert!(parse_command(&[OsString::from("a"), OsString::from("b")]).is_err());
+    }
 
     #[test]
     fn auxiliary_popup_requires_exact_about_blank() {

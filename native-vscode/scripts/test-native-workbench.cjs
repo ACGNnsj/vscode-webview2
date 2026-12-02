@@ -130,6 +130,18 @@ async function main() {
       console.log(JSON.stringify({ mode, file: 'drop.txt', errors }));
       return;
     }
+    if (mode === 'workspace') {
+      // The host was started with the folder as its only argument.
+      const settings = await page.evaluate(() => JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')));
+      const slash = text => text.split(String.fromCharCode(92)).join('/');
+      const expected = '/' + slash(path.resolve(workspace)).toLowerCase();
+      const actual = slash(settings.folderUri.path).toLowerCase();
+      assert.equal(actual, expected, 'workspace folder mismatch: ' + actual + ' != ' + expected);
+      await open('test.js');
+      await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.replaceAll(String.fromCharCode(160), ' ').includes('function')));
+      console.log(JSON.stringify({ mode, folder: settings.folderUri.path, errors }));
+      return;
+    }
     if (mode === 'openfile') {
       // The native picker is a Windows modal, so stub the bridge and assert the command opens the file.
       await page.evaluate(() => {
