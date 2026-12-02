@@ -1,0 +1,66 @@
+name: ci
+
+# Native host gate. The blocking lane checks formatting, the build and the test
+# suite on every pull request; the integration lane rebuilds the portable package
+# against the pinned upstream bundle on master pushes.
+
+on:
+  pull_request:
+    paths:
+      - "native-vscode/**"
+      - ".github/workflows/ci.yml"
+  push:
+    branches: [master]
+    paths:
+      - "native-vscode/**"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: fmt, build and test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check formatting
+        run: cargo fmt --manifest-path native-vscode/src-host/Cargo.toml -- --check
+      - name: Build the host
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
+      - name: Run the test suite
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
+      # Advisory until the legacy clippy baseline is cleared; it never blocks a merge.
+      - name: Lint (advisory)
+        continue-on-error: true
+        run: cargo clippy --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target --all-targets -- -D warnings
+
+  integration:
+    name: portable build against the pinned upstream bundle
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Build the portable package
+        run: node native-vscode/scripts/build-native.cjs
+      - name: Test against the pinned bundle
+        env:
+          VSCODE_VENDOR: ${{ github.workspace }}/native-vscode/dist/vendor/vscode-web
+          VSCODE_REFERENCE: ${{ github.workspace }}/native-vscode/dist/reference/vscode-test-web
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target -- --include-ignored
