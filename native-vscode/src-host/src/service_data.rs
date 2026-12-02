@@ -853,9 +853,7 @@ impl Data {
                 }
                 true
             })
-            .map_err(|error| {
-                Error::other(format!("file watch unavailable: {error}"))
-            })?;
+            .map_err(|error| Error::other(format!("file watch unavailable: {error}")))?;
             // ponytail: events go to every "fileChange" subscription on this
             // bridge, not only the watching session, and excludes are ignored.
             // Both are harmless duplicates for one window; add the session id

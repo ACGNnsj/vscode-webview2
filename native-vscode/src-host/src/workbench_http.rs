@@ -357,8 +357,7 @@ fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body>
     let Ok(_locked) = crate::native_io::LockedPath::new(&target, false) else {
         return reply(StatusCode::NOT_FOUND, "Remote resource not found");
     };
-    let Ok(file) =
-        crate::native_io::open_no_follow(&target, fs::OpenOptions::new().read(true))
+    let Ok(file) = crate::native_io::open_no_follow(&target, fs::OpenOptions::new().read(true))
     else {
         return reply(StatusCode::NOT_FOUND, "Remote resource not found");
     };

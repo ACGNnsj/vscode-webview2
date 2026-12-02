@@ -814,8 +814,7 @@ impl NativeIo {
                 match delivered.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(()) => return true,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        if !stop.load(std::sync::atomic::Ordering::Relaxed) =>
-                    {}
+                        if !stop.load(std::sync::atomic::Ordering::Relaxed) => {}
                     Err(_) => return false,
                 }
             }
