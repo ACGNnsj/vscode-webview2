@@ -315,10 +315,12 @@ fn changes(mut data: &[u8]) -> Changes {
             FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => Some(2),
             _ => None,
         };
-        if let Some(kind) = kind.filter(|_| name_size % 2 == 0) {
+        if let Some(kind) = kind.filter(|_| name_size.is_multiple_of(2)) {
             let wide: Vec<_> = name
-                .chunks_exact(2)
-                .map(|w| u16::from_le_bytes([w[0], w[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|w| u16::from_le_bytes(*w))
                 .collect();
             if let Ok(path) = String::from_utf16(&wide) {
                 if !path.contains('/') && path.split('\\').all(|part| validate_name(part).is_ok()) {

@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, process::Command};

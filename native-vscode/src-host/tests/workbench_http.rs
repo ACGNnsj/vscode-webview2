@@ -1,3 +1,4 @@
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
 #[path = "../src/extensions.rs"]
@@ -179,7 +180,7 @@ async fn accepts_only_local_worker_asset_hosts() {
     let origin = tokio::spawn(async move {
         let (mut io, _) = upstream.accept().await.unwrap();
         let mut request = [0; 2048];
-        io.read(&mut request).await.unwrap();
+        let _ = io.read(&mut request).await.unwrap();
         io.write_all(
             b"HTTP/1.1 200 OK
 Content-Length: 6

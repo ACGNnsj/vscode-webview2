@@ -27,6 +27,7 @@ pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Resu
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_with_upgrade<F, Fut>(
     io: TcpStream,
     upstream: SocketAddr,
@@ -357,7 +358,7 @@ fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body>
         return reply(StatusCode::NOT_FOUND, "Remote resource not found");
     };
     let Ok(file) =
-        crate::native_io::open_no_follow(&target, &mut fs::OpenOptions::new().read(true))
+        crate::native_io::open_no_follow(&target, fs::OpenOptions::new().read(true))
     else {
         return reply(StatusCode::NOT_FOUND, "Remote resource not found");
     };
@@ -403,7 +404,9 @@ fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body>
     response
 }
 
+// The tests stay next to the helpers they cover.
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{resource_relative_path, rewrite_fs_manifest};
     use std::path::{Path, PathBuf};

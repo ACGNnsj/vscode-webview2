@@ -8,6 +8,7 @@ use tokio::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     listener: TcpListener,
     upstream: SocketAddr,

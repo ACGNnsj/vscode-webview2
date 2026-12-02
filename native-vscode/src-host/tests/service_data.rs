@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
 #[path = "../src/extension_cli.rs"]
@@ -1065,10 +1066,37 @@ mod safety {
     }
 }
 
+/// Install Prettier through the official CLI when the extension index is empty.
+/// A fresh CI runner has no marketplace extensions yet.
+fn ensure_prettier(vendor: &std::path::Path) {
+    let state = vendor.parent().unwrap().join(".srv-data/rust-host");
+    let extensions = state.join("extensions");
+    let indexed = std::fs::read_to_string(extensions.join("extensions.json"))
+        .map(|index| index.contains("esbenp.prettier-vscode"))
+        .unwrap_or(false);
+    if indexed {
+        return;
+    }
+    // The CLI stops when the watch sender is gone, so keep it alive for the call.
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    extension_cli::run(
+        vendor,
+        &state,
+        &extensions,
+        "install",
+        "esbenp.prettier-vscode",
+        None,
+        false,
+        stopped,
+    )
+    .expect("install Prettier through the official extension CLI");
+}
+
 #[test]
 #[ignore = "requires VSCODE_VENDOR"]
 fn exposes_real_prettier_manifest_and_consistent_remote_locations() {
     let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
+    ensure_prettier(&vendor);
     let data = service_data::Data::load(&vendor, "localhost:8015").unwrap();
     let env = data
         .route(

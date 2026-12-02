@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/extensions.rs"]
 mod extensions;
 #[path = "../src/native_io.rs"]

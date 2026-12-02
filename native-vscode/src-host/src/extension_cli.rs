@@ -13,6 +13,7 @@ use tokio::{
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Run the official extension CLI from a blocking thread.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     vendor: &Path,
     state: &Path,

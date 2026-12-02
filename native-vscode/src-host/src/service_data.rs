@@ -854,7 +854,7 @@ impl Data {
                 true
             })
             .map_err(|error| {
-                Error::new(ErrorKind::Other, format!("file watch unavailable: {error}"))
+                Error::other(format!("file watch unavailable: {error}"))
             })?;
             // ponytail: events go to every "fileChange" subscription on this
             // bridge, not only the watching session, and excludes are ignored.

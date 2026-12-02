@@ -815,9 +815,7 @@ impl NativeIo {
                     Ok(()) => return true,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                         if !stop.load(std::sync::atomic::Ordering::Relaxed) =>
-                    {
-                        ()
-                    }
+                    {}
                     Err(_) => return false,
                 }
             }

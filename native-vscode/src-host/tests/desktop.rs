@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 
 #[test]
 fn desktop_rejects_unc_workspaces_before_starting_node() {

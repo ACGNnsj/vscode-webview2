@@ -1,25 +1,29 @@
+// The library target hosts the modules that the host binary and the
+// integration tests consume, so a library build alone cannot see those uses.
+#![cfg_attr(test, allow(dead_code))]
+
 #[cfg(windows)]
 pub mod bridge;
-mod bridge_ws;
+pub mod bridge_ws;
 #[cfg(windows)]
 pub mod desktop;
-mod eh_frame;
+pub mod eh_frame;
 #[cfg(windows)]
-mod eh_pipe;
+pub mod eh_pipe;
 #[cfg(windows)]
-mod extension_cli;
+pub mod extension_cli;
 #[cfg(windows)]
-mod extensions;
-mod management;
+pub mod extensions;
+pub mod management;
 #[cfg(windows)]
 pub mod native_io;
-mod process_tree;
-mod relay;
+pub mod process_tree;
+pub mod relay;
 #[cfg(windows)]
-mod service_data;
+pub mod service_data;
 #[cfg(windows)]
-mod terminal;
-mod vsda;
-mod vsix;
-mod workbench_html;
-mod workbench_http;
+pub mod terminal;
+pub mod vsda;
+pub mod vsix;
+pub mod workbench_html;
+pub mod workbench_http;

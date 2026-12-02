@@ -413,7 +413,7 @@ where
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => events_open = false,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        for (&id, _) in &subscriptions {
+                        for &id in subscriptions.keys() {
                             let payload = error_response(id, Error::other("management event receiver lagged"))?;
                             socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
                         }

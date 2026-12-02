@@ -30,6 +30,8 @@ pub enum Role {
     ExtensionHost,
 }
 
+// The tungstenite handshake API forces the large error response type.
+#[allow(clippy::result_large_err)]
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     io: S,
     origin: &str,

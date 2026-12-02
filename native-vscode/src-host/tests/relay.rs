@@ -1,3 +1,4 @@
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
 #[path = "../src/relay.rs"]

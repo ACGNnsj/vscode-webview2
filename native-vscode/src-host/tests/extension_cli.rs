@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/extension_cli.rs"]
 mod extension_cli;
 #[path = "../src/process_tree.rs"]
