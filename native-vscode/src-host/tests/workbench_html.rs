@@ -170,5 +170,7 @@ fn rewrites_real_v1_148_native_bundle() {
     let native = workbench_html::rewrite_native_file_dialog(&native).unwrap();
     assert!(native.contains("return a?.map(L.revive)"));
     let native = workbench_html::rewrite_native_open_file(&native).unwrap();
-    assert!(native.contains("if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1)"));
+    assert!(native.contains(
+        "if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1)"
+    ));
 }
