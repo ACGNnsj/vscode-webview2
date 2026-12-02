@@ -44,6 +44,22 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
     Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
 }
 
+pub fn rewrite_native_open_file(script: &str) -> Result<String> {
+    // ponytail: pinned 661626d0 open-file seam; reverify when updating VS Code.
+    let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench open-file seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "async pickFileAndOpen(o){if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1);if(a?.length){const t=L.revive(a[0]);this.addFileToRecentlyOpened(t);await this.openerService.open(t,{fromUserGesture:!0,editorOptions:{pinned:!0}})}return}let e=this.getFileSystemSchema(o);",
+        1,
+    ))
+}
+
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     // ponytail: pinned 661626d0 Workbench seam; reverify this match when updating VS Code.
     let seam = "e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))";

@@ -138,6 +138,19 @@ fn rewrites_only_the_pinned_native_file_dialog() {
 }
 
 #[test]
+fn rewrites_only_the_pinned_native_open_file() {
+    let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";
+    let native = workbench_html::rewrite_native_open_file(seam).unwrap();
+    assert!(native.contains("if(globalThis.__nativeOpenFiles)"));
+    assert!(native.contains("const t=L.revive(a[0])"));
+    assert!(native.contains(
+        "await this.openerService.open(t,{fromUserGesture:!0,editorOptions:{pinned:!0}})"
+    ));
+    assert!(workbench_html::rewrite_native_open_file("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_open_file(&seam.repeat(2)).is_err());
+}
+
+#[test]
 #[ignore = "requires VSCODE_VENDOR"]
 fn rewrites_real_v1_148_native_bundle() {
     let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
@@ -156,4 +169,6 @@ fn rewrites_real_v1_148_native_bundle() {
         .contains("(Ib(n)||this.resource?.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB)"));
     let native = workbench_html::rewrite_native_file_dialog(&native).unwrap();
     assert!(native.contains("return a?.map(L.revive)"));
+    let native = workbench_html::rewrite_native_open_file(&native).unwrap();
+    assert!(native.contains("if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1)"));
 }

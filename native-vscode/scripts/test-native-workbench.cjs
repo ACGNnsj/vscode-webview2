@@ -130,6 +130,23 @@ async function main() {
       console.log(JSON.stringify({ mode, file: 'drop.txt', errors }));
       return;
     }
+    if (mode === 'openfile') {
+      // The native picker is a Windows modal, so stub the bridge and assert the command opens the file.
+      await page.evaluate(() => {
+        const root = JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri;
+        globalThis.__nativeOpenFiles = async () => [{ ...root, path: root.path + '/test.js' }];
+      });
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+Shift+p');
+      const palette = page.locator('.quick-input-widget input:visible');
+      await palette.fill('>Open File');
+      await page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: 'Open File...' }).first().waitFor();
+      await page.keyboard.press('Enter');
+      await page.locator('.tabs-container .tab.active').filter({ hasText: 'test.js' }).waitFor();
+      await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.replaceAll(String.fromCharCode(160), ' ').includes('function')));
+      console.log(JSON.stringify({ mode, opened: 'test.js', errors }));
+      return;
+    }
     if (mode === 'tabs') {
       await open('test.js');
       await open('drop.txt');

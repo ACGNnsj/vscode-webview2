@@ -267,6 +267,7 @@ async fn proxy(
     let text = if bundle {
         let script = crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?;
         let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
+        let script = crate::workbench_html::rewrite_native_open_file(&script)?;
         crate::workbench_html::rewrite_native_sign(&script)?
     } else if xterm {
         crate::workbench_html::rewrite_xterm_bundle(std::str::from_utf8(&html)?)?

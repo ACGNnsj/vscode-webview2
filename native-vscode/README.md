@@ -30,7 +30,7 @@ $env:VSCODE_WORKSPACE = (Resolve-Path native-vscode/demo-workspace).Path
 cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 ```
 
-工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。Rust 在 HTTP 响应中适配上述固定版本的 Workbench 文件提供器，让编辑器继续通过原生文件通道读写工作区；原始 vendor 文件保持不变。该接缝是固定版本的内部实现，升级时必须重新验证，找不到唯一匹配时拒绝加载。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径。仅通知编辑器内的原生文件修改，尚无外部磁盘变更监听。
+工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。Rust 在 HTTP 响应中适配上述固定版本的 Workbench 文件提供器，让编辑器继续通过原生文件通道读写工作区；原始 vendor 文件保持不变。该接缝是固定版本的内部实现，升级时必须重新验证，找不到唯一匹配时拒绝加载。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径。工作区内的磁盘改动由原生监听器实时通知到编辑器。
 
 ## 窗口操作
 
@@ -52,7 +52,7 @@ $state = Join-Path (Split-Path $vendor) .srv-data/rust-host
 if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 ```
 
-在编辑器打开 `test.js`，用 `Shift+Alt+F` 选择 Prettier 格式化、`Ctrl+S` 保存。保存以原子替换保护原内容；MVP 未承诺保留 NTFS ADS、硬链接或原文件的显式 ACL，请只用于普通工作区文件。默认 Profile 使用 `state/extensions`，命名 Profile 使用 `state/profiles/<id>/extensions` 的独立扩展索引和载荷；MVP 不提供工作区外文件打开、多窗口拖拽或大文件秒开；工作区里已有的文件可从资源管理器拖入，编辑器标签仍走 Workbench 原生拖拽。
+在编辑器打开 `test.js`，用 `Shift+Alt+F` 选择 Prettier 格式化、`Ctrl+S` 保存。保存以原子替换保护原内容；MVP 未承诺保留 NTFS ADS、硬链接或原文件的显式 ACL，请只用于普通工作区文件。默认 Profile 使用 `state/extensions`，命名 Profile 使用 `state/profiles/<id>/extensions` 的独立扩展索引和载荷；MVP 不提供多窗口拖拽或大文件秒开；`File: Open File...` 与扩展的 `showOpenDialog` 使用 Windows 原生文件对话框，选中的工作区外文件按需授权后可在编辑器中打开与保存（不允许对其重命名或新建目录）；工作区里已有的文件可从资源管理器拖入，编辑器标签仍走 Workbench 原生拖拽。
 
 真实磁盘工作区已验证十项扩展安装并在官方 Node 宿主成功激活：Prettier 12.3.0、ESLint 3.0.34、EditorConfig 0.18.2、GitLens 19.6.0、Python 2026.10.0、Pylance 2026.4.1、C/C++ 1.35.6、rust-analyzer 0.3.3121、Java 1.58.0、Jupyter 2025.9.1。证据同时要求当前 Node 日志中的自然激活事件、官方“正在运行的扩展”页的成功耗时与官方索引版本一致；不使用 API 强制激活。此前已验证 Prettier 12.4.0 安装/卸载和 12.3.0 历史版本切换。扩展激活不代表 ESLint 项目依赖、编译器、调试器或 Notebook 内核全部就绪。
 
