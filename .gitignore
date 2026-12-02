@@ -28,6 +28,7 @@ native-vscode/vendor/
 native-vscode/dist/
 native-vscode/dist.next/
 native-vscode/dist.previous/
+native-vscode/release/
 reference/
 
 # native-vscode: runtime state and logs

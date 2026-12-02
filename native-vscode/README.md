@@ -59,6 +59,16 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 
 真实磁盘工作区已验证十项扩展安装并在官方 Node 宿主成功激活：Prettier 12.3.0、ESLint 3.0.34、EditorConfig 0.18.2、GitLens 19.6.0、Python 2026.10.0、Pylance 2026.4.1、C/C++ 1.35.6、rust-analyzer 0.3.3121、Java 1.58.0、Jupyter 2025.9.1。证据同时要求当前 Node 日志中的自然激活事件、官方“正在运行的扩展”页的成功耗时与官方索引版本一致；不使用 API 强制激活。此前已验证 Prettier 12.4.0 安装/卸载和 12.3.0 历史版本切换。扩展激活不代表 ESLint 项目依赖、编译器、调试器或 Notebook 内核全部就绪。
 
+## 发行打包
+
+`node native-vscode/scripts/package-release.cjs` 把 `native-vscode/dist/` 打成 `native-vscode/release/native-vscode-<版本>-win32-x64.zip`，并写出 `release-manifest.json`（记录上游固定提交、宿主 Git 提交、产物大小与 SHA-256）。产物只在本机生成，对外分发前必须先解决 #24 的许可路径确认。
+
+```powershell
+Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm SHA256
+# 解压到空目录后，宿主与 vendor、scripts 同级，直接运行
+& .\native-vscode.exe D:\work\my-project
+```
+
 ## 验收
 
 - 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局、Server 重新解包和替换失败回滚。
