@@ -25,7 +25,7 @@ async fn tcp_listener_authenticates_then_returns_remote_environment() {
         let address=listener.local_addr().unwrap();
         let authority=format!("localhost:{}",address.port());
         let (tx,rx)=tokio::sync::oneshot::channel();
-        let service=tokio::spawn(native_vscode_host::bridge::run(listener, "127.0.0.1:8012".parse().unwrap(), authority.clone(), vendor.clone(),script,None,None,Default::default(),rx));
+        let service=tokio::spawn(native_vscode_host::bridge::run(listener, "127.0.0.1:8012".parse().unwrap(), authority.clone(), "test-native-connection-token".into(), vendor.clone(),script,None,None,Default::default(),rx));
         let mut req=format!("ws://{authority}/").into_client_request().unwrap();
         req.headers_mut().insert("origin",format!("http://{authority}").parse().unwrap());
         let (mut socket,_) =connect_async(req).await.unwrap();

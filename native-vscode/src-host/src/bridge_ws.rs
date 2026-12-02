@@ -60,6 +60,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     helper: Command,
+    connection_token: &str,
     budget: Duration,
 ) -> Result<Role> {
     let deadline = Instant::now() + budget;
@@ -93,10 +94,12 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
             _ => return Err(invalid().into()),
         };
         let signature = connect["signedData"].as_str().ok_or_else(invalid)?;
-        if !session.verify(signature).await? {
+        // Match upstream: a connection token is an alternative to VSDA proof.
+        // A plain challenge echo is never a credential.
+        if signature != connection_token && !session.verify(signature).await? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "extension host signature rejected",
+                "connection signature rejected",
             )
             .into());
         }

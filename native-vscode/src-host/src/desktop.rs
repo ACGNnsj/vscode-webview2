@@ -46,6 +46,7 @@ const BRIDGE_PORT: u16 = 51789;
 pub struct Desktop {
     pub url: String,
     pub native_io: crate::native_io::NativeIo,
+    pub connection_token: std::sync::Arc<str>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -56,6 +57,9 @@ impl Desktop {
         let workspace = workspace.canonicalize()?;
         reject_unc_workspace(&workspace)?;
         let scripts = runtime_root()?.join("scripts");
+        let connection_token =
+            std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
+        let bridge_token = connection_token.clone();
         let (shutdown, stopped) = oneshot::channel();
         let (ready, received) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
@@ -121,6 +125,7 @@ impl Desktop {
                     listener,
                     upstream,
                     authority,
+                    bridge_token,
                     vendor,
                     scripts.join("vsda-stdio.cjs"),
                     Some(extension),
@@ -142,6 +147,7 @@ impl Desktop {
             Ok(Ok((url, native_io))) => Ok(Self {
                 url,
                 native_io,
+                connection_token,
                 shutdown: Some(shutdown),
                 thread: Some(thread),
             }),

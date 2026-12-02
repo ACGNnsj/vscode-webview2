@@ -77,7 +77,10 @@ where
                     .await
                     {
                         Ok(response) => response,
-                        Err(_) => reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable"),
+                        Err(error) => {
+                            eprintln!("Workbench upstream/rewrite: {error}");
+                            reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable")
+                        }
                     };
                     Ok::<_, Infallible>(response)
                 }
@@ -185,8 +188,25 @@ async fn proxy(
     let manifest = extension.is_some()
         && req.uri().path() == "/static/extensions/fs/package.json"
         && public_host == authority;
+    // The built-in fs extension has no localized strings, so the browser asks for an
+    // empty nls bundle; serve it instead of letting the upstream server answer 404.
+    let fs_nls = extension.is_some()
+        && req.uri().path() == "/static/extensions/fs/package.nls.json"
+        && public_host == authority;
     let rewrite =
         bundle || xterm || manifest || !head && req.uri().path() == "/" && public_host == authority;
+    if fs_nls {
+        let mut response = Response::new(if head {
+            full(Bytes::new())
+        } else {
+            full(Bytes::from_static(b"{}"))
+        });
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        return Ok(response);
+    }
     *req.uri_mut() = target.parse::<Uri>()?;
     scrub(req.headers_mut());
     req.headers_mut().insert(header::HOST, public_host.parse()?);
@@ -246,7 +266,8 @@ async fn proxy(
     .to_bytes();
     let text = if bundle {
         let script = crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?;
-        crate::workbench_html::rewrite_native_file_dialog(&script)?
+        let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
+        crate::workbench_html::rewrite_native_sign(&script)?
     } else if xterm {
         crate::workbench_html::rewrite_xterm_bundle(std::str::from_utf8(&html)?)?
     } else if manifest {

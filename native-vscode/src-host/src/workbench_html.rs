@@ -16,6 +16,22 @@ pub fn rewrite_xterm_bundle(script: &str) -> Result<String> {
     ))
 }
 
+pub fn rewrite_native_sign(script: &str) -> Result<String> {
+    // ponytail: pinned 661626d0 OSS signing fallback; reverify when updating VS Code.
+    let seam = "async sign(o){try{return await this.signValue(o)}catch{}return o}";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench signing seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "async sign(o){try{return await this.signValue(o)}catch{}return globalThis.__nativeConnectionToken??o}",
+        1,
+    ))
+}
+
 pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
     // ponytail: pinned 661626d0 file-dialog seam; reverify when updating VS Code.
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
@@ -31,7 +47,7 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     // ponytail: pinned 661626d0 Workbench seam; reverify this match when updating VS Code.
     let seam = "e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))";
-    if script.matches(seam).count() != 1 || !script.contains("function bw(s,o={}){") {
+    if script.matches(seam).count() != 1 || script.matches("function bw(s,o={}){").count() != 1 {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported native Workbench provider seam",
@@ -55,7 +71,7 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     let script = script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1);
     Ok(script.replacen(
         large_file,
-        "return (Ib(n)||this.resource.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}",
+        "return (Ib(n)||this.resource?.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}",
         1,
     ))
 }

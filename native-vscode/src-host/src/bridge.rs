@@ -12,6 +12,7 @@ pub async fn run(
     listener: TcpListener,
     upstream: SocketAddr,
     authority: String,
+    connection_token: Arc<str>,
     vendor: PathBuf,
     signer_script: PathBuf,
     extension: Option<Arc<str>>,
@@ -56,9 +57,11 @@ pub async fn run(
                 let gallery = gallery.clone();
                 let workspace = workspace.clone();
                 let resource_root = resource_root.clone();
+                let connection_token = connection_token.clone();
                 tasks.spawn(async move {
                     let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&gallery),workspace.as_deref(),Some(&resource_root),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
+                        let connection_token = connection_token.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
                             if *stopped.borrow() { return; }
@@ -66,12 +69,15 @@ pub async fn run(
                             let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
                             helper.env_remove("NODE_OPTIONS").arg(&script).arg(vendor.join("vscode-server/node_modules/vsda"));
                             let connection = async {
-                                match bridge_ws::authenticate(&mut socket,helper,Duration::from_secs(5)).await? {
+                                match bridge_ws::authenticate(&mut socket,helper,&connection_token,Duration::from_secs(5)).await? {
                                     bridge_ws::Role::Management => {
                                         let events = data.events();
                                         let terminal = crate::terminal::connect(&vendor, script.with_file_name("terminal-host.cjs"));
                                         management::serve_with_forward(socket,move |channel,method,args| {
-                                        eprintln!("management {channel}.{method}");
+                                        // Telemetry pings arrive every few seconds; logging them buries real failures.
+                                        if method != "ping" {
+                                            eprintln!("management {channel}.{method}");
+                                        }
                                         data.route(channel,method,args)
                                     }, events, Some(terminal)).await
                                     },

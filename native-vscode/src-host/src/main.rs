@@ -123,6 +123,10 @@ impl App {
         let mut builder = WebViewBuilder::new()
             .with_url(url)
             .with_devtools(true)
+            .with_initialization_script(format!(
+                "if(location.origin==={origin:?})globalThis.__nativeConnectionToken='{}';",
+                self.backend.connection_token
+            ))
             .with_initialization_script(
                 include_str!("../../scripts/window-chrome.js")
                     .replace("__WORKBENCH_ORIGIN__", origin),

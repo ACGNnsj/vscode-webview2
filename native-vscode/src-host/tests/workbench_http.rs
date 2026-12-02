@@ -30,6 +30,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                 concat!(
                     "function bw(s,o={}){};e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)));",
                     "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
+                    "async sign(o){try{return await this.signValue(o)}catch{}return o}",
                     "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();",
                     "return Ib(n)&&(i=n.value*$a.MB),{size:i??t}"
                 ),
@@ -109,6 +110,9 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
             let (headers, body) = response.split_once("\r\n\r\n").unwrap();
             assert!(body.contains(expected), "{response}");
             if path == bundle {
+                if method == "GET" {
+                    assert!(body.contains("globalThis.__nativeConnectionToken"), "{response}");
+                }
                 let headers = headers.to_ascii_lowercase();
                 assert!(headers.contains("cache-control: no-store"), "{response}");
                 assert!(!headers.contains("etag:"), "{response}");

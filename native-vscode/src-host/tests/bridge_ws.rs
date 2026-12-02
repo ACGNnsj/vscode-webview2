@@ -25,6 +25,7 @@ use tokio_tungstenite::{
 };
 
 const ORIGIN: &str = "http://localhost:8015";
+const TOKEN: &str = "test-native-connection-token";
 
 #[test]
 fn rejects_foreign_browser_origin() {
@@ -51,14 +52,26 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
     let addon = vendor.join("vscode-server/node_modules/vsda");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/vsda-stdio.cjs");
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-        for (role, valid) in [(1, true), (2, true), (2, false)] {
+        let mut previous_signature = Vec::new();
+        for (role, mode) in [
+            (1, "signed"),
+            (2, "signed"),
+            (1, "replay"),
+            (1, "token"),
+            (2, "token"),
+            (3, "token"),
+            (1, "wrong"),
+            (2, "wrong"),
+            (1, "unsigned"),
+            (2, "unsigned"),
+        ] {
             let (client, server) = duplex(8192);
             let mut helper = Command::new(&node);
             helper.arg(&script).arg(&addon);
             let server_vendor = vendor.clone();
             let server = tokio::spawn(async move {
                 let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
-                let role = bridge_ws::authenticate(&mut socket, helper, Duration::from_secs(3)).await?;
+                let role = bridge_ws::authenticate(&mut socket, helper, TOKEN, Duration::from_secs(3)).await?;
                 if role == bridge_ws::Role::ExtensionHost {
                     bridge_ws::serve_extension_host(socket, &server_vendor).await?;
                 }
@@ -73,13 +86,26 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
             let reply: Value = serde_json::from_slice(decoded.payload).unwrap();
             assert_eq!(reply["type"], "sign");
             assert!(!reply["signedData"].as_str().unwrap().is_empty());
-            let signed = Command::new(&node).env_remove("NODE_OPTIONS").arg("-e")
-                .arg("process.stdout.write(new (require(process.argv[1]).signer)().sign(process.argv[2]));")
-                .arg(&addon).arg(if valid { reply["data"].as_str().unwrap() } else { "unrelated-challenge" })
-                .output().await.unwrap();
-            assert!(signed.status.success());
-            socket.send(control(json!({"type":"connectionType", "desiredConnectionType":role, "signedData":String::from_utf8(signed.stdout).unwrap()}))).await.unwrap();
-            if valid && role == 2 {
+            let signed = if mode == "unsigned" {
+                reply["data"].as_str().unwrap().as_bytes().to_vec()
+            } else if mode == "token" {
+                TOKEN.as_bytes().to_vec()
+            } else if mode == "replay" {
+                previous_signature.clone()
+            } else {
+                let signed = Command::new(&node).env_remove("NODE_OPTIONS").arg("-e")
+                    .arg("process.stdout.write(new (require(process.argv[1]).signer)().sign(process.argv[2]));")
+                    .arg(&addon).arg(if mode == "signed" { reply["data"].as_str().unwrap() } else { "unrelated-challenge" })
+                    .output().await.unwrap();
+                assert!(signed.status.success());
+                signed.stdout
+            };
+            if mode == "signed" && previous_signature.is_empty() {
+                previous_signature = signed.clone();
+            }
+            socket.send(control(json!({"type":"connectionType", "desiredConnectionType":role, "signedData":String::from_utf8(signed).unwrap()}))).await.unwrap();
+            let accepted = matches!(mode, "signed" | "token") && matches!(role, 1 | 2);
+            if accepted && role == 2 {
                 tokio::time::timeout(Duration::from_secs(8), async {
                     let first = socket.next().await.unwrap().unwrap().into_data();
                     let frame = eh_frame::decode(&first).unwrap().unwrap().0;
@@ -93,8 +119,8 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
                 }).await.unwrap();
             }
             let result = server.await.unwrap();
-            if valid { assert_eq!(result.unwrap(), if role == 1 { bridge_ws::Role::Management } else { bridge_ws::Role::ExtensionHost }); }
-            else { assert!(result.is_err()); }
+            if accepted { assert_eq!(result.unwrap(), if role == 1 { bridge_ws::Role::Management } else { bridge_ws::Role::ExtensionHost }); }
+            else { assert!(result.is_err(), "role={role} mode={mode} must be rejected"); }
         }
     });
 }

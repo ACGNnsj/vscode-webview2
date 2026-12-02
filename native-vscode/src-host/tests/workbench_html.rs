@@ -63,7 +63,7 @@ fn rewrites_only_workbench_configuration() {
     );
     let native = workbench_html::rewrite_native_bundle(script).unwrap();
     assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),bw)"));
-    assert!(native.contains("return (Ib(n)||this.resource.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}"));
+    assert!(native.contains("return (Ib(n)||this.resource?.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}"));
     assert!(!native.contains("n.defaultValue"));
     assert!(workbench_html::rewrite_native_bundle(&format!(
         "{script}return Ib(n)&&(i=n.value*$a.MB),{{size:i??t}}"
@@ -75,6 +75,10 @@ fn rewrites_only_workbench_configuration() {
     .is_err());
     assert!(workbench_html::rewrite_native_bundle("unrecognized build").is_err());
     assert!(workbench_html::rewrite_native_bundle("function bw(s,o={}){};e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)));e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))").is_err());
+    assert!(
+        workbench_html::rewrite_native_bundle(&format!("function bw(s,o={{}}){{}};{script}"))
+            .is_err()
+    );
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
 }
@@ -90,6 +94,15 @@ fn mirrors_new_local_profiles_to_the_host() {
     assert!(native.contains("for(let t of e.added)"));
     assert!(native.contains("createProfile(t.id,t.name"));
     assert!(native.contains("for(let t of e.removed)"));
+}
+
+#[test]
+fn uses_native_connection_token_when_vsda_is_unavailable() {
+    let seam = "async sign(o){try{return await this.signValue(o)}catch{}return o}";
+    let native = workbench_html::rewrite_native_sign(seam).unwrap();
+    assert!(native.contains("return globalThis.__nativeConnectionToken??o"));
+    assert!(workbench_html::rewrite_native_sign("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_sign(&seam.repeat(2)).is_err());
 }
 
 #[test]
@@ -131,8 +144,16 @@ fn rewrites_real_v1_148_native_bundle() {
     let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
     let script = std::fs::read_to_string(path).unwrap();
     let native = workbench_html::rewrite_native_bundle(&script).unwrap();
-    assert_eq!(native.matches("globalThis.__nativeWorkspaceProvider(new s(a,i),bw)").count(), 1);
-    assert!(native.contains("(Ib(n)||this.resource.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB)"));
+    let native = workbench_html::rewrite_native_sign(&native).unwrap();
+    assert!(native.contains("return globalThis.__nativeConnectionToken??o"));
+    assert_eq!(
+        native
+            .matches("globalThis.__nativeWorkspaceProvider(new s(a,i),bw)")
+            .count(),
+        1
+    );
+    assert!(native
+        .contains("(Ib(n)||this.resource?.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB)"));
     let native = workbench_html::rewrite_native_file_dialog(&native).unwrap();
     assert!(native.contains("return a?.map(L.revive)"));
 }
