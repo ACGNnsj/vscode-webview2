@@ -9,12 +9,15 @@ fn rewrites_only_workbench_configuration() {
     assert!(result.contains("&quot;remoteAuthority&quot;:&quot;localhost:8015&quot;"));
     assert!(result.contains("http://localhost:8015/callback"));
     assert!(result.contains("A&amp;B"));
-    let gallery = serde_json::json!({"serviceUrl":"https://registry.example/gallery","resourceUrlTemplate":"https://registry.example/{path}"});
-    let configured = workbench_html::rewrite_with_gallery(
+    let product = serde_json::json!({
+        "extensionsGallery": {"serviceUrl":"https://registry.example/gallery","resourceUrlTemplate":"https://registry.example/{path}"},
+        "extensionEnabledApiProposals": {"ms-toolsai.jupyter":["notebookKernelSource"]}
+    });
+    let configured = workbench_html::rewrite_with_product(
         html,
         "localhost:8012",
         "localhost:8015",
-        Some(&gallery),
+        Some(&product),
     )
     .unwrap();
     let settings = configured
@@ -29,7 +32,11 @@ fn rewrites_only_workbench_configuration() {
     let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(
         settings["productConfiguration"]["extensionsGallery"],
-        gallery
+        product["extensionsGallery"]
+    );
+    assert_eq!(
+        settings["productConfiguration"]["extensionEnabledApiProposals"]["ms-toolsai.jupyter"],
+        serde_json::json!(["notebookKernelSource"])
     );
     let configured = workbench_html::rewrite_native(
         html,
@@ -82,6 +89,32 @@ fn rewrites_only_workbench_configuration() {
     );
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
+}
+
+#[test]
+fn merges_the_server_proposed_api_allowlist() {
+    let html = r#"<div id="vscode-workbench-web-configuration" data-settings="{&quot;productConfiguration&quot;:{&quot;extensionEnabledApiProposals&quot;:{&quot;vscode.vscode-test-web-fs&quot;:[&quot;fileSearchProvider&quot;]}}}"></div>"#;
+    let product = serde_json::json!({"extensionEnabledApiProposals":{"ms-toolsai.jupyter":["notebookKernelSource"]}});
+    let configured = workbench_html::rewrite_with_product(
+        html,
+        "localhost:8012",
+        "localhost:8015",
+        Some(&product),
+    )
+    .unwrap();
+    let raw = configured.split("data-settings=").nth(1).unwrap();
+    let raw = raw.split('"').nth(1).unwrap();
+    let raw = raw.replace("&quot;", "\"").replace("&amp;", "&");
+    let settings: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let proposals = &settings["productConfiguration"]["extensionEnabledApiProposals"];
+    assert_eq!(
+        proposals["vscode.vscode-test-web-fs"],
+        serde_json::json!(["fileSearchProvider"])
+    );
+    assert_eq!(
+        proposals["ms-toolsai.jupyter"],
+        serde_json::json!(["notebookKernelSource"])
+    );
 }
 
 #[test]

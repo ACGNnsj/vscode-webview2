@@ -94,23 +94,23 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
 
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
 pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
-    rewrite_with_gallery(html, upstream, authority, None)
+    rewrite_with_product(html, upstream, authority, None)
 }
 
-pub fn rewrite_with_gallery(
+pub fn rewrite_with_product(
     html: &str,
     upstream: &str,
     authority: &str,
-    gallery: Option<&serde_json::Value>,
+    product: Option<&serde_json::Value>,
 ) -> Result<String> {
-    rewrite_native(html, upstream, authority, gallery, None)
+    rewrite_native(html, upstream, authority, product, None)
 }
 
 pub fn rewrite_native(
     html: &str,
     upstream: &str,
     authority: &str,
-    gallery: Option<&serde_json::Value>,
+    product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
 ) -> Result<String> {
     let invalid = || {
@@ -137,8 +137,23 @@ pub fn rewrite_native(
         .as_object_mut()
         .ok_or_else(invalid)?
         .insert("remoteAuthority".into(), authority.into());
-    if let Some(gallery) = gallery {
-        config["productConfiguration"]["extensionsGallery"] = gallery.clone();
+    if let Some(product) = product {
+        let product_config = &mut config["productConfiguration"];
+        product_config["extensionsGallery"] = product["extensionsGallery"].clone();
+        // The upstream server hands the web client a minimal product configuration
+        // without extensionEnabledApiProposals, so extensions that rely on proposed
+        // APIs (Jupyter, Python) get their proposals nulled and fail to activate.
+        // Merge the server's own allowlist into the client's list.
+        if !product_config["extensionEnabledApiProposals"].is_object() {
+            product_config["extensionEnabledApiProposals"] = serde_json::json!({});
+        }
+        if let Some(source) = product["extensionEnabledApiProposals"].as_object() {
+            if let Some(target) = product_config["extensionEnabledApiProposals"].as_object_mut() {
+                for (id, list) in source {
+                    target.entry(id.clone()).or_insert_with(|| list.clone());
+                }
+            }
+        }
     }
     if let Some(workspace) = workspace {
         let path = workspace.to_string_lossy().replace(char::from(92), "/");

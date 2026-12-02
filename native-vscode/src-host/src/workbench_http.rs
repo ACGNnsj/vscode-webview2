@@ -33,7 +33,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     upstream: SocketAddr,
     authority: &str,
     extension: Option<&str>,
-    gallery: Option<&serde_json::Value>,
+    product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
     handler: F,
@@ -71,7 +71,7 @@ where
                         upstream,
                         authority,
                         extension,
-                        gallery,
+                        product,
                         workspace,
                         resource_root,
                     )
@@ -97,7 +97,7 @@ async fn proxy(
     upstream: SocketAddr,
     authority: &str,
     extension: Option<&str>,
-    gallery: Option<&serde_json::Value>,
+    product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
 ) -> Result<Response<Body>, ErrorBox> {
@@ -279,7 +279,7 @@ async fn proxy(
             std::str::from_utf8(&html)?,
             &format!("localhost:{}", upstream.port()),
             authority,
-            gallery,
+            product,
             workspace,
         )?
     };
