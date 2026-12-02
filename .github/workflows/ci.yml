@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   gate:
-    name: fmt, lint, build and test
+    name: fmt, lint, build, test and package
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -33,6 +33,11 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Test the release packager
+        run: node native-vscode/scripts/test-package-release.cjs
       - name: Check formatting
         run: cargo fmt --manifest-path native-vscode/src-host/Cargo.toml -- --check
       - name: Build the host
