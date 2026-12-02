@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   gate:
-    name: fmt, build and test
+    name: fmt, lint, build and test
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -39,9 +39,7 @@ jobs:
         run: cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
       - name: Run the test suite
         run: cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
-      # Advisory until the legacy clippy baseline is cleared; it never blocks a merge.
-      - name: Lint (advisory)
-        continue-on-error: true
+      - name: Lint
         run: cargo clippy --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target --all-targets -- -D warnings
 
   integration:
