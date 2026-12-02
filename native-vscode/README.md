@@ -6,7 +6,7 @@ Rust/wry 启动官方 Web Workbench，校验 Workbench 签名并按需拉起官�
 
 ## 启动
 
-准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl 和 Windows PowerShell。Web 与 Windows x64 Server 都使用 VS Code 1.148.0 / commit `661626d0e72f97806550790a98fb87116c9db825`。
+准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell 和 Windows 自带的 tar.exe（bsdtar，用于解压官方 Server 包）。Web 与 Windows x64 Server 都使用 VS Code 1.148.0 / commit `661626d0e72f97806550790a98fb87116c9db825`。
 
 从仓库根目录一条命令构建并启动便携目录：
 

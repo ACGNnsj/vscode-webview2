@@ -15,7 +15,7 @@ async function main() {
     const actual = await build.sha256File(archive);
     await build.verifyArchive(archive, actual);
     await assert.rejects(build.verifyArchive(archive, '0'.repeat(64)), /SHA-256 mismatch/);
-    assert.equal(build.quotePowerShell("a'b"), "'a''b'");
+    await fs.access(build.TAR);
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/package.json'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/dist/fsExtensionMain.js'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/workbench.html'));
@@ -83,8 +83,7 @@ async function main() {
     await fs.mkdir(path.join(serverDestination, 'vscode-server-win32-x64'), { recursive: true });
     await fs.writeFile(path.join(serverDestination, 'vscode-server-win32-x64/product.json'), 'stale');
     await fs.writeFile(path.join(serverDestination, 'stale.txt'), 'must be replaced');
-    const command = 'Compress-Archive -LiteralPath ' + build.quotePowerShell(path.join(zipSource, 'vscode-server-win32-x64')) + ' -DestinationPath ' + build.quotePowerShell(zip) + ' -Force';
-    const zipped = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' });
+    const zipped = spawnSync(build.TAR, ['-a', '-c', '-f', zip, '-C', zipSource, 'vscode-server-win32-x64'], { encoding: 'utf8' });
     assert.equal(zipped.status, 0, String(zipped.stderr || zipped.error));
     const extracted = await build.extractServer(zip, serverDestination);
     assert.equal(await fs.readFile(path.join(extracted, 'out/server-main.js'), 'utf8'), 'fresh-server');

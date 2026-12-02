@@ -144,14 +144,15 @@ async function replaceDirectory(next, destination, rename = fs.rename) {
   }
   if (previous) await fs.rm(backup, { recursive: true, force: true });
 }
-const quotePowerShell = value => "'" + value.replaceAll("'", "''") + "'";
+// Windows ships bsdtar as System32\tar.exe; Git for Windows also puts a GNU tar on PATH, so use the absolute path.
+const TAR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
 
 async function extractServer(archive, destination) {
   const staging = destination + '.next';
   const root = path.join(staging, 'vscode-server-win32-x64');
   await fs.rm(staging, { recursive: true, force: true });
   await fs.mkdir(staging, { recursive: true });
-  await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath ' + quotePowerShell(archive) + ' -DestinationPath ' + quotePowerShell(staging) + ' -Force'], path.dirname(staging));
+  await run(TAR, ['-xf', archive, '-C', staging], path.dirname(staging));
   for (const relative of ['node.exe', 'product.json', 'out/server-main.js']) await fs.stat(path.join(root, relative));
   const product = JSON.parse(await fs.readFile(path.join(root, 'product.json'), 'utf8'));
   assert.equal(product.version, VERSION);
@@ -227,5 +228,5 @@ async function main() {
   console.log(JSON.stringify({ dist, version: VERSION, commit: COMMIT, referenceCommit: REFERENCE_COMMIT }));
 }
 
-module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, replaceDirectory, extractServer, fetchSource, quotePowerShell, main };
+module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, replaceDirectory, extractServer, fetchSource, TAR, main };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
