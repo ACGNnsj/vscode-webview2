@@ -6,13 +6,22 @@ Rust/wry 启动官方 Web Workbench，校验 Workbench 签名并按需拉起官�
 
 ## 启动
 
-准备 Windows WebView2 Runtime、Rust 工具链和以下目录。Web 与 Windows x64 Server 都使用 VS Code 1.148.0 / commit `661626d0e72f97806550790a98fb87116c9db825`。
+准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl 和 Windows PowerShell。Web 与 Windows x64 Server 都使用 VS Code 1.148.0 / commit `661626d0e72f97806550790a98fb87116c9db825`。
+
+从仓库根目录一条命令构建并启动便携目录：
+
+```powershell
+node native-vscode/scripts/build-native.cjs
+& native-vscode/dist/native-vscode.exe
+```
+
+脚本浅抓取固定 VS Code 与 vscode-test-web 提交，校验同提交官方 Server 的 SHA-256，执行 `pnpm@12.16.0 ... gulp vscode-web-min` 和 release Cargo 构建。输出为 `native-vscode/dist/` 下的独立宿主 EXE、运行脚本、Web/Server、编译后的 test-web 和示例工作区；Node 只保留在 `vendor/vscode-server/node.exe`。中间源码和缓存位于 `.scratch/native-build/`，最终产物不纳入 Git。失败不会用半成品替换已有 `dist/`。
+
+源码开发仍可使用已有目录和环境覆盖：
 
 - `VSCODE_VENDOR/vscode-web`：官方 Web 构建（含 VSDA WASM）。
 - `VSCODE_VENDOR/vscode-server`：官方 Server 解包目录（含 `node.exe` 和原生 VSDA）。
 - `VSCODE_REFERENCE`：已构建的 `reference/vscode-test-web`（含 `out/server/main.js` 和项目依赖）。
-
-PowerShell，从仓库根目录执行：
 
 ```powershell
 $env:VSCODE_VENDOR = (Resolve-Path native-vscode/vendor).Path
@@ -49,6 +58,7 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 
 ## 验收
 
+- 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局、Server 重新解包和替换失败回滚。
 - Rust：配置上述 vendor/reference 后运行 `cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml -- --include-ignored`。
 - JS 协议和静态服务：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs` 与 `scripts/test-serve-web.cjs`（后者参数为 vendor、reference）。
 - 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。

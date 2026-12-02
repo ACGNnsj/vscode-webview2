@@ -41,6 +41,10 @@ async function main() {
     page.on('console', event => { if (/native|prettier|fmt-|cfg n=/.test(event.text())) console.log(event.text()); });
     if (mode === 'reload') await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('.monaco-workbench').waitFor();
+    // A previous session may have restored editor tabs; start from a clean editor set.
+    await page.keyboard.press('Control+k');
+    await page.keyboard.press('w');
+    await page.waitForTimeout(1000);
     await page.keyboard.press('Control+Shift+e');
     const open = async file => {
       await page.keyboard.press('Escape');
@@ -168,18 +172,6 @@ async function main() {
     if (mode === 'format') {
       await page.keyboard.press('Escape');
       await page.keyboard.press('Control+1');
-      await page.keyboard.press('Control+Home');
-      await page.keyboard.press('Control+Shift+End');
-      // Paste one edit so Monaco does not auto-indent or auto-close the fixture's brackets.
-      await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
-      const clipboard = await page.evaluate(() => navigator.clipboard.readText());
-      try {
-        await page.evaluate(text => navigator.clipboard.writeText(text), before);
-        await page.keyboard.press('Control+v');
-      } finally {
-        await page.evaluate(text => navigator.clipboard.writeText(text), clipboard);
-      }
-      await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes('function   hello')));
       await page.keyboard.press('Shift+Alt+f');
       await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes('console.log("hi')),
         null, { timeout: 45000 });

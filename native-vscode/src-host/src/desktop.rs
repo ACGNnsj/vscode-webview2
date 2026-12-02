@@ -15,6 +15,29 @@ use tokio::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+pub fn runtime_root_from(executable: &Path) -> io::Result<PathBuf> {
+    let portable = executable
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
+    if portable.join("scripts/serve-web.cjs").is_file() && portable.join("vendor").is_dir() {
+        return Ok(portable.to_path_buf());
+    }
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+pub fn runtime_root() -> io::Result<PathBuf> {
+    runtime_root_from(&std::env::current_exe()?)
+}
+
+pub fn default_reference(native: &Path) -> PathBuf {
+    let bundled = native.join("reference/vscode-test-web");
+    if bundled.is_dir() {
+        bundled
+    } else {
+        native.join("../reference/vscode-test-web")
+    }
+}
+
 /// Loopback port the Workbench is served from. It has to stay the same across
 /// runs: the renderer keeps profiles, layout and other UI state in
 /// localStorage, which the browser partitions by origin.
@@ -32,7 +55,7 @@ impl Desktop {
         reject_unc_workspace(&workspace)?;
         let workspace = workspace.canonicalize()?;
         reject_unc_workspace(&workspace)?;
-        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts");
+        let scripts = runtime_root()?.join("scripts");
         let (shutdown, stopped) = oneshot::channel();
         let (ready, received) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
@@ -161,5 +184,62 @@ impl Drop for Desktop {
                 Err(_) => eprintln!("desktop backend panicked"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process};
+
+    fn test_root(name: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("native-vscode-{name}-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn portable_runtime_root_wins_with_sibling_payload() {
+        let root = test_root("portable-root");
+        fs::create_dir(root.join("scripts")).unwrap();
+        fs::create_dir(root.join("vendor")).unwrap();
+        fs::write(root.join("scripts/serve-web.cjs"), "").unwrap();
+        assert_eq!(
+            runtime_root_from(&root.join("native-vscode.exe")).unwrap(),
+            root
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn source_runtime_root_is_the_fallback() {
+        let root = test_root("source-root");
+        assert_eq!(
+            runtime_root_from(&root.join("native-vscode.exe")).unwrap(),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_reference_is_preferred() {
+        let root = test_root("bundled-reference");
+        let bundled = root.join("reference/vscode-test-web");
+        fs::create_dir_all(&bundled).unwrap();
+        assert_eq!(default_reference(&root), bundled);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn source_reference_is_the_fallback() {
+        let root = test_root("source-reference");
+        assert_eq!(
+            default_reference(&root),
+            root.join("../reference/vscode-test-web")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

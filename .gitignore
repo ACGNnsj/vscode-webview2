@@ -25,6 +25,9 @@ rustc-ice-*.txt
 
 # native-vscode: reproducible third-party payloads, do not commit
 native-vscode/vendor/
+native-vscode/dist/
+native-vscode/dist.next/
+native-vscode/dist.previous/
 reference/
 
 # native-vscode: runtime state and logs

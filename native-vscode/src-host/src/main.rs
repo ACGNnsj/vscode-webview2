@@ -1,5 +1,5 @@
 use native_vscode_host::{
-    desktop::Desktop,
+    desktop::{default_reference, runtime_root, Desktop},
     native_io::{LargeRead, Registration},
 };
 use std::{collections::HashMap, path::PathBuf};
@@ -309,15 +309,11 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let native = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let native = runtime_root()?;
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", native.join("vendor")).canonicalize()?;
     let workspace = path("VSCODE_WORKSPACE", native.join("demo-workspace")).canonicalize()?;
-    let reference = path(
-        "VSCODE_REFERENCE",
-        native.join("../reference/vscode-test-web"),
-    )
-    .canonicalize()?;
+    let reference = path("VSCODE_REFERENCE", default_reference(&native)).canonicalize()?;
     let backend = Desktop::start(vendor, workspace, reference)?;
     eprintln!("native Workbench: {}", backend.url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
