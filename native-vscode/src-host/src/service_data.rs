@@ -1,8 +1,8 @@
 use crate::{
     management::{Event, Value as WireValue},
     native_io::{
-        delete_locked, leaf_metadata, open_for_change, open_no_follow, rename_handle,
-        uri, validate_name, ExternalFiles, LockedPath, NativeIo,
+        delete_locked, leaf_metadata, open_for_change, open_no_follow, rename_handle, uri,
+        validate_name, ExternalFiles, LockedPath, NativeIo,
     },
 };
 use serde_json::{json, Value};
@@ -353,13 +353,13 @@ impl Data {
                     .filter(|v| !v.is_null());
                 return match kind.and_then(Value::as_u64) {
                     Some(0) => Ok(Some(json!([]).into())),
-                    Some(1) | None if kind.is_none() || kind == Some(&json!(1)) => {
-                        Ok(Some(match directory {
+                    Some(1) | None if kind.is_none() || kind == Some(&json!(1)) => Ok(Some(
+                        match directory {
                             Some(directory) => self.extensions.installed_in(&directory)?,
                             None => self.extensions.installed()?,
                         }
-                        .into()))
-                    }
+                        .into(),
+                    )),
                     _ => Err(invalid()),
                 };
             }
@@ -424,26 +424,25 @@ impl Data {
         for item in items {
             let extension = &item["extension"];
             let options = &item["options"];
-            let (directory, profile) = if let Some(location) =
-                options.get("profileLocation").filter(|p| !p.is_null())
-            {
-                // Report a wrong profile as unsupported: nothing will be written.
-                let directory = self.extension_index(location).map_err(|_| {
-                    Error::new(
-                        ErrorKind::Unsupported,
-                        "Only a known profile extension index is supported",
+            let (directory, profile) =
+                if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
+                    // Report a wrong profile as unsupported: nothing will be written.
+                    let directory = self.extension_index(location).map_err(|_| {
+                        Error::new(
+                            ErrorKind::Unsupported,
+                            "Only a known profile extension index is supported",
+                        )
+                    })?;
+                    (directory, location.clone())
+                } else {
+                    (
+                        self.state.join("extensions"),
+                        uri(
+                            &self.state.join("extensions/extensions.json"),
+                            &self.authority,
+                        ),
                     )
-                })?;
-                (directory, location.clone())
-            } else {
-                (
-                    self.state.join("extensions"),
-                    uri(
-                        &self.state.join("extensions/extensions.json"),
-                        &self.authority,
-                    ),
-                )
-            };
+                };
             let identifier = &extension["identifier"];
             let id = identifier["id"].as_str().ok_or_else(invalid)?;
             let version = if installing {
@@ -626,25 +625,24 @@ impl Data {
                 "Another extension operation is running; retry when it completes",
             )
         })?;
-        let (directory, profile) = if let Some(location) =
-            options.get("profileLocation").filter(|p| !p.is_null())
-        {
-            let directory = self.extension_index(location).map_err(|_| {
-                Error::new(
-                    ErrorKind::Unsupported,
-                    "Only a known profile extension index is supported",
+        let (directory, profile) =
+            if let Some(location) = options.get("profileLocation").filter(|p| !p.is_null()) {
+                let directory = self.extension_index(location).map_err(|_| {
+                    Error::new(
+                        ErrorKind::Unsupported,
+                        "Only a known profile extension index is supported",
+                    )
+                })?;
+                (directory, location.clone())
+            } else {
+                (
+                    self.state.join("extensions"),
+                    uri(
+                        &self.state.join("extensions/extensions.json"),
+                        &self.authority,
+                    ),
                 )
-            })?;
-            (directory, location.clone())
-        } else {
-            (
-                self.state.join("extensions"),
-                uri(
-                    &self.state.join("extensions/extensions.json"),
-                    &self.authority,
-                ),
-            )
-        };
+            };
         let identifier = json!({"id": id, "value": id, "_lower": id});
         self.emit(
             "onInstallExtension",

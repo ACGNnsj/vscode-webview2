@@ -411,9 +411,7 @@ mod safety {
         assert!(profile["extensionsResource"]["path"]
             .as_str()
             .unwrap()
-            .ends_with(&format!(
-                "/profiles/{id}/extensions/extensions.json"
-            )));
+            .ends_with(&format!("/profiles/{id}/extensions/extensions.json")));
     }
 
     #[test]
@@ -452,7 +450,12 @@ mod safety {
             )
             .unwrap();
         };
-        write_extension(root.join("extensions"), "esbenp", "prettier-vscode", "1.0.0");
+        write_extension(
+            root.join("extensions"),
+            "esbenp",
+            "prettier-vscode",
+            "1.0.0",
+        );
         write_extension(
             root.join(format!("profiles/{id}/extensions")),
             "example",
@@ -496,9 +499,7 @@ mod safety {
         assert!(work_installed[0]["location"]["path"]
             .as_str()
             .unwrap()
-            .ends_with(&format!(
-                "/profiles/{id}/extensions/example.work-2.0.0"
-            )));
+            .ends_with(&format!("/profiles/{id}/extensions/example.work-2.0.0")));
 
         let scanned = data
             .route(
@@ -634,10 +635,7 @@ mod safety {
             )
             .unwrap_err();
         assert!(error.to_string().contains("cancelled"), "{error}");
-        assert_eq!(
-            events.try_recv().unwrap().body["profileLocation"],
-            profile
-        );
+        assert_eq!(events.try_recv().unwrap().body["profileLocation"], profile);
         let finished = events.try_recv().unwrap();
         assert_eq!(finished.name, "onDidInstallExtensions");
         assert_eq!(finished.body[0]["profileLocation"], profile);
@@ -649,7 +647,10 @@ mod safety {
             fs::read(work_extensions.join("extensions.json")).unwrap(),
             b"[]"
         );
-        assert_eq!(fs::read(root.join("extensions/extensions.json")).unwrap(), b"{broken");
+        assert_eq!(
+            fs::read(root.join("extensions/extensions.json")).unwrap(),
+            b"{broken"
+        );
     }
 
     #[test]
@@ -883,8 +884,14 @@ mod safety {
         let mut attempt = 0u32;
         while Instant::now() < deadline && !found {
             attempt += 1;
-            fs::write(&probe, format!("watch {attempt}
-")).unwrap();
+            fs::write(
+                &probe,
+                format!(
+                    "watch {attempt}
+"
+                ),
+            )
+            .unwrap();
             match events.try_recv() {
                 Ok(event) => {
                     assert_eq!(event.channel, "remoteFilesystem");
@@ -906,7 +913,11 @@ mod safety {
             }
         }
         assert!(found, "no file change reported for a watched directory");
-        call("unwatch", vec![json!("session").into(), json!("request").into()]).unwrap();
+        call(
+            "unwatch",
+            vec![json!("session").into(), json!("request").into()],
+        )
+        .unwrap();
     }
 
     #[test]
