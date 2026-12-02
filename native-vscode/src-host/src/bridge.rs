@@ -88,10 +88,14 @@ pub async fn run(
                                 _ = stopped.changed() => Ok(()),
                                 result = connection => result,
                             };
-                            if let Err(error)=result {eprintln!("bridge connection: {error}");}
+                            if let Err(error)=result {
+                                if !is_client_gone(error.as_ref()) {eprintln!("bridge connection: {error}");}
+                            }
                         }
                     }).await;
-                    if let Err(error)=result {eprintln!("bridge HTTP: {error}");}
+                    if let Err(error)=result {
+                        if !is_client_gone(error.as_ref()) {eprintln!("bridge HTTP: {error}");}
+                    }
                 });
             }
         }
@@ -102,4 +106,78 @@ pub async fn run(
     let _drained =
         tokio::time::timeout(Duration::from_secs(1), sessions.acquire_many_owned(16)).await??;
     Ok(())
+}
+
+/// Clients can vanish mid-handshake: the page reloads, or the browser opens a
+/// speculative socket it never uses. Those failures are normal; protocol and
+/// authentication errors stay loud.
+fn is_client_gone(error: &(dyn Error + 'static)) -> bool {
+    let message = error.to_string();
+    if [
+        "client handshake stalled",
+        "client closed the connection",
+        "read header from client timeout",
+        "connection closed",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+    {
+        return true;
+    }
+    if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+        if is_disconnect(io_error.kind()) {
+            return true;
+        }
+    }
+    let mut source = error.source();
+    loop {
+        if let Some(io_error) = source.and_then(|error| error.downcast_ref::<std::io::Error>()) {
+            if is_disconnect(io_error.kind()) {
+                return true;
+            }
+        }
+        match source {
+            Some(error) => source = error.source(),
+            None => return false,
+        }
+    }
+}
+
+fn is_disconnect(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_client_gone;
+    use std::io;
+
+    #[test]
+    fn quiet_for_client_disconnects_and_loud_for_real_failures() {
+        assert!(is_client_gone(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "client handshake stalled"
+        )));
+        assert!(is_client_gone(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "client closed the connection"
+        )));
+        assert!(is_client_gone(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "connection reset by peer"
+        )));
+        assert!(!is_client_gone(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "connection signature rejected"
+        )));
+        assert!(!is_client_gone(&io::Error::other(
+            "VSDA helper failed: deadline has elapsed"
+        )));
+    }
 }

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
@@ -71,6 +72,16 @@ async function main() {
     assert.equal((await fetch(base)).status, 200);
     assert.equal((await fetch(base + '/static/mount/hello%20world.txt')).status, 200);
     assert.equal(child.exitCode, null);
+    // A reload aborts downloads; the closed response must not print a stack.
+    const bundle = new URL(html.match(/from '([^']+workbench\.web\.main\.internal\.js)'/)[1]).pathname;
+    const socket = net.connect(ready.port, '127.0.0.1');
+    socket.on('error', () => {});
+    await once(socket, 'connect');
+    socket.write('GET ' + bundle + ' HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+    await once(socket, 'data');
+    socket.destroy();
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    assert(!stderr.includes('Premature close'), 'aborted download must not print a stack');
     console.log(`PASS Node ${process.version}: readiness port 0, pinned workbench, official VSDA bytes, workspace read/stat/readdir, extensions, closed stdout`);
   } finally {
     clearTimeout(timer);

@@ -72,7 +72,8 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
             challenge,
             deadline.saturating_duration_since(Instant::now()),
         )
-        .await?;
+        .await
+        .map_err(|error| io::Error::other(format!("VSDA helper failed: {error}")))?;
         let payload = serde_json::to_vec(
             &json!({"type":"sign", "data":reply.challenge, "signedData":reply.signature}),
         )?;
@@ -105,7 +106,8 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Ok(role)
     })
-    .await?
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client handshake stalled"))?
 }
 
 async fn control<S: AsyncRead + AsyncWrite + Unpin>(
@@ -114,6 +116,13 @@ async fn control<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Value> {
     loop {
         match socket.next().await.transpose()? {
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "client closed the connection",
+                )
+                .into())
+            }
             Some(Message::Binary(data)) if data.len() <= CONTROL_LIMIT + eh_frame::HEADER_LEN => {
                 let (frame, remaining) = eh_frame::decode(&data)?.ok_or_else(invalid)?;
                 if frame.kind != 2 || !remaining.is_empty() {

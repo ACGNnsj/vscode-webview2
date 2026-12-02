@@ -9,6 +9,37 @@ const { once } = require('node:events');
 const writeReady = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 
+// The upstream static server logs every client abort as an error, and a page
+// reload always aborts a few downloads. Drop those blocks, keep the rest.
+const abortError = /^\s*Error(?: \[[A-Z_]+\])?: (?:read ECONNRESET|read ECONNABORTED|write EPIPE|socket hang up|Premature close)\s*$/;
+const writeStderr = process.stderr.write.bind(process.stderr);
+let pending = '';
+let dropping = false;
+process.stderr.write = (chunk, encoding, callback) => {
+  pending += typeof chunk === 'string' ? chunk : chunk.toString(encoding);
+  const lines = pending.split('\n');
+  pending = lines.pop();
+  const kept = [];
+  for (const line of lines) {
+    if (dropping) {
+      if (/^\s+at\s/.test(line)) continue;
+      dropping = false;
+    }
+    if (abortError.test(line)) {
+      dropping = true;
+      continue;
+    }
+    kept.push(line);
+  }
+  const text = kept.length ? kept.join('\n') + '\n' : '';
+  if (!text) {
+    if (typeof callback === 'function') callback();
+    return true;
+  }
+  if (typeof encoding === 'function') return writeStderr(text, encoding);
+  return writeStderr(text, encoding, callback);
+};
+
 async function main() {
   const [vendorArg, workspaceArg, referenceArg, portArg] = process.argv.slice(2);
   if (process.argv.length !== 6 || !vendorArg || !workspaceArg || !referenceArg ||
