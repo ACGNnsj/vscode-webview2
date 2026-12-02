@@ -61,6 +61,6 @@ jobs:
         run: node native-vscode/scripts/build-native.cjs
       - name: Test against the pinned bundle
         env:
-          VSCODE_VENDOR: ${{ github.workspace }}/native-vscode/dist/vendor/vscode-web
+          VSCODE_VENDOR: ${{ github.workspace }}/native-vscode/dist/vendor
           VSCODE_REFERENCE: ${{ github.workspace }}/native-vscode/dist/reference/vscode-test-web
         run: cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target -- --include-ignored
