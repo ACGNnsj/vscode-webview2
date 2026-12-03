@@ -692,6 +692,16 @@ impl NativeIo {
                     Ok(value) => post(&sender, &value)?,
                     Err(e) => eprintln!("native drop: {e}"),
                 }
+            } else if kind == "native-io-drop-uri" {
+                let value = match state.drop_uris(&data["uris"]) {
+                    Ok((paths, resources)) => {
+                        json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources})
+                    }
+                    Err(error) => {
+                        json!({"kind": "native-io-drop", "channel": state.channel, "paths": [], "resources": [], "error": error})
+                    }
+                };
+                post(&sender, &value)?;
             } else if kind == "native-io-read-next" {
                 let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
                     return Ok(());
@@ -935,6 +945,82 @@ impl NativeIo {
         }
         Ok((paths, resources))
     }
+
+    // Cross-window drops carry the resource URI instead of an OS file handle.
+    fn drop_uris(&self, value: &Value) -> Result<(Vec<String>, Vec<Value>), String> {
+        let Some(uris) = value.as_array() else {
+            return Err("The drop payload has no file list.".to_owned());
+        };
+        if uris.len() > 256 {
+            return Err("Too many dropped files.".to_owned());
+        }
+        let authority = self.origin.trim_start_matches("http://");
+        let mut paths = Vec::new();
+        let mut resources = Vec::new();
+        for uri in uris {
+            let text = uri
+                .as_str()
+                .ok_or_else(|| "The drop payload has a malformed file list.".to_owned())?;
+            let path = self.drop_uri_path(text, authority)?;
+            match self.drop_path(&path, authority) {
+                Ok((Some(path), None)) => paths.push(path),
+                Ok((None, Some(resource))) => resources.push(resource),
+                Ok(_) => {}
+                Err(error) => return Err(format!("Cannot open the dropped file: {error}")),
+            }
+        }
+        Ok((paths, resources))
+    }
+
+    fn drop_uri_path(&self, text: &str, authority: &str) -> Result<PathBuf, String> {
+        let rest = text
+            .strip_prefix("vscode-remote://")
+            .ok_or_else(|| format!("Unsupported drop target: {text}"))?;
+        let (uri_authority, path) = rest
+            .split_once('/')
+            .ok_or_else(|| format!("Unsupported drop target: {text}"))?;
+        if !uri_authority.eq_ignore_ascii_case(authority) {
+            return Err("Files from another server cannot be dropped here.".to_owned());
+        }
+        let decoded = decode_percent(path).unwrap_or_else(|| path.to_owned());
+        let path = PathBuf::from(decoded);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err("Unsupported drop target: the file path is invalid.".to_owned());
+        }
+        Ok(path)
+    }
+}
+
+/// Extension-host URIs arrive percent-encoded ("d%3A/..." for "d:/...");
+/// decode them before matching the advertised roots. Invalid escapes stay raw.
+pub(crate) fn decode_percent(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = bytes
+            .get(index + 1..index + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[index], hex) {
+            (b'%', Some(byte)) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 pub(crate) fn uri(path: &Path, authority: &str) -> Value {
@@ -1811,5 +1897,34 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         queued_worker.join().unwrap();
+    }
+
+    #[test]
+    fn accepts_only_local_remote_uris() -> io::Result<()> {
+        let root = scratch_root(&format!("native-uri-{}", rand::random::<u64>()));
+        let io = NativeIo::new(&root, "http://localhost:12345/")?;
+        let path = io
+            .drop_uri_path(
+                "vscode-remote://localhost:12345/d%3A/workspace/a.txt",
+                "localhost:12345",
+            )
+            .expect("local remote uri");
+        assert_eq!(
+            path.to_string_lossy().replace(char::from(92), "/"),
+            "d:/workspace/a.txt"
+        );
+        assert!(io
+            .drop_uri_path("file:///C:/a.txt", "localhost:12345")
+            .is_err());
+        assert!(io
+            .drop_uri_path("vscode-remote://other:1/d%3A/a.txt", "localhost:12345")
+            .is_err());
+        assert!(io
+            .drop_uri_path(
+                "vscode-remote://localhost:12345/d%3A/workspace/../a.txt",
+                "localhost:12345"
+            )
+            .is_err());
+        Ok(())
     }
 }

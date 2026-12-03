@@ -1,8 +1,8 @@
 use crate::{
     management::{Event, Value as WireValue},
     native_io::{
-        delete_locked, leaf_metadata, open_for_change, open_no_follow, rename_handle, uri,
-        validate_name, ExternalFiles, LockedPath, NativeIo,
+        decode_percent, delete_locked, leaf_metadata, open_for_change, open_no_follow,
+        rename_handle, uri, validate_name, ExternalFiles, LockedPath, NativeIo,
     },
 };
 use serde_json::{json, Value};
@@ -40,34 +40,6 @@ fn request_resource_path(query: &str) -> Option<String> {
         .get("requestResourcePath")?
         .as_str()
         .map(str::to_owned)
-}
-
-/// Extension-host URIs arrive percent-encoded ("d%3A/..." for "d:/...");
-/// decode them before matching the advertised roots. Invalid escapes stay raw.
-fn decode_percent(value: &str) -> Option<String> {
-    if !value.contains('%') {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let hex = bytes
-            .get(index + 1..index + 3)
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-        match (bytes[index], hex) {
-            (b'%', Some(byte)) => {
-                decoded.push(byte);
-                index += 3;
-            }
-            (byte, _) => {
-                decoded.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8(decoded).ok()
 }
 
 impl Data {
@@ -688,6 +660,29 @@ impl Data {
 
     fn path(&self, resource: &WireValue, write: bool, external_write: bool) -> Result<PathBuf> {
         let resource = resource.json()?;
+        Self::authorized_path(
+            &self.state,
+            &self.vendor,
+            &self.authority,
+            &self.external,
+            resource,
+            write,
+            external_write,
+        )
+    }
+
+    /// Resolve a file-service resource to a local path. Workspace files stay writable,
+    /// the vendor tree stays read-only, and an individually granted external file is
+    /// readable and writable only as a whole file, never renamed or replaced.
+    fn authorized_path(
+        state: &Path,
+        vendor: &Path,
+        authority: &str,
+        external: &ExternalFiles,
+        resource: &Value,
+        write: bool,
+        external_write: bool,
+    ) -> Result<PathBuf> {
         let denied = || {
             Error::new(
                 ErrorKind::PermissionDenied,
@@ -697,7 +692,7 @@ impl Data {
         // The web file picker can hand back either scheme for the same path.
         let scheme = resource["scheme"].as_str().unwrap_or("");
         if (scheme != "vscode-remote" && scheme != "file")
-            || (scheme == "vscode-remote" && resource["authority"] != self.authority)
+            || (scheme == "vscode-remote" && resource["authority"] != authority)
             || (scheme == "file" && resource["authority"] != "")
             || resource.get("fragment").is_some_and(|v| v != "")
         {
@@ -728,8 +723,8 @@ impl Data {
         } else {
             return Err(denied());
         };
-        for root in [&self.state, &self.vendor] {
-            let root_uri = uri(root, &self.authority);
+        for root in [state, vendor] {
+            let root_uri = uri(root, authority);
             let prefix = root_uri["path"].as_str().ok_or_else(denied)?;
             let matches = path.get(..prefix.len()).is_some_and(|p| {
                 if cfg!(windows) {
@@ -745,18 +740,18 @@ impl Data {
             if !suffix.is_empty() && !suffix.starts_with('/') {
                 continue;
             }
-            if write && (root != &self.state || suffix.trim_matches('/').is_empty()) {
+            if write && (root != state || suffix.trim_matches('/').is_empty()) {
                 return Err(denied());
             }
-            let mut target = root.clone();
+            let mut target = root.to_path_buf();
             for part in suffix.split('/').filter(|part| !part.is_empty()) {
                 validate_name(part)?;
                 target.push(part);
             }
             return Ok(target);
         }
-        for grant in self.external.lock().unwrap().iter() {
-            let grant_uri = uri(grant, &self.authority);
+        for grant in external.lock().unwrap().iter() {
+            let grant_uri = uri(grant, authority);
             let grant_path = grant_uri["path"].as_str().ok_or_else(denied)?;
             let matches = if cfg!(windows) {
                 path.eq_ignore_ascii_case(grant_path)
@@ -1177,4 +1172,76 @@ fn remove_profile(state: &Path, authority: &str, id: &str) -> Result<Value> {
         Err(error) => eprintln!("profile cache cleanup: {error}"),
     }
     Ok(profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let name = format!("native-vscode-service-data-{name}");
+        let dir = std::env::temp_dir().join(&name);
+        let _ = fs::remove_dir_all(&dir);
+        match fs::create_dir(&dir) {
+            Ok(()) => dir,
+            Err(_) => {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/tmp")
+                    .join(&name);
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).expect("scratch directory");
+                dir
+            }
+        }
+    }
+
+    #[test]
+    fn granted_external_files_stay_readable_but_cannot_be_renamed() {
+        let root = scratch("external");
+        let state = root.join("state");
+        let vendor = root.join("vendor");
+        fs::create_dir_all(&state).expect("state");
+        fs::create_dir_all(&vendor).expect("vendor");
+        let selected = root.join("selected.txt");
+        fs::write(&selected, b"payload").expect("external file");
+        let external = ExternalFiles::default();
+        external.lock().expect("grants").push(selected.clone());
+        let authority = "localhost:12345";
+
+        let granted = uri(&selected, authority);
+        assert!(Data::authorized_path(
+            &state, &vendor, authority, &external, &granted, false, false
+        )
+        .is_ok());
+        assert!(
+            Data::authorized_path(&state, &vendor, authority, &external, &granted, true, true)
+                .is_ok()
+        );
+
+        let rename =
+            Data::authorized_path(&state, &vendor, authority, &external, &granted, true, false);
+        assert_eq!(
+            rename.expect_err("rename").kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let directory = uri(&root.join("new-folder"), authority);
+        let mkdir = Data::authorized_path(
+            &state, &vendor, authority, &external, &directory, true, false,
+        );
+        assert_eq!(
+            mkdir.expect_err("mkdir").kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let other = uri(&root.join("other.txt"), authority);
+        let read =
+            Data::authorized_path(&state, &vendor, authority, &external, &other, false, false);
+        assert_eq!(
+            read.expect_err("ungranted read").kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

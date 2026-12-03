@@ -55,7 +55,7 @@ $state = Join-Path (Split-Path $vendor) .srv-data/rust-host
 if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 ```
 
-在编辑器打开 `test.js`，用 `Shift+Alt+F` 选择 Prettier 格式化、`Ctrl+S` 保存。保存以原子替换保护原内容；MVP 未承诺保留 NTFS ADS、硬链接或原文件的显式 ACL，请只用于普通工作区文件。默认 Profile 使用 `state/extensions`，命名 Profile 使用 `state/profiles/<id>/extensions` 的独立扩展索引和载荷；MVP 不提供多窗口拖拽或大文件秒开；`File: Open File...` 与扩展的 `showOpenDialog` 使用 Windows 原生文件对话框，选中的工作区外文件按需授权后可在编辑器中打开与保存（不允许对其重命名或新建目录）；工作区里已有的文件可从资源管理器拖入，编辑器标签仍走 Workbench 原生拖拽。
+在编辑器打开 `test.js`，用 `Shift+Alt+F` 选择 Prettier 格式化、`Ctrl+S` 保存。保存以原子替换保护原内容；MVP 未承诺保留 NTFS ADS、硬链接或原文件的显式 ACL，请只用于普通工作区文件。默认 Profile 使用 `state/extensions`，命名 Profile 使用 `state/profiles/<id>/extensions` 的独立扩展索引和载荷；MVP 不提供大文件秒开；窗口之间可以互相拖入文件，工作区内的文件按相对路径在目标窗口打开，工作区外的文件按需授权后打开（精确匹配该文件，可读写，但不能重命名或新建目录）；`File: Open File...` 与扩展的 `showOpenDialog` 使用 Windows 原生文件对话框，选中的工作区外文件按需授权后可在编辑器中打开与保存（不允许对其重命名或新建目录）；工作区里已有的文件可从资源管理器拖入，编辑器标签仍走 Workbench 原生拖拽。
 
 真实磁盘工作区已验证十项扩展安装并在官方 Node 宿主成功激活：Prettier 12.3.0、ESLint 3.0.34、EditorConfig 0.18.2、GitLens 19.6.0、Python 2026.10.0、Pylance 2026.4.1、C/C++ 1.35.6、rust-analyzer 0.3.3121、Java 1.58.0、Jupyter 2025.9.1。证据同时要求当前 Node 日志中的自然激活事件、官方“正在运行的扩展”页的成功耗时与官方索引版本一致；不使用 API 强制激活。此前已验证 Prettier 12.4.0 安装/卸载和 12.3.0 历史版本切换。扩展激活不代表 ESLint 项目依赖、编译器、调试器或 Notebook 内核全部就绪。Notebook 内核已能列出、启动并执行单元（服务端产品清单里的扩展提议 API 许可名单会随网页客户端一起下发）；扩展宿主会对受影响的 Jupyter `zeromq@6.0.0-beta.16` 自动选择扩展自带的兼容回退，避免随包 Node 下原生模块报 `Bad file descriptor` 后反复重启。
 
@@ -80,6 +80,8 @@ Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm 
 已证实的宿主事实：页面 `window.open` 触发 WebView2 的 new-window 请求，由 `src-host/src/main.rs` 新建第二个原生窗口（与首个窗口共用同一个 WebView2 environment）；资源管理器树项是 HTML5 拖拽源（`draggable="true"`）。
 
 实测结论：WebView2 窗口间拖拽可行。系统级拖拽把窗口 A 的资源管理器树项拖到窗口 B 时，窗口 B 的页面收到 `dragover` 与 `drop`，载荷类型为 `text/plain`、`text/uri-list`、`application/vnd.code.uri-list`，其中 `text/uri-list` 带被拖资源的 `vscode-remote://` URI，渲染端可直接取用。探针要点：拖放前宿主窗口必须置顶（否则合成输入落到别的进程上），目标页必须接受 `dragover`（`preventDefault`）才会派发 `drop`。剪贴板与 `RegisterDragDrop` 在受限会话里仍不可用（ERROR_ACCESS_DENIED、0x800401D0、0x80040181），自定义 `IDataObject` 中继那条路未验证。
+
+阶段二实现走的是渲染端 URI 列表，不需要宿主自定义 `IDataObject`：页面在 `drop` 时读取 `application/vnd.code.uri-list` 与 `text/uri-list`，把 `vscode-remote://` URI 交给宿主校验（只接受与本机 authority 相同、路径为绝对路径且不含 `..` 的 URI），宿主把工作区内文件折算成相对路径、把工作区外文件登记为精确授权后回传；扩展侧用每窗口独立的频道（频道名带扩展宿主帧的 URL）把 drop 消息送到本窗口的扩展宿主，因此只有目标窗口会打开被拖的文件，同源多窗口不会互相串扰。非法载荷（例如 `file://` URI）会给出可读提示。
 
 ## 验收
 

@@ -14,19 +14,27 @@
   function workerUrl(href) {
     try {
       const url = new URL(href);
+      if (url.protocol !== 'http:' || url.pathname !== iframePath) return undefined;
+      // The pinned client hosts the extension host in a same-origin frame; the
+      // official client isolates it under a v-- host pinned by parentOrigin.
+      if (url.origin === origin) return url;
       const suffix = '.' + authority;
-      if (url.protocol === 'http:' && url.host.endsWith(suffix) &&
+      if (url.host.endsWith(suffix) &&
           /^v--[a-z0-9]{1,60}$/.test(url.host.slice(0, -suffix.length)) &&
-          url.pathname === iframePath && url.searchParams.get('parentOrigin') === origin) return url;
+          url.searchParams.get('parentOrigin') === origin) return url;
     } catch { /* Not the pinned Workbench extension-host frame. */ }
+    return undefined;
   }
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports.activate = function (context) {
       const vscode = require('vscode');
-      const channel = new BroadcastChannel(channelName);
+      // The extension host worker is created per window, so its blob URL scopes
+      // this channel to one window and drops never leak into another window.
+      const channel = new BroadcastChannel(channelName + ':' + (self.location?.href || ''));
       channel.onmessage = ({ data }) => {
         if (!matches(data, 'drop')) return;
+        if (data.error) { void vscode.window.showWarningMessage(data.error); return; }
         const resources = Array.isArray(data.resources) ? data.resources : [];
         if (!data.paths.length && !resources.length) void vscode.window.showWarningMessage('Drop an existing file.');
         if (data.folderUri) {
@@ -43,19 +51,30 @@
 
   if (typeof window === 'undefined') return;
   if (window !== window.top) {
-    if (parent !== window.top || !workerUrl(location.href)) return;
+    if (!workerUrl(location.href)) return;
+    // The extension host worker is created per window; its blob URL scopes the
+    // BroadcastChannel to this window, so a drop stays where it was dropped.
+    let channel;
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(url, options) {
+        super(url, options);
+        if (channel) return;
+        channel = new BroadcastChannel(channelName + ':' + String(url));
+        channel.onmessage = ({ data }) => {
+          if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose')) parent.postMessage(data, origin);
+        };
+      }
+    };
     // BroadcastChannel is scoped to the isolated worker/iframe origin. Only this
     // frame relays requests across the origin boundary, to the Workbench parent.
-    const channel = new BroadcastChannel(channelName);
-    channel.onmessage = ({ data }) => {
-        if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose')) parent.postMessage(data, origin);
-    };
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop'))) return;
-      // The official iframe forwards parent messages to its worker itself.
+      // The official iframe forwards parent messages to its worker itself; only
+      // channel traffic stays in this frame.
       event.stopImmediatePropagation();
-      channel.postMessage(event.data);
+      channel?.postMessage(event.data);
     }, true);
     return;
   }
@@ -100,7 +119,7 @@
     }
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
     if (matches(data, 'native-io-drop')) {
-      const drop = message('drop', { paths: data.paths, resources: data.resources || [], folderUri: workspaceRoot() });
+      const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(drop, dropRelay.target);
       else pendingDrops.push(drop);
@@ -320,12 +339,27 @@
 
   addEventListener('pagehide', () => cancelReads('Native I/O navigation'));
   // External Files only. Workbench's internal tab drags remain entirely HTML DnD.
+  // Workbench-internal drags (explorer moves, editor drops) start in this window
+  // and stay HTML DnD. OS files and drags from another native window never
+  // deliver a dragstart here, so those are the only ones we take over.
+  let internalDrag = false;
+  document.addEventListener('dragstart', () => { internalDrag = true; }, true);
+  document.addEventListener('dragend', () => { internalDrag = false; }, true);
+  function droppedUris(transfer) {
+    const list = transfer.getData('application/vnd.code.uri-list') || transfer.getData('text/uri-list') || '';
+    return list.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#')).slice(0, 256);
+  }
   document.addEventListener('drop', event => {
-    const files = Array.from(event.dataTransfer?.files || []);
-    if (!files.length || !webview.postMessageWithAdditionalObjects) return;
+    const transfer = event.dataTransfer;
+    if (!transfer) return;
+    const files = Array.from(transfer.files || []);
+    const uris = files.length || internalDrag ? [] : droppedUris(transfer);
+    if (!files.length && !uris.length) return;
+    if (files.length && !webview.postMessageWithAdditionalObjects) return;
     event.preventDefault(); event.stopImmediatePropagation();
-    webview.postMessageWithAdditionalObjects(JSON.stringify(message('native-io-drop')), files);
+    if (uris.length) webview.postMessage(JSON.stringify(message('native-io-drop-uri', { uris })));
+    if (files.length) webview.postMessageWithAdditionalObjects(JSON.stringify(message('native-io-drop')), files);
     // The capture listener prevents the overlay's own drop handler; use its official dragend cleanup.
-    document.getElementById('monaco-workbench-editor-drop-overlay')?.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: event.dataTransfer }));
+    document.getElementById('monaco-workbench-editor-drop-overlay')?.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: transfer }));
   }, true);
 })();
