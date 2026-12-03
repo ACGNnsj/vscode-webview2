@@ -69,6 +69,18 @@ Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm 
 & .\native-vscode.exe D:\work\my-project
 ```
 
+## 多窗口拖拽探针
+
+#29 阶段一先用取证脚本判定「WebView2 窗口间拖拽 + 自定义 IDataObject 载荷」是否可行，再决定是否实现窗口间文件拖拽。脚本只作取证脚手架，不进入产品路径：
+
+- `scripts/window-drag-probe.ps1`：枚举同标题原生窗口、把两个窗口并排放置、打开第二个窗口，并用 `SetCursorPos` 与 `mouse_event` 合成系统级拖拽。
+- `scripts/ole-probe-cdp.cjs`：经 WebView2 调试端口绑定 `mousedown`/`mousemove`/`dragstart`/`drop` 记录，并可读回 `window.open` 打开的第二窗口、窗口矩形与拖拽信息。
+- `scripts/ole-probe.ps1`：手写 COM 探针，验证 `OleInitialize`、`IDataObject` 与 `IDropTarget` 注册。
+
+已证实的宿主事实：页面 `window.open` 触发 WebView2 的 new-window 请求，由 `src-host/src/main.rs` 新建第二个原生窗口（与首个窗口共用同一个 WebView2 environment）；资源管理器树项是 HTML5 拖拽源（`draggable="true"`）。
+
+会话限制：受限环境里剪贴板不可用（`OpenClipboard` 返回 ERROR_ACCESS_DENIED，`OleGetClipboard` 返回 0x800401D0），`RegisterDragDrop` 返回 0x80040181；合成的鼠标按键事件也未触达渲染进程。因此阶段一结论需在交互式桌面会话复测后再定。
+
 ## 验收
 
 - 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局、Server 重新解包和替换失败回滚。
