@@ -5,6 +5,7 @@ use native_vscode_host::{
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use winit::{
     application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{ResizeDirection, Window, WindowId},
@@ -13,6 +14,31 @@ use wry::{
     NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtWindows,
     WebViewExtWindows,
 };
+
+/// Logical size for the initial window: 80% of the screen width and 85% of its
+/// height, clamped so the Workbench stays readable on small screens and sane on large ones.
+fn initial_window_size(screen: PhysicalSize<u32>, scale: f64) -> LogicalSize<u32> {
+    let width = (screen.width as f64 / scale * 0.8).clamp(960.0, 1920.0) as u32;
+    let height = (screen.height as f64 / scale * 0.85).clamp(640.0, 1200.0) as u32;
+    LogicalSize::new(width, height)
+}
+
+/// Places the Workbench window centered on the primary monitor at a readable size.
+/// Without this winit opens a 400x300 stamp in the corner, which reads as broken.
+fn initial_window(event_loop: &ActiveEventLoop) -> (LogicalSize<u32>, PhysicalPosition<i32>) {
+    let Some(monitor) = event_loop.primary_monitor() else {
+        return (LogicalSize::new(1280, 800), PhysicalPosition::new(0, 0));
+    };
+    let scale = monitor.scale_factor();
+    let screen = monitor.size();
+    let size = initial_window_size(screen, scale);
+    let origin = monitor.position();
+    let position = PhysicalPosition::new(
+        origin.x + (screen.width as i32 - (size.width as f64 * scale) as i32) / 2,
+        origin.y + (screen.height as i32 - (size.height as f64 * scale) as i32) / 2,
+    );
+    (size, position)
+}
 
 /// One native window and the WebView2 that renders the Workbench inside it.
 struct Page {
@@ -98,10 +124,13 @@ impl App {
             eprintln!("ignore new window request: window limit reached");
             return;
         }
+        let (size, position) = initial_window(event_loop);
         let window = match event_loop.create_window(
             Window::default_attributes()
                 .with_title("native-vscode")
-                .with_decorations(false),
+                .with_decorations(false)
+                .with_inner_size(size)
+                .with_position(position),
         ) {
             Ok(window) => window,
             Err(error) => {
@@ -412,6 +441,16 @@ mod tests {
         assert!(matches!(command, Command::Open(Some(ref open)) if open == &folder));
         assert!(parse_command(&[OsString::from("--bogus")]).is_err());
         assert!(parse_command(&[OsString::from("a"), OsString::from("b")]).is_err());
+    }
+
+    #[test]
+    fn initial_window_size_tracks_the_screen_and_stays_readable() {
+        let size = initial_window_size(PhysicalSize::new(2880, 1800), 2.0);
+        assert_eq!((size.width, size.height), (1152, 765));
+        let tiny = initial_window_size(PhysicalSize::new(800, 600), 1.0);
+        assert_eq!((tiny.width, tiny.height), (960, 640));
+        let huge = initial_window_size(PhysicalSize::new(3840, 2160), 1.0);
+        assert_eq!((huge.width, huge.height), (1920, 1200));
     }
 
     #[test]
