@@ -38,6 +38,8 @@ jobs:
           node-version: "22"
       - name: Test the release packager
         run: node native-vscode/scripts/test-package-release.cjs
+      - name: Test the Jupyter ZeroMQ fallback
+        run: node native-vscode/scripts/test-jupyter-zeromq.cjs
       - name: Check formatting
         run: cargo fmt --manifest-path native-vscode/src-host/Cargo.toml -- --check
       - name: Build the host

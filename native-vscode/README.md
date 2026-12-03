@@ -57,7 +57,7 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 
 在编辑器打开 `test.js`，用 `Shift+Alt+F` 选择 Prettier 格式化、`Ctrl+S` 保存。保存以原子替换保护原内容；MVP 未承诺保留 NTFS ADS、硬链接或原文件的显式 ACL，请只用于普通工作区文件。默认 Profile 使用 `state/extensions`，命名 Profile 使用 `state/profiles/<id>/extensions` 的独立扩展索引和载荷；MVP 不提供多窗口拖拽或大文件秒开；`File: Open File...` 与扩展的 `showOpenDialog` 使用 Windows 原生文件对话框，选中的工作区外文件按需授权后可在编辑器中打开与保存（不允许对其重命名或新建目录）；工作区里已有的文件可从资源管理器拖入，编辑器标签仍走 Workbench 原生拖拽。
 
-真实磁盘工作区已验证十项扩展安装并在官方 Node 宿主成功激活：Prettier 12.3.0、ESLint 3.0.34、EditorConfig 0.18.2、GitLens 19.6.0、Python 2026.10.0、Pylance 2026.4.1、C/C++ 1.35.6、rust-analyzer 0.3.3121、Java 1.58.0、Jupyter 2025.9.1。证据同时要求当前 Node 日志中的自然激活事件、官方“正在运行的扩展”页的成功耗时与官方索引版本一致；不使用 API 强制激活。此前已验证 Prettier 12.4.0 安装/卸载和 12.3.0 历史版本切换。扩展激活不代表 ESLint 项目依赖、编译器、调试器或 Notebook 内核全部就绪。Notebook 内核已能列出并启动（服务端产品清单里的扩展提议 API 许可名单会随网页客户端一起下发）；但内核与扩展宿主之间的 ZeroMQ 通道依赖原生 zeromq 模块，在受限环境里会报 Bad file descriptor，单元输出需在正常桌面环境验收。
+真实磁盘工作区已验证十项扩展安装并在官方 Node 宿主成功激活：Prettier 12.3.0、ESLint 3.0.34、EditorConfig 0.18.2、GitLens 19.6.0、Python 2026.10.0、Pylance 2026.4.1、C/C++ 1.35.6、rust-analyzer 0.3.3121、Java 1.58.0、Jupyter 2025.9.1。证据同时要求当前 Node 日志中的自然激活事件、官方“正在运行的扩展”页的成功耗时与官方索引版本一致；不使用 API 强制激活。此前已验证 Prettier 12.4.0 安装/卸载和 12.3.0 历史版本切换。扩展激活不代表 ESLint 项目依赖、编译器、调试器或 Notebook 内核全部就绪。Notebook 内核已能列出、启动并执行单元（服务端产品清单里的扩展提议 API 许可名单会随网页客户端一起下发）；扩展宿主会对受影响的 Jupyter `zeromq@6.0.0-beta.16` 自动选择扩展自带的兼容回退，避免随包 Node 下原生模块报 `Bad file descriptor` 后反复重启。
 
 ## 发行打包
 

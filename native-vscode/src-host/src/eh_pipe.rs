@@ -47,6 +47,8 @@ impl ExtensionHost {
         }
         command
             .current_dir(&out)
+            .arg("--require")
+            .arg(vendor.join("../scripts/jupyter-zeromq.cjs"))
             .arg(out.join("bootstrap-fork.js"))
             .args(["--type=extensionHost", "--transformURIs", "--logsPath"])
             .arg(logs)

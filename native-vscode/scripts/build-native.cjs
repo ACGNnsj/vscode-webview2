@@ -23,6 +23,7 @@ const REQUIRED_FILES = [
   'scripts/serve-web.cjs',
   'scripts/terminal-host.cjs',
   'scripts/vsda-stdio.cjs',
+  'scripts/jupyter-zeromq.cjs',
   'vendor/vscode-web/package.json',
   'vendor/vscode-web/out/vs/workbench/workbench.web.main.internal.js',
   'vendor/vscode-web/node_modules/vsda/rust/web/vsda.js',
