@@ -219,8 +219,8 @@ async function main() {
     const from = path.join(reference, item);
     if (await fs.stat(from).catch(() => false)) await copy(from, path.join(next, 'reference/vscode-test-web', item));
   }
-  for (const item of ['serve-web.cjs', 'terminal-host.cjs', 'vsda-stdio.cjs']) {
-    await copy(path.join(native, 'scripts', item), path.join(next, 'scripts', item));
+  for (const item of REQUIRED_FILES.filter(file => file.startsWith('scripts/'))) {
+    await copy(path.join(native, item), path.join(next, item));
   }
   await copy(path.join(native, 'demo-workspace'), path.join(next, 'demo-workspace'));
   await copy(path.join(cargoTargetDir, CARGO_TARGET, 'release/native-vscode-host.exe'), path.join(next, 'native-vscode.exe'));
