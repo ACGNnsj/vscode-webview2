@@ -79,7 +79,7 @@ Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm 
 
 已证实的宿主事实：页面 `window.open` 触发 WebView2 的 new-window 请求，由 `src-host/src/main.rs` 新建第二个原生窗口（与首个窗口共用同一个 WebView2 environment）；资源管理器树项是 HTML5 拖拽源（`draggable="true"`）。
 
-会话限制：受限环境里剪贴板不可用（`OpenClipboard` 返回 ERROR_ACCESS_DENIED，`OleGetClipboard` 返回 0x800401D0），`RegisterDragDrop` 返回 0x80040181；合成的鼠标按键事件也未触达渲染进程。因此阶段一结论需在交互式桌面会话复测后再定。
+实测结论：WebView2 窗口间拖拽可行。系统级拖拽把窗口 A 的资源管理器树项拖到窗口 B 时，窗口 B 的页面收到 `dragover` 与 `drop`，载荷类型为 `text/plain`、`text/uri-list`、`application/vnd.code.uri-list`，其中 `text/uri-list` 带被拖资源的 `vscode-remote://` URI，渲染端可直接取用。探针要点：拖放前宿主窗口必须置顶（否则合成输入落到别的进程上），目标页必须接受 `dragover`（`preventDefault`）才会派发 `drop`。剪贴板与 `RegisterDragDrop` 在受限会话里仍不可用（ERROR_ACCESS_DENIED、0x800401D0、0x80040181），自定义 `IDataObject` 中继那条路未验证。
 
 ## 验收
 

@@ -34,6 +34,7 @@ const script = {
     window.__dragProbe = null;
     window.__mouseProbe = null;
     window.__moveProbe = null;
+    window.__overProbe = null;
     {
       window.addEventListener('drop', (event) => {
         const data = event.dataTransfer;
@@ -52,9 +53,19 @@ const script = {
         const data = event.dataTransfer;
         window.__dragProbe = { types: data ? Array.from(data.types) : [], text: data ? data.getData('text/plain') : '' };
       }, true);
+      window.addEventListener('dragenter', (event) => {
+        const data = event.dataTransfer;
+        window.__overProbe = { enter: true, x: event.clientX, y: event.clientY, types: data ? Array.from(data.types) : [] };
+        event.preventDefault();
+      }, true);
+      window.addEventListener('dragover', (event) => {
+        const data = event.dataTransfer;
+        window.__overProbe = { enter: false, x: event.clientX, y: event.clientY, types: data ? Array.from(data.types) : [] };
+        event.preventDefault();
+      }, true);
     }
     'probe-installed'`,
-  read: `((window.__oleProbe || window.__dragProbe || window.__mouseProbe || window.__moveProbe) ? JSON.stringify({ drop: window.__oleProbe, drag: window.__dragProbe, mouse: window.__mouseProbe, move: window.__moveProbe }) : 'null')`,
+  read: `((window.__oleProbe || window.__dragProbe || window.__overProbe || window.__mouseProbe || window.__moveProbe) ? JSON.stringify({ drop: window.__oleProbe, drag: window.__dragProbe, over: window.__overProbe, mouse: window.__mouseProbe, move: window.__moveProbe }) : 'null')`,
   draginfo: `(() => { const el = document.querySelector('.explorer-folders-view .monaco-list-row'); if (!el) return 'none'; return JSON.stringify({ label: el.getAttribute('aria-label'), draggable: el.getAttribute('draggable'), cls: String(el.className).slice(0, 120) }); })()`,
   move: `(() => { const el = document.querySelector('.explorer-folders-view .monaco-list-row'); if (!el) return 'none'; const r = el.getBoundingClientRect(); return JSON.stringify({ x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }); })()`,
   sel: `(() => { const el = document.querySelector('.explorer-folders-view .monaco-list-row[aria-selected="true"]'); return el ? el.getAttribute('aria-label') : 'none'; })()`,
