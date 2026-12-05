@@ -24,6 +24,19 @@ const NODE = {
 const NODE_EXE_SHA256 = 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5';
 const SERVER_FOLDER = 'vscode-reh-win32-x64';
 const WEB_FOLDER = 'vscode-web';
+// Dependency installs skip lifecycle scripts; compile only the native modules we ship.
+const NATIVE_MODULES = [
+  { name: '@parcel/watcher', binary: 'build/Release/watcher.node' },
+  { name: '@vscode/deviceid', binary: 'build/Release/windows.node' },
+  { name: '@vscode/native-watchdog', binary: 'build/Release/watchdog.node' },
+  { name: '@vscode/spdlog', binary: 'build/Release/spdlog.node' },
+  { name: '@vscode/sqlite3', binary: 'build/Release/vscode-sqlite3.node' },
+  { name: '@vscode/windows-ca-certs', binary: 'build/Release/crypt32.node' },
+  { name: '@vscode/windows-registry', binary: 'build/Release/winregistry.node' },
+  { name: 'cpu-features', binary: 'build/Release/cpufeatures.node' },
+  { name: 'kerberos', binary: 'build/Release/kerberos.node' }
+];
+
 const REQUIRED_FILES = [
   'native-vscode.exe',
   'LICENSE',
@@ -48,6 +61,11 @@ const REQUIRED_FILES = [
   'reference/vscode-test-web/views/workbench.html',
   'reference/vscode-test-web/fs-provider/package.json',
   'reference/vscode-test-web/fs-provider/dist/fsExtensionMain.js',
+  ...NATIVE_MODULES.map(({ name, binary }) => `vendor/vscode-server/node_modules/${name}/${binary}`),
+  'vendor/vscode-server/node_modules/@vscode/windows-process-tree/build/Release/windows_process_tree.node',
+  'vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty.node',
+  'vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty_console_list.node',
+  'vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/pty.node',
 ];
 
 async function sha256File(file) {
@@ -94,8 +112,8 @@ async function run(command, args, cwd, env) {
   if (code !== 0) throw new Error(`${command} exited with code ${code}`);
 }
 
-async function capture(command, args, cwd) {
-  const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'inherit'], shell: false });
+async function capture(command, args, cwd, env) {
+  const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'inherit'], shell: false, env: { ...process.env, ...env } });
   let output = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => { output += chunk; });
@@ -190,6 +208,35 @@ async function copy(source, destination) {
   await fs.cp(source, destination, { recursive: true });
 }
 
+async function buildNativeModules(buildNode, npxCli, source, work, env) {
+  const nativeEnv = {
+    ...env,
+    npm_config_runtime: 'node',
+    npm_config_target: NODE_VERSION,
+    npm_config_disturl: 'https://nodejs.org/dist',
+    npm_config_build_from_source: 'true',
+  };
+  for (const { name, binary } of NATIVE_MODULES) {
+    const original = path.join(source, 'remote', 'node_modules', name);
+    // node-addon-api's generated projects exceed MAX_PATH in this deep worktree.
+    const staged = name === '@vscode/windows-ca-certs';
+    const directory = staged ? path.join(work, 'native-windows-ca-certs') : original;
+    if (staged) {
+      await fs.rm(directory, { recursive: true, force: true });
+      await copy(original, directory);
+      await fs.rm(path.join(directory, 'build'), { recursive: true, force: true });
+    }
+    if (name === 'cpu-features') {
+      const buildcheck = await capture(buildNode, ['buildcheck.js'], directory, nativeEnv);
+      await fs.writeFile(path.join(directory, 'buildcheck.gypi'), buildcheck + '\n');
+    }
+    await run(buildNode, [npxCli, '--yes', 'node-gyp@12.4.0', 'rebuild', '--devdir', path.join(work, 'node-gyp')], directory, nativeEnv);
+    const artifact = path.join(directory, binary);
+    await fs.access(artifact);
+    if (staged) await copy(artifact, path.join(original, binary));
+  }
+}
+
 async function main() {
   assert.equal(process.platform, 'win32', 'The portable package target is Windows');
   assert.equal(process.arch, 'x64', 'The portable package target is x64');
@@ -226,6 +273,7 @@ async function main() {
   for (const directory of [path.join(source, 'extensions'), path.join(source, 'extensions/copilot'), source, path.join(source, 'build'), path.join(source, 'remote')]) {
     await run(buildNode, pnpmArgs, directory, pnpmEnv);
   }
+  await buildNativeModules(buildNode, npxCli, source, work, pnpmEnv);
   await run(buildNode, [npxCli, '--yes', `pnpm@${PNPM}`, 'run', 'gulp', 'vscode-web-min'], source, pnpmEnv);
   // The OSS build skips the metadata-only Windows signing and resource patching of the official package.
   await run(buildNode, [npxCli, '--yes', `pnpm@${PNPM}`, 'run', 'gulp', 'vscode-reh-win32-x64'], source, { ...pnpmEnv, VSCODE_OSS_BUILD: '1' });
@@ -269,5 +317,5 @@ async function main() {
   console.log(JSON.stringify({ dist, version: VERSION, commit: COMMIT, referenceCommit: REFERENCE_COMMIT }));
 }
 
-module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, NODE_EXE_SHA256, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, assertNodeRuntime, replaceDirectory, extractArchive, fetchSource, TAR, main };
+module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, NODE_EXE_SHA256, NATIVE_MODULES, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, assertNodeRuntime, replaceDirectory, extractArchive, fetchSource, buildNativeModules, TAR, main };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
