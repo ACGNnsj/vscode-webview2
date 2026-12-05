@@ -32,12 +32,7 @@ pub async fn run(
     let mut loaded = Data::load_with_shutdown(&vendor, &authority, stopped.clone())?;
     loaded.set_external_files(external);
     let data = Arc::new(loaded);
-    let resource_root = vendor
-        .parent()
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "vendor has no parent")
-        })?
-        .join(".srv-data/rust-host/extensions");
+    let resource_root = crate::data_root::state(&vendor).join("extensions");
     let product: serde_json::Value = serde_json::from_reader(std::fs::File::open(
         vendor.join("vscode-server/product.json"),
     )?)?;

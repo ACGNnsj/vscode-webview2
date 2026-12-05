@@ -54,10 +54,7 @@ impl Data {
         stopped: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self> {
         let vendor = vendor.canonicalize()?;
-        let state = vendor
-            .parent()
-            .ok_or(ErrorKind::InvalidInput)?
-            .join(".srv-data/rust-host");
+        let state = crate::data_root::state(&vendor);
         let state_dirs = LockedPath::directory(&state, true)?;
         for directory in [
             "profiles/default/globalStorage",

@@ -3,7 +3,7 @@ use crate::management::{Forward, TERMINAL_QUEUE};
 // Matches the maximum frame emitted by terminal-host.cjs.
 const MAX_REPLY: usize = 16 * 1024 * 1024;
 use std::{
-    io::{Error, ErrorKind, Result},
+    io::{Error, Result},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -24,10 +24,7 @@ pub fn connect(vendor: &Path, script: PathBuf) -> Forward {
             let Some(first) = requests.recv().await else {
                 return Ok(());
             };
-            let state = vendor
-                .parent()
-                .ok_or(ErrorKind::InvalidInput)?
-                .join(".srv-data/rust-host");
+            let state = crate::data_root::state(&vendor);
             let root = vendor.join("vscode-server");
             let mut command = Command::new(root.join("node.exe"));
             command
