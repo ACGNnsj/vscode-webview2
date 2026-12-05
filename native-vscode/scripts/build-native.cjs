@@ -24,7 +24,8 @@ const NODE = {
 const NODE_EXE_SHA256 = 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5';
 const SERVER_FOLDER = 'vscode-reh-win32-x64';
 const WEB_FOLDER = 'vscode-web';
-// Dependency installs skip lifecycle scripts; compile only the native modules we ship.
+// Dependency installs skip lifecycle scripts; compile only the native modules the
+// packaged server ships. Upstream's remote dev dependencies are not copied into it.
 const NATIVE_MODULES = [
   { name: '@parcel/watcher', binary: 'build/Release/watcher.node' },
   { name: '@vscode/deviceid', binary: 'build/Release/windows.node' },
@@ -33,7 +34,6 @@ const NATIVE_MODULES = [
   { name: '@vscode/sqlite3', binary: 'build/Release/vscode-sqlite3.node' },
   { name: '@vscode/windows-ca-certs', binary: 'build/Release/crypt32.node' },
   { name: '@vscode/windows-registry', binary: 'build/Release/winregistry.node' },
-  { name: 'cpu-features', binary: 'build/Release/cpufeatures.node' },
   { name: 'kerberos', binary: 'build/Release/kerberos.node' }
 ];
 
@@ -225,10 +225,6 @@ async function buildNativeModules(buildNode, npxCli, source, work, env) {
       await fs.rm(directory, { recursive: true, force: true });
       await copy(original, directory);
       await fs.rm(path.join(directory, 'build'), { recursive: true, force: true });
-    }
-    if (name === 'cpu-features') {
-      const buildcheck = await capture(buildNode, ['buildcheck.js'], directory, nativeEnv);
-      await fs.writeFile(path.join(directory, 'buildcheck.gypi'), buildcheck + '\n');
     }
     await run(buildNode, [npxCli, '--yes', 'node-gyp@12.4.0', 'rebuild', '--devdir', path.join(work, 'node-gyp')], directory, nativeEnv);
     const artifact = path.join(directory, binary);
