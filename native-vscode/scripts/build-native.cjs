@@ -63,9 +63,9 @@ const REQUIRED_FILES = [
   'reference/vscode-test-web/fs-provider/dist/fsExtensionMain.js',
   ...NATIVE_MODULES.map(({ name, binary }) => `vendor/vscode-server/node_modules/${name}/${binary}`),
   'vendor/vscode-server/node_modules/@vscode/windows-process-tree/build/Release/windows_process_tree.node',
+  // node-pty loads conpty.node on Windows; pty.node is the Unix build.
   'vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty.node',
   'vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty_console_list.node',
-  'vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/pty.node',
 ];
 
 async function sha256File(file) {
