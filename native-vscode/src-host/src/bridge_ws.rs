@@ -61,7 +61,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-    helper: Command,
+    helper: Option<Command>,
     connection_token: &str,
     budget: Duration,
 ) -> Result<Role> {
@@ -69,15 +69,21 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     timeout_at(deadline, async {
         let auth = control(socket, "auth").await?;
         let challenge = auth["data"].as_str().ok_or_else(invalid)?;
-        let (session, reply) = vsda::Session::begin(
-            helper,
-            challenge,
-            deadline.saturating_duration_since(Instant::now()),
-        )
-        .await
-        .map_err(|error| io::Error::other(format!("VSDA helper failed: {error}")))?;
+        let (session, challenge, signed_data) = match helper {
+            Some(helper) => {
+                let (session, reply) = vsda::Session::begin(
+                    helper,
+                    challenge,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .await
+                .map_err(|error| io::Error::other(format!("VSDA helper failed: {error}")))?;
+                (Some(session), reply.challenge, reply.signature)
+            }
+            None => (None, challenge.to_owned(), connection_token.to_owned()),
+        };
         let payload = serde_json::to_vec(
-            &json!({"type":"sign", "data":reply.challenge, "signedData":reply.signature}),
+            &json!({"type":"sign", "data":challenge, "signedData":signed_data}),
         )?;
         socket
             .send(Message::Binary(
@@ -99,7 +105,12 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         let signature = connect["signedData"].as_str().ok_or_else(invalid)?;
         // Match upstream: a connection token is an alternative to VSDA proof.
         // A plain challenge echo is never a credential.
-        if signature != connection_token && !session.verify(signature).await? {
+        let verified = signature == connection_token
+            || match session {
+                Some(session) => session.verify(signature).await?,
+                None => false,
+            };
+        if !verified {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "connection signature rejected",

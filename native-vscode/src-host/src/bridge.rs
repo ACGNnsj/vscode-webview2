@@ -67,8 +67,12 @@ pub async fn run(
                         async move {
                             if *stopped.borrow() { return; }
                             let Ok(_permit) = sessions.try_acquire_owned() else { return; };
-                            let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
-                            helper.env_remove("NODE_OPTIONS").arg(&script).arg(vendor.join("vscode-server/node_modules/vsda"));
+                            let addon=vendor.join("vscode-server/node_modules/vsda");
+                            let helper=addon.is_dir().then(|| {
+                                let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
+                                helper.env_remove("NODE_OPTIONS").arg(&script).arg(addon);
+                                helper
+                            });
                             let connection = async {
                                 match bridge_ws::authenticate(&mut socket,helper,&connection_token,Duration::from_secs(5)).await? {
                                     bridge_ws::Role::Management => {

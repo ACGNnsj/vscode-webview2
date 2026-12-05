@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Changed
+
+- The portable package is built from the official MIT-licensed VS Code source instead of the restricted prebuilt server archive: the host and the web client come from one pinned commit, and the server payload is produced by the upstream `vscode-reh-win32-x64` gulp target in this repository's build.
+- VSDA is gone from the shipped tree. The bridge helper only starts when an addon is present, and the Workbench signing seam falls back to the native connection token.
+
+### Added
+
+- `LICENSE`, `LICENSE.txt` and `ThirdPartyNotices.txt` ship in the portable package root, with a copy of `LICENSE.txt` beside both vendored payloads.
+- Files dropped onto the window from another window open in the editor, including absolute paths outside the workspace through an explicit per-file grant.
+- A workspace folder can be opened from the command line.
+- CI gates the host on formatting, clippy, the release packager, the Jupyter ZeroMQ fallback, the injected native I/O script and the portable build.
+
+### Fixed
+
+- The packaged host ships every runtime script it loads, so a portable unzip runs without the build tree.
+- The Workbench window opens at a readable size instead of the minimum.
+- Notebook cells run through the extension's compatible ZeroMQ fallback.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added
@@ -27,5 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.1.0

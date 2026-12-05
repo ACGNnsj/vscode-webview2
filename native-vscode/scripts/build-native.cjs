@@ -11,26 +11,39 @@ const VERSION = '1.148.0';
 const COMMIT = '661626d0e72f97806550790a98fb87116c9db825';
 const REFERENCE_COMMIT = '26b5cb1825f3168638e1d34e169cfcfdd7274b50';
 const PNPM = '12.16.0';
+const NODE_VERSION = '24.22.1';
 const CARGO_TARGET = 'x86_64-pc-windows-msvc';
-const SERVER = {
-  name: 'vscode-server',
-  url: `https://vscode.download.prss.microsoft.com/dbazure/download/stable/${COMMIT}/vscode-server-win32-x64.zip`,
-  file: 'vscode-server-win32-x64.zip',
-  sha256: '4d7d047c651ffd23aa189bda4e2a9ef31897665580a7170dc037f30af2282dc8',
+// The build tool and the shipped runtime are the same official Node.js release.
+const NODE = {
+  name: 'node',
+  url: `https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip`,
+  file: `node-v${NODE_VERSION}-win-x64.zip`,
+  sha256: 'd2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5',
 };
+// win-x64/node.exe, as pinned by upstream build/checksums/nodejs.txt.
+const NODE_EXE_SHA256 = 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5';
+const SERVER_FOLDER = 'vscode-reh-win32-x64';
+const WEB_FOLDER = 'vscode-web';
 const REQUIRED_FILES = [
   'native-vscode.exe',
+  'LICENSE',
+  'LICENSE.txt',
+  'ThirdPartyNotices.txt',
   'scripts/serve-web.cjs',
   'scripts/terminal-host.cjs',
   'scripts/vsda-stdio.cjs',
   'scripts/jupyter-zeromq.cjs',
   'vendor/vscode-web/package.json',
   'vendor/vscode-web/out/vs/workbench/workbench.web.main.internal.js',
-  'vendor/vscode-web/node_modules/vsda/rust/web/vsda.js',
-  'vendor/vscode-web/node_modules/vsda/rust/web/vsda_bg.wasm',
+  'vendor/vscode-web/LICENSE.txt',
+  'vendor/vscode-web/ThirdPartyNotices.txt',
   'vendor/vscode-server/node.exe',
   'vendor/vscode-server/product.json',
   'vendor/vscode-server/out/server-main.js',
+  'vendor/vscode-server/out/bootstrap-fork.js',
+  'vendor/vscode-server/out/nls.messages.json',
+  'vendor/vscode-server/LICENSE.txt',
+  'vendor/vscode-server/ThirdPartyNotices.txt',
   'reference/vscode-test-web/out/server/main.js',
   'reference/vscode-test-web/views/workbench.html',
   'reference/vscode-test-web/fs-provider/package.json',
@@ -66,9 +79,14 @@ async function assertLayout(root) {
   assert.equal(server.commit, COMMIT);
 }
 
+// The runtime inside the built server must be the pinned official Node.js build.
+async function assertNodeRuntime(root) {
+  await verifyArchive(path.join(root, 'vendor/vscode-server/node.exe'), NODE_EXE_SHA256);
+}
+
 async function run(command, args, cwd, env) {
   console.log(`+ ${command} ${args.join(' ')} [${cwd}]`);
-  const child = spawn(command, args, { cwd, stdio: 'inherit', shell: /\.(?:cmd|bat)$/i.test(command), env: { ...process.env, ...env } });
+  const child = spawn(command, args, { cwd, stdio: 'inherit', shell: /\\.(?:cmd|bat)$/i.test(command), env: { ...process.env, ...env } });
   const code = await new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', resolve);
@@ -119,14 +137,22 @@ async function download(input, directory) {
   }
   await fs.mkdir(directory, { recursive: true });
   const args = ['-fL', '--retry', '10', '--retry-all-errors', '--retry-delay', '2', '--connect-timeout', '30', '--speed-limit', '1', '--speed-time', '60', '--output', file];
-  try {
-    await run('curl.exe', ['-C', '-', ...args, input.url], directory);
-  } catch {
-    await fs.rm(file, { force: true });
-    await run('curl.exe', [...args, input.url], directory);
+  // The mirrors serve the same bytes; the pinned SHA-256 is what actually authenticates the archive.
+  for (const url of [input.url, ...(input.mirrors || [])]) {
+    try {
+      await run('curl.exe', ['-C', '-', ...args, url], directory);
+    } catch {
+      await fs.rm(file, { force: true });
+      await run('curl.exe', [...args, url], directory);
+    }
+    try {
+      await verifyArchive(file, input.sha256);
+      return file;
+    } catch {
+      await fs.rm(file, { force: true });
+    }
   }
-  await verifyArchive(file, input.sha256);
-  return file;
+  throw new Error(`Could not download ${input.name} from any pinned source`);
 }
 
 async function replaceDirectory(next, destination, rename = fs.rename) {
@@ -145,21 +171,18 @@ async function replaceDirectory(next, destination, rename = fs.rename) {
   }
   if (previous) await fs.rm(backup, { recursive: true, force: true });
 }
-// Windows ships bsdtar as System32\tar.exe; Git for Windows also puts a GNU tar on PATH, so use the absolute path.
+// Windows ships bsdtar as System32\\tar.exe; Git for Windows also puts a GNU tar on PATH, so use the absolute path.
 const TAR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
 
-async function extractServer(archive, destination) {
+async function extractArchive(archive, destination, folder) {
   const staging = destination + '.next';
-  const root = path.join(staging, 'vscode-server-win32-x64');
   await fs.rm(staging, { recursive: true, force: true });
   await fs.mkdir(staging, { recursive: true });
   await run(TAR, ['-xf', archive, '-C', staging], path.dirname(staging));
-  for (const relative of ['node.exe', 'product.json', 'out/server-main.js']) await fs.stat(path.join(root, relative));
-  const product = JSON.parse(await fs.readFile(path.join(root, 'product.json'), 'utf8'));
-  assert.equal(product.version, VERSION);
-  assert.equal(product.commit, COMMIT);
+  const root = path.join(staging, folder);
+  await fs.stat(root);
   await replaceDirectory(staging, destination);
-  return path.join(destination, 'vscode-server-win32-x64');
+  return path.join(destination, folder);
 }
 
 async function copy(source, destination) {
@@ -180,29 +203,40 @@ async function main() {
   process.env.PNPM_HOME = path.join(work, 'pnpm-home');
   const downloads = path.join(work, 'downloads');
   await fs.mkdir(downloads, { recursive: true });
-  const [source, reference, serverArchive] = await Promise.all([
+  const [source, reference, nodeArchive] = await Promise.all([
     fetchSource('https://github.com/microsoft/vscode.git', COMMIT, path.join(work, 'src-build')),
     fetchSource('https://github.com/microsoft/vscode-test-web.git', REFERENCE_COMMIT, path.join(work, 'vscode-test-web-26b5cb18')),
-    download(SERVER, downloads),
+    download(NODE, downloads),
   ]);
-  const server = await extractServer(serverArchive, path.join(work, 'vscode-server'));
-  const buildNode = path.join(server, 'node.exe');
-  const npxCli = path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npx-cli.js');
+  const nodeHome = await extractArchive(nodeArchive, path.join(work, 'node'), `node-v${NODE_VERSION}-win-x64`);
+  const buildNode = path.join(nodeHome, 'node.exe');
+  const npxCli = path.join(nodeHome, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+  // Running npm.cmd through a shell mangles the arguments; drive npm's CLI with the pinned node instead.
+  const npmCli = path.join(nodeHome, 'node_modules', 'npm', 'bin', 'npm-cli.js');
   await fs.access(npxCli);
-  process.env.PATH = `${server}${path.delimiter}${process.env.PATH || ''}`;
+  await fs.access(npmCli);
+  await verifyArchive(buildNode, NODE_EXE_SHA256);
+  process.env.PATH = `${nodeHome}${path.delimiter}${process.env.PATH || ''}`;
   // pnpm 12 places store-operation-locks below os.homedir() on Windows.
   const temp = path.join(work, 'temp');
   const pnpmEnv = { USERPROFILE: path.join(work, 'user-profile'), LOCALAPPDATA: path.join(work, 'local-appdata'), TEMP: temp, TMP: temp };
+  // The built-in extensions get their own install roots, so that the hoisted layout is the one upstream's build expects.
+  await run(buildNode, [path.join(__dirname, 'derive-pnpm-install-roots.cjs'), '--source', source, '--node-linker', 'hoisted'], native);
   const pnpmArgs = [npxCli, '--yes', `pnpm@${PNPM}`, 'install', '--frozen-lockfile', '--ignore-scripts', '--node-linker=hoisted', '--package-import-method=copy'];
-  // Web packaging needs JS layouts only; the official Server supplies the native runtime.
-  for (const directory of [source, path.join(source, 'build'), path.join(source, 'remote')]) {
+  for (const directory of [path.join(source, 'extensions'), path.join(source, 'extensions/copilot'), source, path.join(source, 'build'), path.join(source, 'remote')]) {
     await run(buildNode, pnpmArgs, directory, pnpmEnv);
   }
   await run(buildNode, [npxCli, '--yes', `pnpm@${PNPM}`, 'run', 'gulp', 'vscode-web-min'], source, pnpmEnv);
-  await run('npm.cmd', ['ci'], reference, { PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' });
-  await run('npm.cmd', ['ci', '--prefix', 'fs-provider'], reference);
-  await run('npm.cmd', ['run', 'compile'], reference);
-  await run('npm.cmd', ['prune', '--omit=dev'], reference);
+  // The OSS build skips the metadata-only Windows signing and resource patching of the official package.
+  await run(buildNode, [npxCli, '--yes', `pnpm@${PNPM}`, 'run', 'gulp', 'vscode-reh-win32-x64'], source, { ...pnpmEnv, VSCODE_OSS_BUILD: '1' });
+  const server = path.join(work, SERVER_FOLDER);
+  const web = path.join(work, WEB_FOLDER);
+  await fs.access(path.join(server, 'product.json'));
+  await fs.access(path.join(web, 'package.json'));
+  await run(buildNode, [npmCli, 'ci'], reference, { PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' });
+  await run(buildNode, [npmCli, 'ci', '--prefix', 'fs-provider'], reference);
+  await run(buildNode, [npmCli, 'run', 'compile'], reference);
+  await run(buildNode, [npmCli, 'prune', '--omit=dev'], reference);
   const cargoTargetDir = path.join(native, 'src-host/target');
   const cargoArgs = ['--target', CARGO_TARGET, '--target-dir', cargoTargetDir, '--manifest-path', path.join(native, 'src-host/Cargo.toml')];
   await run('cargo', ['clean', '--package', 'native-vscode-host', ...cargoArgs], native);
@@ -212,9 +246,14 @@ async function main() {
   const dist = path.join(native, 'dist');
   await fs.rm(next, { recursive: true, force: true });
   await fs.mkdir(next, { recursive: true });
-  await copy(path.join(work, 'vscode-web'), path.join(next, 'vendor/vscode-web'));
-  await copy(path.join(server, 'node_modules/vsda/rust/web'), path.join(next, 'vendor/vscode-web/node_modules/vsda/rust/web'));
+  await copy(web, path.join(next, 'vendor/vscode-web'));
   await copy(server, path.join(next, 'vendor/vscode-server'));
+  // Upstream's server packaging carries no license file, so we add ours to every payload root.
+  for (const folder of ['', 'vendor/vscode-web', 'vendor/vscode-server']) {
+    await copy(path.join(source, 'LICENSE.txt'), path.join(next, folder, 'LICENSE.txt'));
+    await copy(path.join(source, 'ThirdPartyNotices.txt'), path.join(next, folder, 'ThirdPartyNotices.txt'));
+  }
+  await copy(path.join(repo, 'LICENSE'), path.join(next, 'LICENSE'));
   for (const item of ['out', 'node_modules', 'resources', 'views', 'package.json', 'package-lock.json', 'fs-provider/package.json', 'fs-provider/dist']) {
     const from = path.join(reference, item);
     if (await fs.stat(from).catch(() => false)) await copy(from, path.join(next, 'reference/vscode-test-web', item));
@@ -225,9 +264,10 @@ async function main() {
   await copy(path.join(native, 'demo-workspace'), path.join(next, 'demo-workspace'));
   await copy(path.join(cargoTargetDir, CARGO_TARGET, 'release/native-vscode-host.exe'), path.join(next, 'native-vscode.exe'));
   await assertLayout(next);
+  await assertNodeRuntime(next);
   await replaceDirectory(next, dist);
   console.log(JSON.stringify({ dist, version: VERSION, commit: COMMIT, referenceCommit: REFERENCE_COMMIT }));
 }
 
-module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, replaceDirectory, extractServer, fetchSource, TAR, main };
+module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, NODE_EXE_SHA256, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, assertNodeRuntime, replaceDirectory, extractArchive, fetchSource, TAR, main };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

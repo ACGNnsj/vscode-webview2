@@ -9,17 +9,18 @@ const os = require('node:os');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
 
-// Integration check: a bad mount, missing VSDA assets, or stdout noise must fail.
+// Integration check: a bad mount, missing build assets, or stdout noise must fail.
 async function main() {
   const [vendorArg, referenceArg] = process.argv.slice(2);
   assert(vendorArg && referenceArg, 'Usage: node test-serve-web.cjs <vendor> <reference>');
   const vendor = path.resolve(vendorArg);
   const reference = path.resolve(referenceArg);
+  const build = require('./build-native.cjs');
   const webPackage = JSON.parse(await fs.readFile(path.join(vendor, 'vscode-web/package.json'), 'utf8'));
   const serverProduct = JSON.parse(await fs.readFile(path.join(vendor, 'vscode-server/product.json'), 'utf8'));
-  assert.equal(webPackage.version, '1.148.0');
-  assert.equal(serverProduct.commit, '661626d0e72f97806550790a98fb87116c9db825');
-  assert.equal(serverProduct.version, '1.148.0');
+  assert.equal(webPackage.version, build.VERSION);
+  assert.equal(serverProduct.commit, build.COMMIT);
+  assert.equal(serverProduct.version, build.VERSION);
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'serve web workspace '));
   await fs.writeFile(path.join(workspace, 'hello world.txt'), 'workspace mount works\n');
   const launcher = path.join(__dirname, 'serve-web.cjs');
@@ -50,13 +51,8 @@ async function main() {
     assert(config.additionalBuiltinExtensions.some(extension => extension.path === '/static/extensions/fs'));
     assert(!config.additionalBuiltinExtensions.some(extension => extension.path === '/static/extensions/0'));
     assert.match(html, /workbench\.web\.main\.internal\.js/);
-    for (const name of ['vsda.js', 'vsda_bg.wasm']) {
-      const asset = `/static/build/node_modules/vsda/rust/web/${name}`;
-      const response = await fetch(base + asset);
-      assert.equal(response.status, 200, asset);
-      assert.deepEqual(Buffer.from(await response.arrayBuffer()), await fs.readFile(path.join(vendor, 'vscode-web/node_modules/vsda/rust/web', name)));
-      if (name.endsWith('.wasm')) assert.match(response.headers.get('content-type'), /application\/wasm/);
-    }
+    // The OSS web build ships no VSDA assets; the workbench signing seam falls back to the native token.
+    assert.equal((await fetch(base + '/static/build/node_modules/vsda/rust/web/vsda.js')).status, 404);
     const mounted = await fetch(base + '/static/mount/hello%20world.txt');
     assert.equal(await mounted.text(), 'workspace mount works\n');
     const stat = await (await fetch(base + '/static/mount/hello%20world.txt?stat')).json();
@@ -82,7 +78,7 @@ async function main() {
     socket.destroy();
     await new Promise(resolve => setTimeout(resolve, 1000));
     assert(!stderr.includes('Premature close'), 'aborted download must not print a stack');
-    console.log(`PASS Node ${process.version}: readiness port 0, pinned workbench, official VSDA bytes, workspace read/stat/readdir, extensions, closed stdout`);
+    console.log(`PASS Node ${process.version}: readiness port 0, pinned workbench, no VSDA assets, workspace read/stat/readdir, extensions, closed stdout`);
   } finally {
     clearTimeout(timer);
     lines.close();

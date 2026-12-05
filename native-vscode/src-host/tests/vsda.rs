@@ -33,6 +33,14 @@ fn official_adapter_accepts_current_signature_and_rejects_unrelated_one() {
     let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
     let node = vendor.join("vscode-server/node.exe");
     let addon = vendor.join("vscode-server/node_modules/vsda");
+    if !addon.exists() {
+        // OSS-only build ships no vsda addon, so the official adapter cannot run.
+        eprintln!(
+            "SKIP official vsda adapter: no addon at {}",
+            addon.display()
+        );
+        return;
+    }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/vsda-stdio.cjs");
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         for valid in [true, false] {

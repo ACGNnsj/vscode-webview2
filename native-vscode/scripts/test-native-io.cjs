@@ -18,7 +18,7 @@ async function main() {
   const overlay = { dispatchEvent(event) { if (event.type === 'dragend') overlayDisposed = true; } };
   const send = (index, data, source, origin) => listeners[index].message?.({ data, source, origin, stopImmediatePropagation() {} });
   const top = { postMessage(data, target) { assert.equal(target, origin); send(0, data, frame, workerOrigin); } };
-  const frame = { postMessage(data, target) { assert.equal(target, workerOrigin); send(1, data, top, origin); } };
+  const frame = { Worker: class { constructor() {} }, postMessage(data, target) { assert.equal(target, workerOrigin); send(1, data, top, origin); } };
   top.top = top;
   frame.top = top;
   const channels = [];
@@ -101,6 +101,9 @@ async function main() {
   });
   runInNewContext(source, sandbox);
   runInNewContext(source, makeContext(frameUrl, { window: frame, parent: top, addEventListener: (name, fn) => listeners[1][name] = fn }));
+  // The frame only opens its relay channel when a worker is created, and the
+  // worker scopes that channel by its own location.
+  new frame.Worker(workerOrigin + '/');
   const tick = () => new Promise(resolve => setImmediate(resolve));
   const emit = (id, content, fields) => {
     const buffer = Uint8Array.from(content).buffer;
@@ -261,7 +264,7 @@ async function main() {
     commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); } },
     window: { showWarningMessage(text) { warnings.push(text); } },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
-  runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode }));
+  runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
   const context = { subscriptions: [] };
   module.exports.activate(context);
   await new Promise(resolve => setImmediate(resolve));

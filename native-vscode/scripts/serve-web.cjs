@@ -53,13 +53,16 @@ async function main() {
   for (const directory of [build, workspace, reference]) {
     if (!(await fs.stat(directory)).isDirectory()) throw new Error(`Not a directory: ${directory}`);
   }
-  for (const file of ['package.json', 'out/vs/workbench/workbench.web.main.internal.js',
-    'node_modules/vsda/rust/web/vsda.js', 'node_modules/vsda/rust/web/vsda_bg.wasm']) {
+  for (const file of ['package.json', 'out/vs/workbench/workbench.web.main.internal.js']) {
     if (!(await fs.stat(path.join(build, file))).isFile()) throw new Error(`Missing build asset: ${file}`);
   }
+  // The OSS web build ships no product.json; pin the static version to the server build commit.
+  const product = JSON.parse(await fs.readFile(path.join(vendor, 'vscode-server', 'product.json'), 'utf8'));
+  const version = String(product.commit || '');
+  if (!version) throw new Error('Missing commit in vendor/vscode-server/product.json');
   const { runServer } = require(path.join(reference, 'out/server/main.js'));
   const server = await runServer('127.0.0.1', Number(portArg), {
-    build: { type: 'static', location: build, quality: 'stable', version: '661626d0e72f97806550790a98fb87116c9db825' },
+    build: { type: 'static', location: build, quality: 'stable', version },
     folderUri: undefined,
     folderMountPath: workspace,
     extensionPaths: [],
