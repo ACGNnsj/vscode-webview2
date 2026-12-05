@@ -140,20 +140,6 @@ fn uses_native_connection_token_when_vsda_is_unavailable() {
 }
 
 #[test]
-fn guards_disposed_xterm_renderer() {
-    let getter = "get dimensions(){return this._renderer.value.dimensions}";
-    let script = format!("n=i(7098);{getter}");
-    let native = workbench_html::rewrite_xterm_bundle(&script).unwrap();
-    assert_eq!(
-        native,
-        "n=i(7098);get dimensions(){return this._renderer.value?.dimensions??(0,i(6181).createRenderDimensions)()}"
-    );
-    assert!(workbench_html::rewrite_xterm_bundle(&format!("n=i(7098);{script}")).is_ok());
-    assert!(workbench_html::rewrite_xterm_bundle("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_xterm_bundle(&format!("n=i(7098);{getter}{getter}")).is_err());
-}
-
-#[test]
 fn rewrites_only_the_pinned_native_file_dialog() {
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();

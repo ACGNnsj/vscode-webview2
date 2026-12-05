@@ -183,9 +183,6 @@ async fn proxy(
     let bundle = extension.is_some()
         && req.uri().path() == "/static/build/out/vs/workbench/workbench.web.main.internal.js"
         && public_host == authority;
-    let xterm = extension.is_some()
-        && req.uri().path() == "/static/build/node_modules/@xterm/xterm/lib/xterm.js"
-        && public_host == authority;
     let manifest = extension.is_some()
         && req.uri().path() == "/static/extensions/fs/package.json"
         && public_host == authority;
@@ -195,7 +192,7 @@ async fn proxy(
         && req.uri().path() == "/static/extensions/fs/package.nls.json"
         && public_host == authority;
     let rewrite =
-        bundle || xterm || manifest || !head && req.uri().path() == "/" && public_host == authority;
+        bundle || manifest || !head && req.uri().path() == "/" && public_host == authority;
     if fs_nls {
         let mut response = Response::new(if head {
             full(Bytes::new())
@@ -270,8 +267,6 @@ async fn proxy(
         let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
         let script = crate::workbench_html::rewrite_native_open_file(&script)?;
         crate::workbench_html::rewrite_native_sign(&script)?
-    } else if xterm {
-        crate::workbench_html::rewrite_xterm_bundle(std::str::from_utf8(&html)?)?
     } else if manifest {
         rewrite_fs_manifest(std::str::from_utf8(&html)?)?
     } else {
