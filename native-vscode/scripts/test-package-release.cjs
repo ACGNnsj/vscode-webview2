@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const build = require('./build-native.cjs');
-const { packageRelease } = require('./package-release.cjs');
+const { packageRelease, hostVersion } = require('./package-release.cjs');
 
 async function fakeDist(root) {
   for (const relative of build.REQUIRED_FILES) {
@@ -16,6 +16,12 @@ async function fakeDist(root) {
   }
   await fs.writeFile(path.join(root, 'vendor/vscode-web/package.json'), JSON.stringify({ version: build.VERSION }));
   await fs.writeFile(path.join(root, 'vendor/vscode-server/product.json'), JSON.stringify({ version: build.VERSION, commit: build.COMMIT }));
+  // Runtime state a launch leaves behind; the packager must not ship it.
+  for (const state of ['.srv-data/eh-logs/log.txt', 'native-vscode.exe.WebView2/EBWebView/profile.txt']) {
+    const file = path.join(root, state);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, '');
+  }
 }
 
 async function main() {
@@ -29,13 +35,14 @@ async function main() {
     assert.equal(result.sha256, await build.sha256File(result.zip));
     assert.equal(result.manifest.artifact.sha256, result.sha256);
     assert.equal(result.manifest.upstream.commit, build.COMMIT);
-    assert.equal(result.manifest.version, '0.1.0');
+    assert.equal(result.manifest.version, await hostVersion());
     const listed = spawnSync(build.TAR, ['-tf', result.zip], { encoding: 'utf8' });
     assert.equal(listed.status, 0, listed.stderr);
     const entries = listed.stdout.split(/\r?\n/).filter(Boolean);
     assert.ok(entries.length > 0, 'the zip has no entries');
     assert.ok(entries.includes('./native-vscode.exe'), entries.slice(0, 3).join(' '));
     assert.ok(entries.every((entry) => !entry.startsWith('/')), entries.slice(0, 3).join(' '));
+    assert.ok(entries.every((entry) => !/\.srv-data|WebView2/.test(entry)), 'the zip carries launch state');
     console.log(JSON.stringify({ mode: 'package-release', zip: path.basename(result.zip), sha256: result.sha256, entries: entries.length }));
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
