@@ -71,7 +71,7 @@ jobs:
       - name: Test the integrated terminal host
         run: node native-vscode/scripts/test-terminal-host.cjs native-vscode/dist/vendor/vscode-server .scratch/native-build/terminal-test-state
       - name: Test the stable data root
-        run: node native-vscode/scripts/test-data-root.cjs native-vscode/dist .scratch/native-build/data-root-workspace .scratch/native-build/data-root-data
+        run: node native-vscode/scripts/test-data-root.cjs
       - name: Test against the pinned bundle
         env:
           VSCODE_VENDOR: ${{ github.workspace }}/native-vscode/dist/vendor

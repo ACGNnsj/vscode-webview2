@@ -48,6 +48,8 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 - `<数据根>/eh-logs`：扩展宿主通道的日志。
 - `<数据根>/webview2`：WebView2 用户数据目录（浏览器 profile 与 localStorage），不再落在 EXE 旁。
 
+数据根必须对宿主可写；无法创建时宿主会直接报出目标路径与系统错误，不再让 WebView2 报出无上下文的失败。
+
 设置 `VSCODE_DATA` 后，运行时目录与用户数据彻底分离，换 runtime 或升级程序都不丢用户数据：
 
 ```powershell
