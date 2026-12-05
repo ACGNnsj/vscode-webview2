@@ -40,6 +40,8 @@ jobs:
         run: node native-vscode/scripts/test-package-release.cjs
       - name: Test the Jupyter ZeroMQ fallback
         run: node native-vscode/scripts/test-jupyter-zeromq.cjs
+      - name: Test the injected native I/O script
+        run: node native-vscode/scripts/test-native-io.cjs
       - name: Check formatting
         run: cargo fmt --manifest-path native-vscode/src-host/Cargo.toml -- --check
       - name: Build the host

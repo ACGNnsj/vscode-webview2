@@ -46,11 +46,54 @@ fn rejects_foreign_browser_origin() {
 }
 
 #[test]
+fn token_handshake_without_vsda() {
+    Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        for (role, mode) in [(1, "token"), (2, "token"), (1, "wrong"), (2, "wrong"), (1, "unsigned"), (3, "token")] {
+            let (client, server) = duplex(8192);
+            let server = tokio::spawn(async move {
+                let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
+                bridge_ws::authenticate(&mut socket, None, TOKEN, Duration::from_secs(3)).await
+            });
+            let mut req = "ws://localhost:8015/".into_client_request().unwrap();
+            req.headers_mut().insert("origin", ORIGIN.parse().unwrap());
+            let (mut socket, _) = client_async(req, client).await.unwrap();
+            socket.send(control(json!({"type":"auth", "data":"test-peer"}))).await.unwrap();
+            let reply = socket.next().await.unwrap().unwrap().into_data();
+            let decoded = eh_frame::decode(&reply).unwrap().unwrap().0;
+            let reply: Value = serde_json::from_slice(decoded.payload).unwrap();
+            assert_eq!(reply["type"], "sign");
+            assert_eq!(reply["data"], "test-peer");
+            assert_eq!(reply["signedData"], TOKEN);
+            let signature = match mode {
+                "token" => TOKEN,
+                "unsigned" => reply["data"].as_str().unwrap(),
+                _ => "unrelated-signature",
+            };
+            socket.send(control(json!({"type":"connectionType", "desiredConnectionType":role, "signedData":signature}))).await.unwrap();
+            let result = server.await.unwrap();
+            if mode == "token" && matches!(role, 1 | 2) {
+                assert_eq!(result.unwrap(), if role == 1 { bridge_ws::Role::Management } else { bridge_ws::Role::ExtensionHost });
+            } else {
+                assert!(result.is_err(), "role={role} mode={mode} must be rejected");
+            }
+        }
+    });
+}
+
+#[test]
 #[ignore = "requires VSCODE_VENDOR"]
 fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
     let vendor = PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
     let node = vendor.join("vscode-server/node.exe");
     let addon = vendor.join("vscode-server/node_modules/vsda");
+    if !addon.exists() {
+        // OSS-only build ships no vsda addon, so the official-adapter handshake cannot run.
+        eprintln!(
+            "SKIP official handshake: no vsda addon at {}",
+            addon.display()
+        );
+        return;
+    }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/vsda-stdio.cjs");
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let mut previous_signature = Vec::new();
@@ -72,7 +115,7 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
             let server_vendor = vendor.clone();
             let server = tokio::spawn(async move {
                 let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
-                let role = bridge_ws::authenticate(&mut socket, helper, TOKEN, Duration::from_secs(3)).await?;
+                let role = bridge_ws::authenticate(&mut socket, Some(helper), TOKEN, Duration::from_secs(3)).await?;
                 if role == bridge_ws::Role::ExtensionHost {
                     bridge_ws::serve_extension_host(socket, &server_vendor).await?;
                 }

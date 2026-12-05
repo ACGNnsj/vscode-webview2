@@ -41,7 +41,9 @@ async function packageRelease(options = {}) {
   await fs.rm(zip, { force: true });
   // bsdtar writes the zip from the portable tree itself, so unzipping into an
   // empty directory yields the runnable host next to its vendor and scripts.
-  await run(build.TAR, ['-a', '-c', '-f', zip, '-C', dist, '.'], out);
+  // The two excluded names are state a test run leaves behind: the WebView2 user
+  // profile and the extension host's .srv-data. Both are recreated on first launch.
+  await run(build.TAR, ['-a', '-c', '-f', zip, '-C', dist, '--exclude', '.srv-data', '--exclude', 'native-vscode.exe.WebView2', '.'], out);
   const sha256 = await build.sha256File(zip);
   const { size } = await fs.stat(zip);
   const manifest = {

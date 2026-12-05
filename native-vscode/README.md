@@ -88,9 +88,10 @@ Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm 
 - 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局、Server 重新解包和替换失败回滚。
 - Rust：配置上述 vendor/reference 后运行 `cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml -- --include-ignored`。
 - JS 协议和静态服务：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs` 与 `scripts/test-serve-web.cjs`（后者参数为 vendor、reference）。
-- 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
+- 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询（自建 OSS 产物无扩展市场，扩展视图没有搜索框，这些用例只能在带市场的产物上跑）；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
 - VSIX 界面安装：以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，设置 `VSCODE_CDP`、`VSCODE_EXTENSION_INDEX`（该宿主的 `extensions/extensions.json`）和 `VSCODE_VSIX_MARKER`（样本扩展激活时写出的文件），运行 `scripts/test-native-vsix.cjs <样本.vsix>`。脚本走真实命令面板与文件选择器，依次核对安装通知、索引里的 `source: vsix` 条目、重载后的激活标记和贡献的命令。
 - 窗口控件：启动带调试端口的原生宿主后运行 `scripts/test-window-chrome.cjs`，检查顶部文件菜单展开、按钮布局、最大化/还原、重载状态和八处缩放命中区；设置 `VSCODE_HOST_PID` 后加 `close`，检查未保存编辑下按钮/系统关闭可取消，并在还原测试编辑后真正关闭宿主。脚本只用于一次性测试窗口。
-- 真机：用 `scripts/test-native-workbench.cjs prepare` 创建一次性工作区，以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，再分别运行 `format`、`drop`、`tabs`、`large`、`workspace`（`workspace` 模式要求宿主只带文件夹参数启动，核对工作区 URI 并打开其中的文件）。测试会修改 fixture；`dirty-close` 模式另需 `VSCODE_HOST_PID`，验证 WebView2 卸载可以取消。
+- 真机：用 `scripts/test-native-workbench.cjs prepare` 创建一次性工作区，以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，再依次运行 `smoke`、`format`、`drop`、`tabs`、`large`、`workspace`（`workspace` 模式要求宿主只带文件夹参数启动，核对工作区 URI 并打开其中的文件）、`reload`、`watch`、`openfile`。测试会修改 fixture；`dirty-close` 模式另需 `VSCODE_HOST_PID`，验证 WebView2 卸载可以取消。
+  自建（OSS）产物没有扩展市场，未装格式化扩展时 `format` 会输出 `{"mode":"format","skipped":"no formatter extension installed"}` 而不是失败；装了 Prettier 的产物才真正校验格式化落盘。
 
 调试端口只用于验收，正常启动不要设置。测试目录必须可写；受限环境可将 `TEMP` 和 `TMP` 指向自己的测试目录。

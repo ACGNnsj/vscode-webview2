@@ -12,8 +12,12 @@ async function load(serverRoot) {
   const original = path.join(root, 'out/server-main.js');
   const req = createRequire(original);
   const source = fs.readFileSync(original, 'utf8');
-  // ponytail: this seam targets the pinned server bundle; update aliases with the vendor build.
-  const marker = 'WR();ui();Jt("code/server/start")';
+  // ponytail: two bundle flavors share this seam — the minified official server and our
+  // unminified OSS build — with different cut points and export names. Both are checked
+  // by name; update them together with the vendor build.
+  const minified = 'WR();ui();Jt("code/server/start")';
+  const oss = 'mark("code/server/start");';
+  const marker = source.split(minified).length === 2 ? minified : oss;
   if (source.split(marker).length !== 2) throw new Error('unsupported terminal server bundle');
   const messagesFile = path.join(root, 'out/nls.messages.json');
   process.env.VSCODE_NLS_CONFIG = JSON.stringify({ userLocale: 'en', osLocale: 'en', resolvedLanguage: 'en', defaultMessagesFile: messagesFile, locale: 'en', availableLanguages: {} });
@@ -26,7 +30,10 @@ async function load(serverRoot) {
     if (specifier.startsWith('node:') || builtinModules.includes(specifier)) return all;
     return before + quote + pathToFileURL(req.resolve(specifier)).href + quote;
   });
-  code += '\nW$();bW();s8();ha();export { nE as RemoteTerminalChannel, zp as PtyHostService, Ym as NodePtyHostStarter, S as URI, qr as product, $b as ChannelServer, Cp as ChannelClient, R as Emitter, O as VSBuffer };';
+  // The OSS build keeps module names, so its modules are pulled in by their init functions.
+  code += marker === minified
+    ? '\nW$();bW();s8();ha();export { nE as RemoteTerminalChannel, zp as PtyHostService, Ym as NodePtyHostStarter, S as URI, qr as product, $b as ChannelServer, Cp as ChannelClient, R as Emitter, O as VSBuffer };'
+    : '\ninit_uri();init_buffer();init_ipc();init_event();init_product();init_ptyHostService();init_nodePtyHostStarter();init_remoteTerminalChannel();export { RemoteTerminalChannel, PtyHostService, NodePtyHostStarter, URI, product, ChannelServer, ChannelClient, Emitter, VSBuffer };';
   return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 }
 

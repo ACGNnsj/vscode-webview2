@@ -49,6 +49,7 @@ async function main() {
       await fs.writeFile(file, value);
     }
     await build.assertLayout(root);
+    await assert.rejects(build.assertNodeRuntime(root), /SHA-256 mismatch/);
 
     const serverMain = path.join(root, 'vendor/vscode-server/out/server-main.js');
     await fs.rm(serverMain);
@@ -73,23 +74,22 @@ async function main() {
     assert.equal(await fs.stat(dist + '.previous').catch(() => false), false);
 
     const zipSource = path.join(root, 'zip-source');
-    const zipRoot = path.join(zipSource, 'vscode-server-win32-x64');
-    const zip = path.join(root, 'server.zip');
-    const serverDestination = path.join(root, 'server-destination');
-    await fs.mkdir(path.join(zipRoot, 'out'), { recursive: true });
+    const zipFolder = 'node-v24.22.1-win-x64';
+    const zipRoot = path.join(zipSource, zipFolder);
+    const zip = path.join(root, 'node.zip');
+    const nodeDestination = path.join(root, 'node-destination');
+    await fs.mkdir(path.join(zipRoot, 'lib'), { recursive: true });
     await fs.writeFile(path.join(zipRoot, 'node.exe'), 'fresh-node');
-    await fs.writeFile(path.join(zipRoot, 'product.json'), JSON.stringify({ version: build.VERSION, commit: build.COMMIT }));
-    await fs.writeFile(path.join(zipRoot, 'out/server-main.js'), 'fresh-server');
-    await fs.mkdir(path.join(serverDestination, 'vscode-server-win32-x64'), { recursive: true });
-    await fs.writeFile(path.join(serverDestination, 'vscode-server-win32-x64/product.json'), 'stale');
-    await fs.writeFile(path.join(serverDestination, 'stale.txt'), 'must be replaced');
-    const zipped = spawnSync(build.TAR, ['-a', '-c', '-f', zip, '-C', zipSource, 'vscode-server-win32-x64'], { encoding: 'utf8' });
+    await fs.writeFile(path.join(zipRoot, 'lib/npm.js'), 'fresh-npm');
+    await fs.mkdir(nodeDestination, { recursive: true });
+    await fs.writeFile(path.join(nodeDestination, 'stale.txt'), 'must be replaced');
+    const zipped = spawnSync(build.TAR, ['-a', '-c', '-f', zip, '-C', zipSource, zipFolder], { encoding: 'utf8' });
     assert.equal(zipped.status, 0, String(zipped.stderr || zipped.error));
-    const extracted = await build.extractServer(zip, serverDestination);
-    assert.equal(await fs.readFile(path.join(extracted, 'out/server-main.js'), 'utf8'), 'fresh-server');
+    const extracted = await build.extractArchive(zip, nodeDestination, zipFolder);
     assert.equal(await fs.readFile(path.join(extracted, 'node.exe'), 'utf8'), 'fresh-node');
-    assert.equal(await fs.stat(path.join(serverDestination, 'stale.txt')).catch(() => false), false);
-    console.log('PASS build-native archive, layout, extraction and rollback checks');
+    assert.equal(await fs.readFile(path.join(extracted, 'lib/npm.js'), 'utf8'), 'fresh-npm');
+    assert.equal(await fs.stat(path.join(nodeDestination, 'stale.txt')).catch(() => false), false);
+    console.log('PASS build-native layout, node pin, extraction and rollback checks');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

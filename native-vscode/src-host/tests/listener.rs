@@ -2,7 +2,7 @@
 #![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, process::Command};
+use tokio::net::TcpListener;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message},
@@ -33,11 +33,11 @@ async fn tcp_listener_authenticates_then_returns_remote_environment() {
         socket.send(control(json!({"type":"auth","data":"listener-test"}))).await.unwrap();
         let bytes=socket.next().await.unwrap().unwrap().into_data();
         let sign:Value=serde_json::from_slice(&bytes[13..]).unwrap();
-        let signed=Command::new(vendor.join("vscode-server/node.exe")).env_remove("NODE_OPTIONS").arg("-e")
-            .arg("process.stdout.write(new (require(process.argv[1]).signer)().sign(process.argv[2]));")
-            .arg(vendor.join("vscode-server/node_modules/vsda")).arg(sign["data"].as_str().unwrap()).output().await.unwrap();
-        assert!(signed.status.success());
-        socket.send(control(json!({"type":"connectionType","desiredConnectionType":1,"signedData":String::from_utf8(signed.stdout).unwrap()}))).await.unwrap();
+        assert_eq!(sign["type"], "sign");
+        assert_eq!(sign["signedData"], "test-native-connection-token");
+        // The OSS server build ships no vsda addon: the bridge accepts the native connection token.
+        assert!(!vendor.join("vscode-server/node_modules/vsda").exists(), "OSS vendor must not ship vsda");
+        socket.send(control(json!({"type":"connectionType","desiredConnectionType":1,"signedData":"test-native-connection-token"}))).await.unwrap();
         assert_eq!(socket.next().await.unwrap().unwrap().into_data()[0],2);
         assert_eq!(socket.next().await.unwrap().unwrap().into_data()[0],1);
         let mut call=vec![4,4,6,100,6,7,1,27];call.extend(b"remoteextensionsenvironment");call.extend([1,18]);call.extend(b"getEnvironmentData");call.extend([4,0]);
