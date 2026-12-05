@@ -19,6 +19,8 @@ async function main() {
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/package.json'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/dist/fsExtensionMain.js'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/workbench.html'));
+    // node-pty's Windows native module is conpty.node; pty.node is the Unix build.
+    assert.ok(build.REQUIRED_FILES.includes('vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty.node'));
 
     const cachedSource = path.join(root, 'cached-source');
     await fs.mkdir(cachedSource, { recursive: true });
