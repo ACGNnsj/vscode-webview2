@@ -95,6 +95,20 @@ function Write-Summary([string]$Action, [string]$DataRoot, $Prettier) {
   Write-Output (ConvertTo-Json -InputObject $summary -Depth 4 -Compress)
 }
 
+# Get-FileHash only exists from PowerShell 4 on, and GitHub's Windows runners
+# still ship a 3.0-era powershell.exe, so hash with .NET instead.
+function Get-Sha256Hex([string]$Path) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $stream = [System.IO.File]::OpenRead($Path)
+  try {
+    $bytes = $sha.ComputeHash($stream)
+  } finally {
+    $stream.Dispose()
+    $sha.Dispose()
+  }
+  return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+}
+
 # Windows argument parsing leaves a stray quote behind when a quoted path
 # ends with a backslash, so drop it before resolving the path.
 function Resolve-FullPath([string]$Path) {
@@ -181,7 +195,7 @@ try {
   }
 
   $actualSize = (Get-Item -LiteralPath $partPath).Length
-  $actualHash = (Get-FileHash -LiteralPath $partPath -Algorithm SHA256).Hash
+  $actualHash = Get-Sha256Hex $partPath
   $expectedHash = [string]$prettier.sha256
   if ($null -ne $prettier.size -and [int64]$prettier.size -ne [int64]$actualSize) {
     Remove-Item -LiteralPath $partPath -Force -ErrorAction SilentlyContinue
