@@ -40,6 +40,21 @@ function parseArgs(argv) {
   return out;
 }
 
+// Resolves a command-line path argument before it reaches the file system.
+// Relative arguments must stay inside the working directory; absolute arguments
+// are normalised as they are so callers can point at a package or a temp dir.
+function safeCliPath(value, label) {
+  const raw = String(value || '');
+  const resolved = path.resolve(raw);
+  if (!path.isAbsolute(raw)) {
+    const base = path.resolve(process.cwd());
+    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+      throw new Error(label + ' escapes the working directory: ' + raw);
+    }
+  }
+  return resolved;
+}
+
 function sha256(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
@@ -363,7 +378,7 @@ test('concurrent prepares are serialised by the lock', async (ctx) => {
     await new Promise((r) => setTimeout(r, 800));
     const second = ctx.prepare(dataRoot, manifestPath);
     const results = await Promise.all([first, second]);
-    const codes = results.map((r) => r.code).sort();
+    const codes = results.map((r) => r.code).sort((a, b) => a - b);
     ctx.assert(codes[0] === 0 && codes[1] !== 0,
       'expected exactly one success, got ' + JSON.stringify(codes) + '\n'
       + results.map((r) => 'stdout:\n' + r.stdout + '\nstderr:\n' + r.stderr).join('\n---\n'));
@@ -381,7 +396,7 @@ test('concurrent prepares are serialised by the lock', async (ctx) => {
 
 async function main() {
   const args = parseArgs(process.argv);
-  const vendorRoot = path.resolve(args.vendor);
+  const vendorRoot = safeCliPath(args.vendor, '--vendor');
   const serverRoot = path.join(vendorRoot, 'vendor', 'vscode-server');
   const required = ['node.exe', path.join('out', 'server-main.js'), 'product.json'];
   for (const rel of required) {
@@ -394,7 +409,7 @@ async function main() {
 
   // The vendored Server binary only writes inside the workspace, so the run
   // directory lives next to the package unless --out says otherwise.
-  const base = args.out ? path.resolve(args.out) : path.join(__dirname, '..', '.prepare-runtime-test');
+  const base = safeCliPath(args.out || path.join(__dirname, '..', '.prepare-runtime-test'), '--out');
   fs.mkdirSync(base, { recursive: true });
   const runDir = fs.mkdtempSync(path.join(base, 'run-'));
   const fixtureDir = path.join(runDir, 'fixture');
