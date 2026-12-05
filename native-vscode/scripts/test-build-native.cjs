@@ -21,6 +21,9 @@ async function main() {
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/workbench.html'));
     // node-pty's Windows native module is conpty.node; pty.node is the Unix build.
     assert.ok(build.REQUIRED_FILES.includes('vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty.node'));
+    assert.ok(build.REQUIRED_FILES.includes('runtime-manifest.json'));
+    assert.ok(build.REQUIRED_FILES.includes('launch.cmd'));
+    assert.ok(build.REQUIRED_FILES.includes('scripts/prepare-runtime.ps1'));
 
     const cachedSource = path.join(root, 'cached-source');
     await fs.mkdir(cachedSource, { recursive: true });
@@ -47,10 +50,17 @@ async function main() {
         ? JSON.stringify({ version: build.VERSION })
         : relative === 'vendor/vscode-server/product.json'
           ? JSON.stringify({ version: build.VERSION, commit: build.COMMIT })
-          : '';
+          : relative === 'runtime-manifest.json'
+            ? JSON.stringify({ upstream: { version: build.VERSION, commit: build.COMMIT }, prettier: { sha256: 'a'.repeat(64) } })
+            : '';
       await fs.writeFile(file, value);
     }
     await build.assertLayout(root);
+    const manifestPath = path.join(root, 'runtime-manifest.json');
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, upstream: { ...manifest.upstream, commit: '0'.repeat(40) } }));
+    await assert.rejects(build.assertLayout(root), /runtime manifest upstream commit/);
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
     await assert.rejects(build.assertNodeRuntime(root), /SHA-256 mismatch/);
 
     const serverMain = path.join(root, 'vendor/vscode-server/out/server-main.js');

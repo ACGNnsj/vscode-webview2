@@ -33,6 +33,7 @@ reference/
 
 # native-vscode: runtime state and logs
 native-vscode/.srv-data/
+native-vscode/.prepare-runtime-test/
 *.log
 native-vscode/scripts/*.log
 

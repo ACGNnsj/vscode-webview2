@@ -1,5 +1,5 @@
 use native_vscode_host::{
-    desktop::{default_reference, runtime_root, Desktop},
+    desktop::{default_reference, install_root, runtime_root, Desktop},
     native_io::{LargeRead, Registration},
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
@@ -395,9 +395,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Command::Open(folder) => folder,
     };
-    let native = runtime_root()?;
+    // The runtime root holds the read-only payload and may be relocated with
+    // `VSCODE_RUNTIME`; the install root stays with the executable, so user
+    // data and the bundled reference server do not move with the runtime.
+    let runtime = runtime_root()?;
+    let install = install_root()?;
+    if std::env::var_os("VSCODE_DATA").is_none() {
+        std::env::set_var("VSCODE_DATA", install.join(".srv-data"));
+    }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
-    let vendor = path("VSCODE_VENDOR", native.join("vendor")).canonicalize()?;
+    let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
     // The command line wins over the environment: the portable package ships no
     // environment, so a folder argument is the only way to open real work.
     let workspace = match folder {
@@ -413,9 +420,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             folder
         }
-        None => path("VSCODE_WORKSPACE", native.join("demo-workspace")),
+        None => path("VSCODE_WORKSPACE", install.join("demo-workspace")),
     };
-    let reference = path("VSCODE_REFERENCE", default_reference(&native)).canonicalize()?;
+    let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let backend = Desktop::start(vendor, workspace, reference)?;
     eprintln!("native Workbench: {}", backend.url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;

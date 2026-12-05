@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "upstream": {
+    "version": "1.148.0",
+    "commit": "661626d0e72f97806550790a98fb87116c9db825"
+  },
+  "prettier": {
+    "id": "esbenp.prettier-vscode",
+    "version": "12.4.0",
+    "url": "https://github.com/prettier/prettier-vscode/releases/download/v12.4.0/prettier-vscode-12.4.0.vsix",
+    "sha256": "fb730ea4306d09cdc0a3aaa9e9baae28058cc97a4fbfce8b056b377a0639a9fe",
+    "size": 3643663
+  }
+}

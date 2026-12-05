@@ -18,6 +18,12 @@ node native-vscode/scripts/build-native.cjs
 
 便携目录不带环境变量，宿主默认打开自带的 `demo-workspace`；把文件夹作为唯一参数传入即可打开自己的工作区（等价于设置 `VSCODE_WORKSPACE`）。
 
+首次运行用自带的启动器 `launch.cmd`：它只用 Windows 自带的 `powershell.exe` 按 `runtime-manifest.json` 下载并校验 Prettier VSIX、用官方 Server CLI 装进数据根，成功后才启动宿主：
+
+```powershell
+& native-vscode/dist/launch.cmd D:\work\my-project
+```
+
 脚本浅抓取固定 VS Code 与 vscode-test-web 提交，校验同提交官方 Server 的 SHA-256，执行 `pnpm@12.16.0 ... gulp vscode-web-min` 和 release Cargo 构建。输出为 `native-vscode/dist/` 下的独立宿主 EXE、运行脚本、Web/Server、编译后的 test-web 和示例工作区；Node 只保留在 `vendor/vscode-server/node.exe`。中间源码和缓存位于 `.scratch/native-build/`，最终产物不纳入 Git。失败不会用半成品替换已有 `dist/`。
 
 源码开发仍可使用已有目录和环境覆盖：
@@ -43,7 +49,7 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 宿主把可写状态集中在一个数据根里，runtime（vendor 与脚本）保持只读：
 
-- `VSCODE_DATA`：显式指定数据根；未设置时默认用 runtime 同级的 `.srv-data`（便携目录即 `native-vscode/dist/.srv-data`）。
+- `VSCODE_DATA`：显式指定数据根；未设置时默认用程序目录（EXE 同级）下的 `.srv-data`（便携目录即 `native-vscode/dist/.srv-data`）。数据根跟着程序走，不跟着 runtime 走。
 - `<数据根>/rust-host`：官方 Server 的数据目录（`User`、`workspaceStorage`、`globalStorage`、`profiles`、`extensions`、`cache`、`localHistory`、`tmp`、`logs/exthost`）、扩展宿主日志与终端日志。
 - `<数据根>/eh-logs`：扩展宿主通道的日志。
 - `<数据根>/webview2`：WebView2 用户数据目录（浏览器 profile 与 localStorage），不再落在 EXE 旁。
@@ -58,6 +64,20 @@ $env:VSCODE_DATA = "$env:LOCALAPPDATA\vscode-webview2"
 ```
 
 `node native-vscode/scripts/test-data-root.cjs` 会启动一次宿主并断言三个子目录都写进数据根、安装目录旁不再出现 `.srv-data` 或 `native-vscode.exe.WebView2`。
+
+## 首次运行装配
+
+`runtime-manifest.json` 钉住随包 runtime 的上游提交与 Prettier VSIX（URL、SHA-256、字节数）。`scripts/prepare-runtime.ps1` 只用 Windows 自带的 `powershell.exe`：
+
+- 校验 runtime 完整，且 `vendor/vscode-server/product.json` 的 commit/version 与 manifest 一致，不一致直接失败。
+- 独占锁 `<数据根>/rust-host/.prepare.lock`：并发启动只有一个能跑，另一个以 `another prepare is already running` 退出。
+- 按 manifest 下载 VSIX 到临时文件，校验字节数与 SHA-256；不符就删掉临时文件并失败，既有 runtime 与扩展索引不受影响。
+- 调用官方 Server CLI 的 `--install-extension` 装进 `<数据根>/rust-host/extensions`，再复核 `extensions.json` 里的 `metadata.source` 为 `vsix`。
+- 写 `<数据根>/rust-host/runtime-prepared.json` 记录装配结果；已经装好时跳过下载，重复启动不再联网。
+
+失败一律 fail closed：网络不通、哈希不符、下载中断、CLI 报错都不会写坏既有 runtime。
+
+`node native-vscode/scripts/test-prepare-runtime.cjs --vendor native-vscode/dist` 用本地 HTTP 服务与合成 VSIX 覆盖成功、重复启动、错误哈希、中断下载、无网络、并发以及既有索引不被破坏等路径。
 
 ## 插件管理
 
@@ -106,7 +126,9 @@ Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm 
 
 ## 验收
 
-- 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局、Server 重新解包和替换失败回滚。
+- 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局（含 `runtime-manifest.json` 与上游提交一致）、Server 重新解包和替换失败回滚。
+- 首次运行装配：`node native-vscode/scripts/test-prepare-runtime.cjs --vendor native-vscode/dist` 检查 VSIX 下载、SHA-256 校验、官方 CLI 安装、索引复核，以及错误哈希、中断、无网络、并发时 fail closed 且不污染既有 runtime。
+- runtime 搬迁：`node native-vscode/scripts/test-runtime-relocation.cjs` 把 `vendor/` 与 `scripts/` 接到别处后启动宿主，断言用户数据仍落在程序目录下的 `.srv-data`，既有设置与扩展标记不丢。
 - Rust：配置上述 vendor/reference 后运行 `cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml -- --include-ignored`。
 - JS 协议和静态服务：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs` 与 `scripts/test-serve-web.cjs`（后者参数为 vendor、reference）。
 - 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询（自建 OSS 产物无扩展市场，扩展视图没有搜索框，这些用例只能在带市场的产物上跑）；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
