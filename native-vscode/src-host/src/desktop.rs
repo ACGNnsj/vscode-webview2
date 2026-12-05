@@ -25,7 +25,30 @@ pub fn runtime_root_from(executable: &Path) -> io::Result<PathBuf> {
     Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
 }
 
+/// The runtime root holds the read-only payload: `vendor/` and `scripts/`.
+/// `VSCODE_RUNTIME` points the host at a prepared runtime outside the install
+/// directory, so the package and the runtime can be replaced independently.
+pub fn runtime_root_from_with_override(
+    executable: &Path,
+    override_root: Option<std::ffi::OsString>,
+) -> io::Result<PathBuf> {
+    match override_root {
+        Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),
+        _ => runtime_root_from(executable),
+    }
+}
+
 pub fn runtime_root() -> io::Result<PathBuf> {
+    runtime_root_from_with_override(
+        &std::env::current_exe()?,
+        std::env::var_os("VSCODE_RUNTIME"),
+    )
+}
+
+/// The directory the executable was installed in. It never follows
+/// `VSCODE_RUNTIME`, so user data and the bundled reference server stay
+/// with the package when the runtime is relocated.
+pub fn install_root() -> io::Result<PathBuf> {
     runtime_root_from(&std::env::current_exe()?)
 }
 
@@ -208,6 +231,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn explicit_runtime_root_wins_without_a_portable_payload() {
+        let root = test_root("explicit-runtime");
+        let runtime = root.join("downloaded-runtime");
+        assert_eq!(
+            runtime_root_from_with_override(
+                &root.join("native-vscode.exe"),
+                Some(runtime.clone().into_os_string())
+            )
+            .unwrap(),
+            runtime
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

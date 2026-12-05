@@ -42,10 +42,13 @@ const REQUIRED_FILES = [
   'LICENSE',
   'LICENSE.txt',
   'ThirdPartyNotices.txt',
+  'runtime-manifest.json',
+  'launch.cmd',
   'scripts/serve-web.cjs',
   'scripts/terminal-host.cjs',
   'scripts/vsda-stdio.cjs',
   'scripts/jupyter-zeromq.cjs',
+  'scripts/prepare-runtime.ps1',
   'vendor/vscode-web/package.json',
   'vendor/vscode-web/out/vs/workbench/workbench.web.main.internal.js',
   'vendor/vscode-web/LICENSE.txt',
@@ -95,6 +98,10 @@ async function assertLayout(root) {
   assert.equal(web.version, VERSION);
   assert.equal(server.version, VERSION);
   assert.equal(server.commit, COMMIT);
+  const manifest = JSON.parse(await fs.readFile(path.join(root, 'runtime-manifest.json'), 'utf8'));
+  assert.equal(manifest.upstream.version, VERSION, 'runtime manifest upstream version');
+  assert.equal(manifest.upstream.commit, COMMIT, 'runtime manifest upstream commit');
+  assert.match(manifest.prettier.sha256, /^[0-9a-f]{64}$/, 'runtime manifest prettier SHA-256');
 }
 
 // The runtime inside the built server must be the pinned official Node.js build.
@@ -303,6 +310,9 @@ async function main() {
     if (await fs.stat(from).catch(() => false)) await copy(from, path.join(next, 'reference/vscode-test-web', item));
   }
   for (const item of REQUIRED_FILES.filter(file => file.startsWith('scripts/'))) {
+    await copy(path.join(native, item), path.join(next, item));
+  }
+  for (const item of ['runtime-manifest.json', 'launch.cmd']) {
     await copy(path.join(native, item), path.join(next, item));
   }
   await copy(path.join(native, 'demo-workspace'), path.join(next, 'demo-workspace'));
