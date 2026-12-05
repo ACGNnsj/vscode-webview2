@@ -16,6 +16,10 @@ async function fakeDist(root) {
   }
   await fs.writeFile(path.join(root, 'vendor/vscode-web/package.json'), JSON.stringify({ version: build.VERSION }));
   await fs.writeFile(path.join(root, 'vendor/vscode-server/product.json'), JSON.stringify({ version: build.VERSION, commit: build.COMMIT }));
+  await fs.writeFile(path.join(root, 'runtime-manifest.json'), JSON.stringify({
+    upstream: { version: build.VERSION, commit: build.COMMIT },
+    prettier: { sha256: 'a'.repeat(64) }
+  }));
   // Runtime state a launch leaves behind; the packager must not ship it.
   for (const state of ['.srv-data/eh-logs/log.txt', 'native-vscode.exe.WebView2/EBWebView/profile.txt']) {
     const file = path.join(root, state);
