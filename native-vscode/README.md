@@ -39,9 +39,29 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 宿主使用无边框窗口，初始按主显示器逻辑尺寸的 80%（宽）与 85%（高）居中打开（最小 960x640，最大 1920x1200）；默认在顶部显示常规菜单栏，在 Workbench 原有标题栏右侧提供最小化、最大化/还原和关闭按钮。标题栏空白处可拖动，双击切换最大化；四边与四角提供 5px 缩放区域，最大化时隐藏。关闭按钮与系统关闭均先交给 WebView2 执行 Workbench 卸载检查，允许取消关闭。
 
+## 数据目录
+
+宿主把可写状态集中在一个数据根里，runtime（vendor 与脚本）保持只读：
+
+- `VSCODE_DATA`：显式指定数据根；未设置时默认用 runtime 同级的 `.srv-data`（便携目录即 `native-vscode/dist/.srv-data`）。
+- `<数据根>/rust-host`：官方 Server 的数据目录（`User`、`workspaceStorage`、`globalStorage`、`profiles`、`extensions`、`cache`、`localHistory`、`tmp`、`logs/exthost`）、扩展宿主日志与终端日志。
+- `<数据根>/eh-logs`：扩展宿主通道的日志。
+- `<数据根>/webview2`：WebView2 用户数据目录（浏览器 profile 与 localStorage），不再落在 EXE 旁。
+
+数据根必须对宿主可写；无法创建时宿主会直接报出目标路径与系统错误，不再让 WebView2 报出无上下文的失败。
+
+设置 `VSCODE_DATA` 后，运行时目录与用户数据彻底分离，换 runtime 或升级程序都不丢用户数据：
+
+```powershell
+$env:VSCODE_DATA = "$env:LOCALAPPDATA\vscode-webview2"
+& native-vscode/dist/native-vscode.exe D:\work\my-project
+```
+
+`node native-vscode/scripts/test-data-root.cjs` 会启动一次宿主并断言三个子目录都写进数据根、安装目录旁不再出现 `.srv-data` 或 `native-vscode.exe.WebView2`。
+
 ## 插件管理
 
-扩展页直接使用官方构建中的 Marketplace 配置。可搜索、安装、选择历史版本和卸载；Rust 通过官方 Server CLI 写入 vendor 同级的专用 `.srv-data/rust-host/extensions` 目录，工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
+扩展页直接使用官方构建中的 Marketplace 配置。可搜索、安装、选择历史版本和卸载；Rust 通过官方 Server CLI 写入数据根下的 `rust-host/extensions` 目录（默认 `.srv-data/rust-host/extensions`），工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
 
 `Extensions: Install from VSIX...` 直接在窗口里选中本地 .vsix 即可安装：Rust 只读取压缩包里的 `extension/package.json` 供 Workbench 预览，落盘交给官方 Server CLI，因此安装结果、索引与商店安装完全一致。安装后需重载窗口才会激活新扩展。
 
@@ -50,7 +70,8 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 ```powershell
 $vsix = (Resolve-Path ./prettier.vsix).Path
 $vendor = $env:VSCODE_VENDOR
-$state = Join-Path (Split-Path $vendor) .srv-data/rust-host
+$root = if ($env:VSCODE_DATA) { $env:VSCODE_DATA } else { Join-Path (Split-Path $vendor) .srv-data }
+$state = Join-Path $root rust-host
 & "$vendor/vscode-server/node.exe" "$vendor/vscode-server/out/server-main.js" --install-extension $vsix --server-data-dir "$state/extension-server" --extensions-dir "$state/extensions"
 if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 ```

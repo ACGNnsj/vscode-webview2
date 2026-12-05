@@ -47,6 +47,7 @@ pub struct Desktop {
     pub url: String,
     pub native_io: crate::native_io::NativeIo,
     pub connection_token: std::sync::Arc<str>,
+    pub data_root: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -62,6 +63,7 @@ impl Desktop {
         let bridge_token = connection_token.clone();
         let (shutdown, stopped) = oneshot::channel();
         let (ready, received) = mpsc::sync_channel(1);
+        let data_root = crate::data_root::root(&vendor);
         let thread = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -148,6 +150,7 @@ impl Desktop {
                 url,
                 native_io,
                 connection_token,
+                data_root,
                 shutdown: Some(shutdown),
                 thread: Some(thread),
             }),

@@ -20,7 +20,7 @@ impl ExtensionHost {
     pub async fn start(vendor: &Path, budget: Duration) -> io::Result<Self> {
         let server = vendor.join("vscode-server");
         let out = server.join("out");
-        let logs = vendor.join("../.srv-data/eh-logs");
+        let logs = crate::data_root::eh_logs(vendor);
         std::fs::create_dir_all(&logs)?;
         let slash = char::from(92);
         let pipe_name = format!(

@@ -149,7 +149,15 @@ impl App {
             }
         };
         let origin = self.backend.url.trim_end_matches('/');
-        let mut builder = WebViewBuilder::new()
+        // The WebView2 profile lives in the data root, so a portable install keeps
+        // its localStorage and browser profile across upgrades.
+        let profile = self.backend.data_root.join("webview2");
+        if let Err(error) = std::fs::create_dir_all(&profile) {
+            eprintln!("create WebView2 profile {profile:?}: {error}");
+            return;
+        }
+        let mut context = wry::WebContext::new(Some(profile));
+        let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
             .with_devtools(true)
             .with_initialization_script(format!(
