@@ -2,7 +2,9 @@
 'use strict';
 // Offline self-test for scripts/prepare-runtime.ps1.
 //
-// Usage: node native-vscode/scripts/test-prepare-runtime.cjs --vendor <package dir> [--out <temp dir>]
+// Usage: node native-vscode/scripts/test-prepare-runtime.cjs
+//
+// The portable package is always the sibling dist/ directory, so the test takes no arguments.
 //
 // Builds a throwaway VSIX fixture, serves it from a local HTTP server and drives
 // prepare-runtime.ps1 through the success, idempotent, bad-hash, offline,
@@ -23,37 +25,6 @@ const POWERSHELL = fs.existsSync(path.join(SYSTEM_ROOT, 'System32', 'WindowsPowe
   ? path.join(SYSTEM_ROOT, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   : 'powershell.exe';
 const RUN_TIMEOUT_MS = 180000;
-
-function parseArgs(argv) {
-  const out = { vendor: null, out: null };
-  for (let i = 2; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--vendor') out.vendor = argv[++i];
-    else if (a === '--out') out.out = argv[++i];
-    else if (a.startsWith('--vendor=')) out.vendor = a.slice('--vendor='.length);
-    else if (a.startsWith('--out=')) out.out = a.slice('--out='.length);
-    else throw new Error('unknown argument: ' + a);
-  }
-  if (!out.vendor) {
-    throw new Error('usage: node test-prepare-runtime.cjs --vendor <package dir> [--out <temp dir>]');
-  }
-  return out;
-}
-
-// Resolves a command-line path argument before it reaches the file system.
-// Relative arguments must stay inside the working directory; absolute arguments
-// are normalised as they are so callers can point at a package or a temp dir.
-function safeCliPath(value, label) {
-  const raw = String(value || '');
-  const resolved = path.resolve(raw);
-  if (!path.isAbsolute(raw)) {
-    const base = path.resolve(process.cwd());
-    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
-      throw new Error(label + ' escapes the working directory: ' + raw);
-    }
-  }
-  return resolved;
-}
 
 function sha256(file) {
   return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -395,8 +366,7 @@ test('concurrent prepares are serialised by the lock', async (ctx) => {
 });
 
 async function main() {
-  const args = parseArgs(process.argv);
-  const vendorRoot = safeCliPath(args.vendor, '--vendor');
+  const vendorRoot = path.join(__dirname, '..', 'dist');
   const serverRoot = path.join(vendorRoot, 'vendor', 'vscode-server');
   const required = ['node.exe', path.join('out', 'server-main.js'), 'product.json'];
   for (const rel of required) {
@@ -408,8 +378,8 @@ async function main() {
   const upstream = { version: product.version, commit: product.commit };
 
   // The vendored Server binary only writes inside the workspace, so the run
-  // directory lives next to the package unless --out says otherwise.
-  const base = safeCliPath(args.out || path.join(__dirname, '..', '.prepare-runtime-test'), '--out');
+  // directory lives next to the package.
+  const base = path.join(__dirname, '..', '.prepare-runtime-test');
   fs.mkdirSync(base, { recursive: true });
   const runDir = fs.mkdtempSync(path.join(base, 'run-'));
   const fixtureDir = path.join(runDir, 'fixture');
@@ -464,7 +434,7 @@ async function main() {
   }
   try {
     fs.rmSync(runDir, { recursive: true, force: true });
-    if (!args.out) { fs.rmSync(base, { recursive: true, force: true }); }
+    fs.rmSync(base, { recursive: true, force: true });
   } catch (e) { /* keep it */ }
   process.stdout.write(JSON.stringify({
     ok: true,

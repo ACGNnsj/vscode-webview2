@@ -75,7 +75,7 @@ jobs:
       - name: Test a relocated runtime
         run: node native-vscode/scripts/test-runtime-relocation.cjs
       - name: Test the first-run runtime preparation
-        run: node native-vscode/scripts/test-prepare-runtime.cjs --vendor native-vscode/dist
+        run: node native-vscode/scripts/test-prepare-runtime.cjs
       - name: Test against the pinned bundle
         env:
           VSCODE_VENDOR: ${{ github.workspace }}/native-vscode/dist/vendor
