@@ -96,6 +96,7 @@ struct App {
     backend: Desktop,
     events: EventLoopProxy<AppEvent>,
     initial_url: String,
+    active_window: Option<WindowId>,
 }
 
 impl App {
@@ -122,11 +123,17 @@ impl App {
 
     fn open_with(&mut self, event_loop: &ActiveEventLoop, url: &str, new_window: bool) {
         if !new_window {
-            if let Some((_, page)) = self.pages.iter().next() {
-                if let Err(error) = page.webview.load_url(url) {
-                    eprintln!("reuse window: {error}");
+            let target = self
+                .active_window
+                .filter(|id| self.pages.contains_key(id))
+                .or_else(|| self.pages.keys().next().copied());
+            if let Some(id) = target {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.webview.load_url(url) {
+                        eprintln!("reuse window: {error}");
+                    }
+                    return;
                 }
-                return;
             }
         }
         if !url.starts_with(&self.backend.url) {
@@ -262,6 +269,7 @@ impl App {
                 return;
             }
         };
+        self.active_window = Some(id);
         self.pages.insert(
             id,
             Page {
@@ -318,6 +326,9 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 self.pages.remove(&id);
+                if self.active_window == Some(id) {
+                    self.active_window = self.pages.keys().next().copied();
+                }
                 if self.pages.is_empty() {
                     event_loop.exit();
                 }
@@ -359,6 +370,7 @@ impl ApplicationHandler<AppEvent> for App {
         match event {
             WindowEvent::CloseRequested => self.close(id),
             WindowEvent::Resized(_) => self.sync_chrome(id, false),
+            WindowEvent::Focused(true) => self.active_window = Some(id),
             _ => (),
         }
     }
@@ -380,13 +392,39 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::process::exit(2);
         }
     };
-    let req = match command {
+    let mut req = match command {
         LaunchArgs::Help => {
             println!("{}", cli::USAGE);
             return Ok(());
         }
         LaunchArgs::Open(req) => req,
     };
+    // Resolve every CLI-relative path against the invoking process CWD before
+    // building the URI or forwarding the request, so the receiver never
+    // interprets it against its own (potentially different) CWD.
+    if let Ok(cwd) = std::env::current_dir() {
+        req.folders = req
+            .folders
+            .into_iter()
+            .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+            .collect();
+        req.files = req
+            .files
+            .into_iter()
+            .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+            .collect();
+        if let Some(spec) = &req.goto {
+            if let Some((path, line, col)) = cli::parse_line_col(spec) {
+                let p = std::path::PathBuf::from(path);
+                let abs = if p.is_absolute() { p } else { cwd.join(p) };
+                req.goto = Some(match (line, col) {
+                    (Some(l), Some(c)) => format!("{}:{}:{}", abs.display(), l, c),
+                    (Some(l), None) => format!("{}:{}", abs.display(), l),
+                    (None, _) => abs.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
     let runtime = runtime_root()?;
     let install = install_root()?;
     if std::env::var_os("VSCODE_DATA").is_none() {
@@ -424,12 +462,35 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let backend = Desktop::start(vendor, workspace, reference)?;
-    let control_token = std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
-    let _ = cli::write_rendezvous(&data_root, &control_token, &backend.url);
+    // Files outside the workspace need an explicit grant before the file service
+    // will serve them; only the requested files are granted.
     let authority = backend
         .url
         .trim_start_matches("http://")
         .trim_end_matches(char::from(47));
+    for file in &req.files {
+        let _ = backend.native_io.register_external_file(file, authority);
+    }
+    if let Some(spec) = &req.goto {
+        if let Some((path, _, _)) = cli::parse_line_col(spec) {
+            let _ = backend
+                .native_io
+                .register_external_file(std::path::Path::new(&path), authority);
+        }
+    }
+    let control_token = std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
+    // Bind the control listener before publishing the endpoint and token, so a
+    // stale rendezvous file can never advertise a port nobody is listening on.
+    let listener = match cli::bind_control() {
+        Ok(l) => Some(l),
+        Err(error) => {
+            eprintln!("control listener unavailable: {error}");
+            None
+        }
+    };
+    if listener.is_some() {
+        let _ = cli::write_rendezvous(&data_root, &control_token, &backend.url);
+    }
     let payload = if let Some(spec) = &req.goto {
         cli::goto_payload(authority, spec)
     } else {
@@ -441,37 +502,50 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
     {
-        let token = control_token.clone();
-        let base_url = backend.url.clone();
-        std::thread::spawn(move || {
-            let value = base_url.clone();
-            cli::serve_control(&base_url, &token, move |mode, text| {
-                if let Some(r) = cli::decode_request(&text) {
-                    let base = value.clone();
-                    let authority = base
-                        .trim_start_matches("http://")
-                        .trim_end_matches(char::from(47));
-                    let payload = if let Some(spec) = &r.goto {
-                        cli::goto_payload(authority, spec)
-                    } else {
-                        cli::files_payload(authority, &r.files)
-                    };
-                    let url = cli::with_payload(&base, payload.as_deref());
-                    let event = if mode == cli::HandoffMode::Reuse {
-                        AppEvent::Reuse(url)
-                    } else {
-                        AppEvent::Open(url)
-                    };
-                    let _ = events.send_event(event);
-                }
+        if let Some(listener) = listener {
+            let token = control_token.clone();
+            let base_url = backend.url.clone();
+            std::thread::spawn(move || {
+                let value = base_url.clone();
+                cli::serve_control(listener, &token, move |mode, text| {
+                    if let Some(r) = cli::decode_request(&text) {
+                        // Folder handoff is unsupported: the receiver cannot
+                        // reconfigure its backend to a different workspace.
+                        // Rejecting it makes the launcher start its own
+                        // backend instead of reporting success.
+                        if !r.folders.is_empty() {
+                            return false;
+                        }
+                        let base = value.clone();
+                        let authority = base
+                            .trim_start_matches("http://")
+                            .trim_end_matches(char::from(47));
+                        let payload = if let Some(spec) = &r.goto {
+                            // The goto spec names its own file; keep it as the
+                            // single openFile entry the Workbench consumes.
+                            cli::goto_payload(authority, spec)
+                        } else {
+                            cli::files_payload(authority, &r.files)
+                        };
+                        let url = cli::with_payload(&base, payload.as_deref());
+                        let event = if mode == cli::HandoffMode::Reuse {
+                            AppEvent::Reuse(url)
+                        } else {
+                            AppEvent::Open(url)
+                        };
+                        return events.send_event(event).is_ok();
+                    }
+                    false
+                });
             });
-        });
+        }
     }
     let mut app = App {
         pages: HashMap::new(),
         backend,
         events: event_loop.create_proxy(),
         initial_url,
+        active_window: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

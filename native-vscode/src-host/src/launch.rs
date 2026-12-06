@@ -4,7 +4,7 @@
 
 use std::{
     fs, io,
-    io::{BufRead, Write},
+    io::{BufRead, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
 };
@@ -45,14 +45,23 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         match text.as_ref() {
             "--help" | "-h" => return Ok(LaunchArgs::Help),
             "-g" | "--goto" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| format!("--goto needs a value\n{USAGE}"))?;
+                let value = args.get(i + 1).map(|v| v.to_string_lossy());
+                // A flag is never a valid operand: report the missing value and
+                // leave the flag in place so option validation can reject it.
+                match value.as_deref() {
+                    Some(v) if v.starts_with(char::from(45)) => {
+                        return Err(format!("--goto needs a value\n{USAGE}"));
+                    }
+                    None => {
+                        return Err(format!("--goto needs a value\n{USAGE}"));
+                    }
+                    _ => {}
+                }
                 if req.goto.is_some() {
                     return Err(format!("--goto specified more than once\n{USAGE}"));
                 }
-                req.goto = Some(value.to_string_lossy().into_owned());
+                req.goto = Some(value.unwrap().into_owned());
+                i += 1;
             }
             "--new-window" => req.new_window = true,
             "--reuse-window" => req.reuse_window = true,
@@ -87,7 +96,22 @@ pub fn remote_uri(authority: &str, path: &Path) -> String {
     } else {
         raw.to_owned()
     };
-    format!("vscode-remote://{authority}{normalized}")
+    // Preserve path separators and the leading drive slash; encode the rest so
+    // characters such as `#` and `%` cannot break the URI.
+    let encoded = normalized
+        .split(char::from(47))
+        .enumerate()
+        .map(|(i, seg)| {
+            // The second segment of a drive path is `c:`; keep its colon.
+            if i == 1 && seg.len() == 2 && seg.as_bytes()[1] == 58 {
+                seg.to_owned()
+            } else {
+                url_encode(seg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("vscode-remote://{authority}{encoded}")
 }
 
 /// Percent-encode a value like JavaScript `encodeURIComponent`.
@@ -212,9 +236,19 @@ pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> b
     } else {
         "reuse"
     };
-    stream
+    if stream
         .write_all(format!("{token} {flag} {request_json}\n").as_bytes())
-        .is_ok()
+        .is_err()
+    {
+        return false;
+    }
+    // Require an explicit acceptance; EOF, rejection or a slow receiver must
+    // not be reported as a successful handoff.
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+    let mut ack = [0u8; 2];
+    matches!(stream.read(&mut ack), Ok(2) if &ack == b"ok")
 }
 
 /// Parse a control frame `token mode url` and return `(mode, url)` when the token matches.
@@ -233,26 +267,44 @@ pub fn parse_control_frame(frame: &str, token: &str) -> Option<(HandoffMode, Str
 
 /// Listen for handoff requests on the fixed control port and dispatch them.
 /// A stale/failed bind simply disables handoff without affecting this instance.
-pub fn serve_control<F: FnMut(HandoffMode, String)>(
-    _base_url: &str,
+/// Bind the control listener up front so the endpoint can be published only
+/// after binding actually succeeded.
+pub fn bind_control() -> io::Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", CONTROL_PORT))
+}
+
+/// The callback returns true when the request was accepted; only then is the
+/// acknowledgement written, so the launcher can fall back to its own startup.
+pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
+    listener: TcpListener,
     token: &str,
     mut on_request: F,
 ) {
-    let Ok(listener) = TcpListener::bind(("127.0.0.1", CONTROL_PORT)) else {
-        return;
-    };
     for stream in listener.incoming() {
-        let Ok(stream) = stream else {
+        let Ok(mut stream) = stream else {
             continue;
         };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
         let mut line = String::new();
-        let mut reader = io::BufReader::new(&stream);
-        if reader.read_line(&mut line).is_err() {
-            continue;
+        // Cap the frame so one client cannot send an unbounded line and pin
+        // the accept loop. A timeout or oversized frame is dropped.
+        let reader = io::BufReader::new(stream.try_clone().unwrap());
+        let read = reader.take(64 * 1024).read_line(&mut line);
+        let accepted = match read {
+            Ok(n) if n > 0 && (n < 64 * 1024 || line.ends_with(char::from(10))) => {
+                parse_control_frame(&line, token)
+            }
+            _ => None,
+        };
+        if let Some((mode, url)) = accepted {
+            if on_request(mode, url) {
+                let _ = stream.write_all(b"ok");
+            }
         }
-        if let Some((mode, url)) = parse_control_frame(&line, token) {
-            on_request(mode, url);
-        }
+        // Rejected frames get no acknowledgement, so the launcher falls back
+        // to starting its own backend.
     }
 }
 
@@ -338,5 +390,57 @@ mod tests {
     #[test]
     fn percent_encoding_matches_encode_uri_component() {
         assert_eq!(url_encode("a b+c/d"), "a%20b%2Bc%2Fd");
+    }
+    #[test]
+    fn goto_rejects_a_flag_as_its_operand() {
+        let args = [
+            std::ffi::OsString::from("--goto"),
+            std::ffi::OsString::from("--new-window"),
+        ];
+        assert!(parse_args(&args).is_err());
+        // A real operand is still accepted.
+        let args = [
+            std::ffi::OsString::from("--goto"),
+            std::ffi::OsString::from("C:/work/a.rs:42"),
+        ];
+        match parse_args(&args) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(req.goto.as_deref(), Some("C:/work/a.rs:42"));
+            }
+            _ => panic!("expected an open request"),
+        }
+    }
+    #[test]
+    fn remote_uri_encodes_reserved_filename_characters() {
+        assert_eq!(
+            remote_uri("localhost:51789", Path::new("C:/Work/a#b%.rs")),
+            "vscode-remote://localhost:51789/c:/Work/a%23b%25.rs"
+        );
+    }
+    #[test]
+    fn handoff_requires_an_acknowledgement() {
+        // Nothing is listening on the control port in the test sandbox, so the
+        // handoff must report failure instead of claiming success.
+        let dir = std::env::temp_dir().join(format!("launch-ack-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let json = encode_request(&OpenRequest {
+            folders: vec![],
+            files: vec![],
+            goto: None,
+            new_window: false,
+            reuse_window: false,
+        });
+        assert!(!try_handoff(&dir, &json, HandoffMode::New));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn files_payload_keeps_every_requested_file() {
+        let payload = files_payload(
+            "localhost:51789",
+            &[PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs")],
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
     }
 }
