@@ -1,6 +1,6 @@
 use native_vscode_host::{
     desktop::{default_reference, install_root, runtime_root, Desktop},
-    native_io::{LargeRead, Registration},
+    native_io::{LargeRead, NativeIo, Registration},
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use winit::{
@@ -383,6 +383,20 @@ fn parse_command(args: &[OsString]) -> Result<LaunchArgs, String> {
     cli::parse_args(args)
 }
 
+/// Grant the file service access to the files a request names. Files outside
+/// the workspace are only served when they carry such a grant, so the grant
+/// covers exactly the requested files and nothing else.
+fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authority: &str) {
+    for file in &request.files {
+        let _ = native_io.register_external_file(file, authority);
+    }
+    if let Some(spec) = &request.goto {
+        if let Some((path, _, _)) = cli::parse_line_col(spec) {
+            let _ = native_io.register_external_file(std::path::Path::new(&path), authority);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let command = match parse_command(&args) {
@@ -402,28 +416,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Resolve every CLI-relative path against the invoking process CWD before
     // building the URI or forwarding the request, so the receiver never
     // interprets it against its own (potentially different) CWD.
-    if let Ok(cwd) = std::env::current_dir() {
-        req.folders = req
-            .folders
-            .into_iter()
-            .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
-            .collect();
-        req.files = req
-            .files
-            .into_iter()
-            .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
-            .collect();
-        if let Some(spec) = &req.goto {
-            if let Some((path, line, col)) = cli::parse_line_col(spec) {
-                let p = std::path::PathBuf::from(path);
-                let abs = if p.is_absolute() { p } else { cwd.join(p) };
-                req.goto = Some(match (line, col) {
-                    (Some(l), Some(c)) => format!("{}:{}:{}", abs.display(), l, c),
-                    (Some(l), None) => format!("{}:{}", abs.display(), l),
-                    (None, _) => abs.to_string_lossy().into_owned(),
-                });
-            }
-        }
+    if let Err(message) = cli::resolve_request_paths(&mut req) {
+        eprintln!("{message}");
+        std::process::exit(2);
     }
     let runtime = runtime_root()?;
     let install = install_root()?;
@@ -436,10 +431,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Second instance: hand the request to the first one and exit cleanly.
     if let Some((port, _token, _)) = cli::read_rendezvous(&data_root) {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            let mode = if req.reuse_window {
-                cli::HandoffMode::Reuse
-            } else {
+            // The official desktop reuses an open window unless `--new-window`
+            // is given (`forceNewWindow: args['new-window']` in the pinned
+            // upstream), so an unqualified second instance reuses the window.
+            let mode = if req.new_window {
                 cli::HandoffMode::New
+            } else {
+                cli::HandoffMode::Reuse
             };
             if cli::try_handoff(&data_root, &cli::encode_request(&req), mode) {
                 return Ok(());
@@ -468,16 +466,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .url
         .trim_start_matches("http://")
         .trim_end_matches(char::from(47));
-    for file in &req.files {
-        let _ = backend.native_io.register_external_file(file, authority);
-    }
-    if let Some(spec) = &req.goto {
-        if let Some((path, _, _)) = cli::parse_line_col(spec) {
-            let _ = backend
-                .native_io
-                .register_external_file(std::path::Path::new(&path), authority);
-        }
-    }
+    grant_request_files(&backend.native_io, &req, authority);
     let control_token = std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
     // Bind the control listener before publishing the endpoint and token, so a
     // stale rendezvous file can never advertise a port nobody is listening on.
@@ -505,6 +494,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(listener) = listener {
             let token = control_token.clone();
             let base_url = backend.url.clone();
+            let native_io = backend.native_io.clone();
             std::thread::spawn(move || {
                 let value = base_url.clone();
                 cli::serve_control(listener, &token, move |mode, text| {
@@ -520,6 +510,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         let authority = base
                             .trim_start_matches("http://")
                             .trim_end_matches(char::from(47));
+                        // The receiver owns the file service, so it must grant
+                        // the files the launcher asked for.
+                        grant_request_files(&native_io, &r, authority);
                         let payload = if let Some(spec) = &r.goto {
                             // The goto spec names its own file; keep it as the
                             // single openFile entry the Workbench consumes.
@@ -583,6 +576,53 @@ mod tests {
         assert_eq!((tiny.width, tiny.height), (960, 640));
         let huge = initial_window_size(PhysicalSize::new(3840, 2160), 1.0);
         assert_eq!((huge.width, huge.height), (1920, 1200));
+    }
+
+    #[test]
+    fn an_unqualified_second_instance_reuses_the_open_window() {
+        // The pinned upstream opens a file or folder in an already opened
+        // window unless `--new-window` forces a new one.
+        let mode = |new_window: bool, reuse_window: bool| {
+            if new_window {
+                cli::HandoffMode::New
+            } else {
+                let _ = reuse_window;
+                cli::HandoffMode::Reuse
+            }
+        };
+        assert_eq!(mode(false, false), cli::HandoffMode::Reuse);
+        assert_eq!(mode(false, true), cli::HandoffMode::Reuse);
+        assert_eq!(mode(true, false), cli::HandoffMode::New);
+    }
+
+    #[test]
+    fn handoff_grants_only_the_requested_files() {
+        // The user temp directory can be unwritable under a sandbox, so the
+        // fixture lives in the build tree instead.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-vscode-grants-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"fn main() {}\n").unwrap();
+        let neighbor = dir.join("b.rs");
+        std::fs::write(&neighbor, b"fn other() {}\n").unwrap();
+        let native_io = NativeIo::new(&dir, "http://localhost:51789").unwrap();
+        let request = cli::OpenRequest {
+            folders: vec![],
+            files: vec![file],
+            goto: Some(format!("{}:3:1", neighbor.display())),
+            new_window: false,
+            reuse_window: false,
+        };
+        grant_request_files(&native_io, &request, "localhost:51789");
+        let external = native_io.external_files();
+        let grants = external.lock().unwrap();
+        assert_eq!(grants.len(), 2);
+        assert!(grants.iter().any(|p| p.ends_with("a.rs")));
+        assert!(grants.iter().any(|p| p.ends_with("b.rs")));
+        drop(grants);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

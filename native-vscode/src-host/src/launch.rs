@@ -4,15 +4,20 @@
 
 use std::{
     fs, io,
-    io::{BufRead, Read, Write},
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --new-window              open in a new window\n  --reuse-window            reuse the current window\n  -h, --help                print this help";
 
 /// Control port the first instance listens on for handoff requests.
 const CONTROL_PORT: u16 = 51790;
+/// Largest control frame the host accepts.
+const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
+/// Total time budget for one control frame.
+const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRequest {
@@ -85,6 +90,39 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         ));
     }
     Ok(LaunchArgs::Open(req))
+}
+
+/// Resolve one CLI path against the invoking process CWD. The file does
+/// not have to exist; Windows drive-relative paths (`C:src\main.rs`) resolve
+/// against that drive's current directory, the way the shell does.
+pub fn resolve_cli_path(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+}
+
+/// Resolve every path a request names against the invoking process CWD, so a
+/// handoff carries absolute paths instead of the receiver's CWD.
+pub fn resolve_request_paths(request: &mut OpenRequest) -> Result<(), String> {
+    request.folders = request
+        .folders
+        .iter()
+        .map(|p| resolve_cli_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    request.files = request
+        .files
+        .iter()
+        .map(|p| resolve_cli_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(spec) = request.goto.clone() {
+        if let Some((path, line, col)) = parse_line_col(&spec) {
+            let absolute = resolve_cli_path(Path::new(&path))?;
+            request.goto = Some(match (line, col) {
+                (Some(l), Some(c)) => format!("{}:{}:{}", absolute.display(), l, c),
+                (Some(l), None) => format!("{}:{}", absolute.display(), l),
+                (None, _) => absolute.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Turn a host path into the `vscode-remote` URI matching workbench_html.rs.
@@ -244,11 +282,31 @@ pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> b
     }
     // Require an explicit acceptance; EOF, rejection or a slow receiver must
     // not be reported as a successful handoff.
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .ok();
+    read_ack(&mut stream)
+}
+
+/// Read the two-byte acknowledgement within a single total deadline. A peer
+/// that splits `ok` across packets is accepted; a partial or missing reply is
+/// not.
+fn read_ack(stream: &mut TcpStream) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut ack = [0u8; 2];
-    matches!(stream.read(&mut ack), Ok(2) if &ack == b"ok")
+    let mut read = 0;
+    while read < ack.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match stream.read(&mut ack[read..]) {
+            Ok(0) => return false,
+            Ok(n) => read += n,
+            Err(_) => return false,
+        }
+    }
+    &ack == b"ok"
 }
 
 /// Parse a control frame `token mode url` and return `(mode, url)` when the token matches.
@@ -284,20 +342,8 @@ pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
         let Ok(mut stream) = stream else {
             continue;
         };
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        let mut line = String::new();
-        // Cap the frame so one client cannot send an unbounded line and pin
-        // the accept loop. A timeout or oversized frame is dropped.
-        let reader = io::BufReader::new(stream.try_clone().unwrap());
-        let read = reader.take(64 * 1024).read_line(&mut line);
-        let accepted = match read {
-            Ok(n) if n > 0 && (n < 64 * 1024 || line.ends_with(char::from(10))) => {
-                parse_control_frame(&line, token)
-            }
-            _ => None,
-        };
+        let accepted =
+            read_control_frame(&mut stream).and_then(|line| parse_control_frame(&line, token));
         if let Some((mode, url)) = accepted {
             if on_request(mode, url) {
                 let _ = stream.write_all(b"ok");
@@ -305,6 +351,38 @@ pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
         }
         // Rejected frames get no acknowledgement, so the launcher falls back
         // to starting its own backend.
+    }
+}
+
+/// Read one newline-terminated control frame within a single total deadline.
+/// A frame without a terminator, an oversized frame or a stalled peer is
+/// rejected, so one client cannot pin the accept loop.
+fn read_control_frame(stream: &mut TcpStream) -> Option<String> {
+    let deadline = Instant::now() + CONTROL_FRAME_TIMEOUT;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            return None;
+        }
+        let read = match stream.read(&mut chunk) {
+            // EOF without a terminator is not a frame.
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buf.iter().position(|&byte| byte == b'\n') {
+            buf.truncate(end);
+            return String::from_utf8(buf).ok();
+        }
+        if buf.len() > CONTROL_FRAME_LIMIT {
+            return None;
+        }
     }
 }
 
@@ -417,21 +495,157 @@ mod tests {
             "vscode-remote://localhost:51789/c:/Work/a%23b%25.rs"
         );
     }
-    #[test]
-    fn handoff_requires_an_acknowledgement() {
-        // Nothing is listening on the control port in the test sandbox, so the
-        // handoff must report failure instead of claiming success.
-        let dir = std::env::temp_dir().join(format!("launch-ack-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let json = encode_request(&OpenRequest {
+    fn temp_rendezvous(name: &str, port: u16) -> PathBuf {
+        // The user temp directory can be unwritable under a sandbox, so the
+        // fixture lives in the build tree instead.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("launch-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create rendezvous dir");
+        let value = serde_json::json!({
+            "port": port,
+            "token": "tok",
+            "pid": 0,
+            "url": "http://localhost:51789",
+        });
+        fs::write(rendezvous_path(&dir), value.to_string()).expect("write rendezvous file");
+        dir
+    }
+
+    fn empty_request() -> OpenRequest {
+        OpenRequest {
             folders: vec![],
             files: vec![],
             goto: None,
             new_window: false,
             reuse_window: false,
+        }
+    }
+
+    #[test]
+    fn handoff_requires_an_acknowledgement() {
+        // A server that accepts the request but never acknowledges must fail
+        // the handoff instead of claiming success.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = temp_rendezvous("launch-ack", port);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
         });
-        assert!(!try_handoff(&dir, &json, HandoffMode::New));
+        assert!(!try_handoff(
+            &dir,
+            &encode_request(&empty_request()),
+            HandoffMode::New
+        ));
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_accepts_a_split_acknowledgement() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = temp_rendezvous("launch-ack-split", port);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream.write_all(b"o").unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(b"k").unwrap();
+            stream.flush().unwrap();
+        });
+        assert!(try_handoff(
+            &dir,
+            &encode_request(&empty_request()),
+            HandoffMode::New
+        ));
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_frames_need_a_terminator_and_are_acknowledged() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            serve_control(listener, "tok", move |_mode, _url| {
+                let _ = tx.send(());
+                true
+            });
+        });
+        // An unterminated frame is rejected: no callback and no acknowledgement.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"tok new http://localhost:51789/")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = [0u8; 2];
+        assert!(!matches!(client.read(&mut buf), Ok(2)));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // A terminated frame is dispatched and acknowledged.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"tok new http://localhost:51789/\n")
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 2];
+        assert_eq!(client.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"ok");
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(server);
+    }
+
+    #[test]
+    fn parent_segments_are_folded_out_of_resolved_paths() {
+        let resolved = resolve_cli_path(Path::new("sub/../a.rs")).unwrap();
+        assert!(
+            !resolved.components().any(|c| c.as_os_str() == ".."),
+            "{} keeps a parent segment",
+            resolved.display()
+        );
+        assert!(resolved.ends_with("a.rs"));
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_calling_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let resolved = resolve_cli_path(Path::new("relative.rs")).unwrap();
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            resolved.file_name(),
+            Some(std::ffi::OsStr::new("relative.rs"))
+        );
+        let prefix = cwd.to_string_lossy().to_lowercase();
+        assert!(
+            resolved
+                .to_string_lossy()
+                .to_lowercase()
+                .starts_with(&prefix),
+            "{} is not below {}",
+            resolved.display(),
+            cwd.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_paths_are_resolved_or_rejected() {
+        // A drive-relative path must never stay relative: either it resolves
+        // to an absolute path or the request is rejected outright.
+        match resolve_cli_path(Path::new(r"C:src\main.rs")) {
+            Ok(resolved) => assert!(resolved.is_absolute()),
+            Err(message) => assert!(message.starts_with("cannot resolve")),
+        }
     }
     #[test]
     fn files_payload_keeps_every_requested_file() {
