@@ -15,6 +15,7 @@ pub mod eh_pipe;
 pub mod extension_cli;
 #[cfg(windows)]
 pub mod extensions;
+pub mod launch;
 pub mod management;
 #[cfg(windows)]
 pub mod native_io;

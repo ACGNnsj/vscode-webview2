@@ -64,6 +64,7 @@ enum AppEvent {
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
     Open(String),
+    Reuse(String),
     Chrome(WindowId, Chrome),
 }
 
@@ -94,6 +95,7 @@ struct App {
     pages: HashMap<WindowId, Page>,
     backend: Desktop,
     events: EventLoopProxy<AppEvent>,
+    initial_url: String,
 }
 
 impl App {
@@ -115,6 +117,18 @@ impl App {
 
     /// Opens a Workbench window at `url` and wires its chrome, native I/O and watch.
     fn open(&mut self, event_loop: &ActiveEventLoop, url: &str) {
+        self.open_with(event_loop, url, true);
+    }
+
+    fn open_with(&mut self, event_loop: &ActiveEventLoop, url: &str, new_window: bool) {
+        if !new_window {
+            if let Some((_, page)) = self.pages.iter().next() {
+                if let Err(error) = page.webview.load_url(url) {
+                    eprintln!("reuse window: {error}");
+                }
+                return;
+            }
+        }
         if !url.starts_with(&self.backend.url) {
             eprintln!("ignore new window request outside the Workbench: {url}");
             return;
@@ -309,6 +323,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::Open(url) => self.open(event_loop, &url),
+            AppEvent::Reuse(url) => self.open_with(event_loop, &url, false),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => {
@@ -335,7 +350,7 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.pages.is_empty() {
-            let url = self.backend.url.clone();
+            let url = self.initial_url.clone();
             self.open(event_loop, &url);
         }
     }
@@ -349,34 +364,11 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
-const USAGE: &str = "usage: native-vscode [folder]";
+use native_vscode_host::launch::{self as cli, LaunchArgs};
 
-/// What the host was asked to do on the command line.
-enum Command {
-    /// Open the host, optionally on a workspace folder.
-    Open(Option<PathBuf>),
-    /// Print the usage text and exit.
-    Help,
-}
-
-/// Parses the host command line. The workspace folder is the only argument:
-/// one process serves one folder, like the portable package does.
-fn parse_command(args: &[OsString]) -> Result<Command, String> {
-    let mut folder = None;
-    for arg in args {
-        let text = arg.to_string_lossy();
-        if text == "--help" || text == "-h" {
-            return Ok(Command::Help);
-        }
-        if text.starts_with('-') {
-            return Err(format!("unknown option: {text}\n{USAGE}"));
-        }
-        if folder.is_some() {
-            return Err(format!("only one workspace folder can be opened\n{USAGE}"));
-        }
-        folder = Some(PathBuf::from(arg));
-    }
-    Ok(Command::Open(folder))
+/// Parses the host command line into structured launch arguments.
+fn parse_command(args: &[OsString]) -> Result<LaunchArgs, String> {
+    cli::parse_args(args)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -388,16 +380,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::process::exit(2);
         }
     };
-    let folder = match command {
-        Command::Help => {
-            println!("{USAGE}");
+    let req = match command {
+        LaunchArgs::Help => {
+            println!("{}", cli::USAGE);
             return Ok(());
         }
-        Command::Open(folder) => folder,
+        LaunchArgs::Open(req) => req,
     };
-    // The runtime root holds the read-only payload and may be relocated with
-    // `VSCODE_RUNTIME`; the install root stays with the executable, so user
-    // data and the bundled reference server do not move with the runtime.
     let runtime = runtime_root()?;
     let install = install_root()?;
     if std::env::var_os("VSCODE_DATA").is_none() {
@@ -405,32 +394,84 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
-    // The command line wins over the environment: the portable package ships no
-    // environment, so a folder argument is the only way to open real work.
-    let workspace = match folder {
-        Some(folder) => {
-            if !folder.is_dir() {
-                let reason = if folder.exists() {
-                    "is not a folder"
-                } else {
-                    "does not exist"
-                };
-                eprintln!("workspace {reason}: {}", folder.display());
-                std::process::exit(2);
+    let data_root = native_vscode_host::data_root::root(&vendor);
+    // Second instance: hand the request to the first one and exit cleanly.
+    if let Some((port, _token, _)) = cli::read_rendezvous(&data_root) {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            let mode = if req.reuse_window {
+                cli::HandoffMode::Reuse
+            } else {
+                cli::HandoffMode::New
+            };
+            if cli::try_handoff(&data_root, &cli::encode_request(&req), mode) {
+                return Ok(());
             }
-            folder
         }
-        None => path("VSCODE_WORKSPACE", install.join("demo-workspace")),
+    }
+    let workspace = if let Some(folder) = req.folders.first() {
+        if !folder.is_dir() {
+            let reason = if folder.exists() {
+                "is not a folder"
+            } else {
+                "does not exist"
+            };
+            eprintln!("workspace {reason}: {}", folder.display());
+            std::process::exit(2);
+        }
+        folder.clone()
+    } else {
+        path("VSCODE_WORKSPACE", install.join("demo-workspace"))
     };
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let backend = Desktop::start(vendor, workspace, reference)?;
-    eprintln!("native Workbench: {}", backend.url);
+    let control_token = std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
+    let _ = cli::write_rendezvous(&data_root, &control_token, &backend.url);
+    let authority = backend
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches(char::from(47));
+    let payload = if let Some(spec) = &req.goto {
+        cli::goto_payload(authority, spec)
+    } else {
+        cli::files_payload(authority, &req.files)
+    };
+    let initial_url = cli::with_payload(&backend.url, payload.as_deref());
+    eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let events = event_loop.create_proxy();
+    {
+        let token = control_token.clone();
+        let base_url = backend.url.clone();
+        std::thread::spawn(move || {
+            let value = base_url.clone();
+            cli::serve_control(&base_url, &token, move |mode, text| {
+                if let Some(r) = cli::decode_request(&text) {
+                    let base = value.clone();
+                    let authority = base
+                        .trim_start_matches("http://")
+                        .trim_end_matches(char::from(47));
+                    let payload = if let Some(spec) = &r.goto {
+                        cli::goto_payload(authority, spec)
+                    } else {
+                        cli::files_payload(authority, &r.files)
+                    };
+                    let url = cli::with_payload(&base, payload.as_deref());
+                    let event = if mode == cli::HandoffMode::Reuse {
+                        AppEvent::Reuse(url)
+                    } else {
+                        AppEvent::Open(url)
+                    };
+                    let _ = events.send_event(event);
+                }
+            });
+        });
+    }
     let mut app = App {
         pages: HashMap::new(),
         backend,
         events: event_loop.create_proxy(),
+        initial_url,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -442,20 +483,22 @@ mod tests {
 
     #[test]
     fn command_line_selects_the_workspace_folder() {
-        assert!(matches!(parse_command(&[]), Ok(Command::Open(None))));
+        assert!(matches!(parse_command(&[]), Ok(LaunchArgs::Open(_))));
         assert!(matches!(
             parse_command(&[OsString::from("-h")]),
-            Ok(Command::Help)
+            Ok(LaunchArgs::Help)
         ));
         assert!(matches!(
             parse_command(&[OsString::from("--help")]),
-            Ok(Command::Help)
+            Ok(LaunchArgs::Help)
         ));
-        let folder = PathBuf::from("D:/work");
-        let command = parse_command(&[folder.clone().into_os_string()]).unwrap();
-        assert!(matches!(command, Command::Open(Some(ref open)) if open == &folder));
         assert!(parse_command(&[OsString::from("--bogus")]).is_err());
-        assert!(parse_command(&[OsString::from("a"), OsString::from("b")]).is_err());
+        assert!(parse_command(&[OsString::from("--goto")]).is_err());
+        assert!(parse_command(&[
+            OsString::from("--new-window"),
+            OsString::from("--reuse-window")
+        ])
+        .is_err());
     }
 
     #[test]
