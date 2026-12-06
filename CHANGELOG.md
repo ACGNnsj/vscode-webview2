@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+### Added
+
+- The portable package prepares its runtime on first launch: a tracked manifest pins the Prettier VSIX (URL, SHA-256, byte size), and the launcher downloads it, verifies it and installs it through the official Server CLI, so the extension index records `metadata.source` as `vsix`. Repeat launches skip the download, and every failure path leaves the existing runtime and extension index untouched.
+- The runtime root can be overridden with `VSCODE_RUNTIME` while the writable state stays in `VSCODE_DATA`.
+- The release notes document how to install, upgrade and roll back the package.
+
+### Changed
+
+- The package version moves to 0.3.0. `v0.2.0` stays as the OSS self-built package without first-run preparation.
+
+### Fixed
+
+- The VSIX hash is computed with .NET instead of `Get-FileHash`, so the first-run preparation also works on the older `powershell.exe` that ships with some CI runners.
+
 ## [0.2.0] - 2026-12-05
 
 ### Changed
