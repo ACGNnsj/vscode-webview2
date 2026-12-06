@@ -110,6 +110,29 @@ Get-FileHash native-vscode/release/native-vscode-0.1.0-win32-x64.zip -Algorithm 
 & .\native-vscode.exe D:\work\my-project
 ```
 
+## 安装 / 升级 / 回滚
+
+发布产物是自包含目录树：解压后宿主与 `vendor`、`scripts` 同级即可运行，不能只拷 `native-vscode.exe`。运行前需要 Windows WebView2 Runtime（见「启动」）。
+
+安装：
+
+1. 校验 ZIP：`Get-FileHash .\native-vscode-<版本>-win32-x64.zip -Algorithm SHA256`，与同目录 `release-manifest.json` 的 `artifact.sha256` 逐字一致。
+2. 解压到空目录，保持目录层级不变。
+3. 建议把可写数据放到程序目录之外：设置 `VSCODE_DATA`；不设置时数据根是程序目录下的 `.srv-data`（见「数据目录」）。
+4. 首次启动用 `launch.cmd` 并传入工作区：`& .\launch.cmd D:\work\my-project`。它先按 `runtime-manifest.json` 装配 runtime（需要一次联网：下载并校验 Prettier VSIX，用官方 Server CLI 安装），成功后才启动宿主；装配完成后可直接运行 `native-vscode.exe`。
+
+升级：
+
+1. 把新 ZIP 解压到**新目录**，不要覆盖正在使用的目录，旧目录保留以便回滚。
+2. 继续用同一个 `VSCODE_DATA` 数据根：扩展、设置、profile 与历史都留在数据根里，新版本首次启动会重新装配 runtime。
+3. 新版本确认可用后再删除旧目录。
+
+回滚：
+
+1. 关掉宿主。
+2. 重新运行旧目录里的 `launch.cmd`（或 `native-vscode.exe`），数据根保持不变。
+3. 若旧版本读不了新版本写下的状态，给旧版本单独指定一个 `VSCODE_DATA` 目录再启动；数据根里的内容就是备份，先复制走再改。
+
 ## 多窗口拖拽探针
 
 #29 阶段一先用取证脚本判定「WebView2 窗口间拖拽 + 自定义 IDataObject 载荷」是否可行，再决定是否实现窗口间文件拖拽。脚本只作取证脚手架，不进入产品路径：
