@@ -33,18 +33,31 @@
       // this channel to one window and drops never leak into another window.
       const channel = new BroadcastChannel(channelName + ':' + (self.location?.href || ''));
       let updateItem;
+      let announced = '';
       function showUpdate(data) {
         const version = String(data.version || '');
         const url = String(data.url || '');
         const sha256 = String(data.sha256 || '');
         if (!version || !url) return;
-        updateItem ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+        if (!updateItem) {
+          updateItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+          context.subscriptions.push(updateItem);
+        }
         updateItem.text = '$(cloud-download) Update ' + version;
         updateItem.tooltip = 'native-vscode ' + version + ' is available';
-        updateItem.command = 'vscode.open';
-        updateItem.args = [vscode.Uri.parse(url)];
+        // A status bar item has no argument field, so the release URI
+        // travels inside the command object.
+        updateItem.command = {
+          command: 'vscode.open',
+          title: 'Open release page',
+          arguments: [vscode.Uri.parse(url)]
+        };
         updateItem.show();
-        context.subscriptions.push(updateItem);
+        // The host may announce the same release twice, so one release
+        // raises one toast while the status bar keeps the latest state.
+        const identity = version + '@' + sha256;
+        if (announced === identity) return;
+        announced = identity;
         void vscode.window.showInformationMessage(
           'native-vscode ' + version + ' is available (sha256 ' + sha256.slice(0, 12) + ').',
           'Download', 'Copy SHA-256').then(choice => {

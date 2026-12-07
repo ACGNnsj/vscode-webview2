@@ -110,7 +110,9 @@ async function download(options) {
   if (!target.startsWith(base)) {
     throw new Error('the output must stay inside ' + base);
   }
-  const part = target + '.part';
+  // Every run stages under its own name, so two runs cannot publish
+  // bytes they did not hash.
+  const part = target + '.' + crypto.randomBytes(8).toString('hex') + '.part';
   const source = new URL(asset.browser_download_url);
   if (!ALLOWED_HOSTS.has(source.hostname)) {
     throw new Error('refusing to fetch ' + source.hostname);
@@ -128,19 +130,18 @@ async function download(options) {
   });
   try {
     await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part));
-  } catch (error) {
-    // A failed transfer must not leave a half-written file behind.
+    const hash = digest.digest('hex');
+    if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
+      // Fail closed: the artifact is rejected, so nothing is published.
+      throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
+    }
+    fs.renameSync(part, target);
+    process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash }));
+  } finally {
+    // The staging file never survives this call, not even when the
+    // publication fails.
     fs.rmSync(part, { force: true });
-    throw error;
   }
-  const hash = digest.digest('hex');
-  if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
-    // Fail closed: the artifact is rejected, so nothing is published.
-    fs.rmSync(part, { force: true });
-    throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
-  }
-  fs.renameSync(part, target);
-  process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash }));
 }
 
 async function main(argv) {

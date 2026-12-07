@@ -36,7 +36,9 @@ async function answer(result) {
 async function main() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'native-vscode-update-'));
   const target = path.join(directory, 'artifact.zip');
-  const part = target + '.part';
+  // The staging file carries a random name, so the test looks for
+  // leftovers instead of a fixed path.
+  const staging = () => fs.readdirSync(directory).filter(name => name.endsWith('.part'));
   const good = { version: '9.9.9', artifact: { file: 'native-vscode-9.9.9-win32-x64.zip', bytes: payload.length, sha256: digest } };
   let manifest = good;
   let base = '';
@@ -95,20 +97,26 @@ async function main() {
     const downloaded = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.equal(downloaded.status, 0, downloaded.stderr);
     assert.deepEqual(fs.readFileSync(target), payload);
-    assert.equal(fs.existsSync(part), false, 'the partial file is gone');
+    assert.deepEqual(staging(), [], 'the staging file is gone');
 
     fs.rmSync(target, { force: true });
     manifest = { version: good.version, artifact: { ...good.artifact, sha256: 'c'.repeat(64) } };
     const wrongHash = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.notEqual(wrongHash.status, 0, 'a wrong hash fails');
-    assert.equal(fs.existsSync(part), false, 'the partial file is deleted');
+    assert.deepEqual(staging(), [], 'the staging file is deleted');
     assert.equal(fs.existsSync(target), false, 'nothing is published');
 
     manifest = { version: good.version, artifact: { ...good.artifact, bytes: payload.length + 1 } };
     const wrongSize = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.notEqual(wrongSize.status, 0, 'a wrong size fails');
-    assert.equal(fs.existsSync(part), false, 'the partial file is deleted');
+    assert.deepEqual(staging(), [], 'the staging file is deleted');
     assert.equal(fs.existsSync(target), false, 'nothing is published');
+
+    const folder = path.join(directory, 'folder');
+    fs.mkdirSync(folder);
+    const blocked = await run(['download', '--repo', repo, '--api-base', base, '--out', 'folder'], directory);
+    assert.notEqual(blocked.status, 0, 'an output that is a directory fails');
+    assert.deepEqual(staging(), [], 'the staging file is deleted');
 
     const escaped = await run(['download', '--repo', repo, '--api-base', base, '--out', '../escape.zip'], directory);
     assert.notEqual(escaped.status, 0, 'an output outside the directory fails');
