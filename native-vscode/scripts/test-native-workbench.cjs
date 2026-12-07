@@ -22,6 +22,10 @@ if (mode === 'prepare') {
   for (let i = 0; i + line.length <= size; i += line.length) line.copy(large, i);
   fs.writeFileSync(path.join(workspace, 'large.txt'), large);
   fs.writeFileSync(path.join(workspace, 'drop.txt'), 'native external drop\n');
+  fs.writeFileSync(path.join(workspace, '.vscode/tasks.json'), JSON.stringify({
+    version: '2.0.0',
+    tasks: [{ label: 'native shell task', type: 'shell', command: 'cmd', args: ['/c', 'echo ok>task-marker.txt'], problemMatcher: [] }]
+  }, null, 2));
   console.log(JSON.stringify({ prepared: workspace, largeBytes: size }));
 } else {
   main().catch(error => { console.error(error); process.exitCode = 1; });
@@ -200,6 +204,30 @@ async function main() {
     await page.waitForFunction(text => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.split(String.fromCharCode(160)).join(' ').includes(text)),
       mode === 'large' ? 'native shared-buffer data' : 'function', { timeout: 60000 });
     if (mode === 'large') assert.equal(await page.evaluate(() => window.nativeProbeBytes), fs.statSync(path.join(workspace, file)).size);
+    if (mode === 'task') {
+      // Tasks reuse the terminal channel; a shell task writes a marker file only
+      // when the task host really started the terminal.
+      await page.keyboard.press('Escape');
+      // F1 does not open the palette in this WebView2, and fill() would replace the
+      // '>' command prefix, turning the palette into a file picker; type instead.
+      await page.keyboard.press('Control+Shift+p');
+      await page.keyboard.type('Tasks: Run Task', { delay: 40 });
+      const runTask = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /^Tasks: Run Task/ }).first();
+      await runTask.click();
+      const picker = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: 'native shell task' }).first();
+      const listed = await picker.waitFor({ state: 'visible', timeout: 30000 }).then(() => true, () => false);
+      assert(listed, 'the task picker did not list the workspace task');
+      const marker = path.join(workspace, 'task-marker.txt');
+      // A stale marker from an earlier run would make the wait below pass instantly.
+      if (fs.existsSync(marker)) fs.unlinkSync(marker);
+      await picker.click();
+      const deadline = Date.now() + 60000;
+      while (!fs.existsSync(marker)) {
+        if (Date.now() > deadline) throw Error('the shell task did not run');
+        await page.waitForTimeout(500);
+      }
+      assert.match(fs.readFileSync(marker, 'utf8'), /ok/);
+    }
     if (mode === 'format') {
       await page.keyboard.press('Escape');
       await page.keyboard.press('Control+1');
