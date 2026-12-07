@@ -56,6 +56,12 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 数据根必须对宿主可写；无法创建时宿主会直接报出目标路径与系统错误，不再让 WebView2 报出无上下文的失败。
 
+### 权限请求
+
+WebView2 遇到本地字体、摄像头、麦克风等 API 时会自己弹原生权限框，页面则一直挂起等待答复；对话框和用户的操作没有上下文关联。宿主现在替页面作答：**默认全部放行**，不再弹框。
+
+需要收紧时用 `VSCODE_WEBVIEW2_PERMISSIONS` 指定，逗号分隔：`deny:camera,microphone` 只拒绝列出的项，`allow:local-fonts` 只放行列出的项，不写前缀等同于 `deny:`；空值或未设置就是全部放行。可用名称：`autoplay`、`camera`、`clipboard-read`、`file-read-write`、`geolocation`、`local-fonts`、`microphone`、`midi-system-exclusive-messages`、`multiple-automatic-downloads`、`notifications`、`other-sensors`、`unknown`、`window-management`。写错的名字会在启动时打印提示并回退为全部放行。摄像头、麦克风这类敏感项用不到时建议显式拒绝。
+
 设置 `VSCODE_DATA` 后，运行时目录与用户数据彻底分离，换 runtime 或升级程序都不丢用户数据：
 
 ```powershell
