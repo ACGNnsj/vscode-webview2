@@ -307,7 +307,9 @@ impl NativeIo {
     /// Grants one save target so the Workbench can create it before it exists.
     pub fn register_external_target(&self, path: &Path, authority: &str) -> io::Result<Value> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let _locked = LockedPath::new(parent, false)?;
+        // Lock the target itself: a save target directly under a drive root has
+        // no parent of its own, and LockedPath derives and pins the parent.
+        let _locked = LockedPath::new(path, false)?;
         if let Ok(metadata) = leaf_metadata(path) {
             if !metadata.is_file() {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -1763,6 +1765,29 @@ mod tests {
         assert_eq!(text(&filters[0]), "*.*");
         assert_eq!(text(&filters[1]), "*.txt;*.md");
         assert!(dialog_filters(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn grants_a_save_target_next_to_a_drive_root() -> io::Result<()> {
+        let root = scratch_root(&format!("native-drive-root-{}", rand::random::<u64>()));
+        let result = (|| {
+            let io = NativeIo::new(&root, "http://localhost:12345/")?;
+            // A target directly under the drive root has no parent directory of
+            // its own, so the grant must lock the target instead of its parent.
+            let target = Path::new("D:\\native-grant-probe.txt");
+            if leaf_metadata(target).is_ok() {
+                return Ok(());
+            }
+            let resource = io.register_external_target(target, "localhost:12345")?;
+            assert!(resource["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/native-grant-probe.txt"));
+            assert_eq!(io.external.lock().unwrap().len(), 1);
+            io.external.lock().unwrap().clear();
+            Ok(())
+        })();
+        result.and(fs::remove_dir_all(&root))
     }
 
     #[test]
