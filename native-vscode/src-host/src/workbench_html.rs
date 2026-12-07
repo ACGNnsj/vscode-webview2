@@ -1,7 +1,7 @@
 use std::io::{Error, ErrorKind, Result};
 
 pub fn rewrite_native_sign(script: &str) -> Result<String> {
-    // ponytail: pinned 661626d0 OSS signing fallback; reverify when updating VS Code.
+    // ponytail: pinned fd90a6de OSS signing fallback; reverify when updating VS Code.
     let seam = "async sign(o){try{return await this.signValue(o)}catch{}return o}";
     if script.matches(seam).count() != 1 {
         return Err(Error::new(
@@ -17,7 +17,7 @@ pub fn rewrite_native_sign(script: &str) -> Result<String> {
 }
 
 pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
-    // ponytail: pinned 661626d0 file-dialog seam; reverify when updating VS Code.
+    // ponytail: pinned fd90a6de file-dialog seam; reverify when updating VS Code.
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     if script.matches(seam).count() != 1 {
         return Err(Error::new(
@@ -29,7 +29,7 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
 }
 
 pub fn rewrite_native_save_dialog(script: &str) -> Result<String> {
-    // ponytail: pinned 661626d0 save-dialog seam; reverify when updating VS Code.
+    // ponytail: pinned fd90a6de save-dialog seam; reverify when updating VS Code.
     let seam = "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);";
     if script.matches(seam).count() != 1 {
         return Err(Error::new(
@@ -43,7 +43,7 @@ pub fn rewrite_native_save_dialog(script: &str) -> Result<String> {
 /// Editor Save As calls `pickFileToSave`, not `showSaveDialog`, so the native
 /// dialog needs its own branch there too.
 pub fn rewrite_native_save_pick(script: &str) -> Result<String> {
-    // ponytail: pinned 661626d0 save-pick seam; reverify when updating VS Code.
+    // ponytail: pinned fd90a6de save-pick seam; reverify when updating VS Code.
     let seam = "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);";
     if script.matches(seam).count() != 1 {
         return Err(Error::new(
@@ -55,7 +55,7 @@ pub fn rewrite_native_save_pick(script: &str) -> Result<String> {
 }
 
 pub fn rewrite_native_open_file(script: &str) -> Result<String> {
-    // ponytail: pinned 661626d0 open-file seam; reverify when updating VS Code.
+    // ponytail: pinned fd90a6de open-file seam; reverify when updating VS Code.
     let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";
     if script.matches(seam).count() != 1 {
         return Err(Error::new(
@@ -71,9 +71,9 @@ pub fn rewrite_native_open_file(script: &str) -> Result<String> {
 }
 
 pub fn rewrite_native_bundle(script: &str) -> Result<String> {
-    // ponytail: pinned 661626d0 Workbench seam; reverify this match when updating VS Code.
-    let seam = "e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)))";
-    if script.matches(seam).count() != 1 || script.matches("function bw(s,o={}){").count() != 1 {
+    // ponytail: pinned fd90a6de Workbench seam; reverify when updating VS Code.
+    let seam = "e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))";
+    if script.matches(seam).count() != 1 || script.matches("function aI(s,o={}){").count() != 1 {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported native Workbench provider seam",
@@ -86,18 +86,18 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
             "unsupported native Workbench profile seam",
         ));
     }
-    let large_file = "return Ib(n)&&(i=n.value*$a.MB),{size:i??t}";
+    let large_file = "return kf(n)&&(i=n.value*Za.MB),{size:i??t}";
     if script.matches(large_file).count() != 1 {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "unsupported native Workbench large-file seam",
         ));
     }
-    let script = script.replacen(seam, "e.registerProvider(ae.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),bw)))", 1);
+    let script = script.replacen(seam, "e.registerProvider(se.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),aI)))", 1);
     let script = script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1);
     Ok(script.replacen(
         large_file,
-        "return (Ib(n)||this.resource?.scheme===ae.vscodeRemote)&&(i=(n.value??64)*$a.MB),{size:i??t}",
+        "return (kf(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*Za.MB),{size:i??t}",
         1,
     ))
 }

@@ -29,14 +29,14 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
             (
                 "get",
                 concat!(
-                    "function bw(s,o={}){};e.registerProvider(ae.vscodeRemote,n.add(new s(a,i)));",
+                    "function aI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
                     "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
                     "async sign(o){try{return await this.signValue(o)}catch{}return o}",
                     "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();",
                     "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);",
                     "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);",
                     "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);if(o.defaultUri||(o.defaultUri=await this.defaultFilePath(e)),this.shouldUseSimplified(e))return super.pickFileAndOpenSimplified(e,o,!1);let t=Ko();if(!af.supported(t))return this.showUnsupportedBrowserWarning(\"open\");",
-                    "return Ib(n)&&(i=n.value*$a.MB),{size:i??t}"
+                    "return kf(n)&&(i=n.value*Za.MB),{size:i??t}"
                 ),
             ),
             ("head", ""),
@@ -95,7 +95,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
             (
                 "GET",
                 bundle,
-                "globalThis.__nativeWorkspaceProvider(new s(a,i),bw)",
+                "globalThis.__nativeWorkspaceProvider(new s(a,i),aI)",
             ),
             ("HEAD", bundle, ""),
         ] {
