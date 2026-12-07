@@ -15,6 +15,36 @@ pub(crate) fn native_drop_activation(events: &mut Vec<Value>) {
     }
 }
 
+/// The browser client has no showItemInFolder, so the native host's reveal
+/// channel is reached through a command the fs extension registers.
+pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
+    if !manifest["contributes"].is_object() {
+        manifest["contributes"] = json!({});
+    }
+    let contributes = manifest["contributes"].as_object_mut().unwrap();
+    contributes.insert(
+        "commands".into(),
+        json!([{
+            "command": "native-vscode.revealFileInOS",
+            "title": "Reveal in File Explorer"
+        }]),
+    );
+    contributes.insert(
+        "menus".into(),
+        json!({
+            "explorer/context": [{
+                "command": "native-vscode.revealFileInOS",
+                "group": "navigation",
+                "when": "resourceScheme == vscode-remote"
+            }],
+            "commandPalette": [{
+                "command": "native-vscode.revealFileInOS",
+                "when": "resourceScheme == vscode-remote"
+            }]
+        }),
+    );
+}
+
 pub struct Extensions {
     directory: PathBuf,
     authority: String,
@@ -50,6 +80,7 @@ impl Extensions {
                     .as_array_mut()
                     .ok_or_else(|| invalid("native fs activationEvents must be an array"))?;
                 native_drop_activation(events);
+                native_reveal_contribution(&mut manifest);
             }
             manifest["identifier"] = extension["identifier"].clone();
             manifest["isBuiltin"] = json!(extension["type"] == 0);

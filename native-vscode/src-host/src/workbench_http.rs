@@ -266,6 +266,8 @@ async fn proxy(
         let script = crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?;
         let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
         let script = crate::workbench_html::rewrite_native_open_file(&script)?;
+        let script = crate::workbench_html::rewrite_native_save_dialog(&script)?;
+        let script = crate::workbench_html::rewrite_native_save_pick(&script)?;
         crate::workbench_html::rewrite_native_sign(&script)?
     } else if manifest {
         rewrite_fs_manifest(std::str::from_utf8(&html)?)?
@@ -287,6 +289,7 @@ fn rewrite_fs_manifest(text: &str) -> Result<String, ErrorBox> {
         .as_array_mut()
         .ok_or_else(|| std::io::Error::other("invalid fs extension activationEvents"))?;
     crate::extensions::native_drop_activation(events);
+    crate::extensions::native_reveal_contribution(&mut manifest);
     Ok(serde_json::to_string(&manifest)?)
 }
 
@@ -416,6 +419,15 @@ mod tests {
         );
         assert_eq!(value["browser"], "./dist/fsExtensionMain.js");
         assert_eq!(rewrite_fs_manifest(&rewritten).unwrap(), rewritten);
+        let manifest: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            manifest["contributes"]["commands"][0]["command"],
+            "native-vscode.revealFileInOS"
+        );
+        assert_eq!(
+            manifest["contributes"]["menus"]["explorer/context"][0]["command"],
+            "native-vscode.revealFileInOS"
+        );
     }
 
     #[test]

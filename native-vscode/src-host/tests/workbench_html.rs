@@ -140,6 +140,21 @@ fn uses_native_connection_token_when_vsda_is_unavailable() {
 }
 
 #[test]
+fn rewrites_only_the_pinned_native_save_dialog() {
+    let seam = "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);";
+    let native = workbench_html::rewrite_native_save_dialog(seam).unwrap();
+    assert!(native.contains("if(globalThis.__nativeSaveFile)"));
+    assert!(native.contains("return a?L.revive(a):void 0"));
+    assert!(
+        native.find("if(globalThis.__nativeSaveFile)").unwrap()
+            < native.find("if(this.shouldUseSimplified(e))").unwrap(),
+        "Save As must reach the native dialog before the browser fallback"
+    );
+    assert!(workbench_html::rewrite_native_save_dialog("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_save_dialog(&seam.repeat(2)).is_err());
+}
+
+#[test]
 fn rewrites_only_the_pinned_native_file_dialog() {
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();
@@ -155,6 +170,23 @@ fn rewrites_only_the_pinned_native_file_dialog() {
     );
     assert!(workbench_html::rewrite_native_file_dialog("unrecognized build").is_err());
     assert!(workbench_html::rewrite_native_file_dialog(&seam.repeat(2)).is_err());
+}
+
+#[test]
+fn rewrites_only_the_pinned_native_save_pick() {
+    let seam = "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);";
+    let native = workbench_html::rewrite_native_save_pick(seam).unwrap();
+    assert!(native
+        .contains("if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(i)"));
+    assert!(native.contains("return a?L.revive(a):void 0"));
+    assert!(native.contains("return super.pickFileToSaveSimplified(t,i);"));
+    assert!(
+        native.find("if(globalThis.__nativeSaveFile)").unwrap()
+            < native.find("if(this.shouldUseSimplified(t))").unwrap(),
+        "the native branch must run before the simplified picker"
+    );
+    assert!(workbench_html::rewrite_native_save_pick("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_save_pick(&seam.repeat(2)).is_err());
 }
 
 #[test]

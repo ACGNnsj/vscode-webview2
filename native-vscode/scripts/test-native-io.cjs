@@ -32,6 +32,7 @@ async function main() {
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
+  const saveCalls = [], saveResults = [], revealed = [], registered = [];
   const pickerResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -44,6 +45,12 @@ async function main() {
       assert.equal(typeof data, 'string');
       data = JSON.parse(data);
       assert.equal(data.channel, channel);
+      if (data.kind === 'native-io-save-file') {
+        saveCalls.push(data);
+        webviewListeners.message({ data: { kind: 'native-io-save-file-result', channel, id: data.id, resource: saveResults.shift() } });
+        return;
+      }
+      if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
@@ -262,7 +269,8 @@ async function main() {
   const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [];
   let updateChoice = 'Download';
   const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }), parse(value) { parsed.push(value); return value; } },
-    commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); } },
+    commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); },
+      registerCommand(name, handler) { registered.push([name, handler]); return { dispose() {} }; } },
     env: { openExternal(value) { openedExternally.push(value); }, clipboard: { writeText(value) { copied.push(value); } } },
     StatusBarAlignment: { Right: 2 },
     window: { showWarningMessage(text) { warnings.push(text); },
@@ -328,6 +336,25 @@ async function main() {
   assert.equal(originalDisposals, 1, 'composite disposal must reach the original provider exactly once');
   deliverChanges([['nested/disposed.txt', 0]]);
   assert.deepEqual(disposedEvents, [], 'disposal must disconnect native change delivery');
-  console.log('Native composite provider, SharedBuffer, boundary, delegation, events and drop checks passed');
+  // Save As: the page asks the host for one path and hands back the same URI.
+  const saveTarget = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/saved.txt' };
+  saveResults.push(saveTarget, undefined);
+  assert.deepEqual(await sandbox.__nativeSaveFile({ defaultUri: external, title: 'Save As' }), saveTarget);
+  assert.equal(await sandbox.__nativeSaveFile({}), undefined);
+  assert.deepEqual(saveCalls.map(call => call.title), ['Save As', undefined]);
+  assert.deepEqual(saveCalls[0].defaultUri, external);
+  // Reveal in File Explorer: the extension host forwards the path to the page.
+  // The restart case activates the extension twice, so only the last one matters.
+  assert.equal(registered.at(-1)[0], 'native-vscode.revealFileInOS');
+  registered.at(-1)[1](external);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(revealed, [external.path]);
+  // The Command Palette passes no resource, so the active editor is revealed.
+  const activeEditor = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/active.txt' };
+  vscode.window.activeTextEditor = { document: { uri: activeEditor } };
+  registered.at(-1)[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(revealed, [external.path, activeEditor.path]);
+  console.log('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal and drop checks passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

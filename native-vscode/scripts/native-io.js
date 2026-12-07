@@ -66,6 +66,16 @@
             return undefined;
           });
       }
+      const reveal = (resource) => {
+        // The Command Palette invokes this without a resource, so fall back to the
+        // editor the user is looking at.
+        const target = resource ?? vscode.window.activeTextEditor?.document?.uri;
+        const path = target?.path ?? target?.fsPath;
+        if (!path) return;
+        // The page owns the native channel; the extension host only forwards.
+        channel.postMessage(message('reveal', { path: String(path) }));
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.revealFileInOS', reveal));
       channel.onmessage = ({ data }) => {
         if (matches(data, 'update')) { showUpdate(data); return; }
         if (!matches(data, 'drop')) return;
@@ -97,7 +107,8 @@
         if (channel) return;
         channel = new BroadcastChannel(channelName + ':' + String(url));
         channel.onmessage = ({ data }) => {
-          if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose')) parent.postMessage(data, origin);
+          if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose') ||
+              matches(data, 'reveal')) parent.postMessage(data, origin);
         };
       }
     };
@@ -154,6 +165,7 @@
       else if (item?.read) failLarge(data.id, 'Invalid native empty read');
     }
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
+    if (matches(data, 'native-io-save-file-result')) takeLarge(data.id)?.(data.resource, data.error);
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
@@ -242,6 +254,19 @@
       throw providerError(String(error));
     }
   }
+
+  globalThis.__nativeSaveFile = options => new Promise((resolve, reject) => {
+    const id = crypto.randomUUID();
+    // A native modal picker has no renderer-side deadline; the page owns cancellation.
+    large.set(id, { reply: (resource, error) => error ? reject(new Error(error)) : resolve(resource), timer: 0 });
+    try { webview.postMessage(JSON.stringify(message('native-io-save-file', { id, defaultUri: options?.defaultUri, title: options?.title, filters: options?.filters }))); }
+    catch (error) { takeLarge(id)?.(undefined, String(error)); }
+  });
+
+  globalThis.__nativeReveal = path => {
+    try { webview.postMessage(JSON.stringify(message('native-io-reveal', { path: String(path) }))); }
+    catch { /* Revealing is best effort. */ }
+  };
 
   globalThis.__nativeOpenFiles = multiple => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
@@ -368,6 +393,12 @@
       event.stopImmediatePropagation();
       dropRelay = { source, target };
       for (const drop of pendingDrops.splice(0)) source.postMessage(drop, target);
+      return;
+    }
+    if (matches(data, 'reveal')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      globalThis.__nativeReveal(data.path);
       return;
     }
     if (!matches(data, 'request') || typeof data.id !== 'string' || data.id.length >= 128 ||

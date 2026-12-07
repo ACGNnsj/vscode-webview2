@@ -62,6 +62,7 @@ enum Chrome {
 enum AppEvent {
     Read(WindowId, LargeRead),
     OpenFiles(WindowId, String, bool),
+    SaveFile(WindowId, String, serde_json::Value),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
     Open(String),
@@ -277,6 +278,15 @@ impl App {
             },
             {
                 let events = self.events.clone();
+                move |request, options| {
+                    if let Err(error) = events.send_event(AppEvent::SaveFile(id, request, options))
+                    {
+                        eprintln!("queue native save dialog: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
                 move |changes, ack| {
                     events
                         .send_event(AppEvent::FilesChanged(id, changes, ack))
@@ -335,6 +345,13 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(page) = self.pages.get(&id) {
                     if let Err(error) = page.native_io.open_files(&request, multiple) {
                         eprintln!("native file dialog: {error}");
+                    }
+                }
+            }
+            AppEvent::SaveFile(id, request, options) => {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.native_io.save_file(&request, &options) {
+                        eprintln!("native save dialog: {error}");
                     }
                 }
             }
