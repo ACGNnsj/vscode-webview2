@@ -171,7 +171,12 @@ async function download(input, directory) {
       await run('curl.exe', ['-C', '-', ...args, url], directory);
     } catch {
       await fs.rm(file, { force: true });
-      await run('curl.exe', [...args, url], directory);
+      try {
+        await run('curl.exe', [...args, url], directory);
+      } catch {
+        await fs.rm(file, { force: true });
+        continue;
+      }
     }
     try {
       await verifyArchive(file, input.sha256);

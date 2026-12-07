@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Track VS Code 1.149.0 (commit `fd90a6deb021003d28f232fd2199a70348aa3d28`): the Web payload, the Windows x64 Server payload and the compiled test reference all come from the new upstream, and the native Workbench seams (workspace provider, glob parser, 64 MiB read limit) are re-anchored to the renamed upstream identifiers.
-- Pinned Node runtime downloads fall back to mirrors when the primary host is unreachable, still verifying the pinned SHA-256.
+- Track VS Code 1.149.0 (commit `fd90a6deb021003d28f232fd2199a70348aa3d28`): the Web and Windows x64 Server payloads come from the new upstream, while the compiled test reference keeps its separate `26b5cb18` pin, and the native Workbench seams (workspace provider, glob parser, 64 MiB read limit) are re-anchored to the renamed upstream identifiers.
+- Pinned Node runtime downloads try mirrors before the primary host and fall through to the next pinned source when one fails, still verifying the pinned SHA-256.
 
 ## [0.3.0] - 2026-12-06
 
