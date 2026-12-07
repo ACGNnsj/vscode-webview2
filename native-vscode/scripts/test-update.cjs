@@ -16,9 +16,9 @@ const repo = 'mock/native-vscode';
 
 // The helper runs in its own process so this one keeps serving the mock
 // release server while the helper is exercised.
-function run(args) {
+function run(args, cwd) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [script, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -69,46 +69,50 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   base = 'http://127.0.0.1:' + server.address().port;
   try {
-    const same = await answer(await run(['check', '--current', '9.9.9', '--repo', repo, '--api-base', base]));
+    const same = await answer(await run(['check', '--current', '9.9.9', '--repo', repo, '--api-base', base], directory));
     assert.equal(same.update, false, 'the same version is not an update');
 
-    const older = await answer(await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base]));
+    const older = await answer(await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory));
     assert.equal(older.update, true);
     assert.equal(older.version, '9.9.9');
     assert.equal(older.sha256, digest, 'the hash comes from the manifest');
     assert.equal(older.bytes, payload.length, 'the size comes from the manifest');
     assert.match(older.url, /artifact[.]zip$/);
 
-    const newer = await answer(await run(['check', '--current', '10.0.0', '--repo', repo, '--api-base', base]));
+    const newer = await answer(await run(['check', '--current', '10.0.0', '--repo', repo, '--api-base', base], directory));
     assert.equal(newer.update, false, 'a newer local build is not an update');
 
-    const offline = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', 'http://127.0.0.1:1']);
+    const offline = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', 'http://127.0.0.1:1'], directory);
     assert.notEqual(offline.status, 0, 'an offline check fails');
     assert.equal(offline.stdout, '', 'an offline check stays silent');
 
     manifest = 'not json';
-    const broken = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base]);
+    const broken = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory);
     assert.notEqual(broken.status, 0, 'a broken manifest fails');
     assert.equal(broken.stdout, '', 'a broken manifest stays silent');
     manifest = good;
 
-    const downloaded = await run(['download', '--repo', repo, '--api-base', base, '--out', target]);
+    const downloaded = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.equal(downloaded.status, 0, downloaded.stderr);
     assert.deepEqual(fs.readFileSync(target), payload);
     assert.equal(fs.existsSync(part), false, 'the partial file is gone');
 
     fs.rmSync(target, { force: true });
     manifest = { version: good.version, artifact: { ...good.artifact, sha256: 'c'.repeat(64) } };
-    const wrongHash = await run(['download', '--repo', repo, '--api-base', base, '--out', target]);
+    const wrongHash = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.notEqual(wrongHash.status, 0, 'a wrong hash fails');
     assert.equal(fs.existsSync(part), false, 'the partial file is deleted');
     assert.equal(fs.existsSync(target), false, 'nothing is published');
 
     manifest = { version: good.version, artifact: { ...good.artifact, bytes: payload.length + 1 } };
-    const wrongSize = await run(['download', '--repo', repo, '--api-base', base, '--out', target]);
+    const wrongSize = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.notEqual(wrongSize.status, 0, 'a wrong size fails');
     assert.equal(fs.existsSync(part), false, 'the partial file is deleted');
     assert.equal(fs.existsSync(target), false, 'nothing is published');
+
+    const escaped = await run(['download', '--repo', repo, '--api-base', base, '--out', '../escape.zip'], directory);
+    assert.notEqual(escaped.status, 0, 'an output outside the directory fails');
+    assert.equal(fs.existsSync(path.join(directory, '..', 'escape.zip')), false, 'nothing is written outside');
   } finally {
     server.close();
     fs.rmSync(directory, { recursive: true, force: true });

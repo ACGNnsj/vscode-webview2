@@ -17,6 +17,15 @@ const MANIFEST = 'release-manifest.json';
 const TIMEOUT = 10000;
 // The artifact is hundreds of megabytes, so the download gets its own budget.
 const DOWNLOAD_TIMEOUT = 30 * 60 * 1000;
+// Only the release API and the assets it points at may be fetched. The
+// loopback host serves the mock release server used by the test.
+const ALLOWED_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  '127.0.0.1'
+]);
 
 function parseArgs(argv) {
   const options = { command: argv[0], repo: REPO, api: API, current: '', out: '' };
@@ -35,7 +44,11 @@ function parseArgs(argv) {
 }
 
 async function fetchJson(url) {
-  const response = await fetch(url, {
+  const target = new URL(url);
+  if (!ALLOWED_HOSTS.has(target.hostname)) {
+    throw new Error('refusing to fetch ' + target.hostname);
+  }
+  const response = await fetch(target, {
     headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'native-vscode-update' },
     signal: AbortSignal.timeout(TIMEOUT)
   });
@@ -90,9 +103,19 @@ async function download(options) {
   const manifest = await readManifest(release);
   const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
   if (!asset) throw new Error('release has no ' + manifest.artifact.file);
-  const target = path.resolve(options.out || path.join(process.cwd(), manifest.artifact.file));
+  // The artifact lands in the current directory. A name that tries to leave
+  // it is refused before anything is written.
+  const base = path.resolve(process.cwd()) + path.sep;
+  const target = path.resolve(base, String(options.out || manifest.artifact.file || ''));
+  if (!target.startsWith(base)) {
+    throw new Error('the output must stay inside ' + base);
+  }
   const part = target + '.part';
-  const response = await fetch(asset.browser_download_url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
+  const source = new URL(asset.browser_download_url);
+  if (!ALLOWED_HOSTS.has(source.hostname)) {
+    throw new Error('refusing to fetch ' + source.hostname);
+  }
+  const response = await fetch(source, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
   if (!response.ok) throw new Error('download failed with status ' + response.status);
   const digest = crypto.createHash('sha256');
   let bytes = 0;

@@ -117,10 +117,10 @@ Get-FileHash native-vscode/release/native-vscode-0.3.0-win32-x64.zip -Algorithm 
 要自己下载并校验时，用同一个脚本走 fail-closed 路径：
 
 ```powershell
-& native-vscode/dist/vendor/vscode-server/node.exe native-vscode/dist/scripts/update.cjs download --out .\native-vscode-0.4.0-win32-x64.zip
+& native-vscode/dist/vendor/vscode-server/node.exe native-vscode/dist/scripts/update.cjs download --out native-vscode-0.4.0-win32-x64.zip
 ```
 
-脚本先写 `.part`，再比对字节数与 SHA-256；任一不符就删掉 `.part` 并以非零码退出，不留下成品。
+脚本先写 `.part`，再比对字节数与 SHA-256；任一不符就删掉 `.part` 并以非零码退出，不留下成品。产物只写进当前目录，`--out` 只能是目录内的文件名；脚本也只访问 GitHub 发布 API 与其指向的资产地址。
 
 ## 安装 / 升级 / 回滚
 
