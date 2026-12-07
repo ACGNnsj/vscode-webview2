@@ -19,6 +19,8 @@ pub mod launch;
 pub mod management;
 #[cfg(windows)]
 pub mod native_io;
+#[cfg(windows)]
+pub mod permissions;
 pub mod process_tree;
 pub mod relay;
 #[cfg(windows)]

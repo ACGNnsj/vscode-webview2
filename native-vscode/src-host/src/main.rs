@@ -258,6 +258,11 @@ impl App {
                 return;
             }
         };
+        // Chromium would otherwise show its own permission prompt for APIs
+        // such as the Local Font Access API and leave the page pending.
+        if let Err(error) = native_vscode_host::permissions::install(&webview) {
+            eprintln!("answer WebView2 permission requests: {error}");
+        }
         let native_io = match self.backend.native_io.attach(
             &webview,
             {
