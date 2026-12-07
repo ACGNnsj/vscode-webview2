@@ -349,6 +349,12 @@ async function main() {
   registered.at(-1)[1](external);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(revealed, [external.path]);
+  // The Command Palette passes no resource, so the active editor is revealed.
+  const activeEditor = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/active.txt' };
+  vscode.window.activeTextEditor = { document: { uri: activeEditor } };
+  registered.at(-1)[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(revealed, [external.path, activeEditor.path]);
   console.log('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal and drop checks passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

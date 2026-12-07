@@ -50,10 +50,10 @@ use windows::{
             IO::IO_STATUS_BLOCK,
         },
         UI::Shell::{
-            FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-            SHCreateItemFromParsingName, ShellExecuteW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-            SIGDN_FILESYSPATH,
+            Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
+            IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
+            FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
         },
         UI::WindowsAndMessaging::SW_SHOWNORMAL,
     },
@@ -923,10 +923,10 @@ impl NativeIo {
     }
 
     /// Resolves a shell path the page sends back ("/d:/work/a.txt") to a local path.
+    /// The page sends a URI path component, which is already decoded, so a literal
+    /// "report%20final.txt" keeps its percent signs.
     fn local_path(text: &str) -> Option<PathBuf> {
-        let rest = text.strip_prefix('/')?;
-        let decoded = decode_percent(rest).unwrap_or_else(|| rest.to_owned());
-        let path = PathBuf::from(decoded.replace('/', "\\"));
+        let path = PathBuf::from(text.strip_prefix('/')?.replace('/', "\\"));
         path.is_absolute().then_some(path)
     }
 
@@ -942,6 +942,20 @@ impl NativeIo {
         let mask = FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM;
         unsafe {
             dialog.SetOptions(mask)?;
+        }
+        let filters = dialog_filters(options);
+        if !filters.is_empty() {
+            let specs: Vec<COMDLG_FILTERSPEC> = filters
+                .iter()
+                .map(|(name, pattern)| COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(name.as_ptr()),
+                    pszSpec: PCWSTR(pattern.as_ptr()),
+                })
+                .collect();
+            // SAFETY: every name and pattern outlives the call in `filters`.
+            unsafe {
+                dialog.SetFileTypes(&specs)?;
+            }
         }
         if let Some(default) = options["defaultUri"]["path"]
             .as_str()
@@ -982,6 +996,13 @@ impl NativeIo {
     /// Opens Explorer with the file selected. Only the workspace and granted files qualify.
     fn reveal(&self, text: &str) -> io::Result<()> {
         let path = Self::local_path(text).ok_or_else(|| denied("invalid reveal path"))?;
+        // The root and the grants are stored in final-path form, so resolve the
+        // requested file the same way before comparing the two forms.
+        let file = open_no_follow(&path, OpenOptions::new().read(true))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let path = final_path(&file)?;
         let granted = self
             .external
             .lock()
@@ -990,9 +1011,6 @@ impl NativeIo {
             .any(|grant| grant == &path);
         if !path.starts_with(self.root.as_path()) && !granted {
             return Err(denied("reveal outside the selected workspace"));
-        }
-        if !path.is_file() {
-            return Err(io::ErrorKind::NotFound.into());
         }
         let mut argument: Vec<u16> = "/select,".encode_utf16().collect();
         argument.extend(path.as_os_str().encode_wide());
@@ -1176,6 +1194,41 @@ fn picker_cancelled(error: &windows::core::Error) -> bool {
 
 fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+/// Turns the page's `filters` into native file-type pairs. A filter with no
+/// usable extension is dropped, so a missing `filters` leaves the dialog open.
+fn dialog_filters(options: &Value) -> Vec<(Vec<u16>, Vec<u16>)> {
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    options["filters"]
+        .as_array()
+        .map(|filters| {
+            filters
+                .iter()
+                .filter_map(|filter| {
+                    let patterns: Vec<String> = filter["extensions"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|ext| ext.trim_start_matches('.'))
+                        .filter(|ext| !ext.is_empty())
+                        .map(|ext| {
+                            if ext == "*" {
+                                "*.*".to_owned()
+                            } else {
+                                format!("*.{ext}")
+                            }
+                        })
+                        .collect();
+                    if patterns.is_empty() {
+                        return None;
+                    }
+                    let name = filter["name"].as_str().unwrap_or("Files");
+                    Some((wide(name), wide(&patterns.join(";"))))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn validate_name(name: &str) -> io::Result<()> {
@@ -1687,6 +1740,29 @@ mod tests {
         })();
         let cleanup = fs::remove_dir_all(&root).and_then(|_| fs::remove_dir_all(&external));
         result.and(cleanup)
+    }
+
+    #[test]
+    fn keeps_literal_percent_sequences_in_shell_paths() {
+        let path = NativeIo::local_path("/d:/work/report%20final.txt").expect("path");
+        assert_eq!(path, Path::new("d:\\work\\report%20final.txt"));
+        assert!(NativeIo::local_path("relative.txt").is_none());
+    }
+
+    #[test]
+    fn maps_page_filters_to_native_file_types() {
+        let options = json!({"filters": [
+            {"name": "All Files", "extensions": ["*"]},
+            {"name": "Text", "extensions": [".txt", "md"]},
+            {"name": "No Extension", "extensions": [""]}
+        ]});
+        let filters = dialog_filters(&options);
+        let text =
+            |pair: &(Vec<u16>, Vec<u16>)| String::from_utf16_lossy(&pair.1[..pair.1.len() - 1]);
+        assert_eq!(filters.len(), 2);
+        assert_eq!(text(&filters[0]), "*.*");
+        assert_eq!(text(&filters[1]), "*.txt;*.md");
+        assert!(dialog_filters(&json!({})).is_empty());
     }
 
     #[test]

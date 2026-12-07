@@ -668,18 +668,8 @@ impl Data {
         )
     }
 
-    /// Resolve a file-service resource to a local path. Workspace files stay writable,
-    /// the vendor tree stays read-only, and an individually granted external file is
-    /// readable and writable only as a whole file, never renamed or replaced.
-    fn authorized_path(
-        state: &Path,
-        vendor: &Path,
-        authority: &str,
-        external: &ExternalFiles,
-        resource: &Value,
-        write: bool,
-        external_write: bool,
-    ) -> Result<PathBuf> {
+    /// Decode the request path of a file-service resource.
+    fn request_path(resource: &Value, authority: &str) -> Result<String> {
         let denied = || {
             Error::new(
                 ErrorKind::PermissionDenied,
@@ -702,24 +692,67 @@ impl Data {
         let encoded = resource["path"]
             .as_str()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "URI path missing"))?;
-        let decoded_path;
-        let path = match decode_percent(encoded) {
-            Some(decoded) => {
-                decoded_path = decoded;
-                decoded_path.as_str()
-            }
-            None => encoded,
-        };
+        let path = decode_percent(encoded).unwrap_or_else(|| encoded.to_owned());
         let query = resource.get("query").and_then(Value::as_str).unwrap_or("");
-        let decoded;
-        let path = if query.is_empty() {
-            path
-        } else if path == "/vscode-resource" {
-            decoded = request_resource_path(query).ok_or_else(denied)?;
-            decoded.as_str()
-        } else {
-            return Err(denied());
+        if query.is_empty() {
+            return Ok(path);
+        }
+        if path == "/vscode-resource" {
+            return request_resource_path(query).ok_or_else(denied);
+        }
+        Err(denied())
+    }
+
+    /// A granted Save As target does not exist yet, and the file service stats its
+    /// parent directory before writing. Only that one directory qualifies here.
+    fn grant_parent(
+        authority: &str,
+        external: &ExternalFiles,
+        resource: &Value,
+    ) -> Result<Option<PathBuf>> {
+        let path = Self::request_path(resource, authority)?;
+        for grant in external.lock().unwrap().iter() {
+            let Some(parent) = grant.parent() else {
+                continue;
+            };
+            let parent_uri = uri(parent, authority);
+            let Some(parent_path) = parent_uri["path"].as_str() else {
+                continue;
+            };
+            let same = if cfg!(windows) {
+                path.eq_ignore_ascii_case(parent_path)
+            } else {
+                path == parent_path
+            };
+            if same
+                && matches!(leaf_metadata(grant), Err(error) if error.kind() == ErrorKind::NotFound)
+            {
+                return Ok(Some(parent.to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a file-service resource to a local path. Workspace files stay writable,
+    /// the vendor tree stays read-only, and an individually granted external file is
+    /// readable and writable only as a whole file, never renamed or replaced.
+    fn authorized_path(
+        state: &Path,
+        vendor: &Path,
+        authority: &str,
+        external: &ExternalFiles,
+        resource: &Value,
+        write: bool,
+        external_write: bool,
+    ) -> Result<PathBuf> {
+        let denied = || {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "resource outside advertised filesystem roots",
+            )
         };
+        let path = Self::request_path(resource, authority)?;
+        let path = path.as_str();
         for root in [state, vendor] {
             let root_uri = uri(root, authority);
             let prefix = root_uri["path"].as_str().ok_or_else(denied)?;
@@ -874,7 +907,17 @@ impl Data {
             return Err(invalid());
         }
         let write = matches!(method, "writeFile" | "mkdir" | "rename" | "delete");
-        let path = self.path(&args[0], write, method == "writeFile")?;
+        let path = match self.path(&args[0], write, method == "writeFile") {
+            Ok(path) => path,
+            // The file service stats the parent of a Save As target before writing.
+            Err(error) if method == "stat" && error.kind() == ErrorKind::PermissionDenied => {
+                match Self::grant_parent(&self.authority, &self.external, args[0].json()?)? {
+                    Some(parent) => parent,
+                    None => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         let locked = || LockedPath::new(&path, false);
         let boolean = |value: &Value, key: &str| value[key].as_bool().ok_or_else(invalid);
         let result = match method {
@@ -1282,6 +1325,27 @@ mod tests {
             &state, &vendor, authority, &external, &resource, false, false,
         );
         assert_eq!(read.expect_err("missing read").kind(), ErrorKind::NotFound);
+
+        // The file service stats the parent before writing a target that does not
+        // exist yet, so that one directory must resolve without granting siblings.
+        let parent = uri(target.parent().expect("parent"), authority);
+        let granted = Data::grant_parent(authority, &external, &parent)
+            .expect("parent grant")
+            .expect("granted parent");
+        assert_eq!(granted.as_path(), target.parent().unwrap());
+        let sibling = uri(&root.join("sibling.txt"), authority);
+        assert!(
+            Data::grant_parent(authority, &external, &sibling)
+                .expect("sibling lookup")
+                .is_none(),
+            "only the granted target's own directory qualifies"
+        );
+        assert_eq!(
+            Data::authorized_path(&state, &vendor, authority, &external, &parent, false, false)
+                .expect_err("parent is not a granted file")
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

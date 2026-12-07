@@ -40,6 +40,20 @@ pub fn rewrite_native_save_dialog(script: &str) -> Result<String> {
     Ok(script.replacen(seam, "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(o);return a?L.revive(a):void 0}if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);", 1))
 }
 
+/// Editor Save As calls `pickFileToSave`, not `showSaveDialog`, so the native
+/// dialog needs its own branch there too.
+pub fn rewrite_native_save_pick(script: &str) -> Result<String> {
+    // ponytail: pinned 661626d0 save-pick seam; reverify when updating VS Code.
+    let seam = "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench save-pick seam",
+        ));
+    }
+    Ok(script.replacen(seam, "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(i);return a?L.revive(a):void 0}if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);", 1))
+}
+
 pub fn rewrite_native_open_file(script: &str) -> Result<String> {
     // ponytail: pinned 661626d0 open-file seam; reverify when updating VS Code.
     let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";

@@ -67,7 +67,10 @@
           });
       }
       const reveal = (resource) => {
-        const path = resource?.path ?? resource?.fsPath;
+        // The Command Palette invokes this without a resource, so fall back to the
+        // editor the user is looking at.
+        const target = resource ?? vscode.window.activeTextEditor?.document?.uri;
+        const path = target?.path ?? target?.fsPath;
         if (!path) return;
         // The page owns the native channel; the extension host only forwards.
         channel.postMessage(message('reveal', { path: String(path) }));
