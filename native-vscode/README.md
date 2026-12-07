@@ -81,7 +81,7 @@ $env:VSCODE_DATA = "$env:LOCALAPPDATA\vscode-webview2"
 
 ## 插件管理
 
-扩展页直接使用官方构建中的 Marketplace 配置。可搜索、安装、选择历史版本和卸载；Rust 通过官方 Server CLI 写入数据根下的 `rust-host/extensions` 目录（默认 `.srv-data/rust-host/extensions`），工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
+扩展页读取本仓 OSS 构建的 product.json，其 extensionsGallery 为空，因此扩展页没有市场搜索框、不能浏览或安装扩展；安装历史版本走宿主转发的官方 Server CLI（native-vscode/src-host/src/service_data.rs:351-354、:437-446），Rust 把扩展写入数据根下的 `rust-host/extensions` 目录（默认 `.srv-data/rust-host/extensions`），工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
 
 `Extensions: Install from VSIX...` 直接在窗口里选中本地 .vsix 即可安装：Rust 只读取压缩包里的 `extension/package.json` 供 Workbench 预览，落盘交给官方 Server CLI，因此安装结果、索引与商店安装完全一致。安装后需重载窗口才会激活新扩展。
 
@@ -109,6 +109,18 @@ Get-FileHash native-vscode/release/native-vscode-0.3.0-win32-x64.zip -Algorithm 
 # 解压到空目录后，宿主与 vendor、scripts 同级，直接运行
 & .\native-vscode.exe D:\work\my-project
 ```
+
+## 手动升级
+
+启动时宿主在后台跑 `scripts/update.cjs check`：GitHub Releases API 只用来定位最新 release，版本、大小与 SHA-256 一律取自该 release 的 `release-manifest.json`。有新版时工作台弹通知并给出状态栏入口；离线、超时或 manifest 非法时静默跳过，不影响启动。
+
+要自己下载并校验时，用同一个脚本走 fail-closed 路径：
+
+```powershell
+& native-vscode/dist/vendor/vscode-server/node.exe native-vscode/dist/scripts/update.cjs download --out native-vscode-0.4.0-win32-x64.zip
+```
+
+脚本先写 `.part`，再比对字节数与 SHA-256；任一不符就删掉 `.part` 并以非零码退出，不留下成品。产物只写进当前目录，`--out` 只能是目录内的文件名；脚本也只访问 GitHub 发布 API 与其指向的资产地址。
 
 ## 安装 / 升级 / 回滚
 

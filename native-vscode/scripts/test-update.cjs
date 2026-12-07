@@ -1,0 +1,134 @@
+'use strict';
+// Exercises the update helper against a local mock release server.
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+
+const script = path.join(__dirname, 'update.cjs');
+const payload = Buffer.from('native-vscode release payload');
+const digest = crypto.createHash('sha256').update(payload).digest('hex');
+const repo = 'mock/native-vscode';
+
+// The helper runs in its own process so this one keeps serving the mock
+// release server while the helper is exercised.
+function run(args, cwd) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stdout, stderr }));
+  });
+}
+
+async function answer(result) {
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+async function main() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'native-vscode-update-'));
+  const target = path.join(directory, 'artifact.zip');
+  // The staging file carries a random name, so the test looks for
+  // leftovers instead of a fixed path.
+  const staging = () => fs.readdirSync(directory).filter(name => name.endsWith('.part'));
+  const good = { version: '9.9.9', artifact: { file: 'native-vscode-9.9.9-win32-x64.zip', bytes: payload.length, sha256: digest } };
+  let manifest = good;
+  let base = '';
+  const server = http.createServer((request, response) => {
+    if (request.url.endsWith('/releases/latest')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        tag_name: 'v9.9.9',
+        assets: [
+          // The API digest is deliberately wrong: the manifest is the authority.
+          { name: 'release-manifest.json', browser_download_url: base + '/release-manifest.json', digest: 'sha256:' + 'b'.repeat(64), size: 1 },
+          { name: 'native-vscode-9.9.9-win32-x64.zip', browser_download_url: base + '/artifact.zip' }
+        ]
+      }));
+      return;
+    }
+    if (request.url === '/release-manifest.json') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
+      return;
+    }
+    if (request.url === '/artifact.zip') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      response.end(payload);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  base = 'http://127.0.0.1:' + server.address().port;
+  try {
+    const same = await answer(await run(['check', '--current', '9.9.9', '--repo', repo, '--api-base', base], directory));
+    assert.equal(same.update, false, 'the same version is not an update');
+
+    const older = await answer(await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory));
+    assert.equal(older.update, true);
+    assert.equal(older.version, '9.9.9');
+    assert.equal(older.sha256, digest, 'the hash comes from the manifest');
+    assert.equal(older.bytes, payload.length, 'the size comes from the manifest');
+    assert.match(older.url, /artifact[.]zip$/);
+
+    const newer = await answer(await run(['check', '--current', '10.0.0', '--repo', repo, '--api-base', base], directory));
+    assert.equal(newer.update, false, 'a newer local build is not an update');
+
+    const offline = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', 'http://127.0.0.1:1'], directory);
+    assert.notEqual(offline.status, 0, 'an offline check fails');
+    assert.equal(offline.stdout, '', 'an offline check stays silent');
+
+    manifest = 'not json';
+    const broken = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory);
+    assert.notEqual(broken.status, 0, 'a broken manifest fails');
+    assert.equal(broken.stdout, '', 'a broken manifest stays silent');
+    manifest = good;
+
+    const downloaded = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
+    assert.equal(downloaded.status, 0, downloaded.stderr);
+    assert.deepEqual(fs.readFileSync(target), payload);
+    assert.deepEqual(staging(), [], 'the staging file is gone');
+
+    fs.rmSync(target, { force: true });
+    manifest = { version: good.version, artifact: { ...good.artifact, sha256: 'c'.repeat(64) } };
+    const wrongHash = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
+    assert.notEqual(wrongHash.status, 0, 'a wrong hash fails');
+    assert.deepEqual(staging(), [], 'the staging file is deleted');
+    assert.equal(fs.existsSync(target), false, 'nothing is published');
+
+    manifest = { version: good.version, artifact: { ...good.artifact, bytes: payload.length + 1 } };
+    const wrongSize = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
+    assert.notEqual(wrongSize.status, 0, 'a wrong size fails');
+    assert.deepEqual(staging(), [], 'the staging file is deleted');
+    assert.equal(fs.existsSync(target), false, 'nothing is published');
+
+    const folder = path.join(directory, 'folder');
+    fs.mkdirSync(folder);
+    const blocked = await run(['download', '--repo', repo, '--api-base', base, '--out', 'folder'], directory);
+    assert.notEqual(blocked.status, 0, 'an output that is a directory fails');
+    assert.deepEqual(staging(), [], 'the staging file is deleted');
+
+    const escaped = await run(['download', '--repo', repo, '--api-base', base, '--out', '../escape.zip'], directory);
+    assert.notEqual(escaped.status, 0, 'an output outside the directory fails');
+    assert.equal(fs.existsSync(path.join(directory, '..', 'escape.zip')), false, 'nothing is written outside');
+  } finally {
+    server.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+  console.log('Update check, manifest authority and fail-closed download checks passed');
+}
+
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

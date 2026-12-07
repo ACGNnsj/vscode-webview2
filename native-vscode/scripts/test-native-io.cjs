@@ -259,10 +259,15 @@ async function main() {
   await new Promise(queueMicrotask);
   assert.deepEqual(opened, []);
   const module = { exports: {} };
-  const fromCalls = [];
-  const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }) },
+  const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [];
+  let updateChoice = 'Download';
+  const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }), parse(value) { parsed.push(value); return value; } },
     commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); } },
-    window: { showWarningMessage(text) { warnings.push(text); } },
+    env: { openExternal(value) { openedExternally.push(value); }, clipboard: { writeText(value) { copied.push(value); } } },
+    StatusBarAlignment: { Right: 2 },
+    window: { showWarningMessage(text) { warnings.push(text); },
+      showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
+      createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; } },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
   const context = { subscriptions: [] };
@@ -289,6 +294,27 @@ async function main() {
   module.exports.activate(context);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(opened.slice(4), [uri('/restart.bin'), restartedExternal], 'a drop queued during extension restart must open after the next ready');
+  const update = { kind: 'native-io-update', channel, version: '9.9.9', sha256: 'a'.repeat(64), bytes: 321, url: 'https://example.invalid/native-vscode.zip', command: 'node.exe update.cjs download' };
+  webviewListeners.message({ data: update });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(statusItems.length, 1, 'a newer release must leave one status bar entry');
+  assert.match(statusItems[0].text, /9[.]9[.]9/);
+  assert.equal(statusItems[0].shown, true);
+  assert.equal(statusItems[0].command.command, 'vscode.open');
+  assert.equal(statusItems[0].command.arguments.length, 1);
+  assert.equal(statusItems[0].command.arguments[0], update.url);
+  assert.equal(infos.length, 1, 'a newer release must raise exactly one toast');
+  assert.match(infos[0][0], /9[.]9[.]9/);
+  assert.equal(infos[0][1].length, 2);
+  assert.equal(infos[0][1][0], 'Download');
+  assert.deepEqual(openedExternally, [update.url]);
+  webviewListeners.message({ data: update });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(infos.length, 1, 'the same release must not raise a second toast');
+  updateChoice = 'Copy SHA-256';
+  webviewListeners.message({ data: { ...update, sha256: 'b'.repeat(64) } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(copied, ['b'.repeat(64)]);
   const disposedEvents = [];
   provider.onDidChangeFile(value => disposedEvents.push(...value));
   const disposing = provider.readFile(uri('/chunk/dispose'));

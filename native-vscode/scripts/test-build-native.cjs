@@ -24,6 +24,7 @@ async function main() {
     assert.ok(build.REQUIRED_FILES.includes('runtime-manifest.json'));
     assert.ok(build.REQUIRED_FILES.includes('launch.cmd'));
     assert.ok(build.REQUIRED_FILES.includes('scripts/prepare-runtime.ps1'));
+    assert.ok(build.REQUIRED_FILES.includes('scripts/update.cjs'));
 
     const cachedSource = path.join(root, 'cached-source');
     await fs.mkdir(cachedSource, { recursive: true });

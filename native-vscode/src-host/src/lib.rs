@@ -25,6 +25,7 @@ pub mod relay;
 pub mod service_data;
 #[cfg(windows)]
 pub mod terminal;
+pub mod update;
 pub mod vsda;
 pub mod vsix;
 pub mod workbench_html;

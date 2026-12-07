@@ -1,0 +1,161 @@
+'use strict';
+// Checks the published release manifest and, on request, downloads the matching
+// artifact with a fail-closed size and SHA-256 verification.
+//
+// The GitHub Releases API only locates the latest release; the version, size
+// and hash always come from the release manifest itself.
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+
+const REPO = 'ACGNnsj/vscode-webview2';
+const API = 'https://api.github.com';
+const MANIFEST = 'release-manifest.json';
+const TIMEOUT = 10000;
+// The artifact is hundreds of megabytes, so the download gets its own budget.
+const DOWNLOAD_TIMEOUT = 30 * 60 * 1000;
+// Only the release API and the assets it points at may be fetched. The
+// loopback host serves the mock release server used by the test.
+const ALLOWED_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  '127.0.0.1'
+]);
+
+function parseArgs(argv) {
+  const options = { command: argv[0], repo: REPO, api: API, current: '', out: '' };
+  for (let index = 1; index < argv.length; index++) {
+    const flag = argv[index];
+    const value = argv[index + 1];
+    if (value === undefined) throw new Error('missing value for ' + flag);
+    if (flag === '--repo') { options.repo = value; index++; }
+    else if (flag === '--api-base') { options.api = value; index++; }
+    else if (flag === '--current') { options.current = value; index++; }
+    else if (flag === '--out') { options.out = value; index++; }
+    else throw new Error('unknown option: ' + flag);
+  }
+  if (!options.command) throw new Error('usage: update.cjs <check|download> [options]');
+  return options;
+}
+
+async function fetchJson(url) {
+  const target = new URL(url);
+  if (!ALLOWED_HOSTS.has(target.hostname)) {
+    throw new Error('refusing to fetch ' + target.hostname);
+  }
+  const response = await fetch(target, {
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'native-vscode-update' },
+    signal: AbortSignal.timeout(TIMEOUT)
+  });
+  if (!response.ok) throw new Error('request failed with status ' + response.status);
+  return response.json();
+}
+
+async function latestRelease(options) {
+  return fetchJson(options.api + '/repos/' + options.repo + '/releases/latest');
+}
+
+async function readManifest(release) {
+  const asset = (release.assets || []).find(item => item.name === MANIFEST);
+  if (!asset) throw new Error('release has no ' + MANIFEST);
+  const manifest = await fetchJson(asset.browser_download_url);
+  const artifact = manifest && manifest.artifact;
+  if (!manifest || typeof manifest.version !== 'string' || !manifest.version) throw new Error('manifest has no version');
+  if (!artifact || !/^[0-9a-f]{64}$/.test(String(artifact.sha256))) throw new Error('manifest has no artifact sha256');
+  if (!Number.isSafeInteger(artifact.bytes) || artifact.bytes <= 0) throw new Error('manifest has no artifact size');
+  return manifest;
+}
+
+// A newer release has the higher version; pre-release suffixes are ignored.
+function compareVersions(left, right) {
+  const parts = value => String(value).split('-')[0].split('.').map(part => Number.parseInt(part, 10) || 0);
+  const a = parts(left);
+  const b = parts(right);
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    const difference = (a[index] || 0) - (b[index] || 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+async function check(options) {
+  const release = await latestRelease(options);
+  const manifest = await readManifest(release);
+  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
+  const result = {
+    update: compareVersions(manifest.version, options.current) > 0,
+    version: manifest.version,
+    sha256: manifest.artifact.sha256,
+    bytes: manifest.artifact.bytes,
+    url: asset ? asset.browser_download_url : ''
+  };
+  process.stdout.write(JSON.stringify(result));
+  return result;
+}
+
+async function download(options) {
+  const release = await latestRelease(options);
+  const manifest = await readManifest(release);
+  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
+  if (!asset) throw new Error('release has no ' + manifest.artifact.file);
+  // The artifact lands in the current directory. A name that tries to leave
+  // it is refused before anything is written.
+  const base = path.resolve(process.cwd()) + path.sep;
+  const target = path.resolve(base, String(options.out || manifest.artifact.file || ''));
+  if (!target.startsWith(base)) {
+    throw new Error('the output must stay inside ' + base);
+  }
+  // Every run stages under its own name, so two runs cannot publish
+  // bytes they did not hash.
+  const part = target + '.' + crypto.randomBytes(8).toString('hex') + '.part';
+  const source = new URL(asset.browser_download_url);
+  if (!ALLOWED_HOSTS.has(source.hostname)) {
+    throw new Error('refusing to fetch ' + source.hostname);
+  }
+  const response = await fetch(source, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
+  if (!response.ok) throw new Error('download failed with status ' + response.status);
+  const digest = crypto.createHash('sha256');
+  let bytes = 0;
+  const counter = new Transform({
+    transform(chunk, encoding, callback) {
+      digest.update(chunk);
+      bytes += chunk.length;
+      callback(null, chunk);
+    }
+  });
+  try {
+    await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part));
+    const hash = digest.digest('hex');
+    if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
+      // Fail closed: the artifact is rejected, so nothing is published.
+      throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
+    }
+    fs.renameSync(part, target);
+    process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash }));
+  } finally {
+    // The staging file never survives this call, not even when the
+    // publication fails.
+    fs.rmSync(part, { force: true });
+  }
+}
+
+async function main(argv) {
+  const options = parseArgs(argv);
+  if (options.command === 'check') return check(options);
+  if (options.command === 'download') return download(options);
+  throw new Error('unknown command: ' + options.command);
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { compareVersions, main };
