@@ -7,21 +7,23 @@ const fs = require('node:fs/promises');
 const { createReadStream } = require('node:fs');
 const path = require('node:path');
 
-const VERSION = '1.148.0';
-const COMMIT = '661626d0e72f97806550790a98fb87116c9db825';
+const VERSION = '1.149.0';
+const COMMIT = 'fd90a6deb021003d28f232fd2199a70348aa3d28';
 const REFERENCE_COMMIT = '26b5cb1825f3168638e1d34e169cfcfdd7274b50';
 const PNPM = '12.16.0';
-const NODE_VERSION = '24.22.1';
+const NODE_VERSION = '24.22.3';
 const CARGO_TARGET = 'x86_64-pc-windows-msvc';
 // The build tool and the shipped runtime are the same official Node.js release.
 const NODE = {
   name: 'node',
   url: `https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip`,
   file: `node-v${NODE_VERSION}-win-x64.zip`,
-  sha256: 'd2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5',
+  // nodejs.org frequently times out from mainland networks; the mirror is the same bytes.
+  mirrors: [`https://registry.npmmirror.com/-/binary/node/v${NODE_VERSION}/node-v${NODE_VERSION}-win-x64.zip`],
+  sha256: 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f',
 };
 // win-x64/node.exe, as pinned by upstream build/checksums/nodejs.txt.
-const NODE_EXE_SHA256 = 'd702daa815eabbff763c7d3808e235cf031cf2ca70211b56847bc72f51e240e5';
+const NODE_EXE_SHA256 = '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6';
 const SERVER_FOLDER = 'vscode-reh-win32-x64';
 const WEB_FOLDER = 'vscode-web';
 // Dependency installs skip lifecycle scripts; compile only the native modules the
@@ -164,7 +166,7 @@ async function download(input, directory) {
   await fs.mkdir(directory, { recursive: true });
   const args = ['-fL', '--retry', '10', '--retry-all-errors', '--retry-delay', '2', '--connect-timeout', '30', '--speed-limit', '1', '--speed-time', '60', '--output', file];
   // The mirrors serve the same bytes; the pinned SHA-256 is what actually authenticates the archive.
-  for (const url of [input.url, ...(input.mirrors || [])]) {
+  for (const url of [...(input.mirrors || []), input.url]) {
     try {
       await run('curl.exe', ['-C', '-', ...args, url], directory);
     } catch {

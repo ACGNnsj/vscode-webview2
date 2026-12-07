@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+### Changed
+
+- Track VS Code 1.149.0 (commit `fd90a6deb021003d28f232fd2199a70348aa3d28`): the Web payload, the Windows x64 Server payload and the compiled test reference all come from the new upstream, and the native Workbench seams (workspace provider, glob parser, 64 MiB read limit) are re-anchored to the renamed upstream identifiers.
+- Pinned Node runtime downloads fall back to mirrors when the primary host is unreachable, still verifying the pinned SHA-256.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
@@ -63,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.1
+[0.3.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.1.0
