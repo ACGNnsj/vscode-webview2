@@ -28,6 +28,18 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
     Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
 }
 
+pub fn rewrite_native_save_dialog(script: &str) -> Result<String> {
+    // ponytail: pinned 661626d0 save-dialog seam; reverify when updating VS Code.
+    let seam = "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench save-dialog seam",
+        ));
+    }
+    Ok(script.replacen(seam, "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(o);return a?L.revive(a):void 0}if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);", 1))
+}
+
 pub fn rewrite_native_open_file(script: &str) -> Result<String> {
     // ponytail: pinned 661626d0 open-file seam; reverify when updating VS Code.
     let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";

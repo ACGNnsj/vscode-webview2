@@ -756,8 +756,19 @@ impl Data {
                 path == grant_path
             };
             if matches {
-                if !leaf_metadata(grant)?.is_file() {
-                    return Err(denied());
+                // A Save As target is granted before it exists, so only the whole-file
+                // write may create it; every other operation still needs a real file.
+                let existing = match leaf_metadata(grant) {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) if error.kind() == ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                match existing {
+                    Some(metadata) if !metadata.is_file() => return Err(denied()),
+                    Some(_) => {}
+                    // Only a whole-file write may create the granted target.
+                    None if !write => return Err(ErrorKind::NotFound.into()),
+                    None => {}
                 }
                 if write && !external_write {
                     return Err(denied());
@@ -1238,6 +1249,39 @@ mod tests {
             read.expect_err("ungranted read").kind(),
             ErrorKind::PermissionDenied
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_granted_save_target_may_be_created_but_not_renamed() {
+        let root = scratch("save-target");
+        let state = root.join("state");
+        let vendor = root.join("vendor");
+        fs::create_dir_all(&state).expect("state");
+        fs::create_dir_all(&vendor).expect("vendor");
+        let target = root.join("new-file.txt");
+        let external = ExternalFiles::default();
+        external.lock().expect("grants").push(target.clone());
+        let authority = "localhost:12345";
+        let resource = uri(&target, authority);
+
+        let create =
+            Data::authorized_path(&state, &vendor, authority, &external, &resource, true, true);
+        assert_eq!(create.expect("save target").as_path(), target.as_path());
+
+        let rename = Data::authorized_path(
+            &state, &vendor, authority, &external, &resource, true, false,
+        );
+        assert_eq!(
+            rename.expect_err("rename").kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let read = Data::authorized_path(
+            &state, &vendor, authority, &external, &resource, false, false,
+        );
+        assert_eq!(read.expect_err("missing read").kind(), ErrorKind::NotFound);
 
         let _ = fs::remove_dir_all(&root);
     }

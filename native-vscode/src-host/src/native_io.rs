@@ -24,7 +24,7 @@ use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
 };
 use windows::{
-    core::{Interface, HSTRING, PWSTR},
+    core::{w, Interface, HSTRING, PCWSTR, PWSTR},
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
@@ -50,9 +50,12 @@ use windows::{
             IO::IO_STATUS_BLOCK,
         },
         UI::Shell::{
-            FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, SIGDN_FILESYSPATH,
+            FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+            SHCreateItemFromParsingName, ShellExecuteW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+            SIGDN_FILESYSPATH,
         },
+        UI::WindowsAndMessaging::SW_SHOWNORMAL,
     },
 };
 use wry::{
@@ -299,6 +302,24 @@ impl NativeIo {
 
     pub fn external_files(&self) -> ExternalFiles {
         self.external.clone()
+    }
+
+    /// Grants one save target so the Workbench can create it before it exists.
+    pub fn register_external_target(&self, path: &Path, authority: &str) -> io::Result<Value> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _locked = LockedPath::new(parent, false)?;
+        if let Ok(metadata) = leaf_metadata(path) {
+            if !metadata.is_file() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let path = final_path(&open_dir(parent)?)?.join(name);
+        let mut grants = self.external.lock().unwrap();
+        if !grants.contains(&path) {
+            grants.push(path.clone());
+        }
+        Ok(uri(&path, authority))
     }
 
     pub fn register_external_file(&self, path: &Path, authority: &str) -> io::Result<Value> {
@@ -642,6 +663,7 @@ impl NativeIo {
         webview: &WebView,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
         open_files: impl Fn(String, bool) + Send + 'static,
+        save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
     ) -> windows::core::Result<Registration> {
         let state = self.clone();
@@ -686,6 +708,19 @@ impl NativeIo {
                 // A modal shell dialog must not run inside WebMessageReceived:
                 // WebView2 waits for this callback before continuing its UI work.
                 open_files(id.to_owned(), data["multiple"].as_bool().unwrap_or(false));
+            } else if kind == "native-io-save-file" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                // A modal shell dialog must not run inside WebMessageReceived.
+                save_request(id.to_owned(), data.clone());
+            } else if kind == "native-io-reveal" {
+                let Some(path) = data["path"].as_str() else {
+                    return Ok(());
+                };
+                if let Err(error) = state.reveal(path) {
+                    eprintln!("reveal in explorer: {error}");
+                }
             } else if kind == "native-io-drop" {
                 let result = state.drop_paths(&args).map(|(paths, resources)| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources}));
                 match result {
@@ -885,6 +920,100 @@ impl NativeIo {
                 Ok(PathBuf::from(take_pwstr(path)))
             })
             .collect()
+    }
+
+    /// Resolves a shell path the page sends back ("/d:/work/a.txt") to a local path.
+    fn local_path(text: &str) -> Option<PathBuf> {
+        let rest = text.strip_prefix('/')?;
+        let decoded = decode_percent(rest).unwrap_or_else(|| rest.to_owned());
+        let path = PathBuf::from(decoded.replace('/', "\\"));
+        path.is_absolute().then_some(path)
+    }
+
+    /// Native Save As. Returns the chosen path, or None when the user cancels.
+    fn save_file(
+        &self,
+        controller: &ICoreWebView2Controller,
+        options: &Value,
+    ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+        // SAFETY: App::user_event calls this on the WebView's UI apartment.
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
+        let mask = FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM;
+        unsafe {
+            dialog.SetOptions(mask)?;
+        }
+        if let Some(default) = options["defaultUri"]["path"]
+            .as_str()
+            .and_then(Self::local_path)
+        {
+            if let Some(name) = default.file_name() {
+                unsafe {
+                    dialog.SetFileName(&HSTRING::from(name.to_string_lossy().as_ref()))?;
+                }
+            }
+            if let Some(parent) = default.parent().filter(|dir| dir.is_dir()) {
+                let folder = HSTRING::from(parent.to_string_lossy().as_ref());
+                // SAFETY: the parsed shell item is owned by this UI apartment.
+                if let Ok(item) =
+                    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&folder, None) }
+                {
+                    unsafe {
+                        dialog.SetFolder(&item)?;
+                    }
+                }
+            }
+        }
+        let mut owner = Default::default();
+        unsafe {
+            controller.ParentWindow(&mut owner)?;
+            if let Err(error) = dialog.Show(Some(owner)) {
+                if picker_cancelled(&error) {
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
+        }
+        // SAFETY: the shell returns an initialized, owned path string.
+        let path = unsafe { dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)? };
+        Ok(Some(PathBuf::from(take_pwstr(path))))
+    }
+
+    /// Opens Explorer with the file selected. Only the workspace and granted files qualify.
+    fn reveal(&self, text: &str) -> io::Result<()> {
+        let path = Self::local_path(text).ok_or_else(|| denied("invalid reveal path"))?;
+        let granted = self
+            .external
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|grant| grant == &path);
+        if !path.starts_with(self.root.as_path()) && !granted {
+            return Err(denied("reveal outside the selected workspace"));
+        }
+        if !path.is_file() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut argument: Vec<u16> = "/select,".encode_utf16().collect();
+        argument.extend(path.as_os_str().encode_wide());
+        argument.push(0);
+        // SAFETY: the argument buffer is NUL-terminated and outlives the call.
+        let code = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("explorer.exe"),
+                PCWSTR(argument.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if code.0 as isize <= 32 {
+            return Err(io::Error::other(format!(
+                "explorer.exe failed with {code:?}"
+            )));
+        }
+        Ok(())
     }
 
     fn drop_path(
@@ -1340,6 +1469,34 @@ impl Registration {
             }
             Err(error) => {
                 json!({"kind":"native-io-open-files-result","channel":self.state.channel,"id":id,"error":error.to_string()})
+            }
+        };
+        post(&self.core, &value)
+    }
+
+    pub fn save_file(&self, id: &str, options: &Value) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        let authority = self.state.origin.trim_start_matches("http://").to_owned();
+        let result = self
+            .state
+            .save_file(&self.controller, options)
+            .and_then(|path| match path {
+                Some(path) => Ok(Some(
+                    self.state.register_external_target(&path, &authority)?,
+                )),
+                None => Ok(None),
+            });
+        let value = match result {
+            Ok(Some(resource)) => {
+                json!({"kind":"native-io-save-file-result","channel":self.state.channel,"id":id,"resource":resource})
+            }
+            Ok(None) => {
+                json!({"kind":"native-io-save-file-result","channel":self.state.channel,"id":id})
+            }
+            Err(error) => {
+                json!({"kind":"native-io-save-file-result","channel":self.state.channel,"id":id,"error":error.to_string()})
             }
         };
         post(&self.core, &value)
