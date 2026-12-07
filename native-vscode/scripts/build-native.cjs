@@ -49,6 +49,7 @@ const REQUIRED_FILES = [
   'scripts/vsda-stdio.cjs',
   'scripts/jupyter-zeromq.cjs',
   'scripts/prepare-runtime.ps1',
+  'scripts/update.cjs',
   'vendor/vscode-web/package.json',
   'vendor/vscode-web/out/vs/workbench/workbench.web.main.internal.js',
   'vendor/vscode-web/LICENSE.txt',

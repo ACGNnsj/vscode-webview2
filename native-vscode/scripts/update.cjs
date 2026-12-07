@@ -1,0 +1,137 @@
+'use strict';
+// Checks the published release manifest and, on request, downloads the matching
+// artifact with a fail-closed size and SHA-256 verification.
+//
+// The GitHub Releases API only locates the latest release; the version, size
+// and hash always come from the release manifest itself.
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { Readable, Transform } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
+
+const REPO = 'ACGNnsj/vscode-webview2';
+const API = 'https://api.github.com';
+const MANIFEST = 'release-manifest.json';
+const TIMEOUT = 10000;
+// The artifact is hundreds of megabytes, so the download gets its own budget.
+const DOWNLOAD_TIMEOUT = 30 * 60 * 1000;
+
+function parseArgs(argv) {
+  const options = { command: argv[0], repo: REPO, api: API, current: '', out: '' };
+  for (let index = 1; index < argv.length; index++) {
+    const flag = argv[index];
+    const value = argv[index + 1];
+    if (value === undefined) throw new Error('missing value for ' + flag);
+    if (flag === '--repo') { options.repo = value; index++; }
+    else if (flag === '--api-base') { options.api = value; index++; }
+    else if (flag === '--current') { options.current = value; index++; }
+    else if (flag === '--out') { options.out = value; index++; }
+    else throw new Error('unknown option: ' + flag);
+  }
+  if (!options.command) throw new Error('usage: update.cjs <check|download> [options]');
+  return options;
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url, {
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'native-vscode-update' },
+    signal: AbortSignal.timeout(TIMEOUT)
+  });
+  if (!response.ok) throw new Error('request failed with status ' + response.status);
+  return response.json();
+}
+
+async function latestRelease(options) {
+  return fetchJson(options.api + '/repos/' + options.repo + '/releases/latest');
+}
+
+async function readManifest(release) {
+  const asset = (release.assets || []).find(item => item.name === MANIFEST);
+  if (!asset) throw new Error('release has no ' + MANIFEST);
+  const manifest = await fetchJson(asset.browser_download_url);
+  const artifact = manifest && manifest.artifact;
+  if (!manifest || typeof manifest.version !== 'string' || !manifest.version) throw new Error('manifest has no version');
+  if (!artifact || !/^[0-9a-f]{64}$/.test(String(artifact.sha256))) throw new Error('manifest has no artifact sha256');
+  if (!Number.isSafeInteger(artifact.bytes) || artifact.bytes <= 0) throw new Error('manifest has no artifact size');
+  return manifest;
+}
+
+// A newer release has the higher version; pre-release suffixes are ignored.
+function compareVersions(left, right) {
+  const parts = value => String(value).split('-')[0].split('.').map(part => Number.parseInt(part, 10) || 0);
+  const a = parts(left);
+  const b = parts(right);
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    const difference = (a[index] || 0) - (b[index] || 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+async function check(options) {
+  const release = await latestRelease(options);
+  const manifest = await readManifest(release);
+  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
+  const result = {
+    update: compareVersions(manifest.version, options.current) > 0,
+    version: manifest.version,
+    sha256: manifest.artifact.sha256,
+    bytes: manifest.artifact.bytes,
+    url: asset ? asset.browser_download_url : ''
+  };
+  process.stdout.write(JSON.stringify(result));
+  return result;
+}
+
+async function download(options) {
+  const release = await latestRelease(options);
+  const manifest = await readManifest(release);
+  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
+  if (!asset) throw new Error('release has no ' + manifest.artifact.file);
+  const target = path.resolve(options.out || path.join(process.cwd(), manifest.artifact.file));
+  const part = target + '.part';
+  const response = await fetch(asset.browser_download_url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
+  if (!response.ok) throw new Error('download failed with status ' + response.status);
+  const digest = crypto.createHash('sha256');
+  let bytes = 0;
+  const counter = new Transform({
+    transform(chunk, encoding, callback) {
+      digest.update(chunk);
+      bytes += chunk.length;
+      callback(null, chunk);
+    }
+  });
+  try {
+    await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part));
+  } catch (error) {
+    // A failed transfer must not leave a half-written file behind.
+    fs.rmSync(part, { force: true });
+    throw error;
+  }
+  const hash = digest.digest('hex');
+  if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
+    // Fail closed: the artifact is rejected, so nothing is published.
+    fs.rmSync(part, { force: true });
+    throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
+  }
+  fs.renameSync(part, target);
+  process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash }));
+}
+
+async function main(argv) {
+  const options = parseArgs(argv);
+  if (options.command === 'check') return check(options);
+  if (options.command === 'download') return download(options);
+  throw new Error('unknown command: ' + options.command);
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { compareVersions, main };

@@ -1,6 +1,7 @@
 use native_vscode_host::{
     desktop::{default_reference, install_root, runtime_root, Desktop},
     native_io::{LargeRead, NativeIo, Registration},
+    update::Update,
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use winit::{
@@ -66,6 +67,8 @@ enum AppEvent {
     Open(String),
     Reuse(String),
     Chrome(WindowId, Chrome),
+    Update(Update),
+    PageReady(WindowId),
 }
 
 fn window_message(message: &str) -> Option<Chrome> {
@@ -97,6 +100,7 @@ struct App {
     events: EventLoopProxy<AppEvent>,
     initial_url: String,
     active_window: Option<WindowId>,
+    update: Option<Update>,
 }
 
 impl App {
@@ -113,6 +117,18 @@ impl App {
             if let Err(error) = page.webview.evaluate_script(&script) {
                 eprintln!("update native window controls: {error}");
             }
+        }
+    }
+
+    /// Posts the release hint to one window, if that window still exists.
+    fn hint_update(&self, id: WindowId, update: &Update) {
+        if let Some(page) = self.pages.get(&id) {
+            let _ = page.native_io.notify_update(
+                &update.version,
+                &update.sha256,
+                update.bytes,
+                &update.url,
+            );
         }
     }
 
@@ -212,8 +228,13 @@ impl App {
                 }
             })
             .with_on_page_load_handler(move |event, loaded| {
-                if matches!(event, PageLoadEvent::Finished) && loaded == "about:blank" {
+                if !matches!(event, PageLoadEvent::Finished) {
+                    return;
+                }
+                if loaded == "about:blank" {
                     let _ = events.send_event(AppEvent::ClosedPage(id));
+                } else {
+                    let _ = events.send_event(AppEvent::PageReady(id));
                 }
             });
         // WebView2 allows one environment per user data folder, and the debugging
@@ -280,6 +301,10 @@ impl App {
                 maximized: false,
             },
         );
+        // A release check that finished before this window opened still counts.
+        if let Some(update) = &self.update {
+            self.hint_update(id, update);
+        }
     }
 
     fn close(&mut self, id: WindowId) {
@@ -336,6 +361,19 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Open(url) => self.open(event_loop, &url),
             AppEvent::Reuse(url) => self.open_with(event_loop, &url, false),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
+            AppEvent::Update(update) => {
+                for id in self.pages.keys().copied() {
+                    self.hint_update(id, &update);
+                }
+                self.update = Some(update);
+            }
+            AppEvent::PageReady(id) => {
+                // The check can finish before the Workbench exists, so the hint
+                // is posted again once the page is ready.
+                if let Some(update) = &self.update {
+                    self.hint_update(id, update);
+                }
+            }
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => {
                 let Some(page) = &self.pages.get(&id) else {
@@ -427,6 +465,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
+    // The release check is optional information: it runs in the background
+    // and every failure stays silent, so startup is never disturbed.
+    let update_vendor = vendor.clone();
+    let update_scripts = runtime.join("scripts");
     let data_root = native_vscode_host::data_root::root(&vendor);
     // Second instance: hand the request to the first one and exit cleanly.
     if let Some((port, _token, _)) = cli::read_rendezvous(&data_root) {
@@ -491,6 +533,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
     {
+        let proxy = events.clone();
+        std::thread::spawn(move || {
+            if let Some(update) = native_vscode_host::update::check(
+                &update_vendor,
+                &update_scripts,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                let _ = proxy.send_event(AppEvent::Update(update));
+            }
+        });
+    }
+    {
         if let Some(listener) = listener {
             let token = control_token.clone();
             let base_url = backend.url.clone();
@@ -539,6 +593,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         events: event_loop.create_proxy(),
         initial_url,
         active_window: None,
+        update: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

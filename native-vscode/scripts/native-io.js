@@ -32,7 +32,29 @@
       // The extension host worker is created per window, so its blob URL scopes
       // this channel to one window and drops never leak into another window.
       const channel = new BroadcastChannel(channelName + ':' + (self.location?.href || ''));
+      let updateItem;
+      function showUpdate(data) {
+        const version = String(data.version || '');
+        const url = String(data.url || '');
+        const sha256 = String(data.sha256 || '');
+        if (!version || !url) return;
+        updateItem ??= vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+        updateItem.text = '$(cloud-download) Update ' + version;
+        updateItem.tooltip = 'native-vscode ' + version + ' is available';
+        updateItem.command = 'vscode.open';
+        updateItem.args = [vscode.Uri.parse(url)];
+        updateItem.show();
+        context.subscriptions.push(updateItem);
+        void vscode.window.showInformationMessage(
+          'native-vscode ' + version + ' is available (sha256 ' + sha256.slice(0, 12) + ').',
+          'Download', 'Copy SHA-256').then(choice => {
+            if (choice === 'Download') return vscode.env.openExternal(vscode.Uri.parse(url));
+            if (choice === 'Copy SHA-256') return vscode.env.clipboard.writeText(sha256);
+            return undefined;
+          });
+      }
       channel.onmessage = ({ data }) => {
+        if (matches(data, 'update')) { showUpdate(data); return; }
         if (!matches(data, 'drop')) return;
         if (data.error) { void vscode.window.showWarningMessage(data.error); return; }
         const resources = Array.isArray(data.resources) ? data.resources : [];
@@ -70,7 +92,8 @@
     // frame relays requests across the origin boundary, to the Workbench parent.
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
-          !(matches(event.data, 'response') || matches(event.data, 'drop'))) return;
+          !(matches(event.data, 'response') || matches(event.data, 'drop') ||
+            matches(event.data, 'update'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
@@ -123,6 +146,12 @@
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(drop, dropRelay.target);
       else pendingDrops.push(drop);
+    }
+    if (matches(data, 'native-io-update')) {
+      const update = message('update', { version: data.version, sha256: data.sha256, bytes: data.bytes, url: data.url });
+      if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
+      if (dropRelay) dropRelay.source.postMessage(update, dropRelay.target);
+      else pendingDrops.push(update);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {

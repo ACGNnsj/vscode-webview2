@@ -1355,6 +1355,31 @@ impl Registration {
         Ok(())
     }
 
+    /// Tells the page that a newer release exists. The hint is optional, so a
+    /// refused post is not worth reporting.
+    pub fn notify_update(
+        &self,
+        version: &str,
+        sha256: &str,
+        bytes: u64,
+        url: &str,
+    ) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        post(
+            &self.core,
+            &json!({
+                "kind": "native-io-update",
+                "channel": self.state.channel,
+                "version": version,
+                "sha256": sha256,
+                "bytes": bytes,
+                "url": url
+            }),
+        )
+    }
+
     fn allowed_source(&self) -> windows::core::Result<bool> {
         let mut source = PWSTR::null();
         // SAFETY: the live view is owned by this UI apartment.
