@@ -108,6 +108,7 @@ enum AppEvent {
     Read(WindowId, LargeRead),
     OpenFiles(WindowId, String, bool),
     SaveFile(WindowId, String, serde_json::Value),
+    OpenFolder(WindowId, String),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
     Open(String),
@@ -143,6 +144,8 @@ fn allow_auxiliary_popup(url: &str) -> bool {
 struct App {
     pages: HashMap<WindowId, Page>,
     backend: Desktop,
+    vendor: PathBuf,
+    reference: PathBuf,
     events: EventLoopProxy<AppEvent>,
     initial_url: String,
     active_window: Option<WindowId>,
@@ -335,6 +338,14 @@ impl App {
             },
             {
                 let events = self.events.clone();
+                move |request| {
+                    if let Err(error) = events.send_event(AppEvent::OpenFolder(id, request)) {
+                        eprintln!("queue native folder dialog: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
                 move |request, options| {
                     if let Err(error) = events.send_event(AppEvent::SaveFile(id, request, options))
                     {
@@ -387,6 +398,80 @@ impl App {
             eprintln!("close Workbench: {error}");
         }
     }
+
+    /// Switches the single backend to a new workspace folder, keeping the fixed
+    /// origin so the Workbench retains its localStorage profiles.
+    fn open_folder(&mut self, event_loop: &ActiveEventLoop, id: WindowId, request: &str) {
+        let picked = match self.pages.get(&id) {
+            Some(page) => page.native_io.pick_folder(),
+            None => return,
+        };
+        let picked = match picked {
+            Ok(picked) => picked,
+            Err(error) => {
+                let error = error.to_string();
+                if let Some(page) = self.pages.get(&id) {
+                    let _ = page
+                        .native_io
+                        .answer_folder(request, None, Some(error.as_str()));
+                }
+                eprintln!("native folder dialog: {error}");
+                return;
+            }
+        };
+        let Some(folder) = picked else {
+            // ponytail: cancelling the dialog keeps the current workspace; no state changes.
+            if let Some(page) = self.pages.get(&id) {
+                let _ = page.native_io.answer_folder(request, None, None);
+            }
+            return;
+        };
+        if !folder.is_dir() {
+            if let Some(page) = self.pages.get(&id) {
+                let _ = page.native_io.answer_folder(
+                    request,
+                    None,
+                    Some("selected folder is not available"),
+                );
+            }
+            return;
+        }
+        // ponytail: one backend per process; the previous workspace restarts the
+        // backend when the replacement fails, and extra windows are rebuilt too.
+        let previous = native_vscode_host::workspace_state::load(&self.vendor);
+        native_vscode_host::workspace_state::save(&self.vendor, &folder);
+        self.backend.stop();
+        let backend = match Desktop::start(self.vendor.clone(), folder, self.reference.clone()) {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("restart backend: {error}");
+                let fallback = previous.filter(|path| path.is_dir());
+                let Some(path) = fallback else {
+                    return;
+                };
+                match Desktop::start(self.vendor.clone(), path.clone(), self.reference.clone()) {
+                    Ok(backend) => {
+                        native_vscode_host::workspace_state::save(&self.vendor, &path);
+                        backend
+                    }
+                    Err(error) => {
+                        eprintln!("restore backend: {error}");
+                        return;
+                    }
+                }
+            }
+        };
+        self.backend = backend;
+        if let Some(page) = self.pages.get(&id) {
+            let _ = page.native_io.answer_folder(request, None, None);
+        }
+        let url = self.backend.url.clone();
+        let olds: Vec<WindowId> = self.pages.keys().copied().collect();
+        self.open(event_loop, &url);
+        for old in olds {
+            self.close(old);
+        }
+    }
 }
 
 impl ApplicationHandler<AppEvent> for App {
@@ -412,6 +497,9 @@ impl ApplicationHandler<AppEvent> for App {
                         eprintln!("native save dialog: {error}");
                     }
                 }
+            }
+            AppEvent::OpenFolder(id, request) => {
+                self.open_folder(event_loop, id, &request);
             }
             AppEvent::FilesChanged(id, changes, ack) => {
                 if let Some(page) = self.pages.get(&id) {
@@ -617,6 +705,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
+    let app_reference = reference.clone();
     let backend = Desktop::start(vendor, workspace.clone(), reference)?;
     native_vscode_host::workspace_state::save(&state_vendor, &workspace);
     // Files outside the workspace need an explicit grant before the file service
@@ -707,6 +796,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut app = App {
         pages: HashMap::new(),
         backend,
+        vendor: state_vendor.clone(),
+        reference: app_reference,
         events: event_loop.create_proxy(),
         initial_url,
         active_window: None,

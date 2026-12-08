@@ -165,6 +165,7 @@
       else if (item?.read) failLarge(data.id, 'Invalid native empty read');
     }
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
+    if (matches(data, 'native-io-open-folder-result')) takeLarge(data.id)?.(data.path, data.error);
     if (matches(data, 'native-io-save-file-result')) takeLarge(data.id)?.(data.resource, data.error);
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
@@ -267,6 +268,14 @@
     try { webview.postMessage(JSON.stringify(message('native-io-reveal', { path: String(path) }))); }
     catch { /* Revealing is best effort. */ }
   };
+
+  globalThis.__nativeOpenFolder = () => new Promise((resolve, reject) => {
+    const id = crypto.randomUUID();
+    // A native modal picker has no renderer-side deadline; the page owns cancellation.
+    large.set(id, { reply: (path, error) => error ? reject(new Error(error)) : resolve(path ?? undefined), timer: 0 });
+    try { webview.postMessage(JSON.stringify(message('native-io-open-folder', { id }))); }
+    catch (error) { takeLarge(id)?.(undefined, String(error)); }
+  });
 
   globalThis.__nativeOpenFiles = multiple => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
