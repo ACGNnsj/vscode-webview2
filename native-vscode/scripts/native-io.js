@@ -272,7 +272,17 @@
   globalThis.__nativeOpenFolder = () => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     // A native modal picker has no renderer-side deadline; the page owns cancellation.
-    large.set(id, { reply: (path, error) => error ? reject(new Error(error)) : resolve(path ?? undefined), timer: 0 });
+    large.set(id, { reply: (path, error) => {
+      if (error) { reject(new Error(error)); return; }
+      if (!path) { resolve(undefined); return; }
+      // The dialog seam revives this into a vscode-remote URI; fold the
+      // Windows drive into the /d:/ form the Workbench expects.
+      const slash = String(path).replace(/\\/g, '/');
+      const rooted = /^[a-zA-Z]:\//.test(slash)
+        ? '/' + slash[0].toLowerCase() + slash.slice(2)
+        : slash.startsWith('/') ? slash : '/' + slash;
+      resolve({ scheme: 'vscode-remote', authority, path: rooted });
+    }, timer: 0 });
     try { webview.postMessage(JSON.stringify(message('native-io-open-folder', { id }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
   });
