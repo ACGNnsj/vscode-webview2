@@ -583,6 +583,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cli::HandoffMode::Reuse
             };
             if cli::try_handoff(&data_root, &cli::encode_request(&req), mode) {
+                // A handed-off folder still becomes the next startup's workspace.
+                if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
+                    native_vscode_host::workspace_state::save(&vendor, folder);
+                }
                 return Ok(());
             }
         }
@@ -599,10 +603,22 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         folder.clone()
     } else {
-        path("VSCODE_WORKSPACE", install.join("demo-workspace"))
+        // ponytail: CLI folder > VSCODE_WORKSPACE > last workspace > bundled demo.
+        // A stale path is skipped instead of leaving the host with no folder.
+        let mut candidates = Vec::new();
+        if let Some(env) = std::env::var_os("VSCODE_WORKSPACE").map(PathBuf::from) {
+            candidates.push(env);
+        }
+        if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
+            candidates.push(saved);
+        }
+        let fallback = install.join("demo-workspace");
+        native_vscode_host::workspace_state::resolve(&candidates).unwrap_or(fallback)
     };
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
-    let backend = Desktop::start(vendor, workspace, reference)?;
+    let state_vendor = vendor.clone();
+    let backend = Desktop::start(vendor, workspace.clone(), reference)?;
+    native_vscode_host::workspace_state::save(&state_vendor, &workspace);
     // Files outside the workspace need an explicit grant before the file service
     // will serve them; only the requested files are granted.
     let authority = backend
