@@ -165,6 +165,12 @@ Get-FileHash native-vscode/release/native-vscode-0.3.1-win32-x64.zip -Algorithm 
 
 阶段二实现走的是渲染端 URI 列表，不需要宿主自定义 `IDataObject`：页面在 `drop` 时读取 `application/vnd.code.uri-list` 与 `text/uri-list`，把 `vscode-remote://` URI 交给宿主校验（只接受与本机 authority 相同、路径为绝对路径且不含 `..` 的 URI），宿主把工作区内文件折算成相对路径、把工作区外文件登记为精确授权后回传；扩展侧用每窗口独立的频道（频道名带扩展宿主帧的 URL）把 drop 消息送到本窗口的扩展宿主，因此只有目标窗口会打开被拖的文件，同源多窗口不会互相串扰。非法载荷（例如 `file://` URI）会给出可读提示。
 
+## 已知限制
+
+- 断点调试不可用。随包的是官方 Web Workbench 产物，`workbench.web.main.ts` 只导入 `extensionHostDebugService`，不含 `debug.contribution`，因此编辑器没有断点字形边距与 `Toggle Breakpoint`，`Ctrl+Shift+D` 的 Run and Debug 只提示没有调试扩展。v0.1.0 不提供断点调试：补入调试贡献需要维护一份与上游分叉的 Web 产物，改用官方 Electron 工作台则要重做渲染端边界（#57 决策，2026-12-09）。
+- UNC 工作区不可用。官方 Node 扩展宿主拒绝任何 UNC 主机路径（`ERR_UNC_HOST_NOT_ALLOWED`，`wsl$`、`localhost`、`127.0.0.1` 与逐字 `\\?\UNC\` 形式都被拒），宿主在启动时直接拒绝 UNC 路径；网络共享请先映射成盘符。
+- 设置同步不纳入 v0.1.0。OSS 产物没有同步服务与鉴权服务路由，设置只存本机数据根的 `profiles/<id>/`。
+
 ## 验收
 
 - 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局（含 `runtime-manifest.json` 与上游提交一致）、Server 重新解包和替换失败回滚。
