@@ -195,14 +195,32 @@ async function main() {
       await item.click();
       // The switch stops the old backend, so the window that answers is a new one.
       let switched = null;
+      const cdp = process.env.VSCODE_CDP || 'http://127.0.0.1:9227';
+      // The Workbench sends either the bare path or a full vscode-remote URI,
+      // so reduce both to the folder path.
+      const folderOf = url => {
+        const query = (url.split('?')[1] || '').split('#')[0];
+        const pair = query.split('&').find(part => part.startsWith('folder='));
+        if (!pair) return '';
+        let value = decodeURIComponent(pair.slice('folder='.length));
+        const scheme = value.indexOf('://');
+        if (scheme >= 0) {
+          const slash = value.indexOf('/', scheme + 3);
+          value = slash < 0 ? '' : value.slice(slash);
+        }
+        return value.replace(/^\/+/, '').toLowerCase();
+      };
+      const targetPath = nextUri.path.replace(/^\/+/, '').toLowerCase();
       const deadline = Date.now() + 180000;
       while (Date.now() < deadline && !switched) {
-        // The switch replaces the window, so the original CDP session stops
-        // seeing pages; reconnect and look again.
-        const fresh = await chromium.connectOverCDP(process.env.VSCODE_CDP || 'http://127.0.0.1:9227').catch(() => null);
-        const pages = fresh ? fresh.contexts().flatMap(c => c.pages()) : [];
-        for (const candidate of pages) {
-          if (sameFolder(await settingsOf(candidate), nextUri)) { switched = candidate; break; }
+        // A CDP connection snapshots its pages, so poll the HTTP endpoint and
+        // connect only once the switched window is actually listed; one
+        // connection per second for three minutes would leak them all.
+        const targets = await fetch(cdp + '/json/list').then(response => response.json()).catch(() => []);
+        if (targets.some(entry => entry.type === 'page' && folderOf(entry.url) === targetPath)) {
+          const fresh = await chromium.connectOverCDP(cdp).catch(() => null);
+          const pages = fresh ? fresh.contexts().flatMap(c => c.pages()) : [];
+          switched = pages.find(candidate => folderOf(candidate.url()) === targetPath) || null;
         }
         if (!switched) await new Promise(resolve => setTimeout(resolve, 1000));
       }
