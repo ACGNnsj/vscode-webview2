@@ -267,6 +267,20 @@ impl App {
             }
         };
         let origin = self.backend.url.trim_end_matches('/');
+        let nav_source = source.clone();
+        let nav_authority = format!(
+            "{}://{}",
+            nav_source
+                .scheme()
+                .map(|part| part.as_str())
+                .unwrap_or("http"),
+            nav_source
+                .authority()
+                .map(|part| part.as_str())
+                .unwrap_or("")
+        );
+        let nav_events = self.events.clone();
+        let nav_workspace = self.workspace.clone();
         // The WebView2 profile lives in the data root, so a portable install keeps
         // its localStorage and browser profile across upgrades.
         let profile = self.backend.data_root.join("webview2");
@@ -286,6 +300,28 @@ impl App {
                 include_str!("../../scripts/window-chrome.js")
                     .replace("__WORKBENCH_ORIGIN__", origin),
             )
+            .with_navigation_handler(move |target| {
+                // The Workbench switches folders by navigating this window to
+                // `?folder=...`, which never reaches window.open; take it over
+                // here and let the two-phase switch run instead.
+                let Ok(uri) = target.parse::<wry::http::Uri>() else {
+                    return true;
+                };
+                // Exact origin match: a prefix test would accept look-alike
+                // hosts such as `localhost:517890` or `localhost:51789@evil`.
+                if !Self::same_window_origin(&uri, &nav_source) {
+                    return true;
+                }
+                match Self::folder_from_open_url(&target, &nav_authority) {
+                    Some(folder)
+                        if folder.is_dir() && !Self::same_workspace(&folder, &nav_workspace) =>
+                    {
+                        let _ = nav_events.send_event(AppEvent::Open(target));
+                        false
+                    }
+                    _ => true,
+                }
+            })
             .with_new_window_req_handler(|url, _features| {
                 if allow_auxiliary_popup(&url) {
                     NewWindowResponse::Allow
@@ -515,6 +551,7 @@ impl App {
     /// backend stops only here, so a vetoed window keeps its file service.
     fn execute_switch(&mut self, event_loop: &ActiveEventLoop, pending: PendingSwitch) {
         self.backend.stop();
+        let requested = pending.folder.clone();
         let mut chain = vec![pending.folder];
         chain.extend(pending.fallbacks.into_iter().filter(|path| path.is_dir()));
         let mut started: Option<(PathBuf, Desktop)> = None;
@@ -535,14 +572,28 @@ impl App {
         self.backend = backend;
         self.workspace = workspace.clone();
         native_vscode_host::workspace_state::save(&self.vendor, &workspace);
-        let url = pending
-            .open_url
-            .clone()
-            .unwrap_or_else(|| self.backend.url.clone());
+        // Only the requested folder may reopen its own URL. A fallback backend
+        // serving a different workspace must not load the requested folder's
+        // `?folder=` URL, which would ask for the same switch again and loop.
+        let url = if Self::same_workspace(&workspace, &requested) {
+            pending
+                .open_url
+                .clone()
+                .unwrap_or_else(|| self.backend.url.clone())
+        } else {
+            self.backend.url.clone()
+        };
         if !self.open(event_loop, &url) {
             eprintln!("folder switch failed: no window for the new workspace; exiting");
             event_loop.exit();
         }
+    }
+
+    /// Whether a navigation target belongs to the Workbench window at `source`:
+    /// the scheme and authority must match exactly, so a look-alike host is not
+    /// mistaken for the local Workbench.
+    fn same_window_origin(target: &wry::http::Uri, source: &wry::http::Uri) -> bool {
+        target.scheme() == source.scheme() && target.authority() == source.authority()
     }
 
     /// The workspace a window URL opens, if it opens one: folder and workspace
@@ -571,7 +622,9 @@ impl App {
                 None if !decoded.is_empty() => decoded,
                 _ => continue,
             };
-            let folder = PathBuf::from(path);
+            // The Workbench sends a bare folder as a rooted path (`/d:/work/app`),
+            // which Windows does not treat as absolute on its own.
+            let folder = PathBuf::from(path.strip_prefix('/').unwrap_or(path.as_str()));
             if folder.is_absolute() {
                 return Some(folder);
             }
@@ -1125,6 +1178,31 @@ mod tests {
         assert_eq!(App::folder_from_open_url(foreign, backend), None);
         let file = "http://localhost:51789/?openFile=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fa.rs";
         assert_eq!(App::folder_from_open_url(file, backend), None);
+        // The Workbench itself sends the bare rooted form.
+        let rooted = "http://localhost:51789/?folder=/d:/work/app";
+        assert_eq!(
+            App::folder_from_open_url(rooted, backend),
+            Some(PathBuf::from("d:/work/app"))
+        );
+    }
+
+    #[test]
+    fn same_origin_requires_the_exact_authority() {
+        let source: wry::http::Uri = "http://localhost:51789/".parse().unwrap();
+        let ours: wry::http::Uri = "http://localhost:51789/?folder=/d:/work".parse().unwrap();
+        assert!(App::same_window_origin(&ours, &source));
+        for look_alike in [
+            "http://localhost:517890/?folder=/d:/work",
+            "http://localhost:51789@evil.example/?folder=/d:/work",
+            "http://127.0.0.1:51789/?folder=/d:/work",
+            "https://localhost:51789/?folder=/d:/work",
+        ] {
+            let target: wry::http::Uri = look_alike.parse().unwrap();
+            assert!(
+                !App::same_window_origin(&target, &source),
+                "unexpected same origin: {look_alike}"
+            );
+        }
     }
 
     #[test]

@@ -159,9 +159,6 @@ fn rewrites_only_the_pinned_native_file_dialog() {
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();
     assert!(native.contains("if(o.canSelectFiles&&globalThis.__nativeOpenFiles)"));
-    assert!(
-        native.contains("if(o.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder)")
-    );
     assert!(native.contains("return a?.map(L.revive)"));
     assert!(native.contains("let t=this.getFilePickerWindow();"));
     assert!(
@@ -173,6 +170,17 @@ fn rewrites_only_the_pinned_native_file_dialog() {
     );
     assert!(workbench_html::rewrite_native_file_dialog("unrecognized build").is_err());
     assert!(workbench_html::rewrite_native_file_dialog(&seam.repeat(2)).is_err());
+}
+
+#[test]
+fn rewrites_only_the_pinned_native_folder_pick() {
+    let seam = "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}";
+    let native = workbench_html::rewrite_native_folder_pick(seam).unwrap();
+    assert!(native
+        .contains("if(o?.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder)"));
+    assert!(native.contains("then(a=>a?[L.revive(a)]:void 0)"));
+    assert!(workbench_html::rewrite_native_folder_pick("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_folder_pick(&seam.repeat(2)).is_err());
 }
 
 #[test]
