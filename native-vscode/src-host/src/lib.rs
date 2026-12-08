@@ -30,5 +30,6 @@ pub mod terminal;
 pub mod update;
 pub mod vsda;
 pub mod vsix;
+pub mod window_state;
 pub mod workbench_html;
 pub mod workbench_http;

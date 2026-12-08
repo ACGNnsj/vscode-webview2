@@ -2,6 +2,7 @@ use native_vscode_host::{
     desktop::{default_reference, install_root, runtime_root, Desktop},
     native_io::{LargeRead, NativeIo, Registration},
     update::Update,
+    window_state::{self, WindowState},
 };
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use winit::{
@@ -41,6 +42,49 @@ fn initial_window(event_loop: &ActiveEventLoop) -> (LogicalSize<u32>, PhysicalPo
     (size, position)
 }
 
+/// Reuses the saved geometry only when it still fits a connected monitor; a
+/// stale position from an unplugged screen would otherwise open an unreachable window.
+fn restored_window(
+    event_loop: &ActiveEventLoop,
+    vendor: &std::path::Path,
+) -> (PhysicalSize<u32>, PhysicalPosition<i32>, bool) {
+    let (logical, position) = initial_window(event_loop);
+    let scale = event_loop
+        .primary_monitor()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let physical = logical.to_physical(scale);
+    let monitors: Vec<window_state::Rect> = event_loop
+        .available_monitors()
+        .map(|m| window_state::Rect {
+            x: m.position().x,
+            y: m.position().y,
+            width: m.size().width,
+            height: m.size().height,
+        })
+        .collect();
+    let fallback = WindowState {
+        width: physical.width,
+        height: physical.height,
+        x: position.x,
+        y: position.y,
+        maximized: false,
+    };
+    let state = window_state::sanitize(window_state::load(vendor), &monitors, fallback);
+    (
+        PhysicalSize::new(state.width, state.height),
+        PhysicalPosition::new(state.x, state.y),
+        state.maximized,
+    )
+}
+
+/// The last normal geometry, updated on resize/move while the window is not maximized.
+#[derive(Clone, Copy)]
+struct WindowGeometry {
+    size: PhysicalSize<u32>,
+    position: PhysicalPosition<i32>,
+}
+
 /// One native window and the WebView2 that renders the Workbench inside it.
 struct Page {
     window: Window,
@@ -48,6 +92,7 @@ struct Page {
     native_io: Registration,
     closing: bool,
     maximized: bool,
+    geometry: WindowGeometry,
 }
 
 enum Chrome {
@@ -162,7 +207,7 @@ impl App {
             eprintln!("ignore new window request: window limit reached");
             return;
         }
-        let (size, position) = initial_window(event_loop);
+        let (size, position, maximized) = restored_window(event_loop, &self.backend.data_root);
         let window = match event_loop.create_window(
             Window::default_attributes()
                 .with_title("native-vscode")
@@ -177,6 +222,13 @@ impl App {
             }
         };
         let id = window.id();
+        // Capture the normal rectangle before maximizing; winit reports the maximized
+        // rectangle through inner_size() once the state change settles.
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            position: window.outer_position().unwrap_or(position),
+        };
+        window.set_maximized(maximized);
         let events = self.events.clone();
         let ipc_events = self.events.clone();
         let source: wry::http::Uri = match self.backend.url.parse() {
@@ -314,6 +366,7 @@ impl App {
                 native_io,
                 closing: false,
                 maximized: false,
+                geometry,
             },
         );
         // A release check that finished before this window opened still counts.
@@ -372,6 +425,18 @@ impl ApplicationHandler<AppEvent> for App {
                 if !self.pages.get(&id).is_some_and(|page| page.closing) {
                     return;
                 }
+                if let Some(page) = self.pages.get(&id) {
+                    window_state::save(
+                        &self.backend.data_root,
+                        &WindowState {
+                            width: page.geometry.size.width,
+                            height: page.geometry.size.height,
+                            x: page.geometry.position.x,
+                            y: page.geometry.position.y,
+                            maximized: page.window.is_maximized(),
+                        },
+                    );
+                }
                 self.pages.remove(&id);
                 if self.active_window == Some(id) {
                     self.active_window = self.pages.keys().next().copied();
@@ -429,7 +494,21 @@ impl ApplicationHandler<AppEvent> for App {
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.close(id),
-            WindowEvent::Resized(_) => self.sync_chrome(id, false),
+            WindowEvent::Resized(size) => {
+                self.sync_chrome(id, false);
+                if let Some(page) = self.pages.get_mut(&id) {
+                    if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
+                        page.geometry.size = size;
+                    }
+                }
+            }
+            WindowEvent::Moved(position) => {
+                if let Some(page) = self.pages.get_mut(&id) {
+                    if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
+                        page.geometry.position = position;
+                    }
+                }
+            }
             WindowEvent::Focused(true) => self.active_window = Some(id),
             _ => (),
         }
