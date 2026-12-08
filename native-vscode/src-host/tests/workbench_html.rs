@@ -159,6 +159,9 @@ fn rewrites_only_the_pinned_native_file_dialog() {
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
     let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();
     assert!(native.contains("if(o.canSelectFiles&&globalThis.__nativeOpenFiles)"));
+    assert!(
+        native.contains("if(o.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder)")
+    );
     assert!(native.contains("return a?.map(L.revive)"));
     assert!(native.contains("let t=this.getFilePickerWindow();"));
     assert!(

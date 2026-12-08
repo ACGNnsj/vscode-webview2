@@ -189,6 +189,20 @@ impl Desktop {
             }
         }
     }
+
+    /// Stops the backend thread, freeing the fixed origin port for a replacement.
+    pub fn stop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            match thread.join() {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => eprintln!("desktop shutdown: {error}"),
+                Err(_) => eprintln!("desktop backend panicked"),
+            }
+        }
+    }
 }
 
 fn reject_unc_workspace(workspace: &Path) -> io::Result<()> {
@@ -206,16 +220,7 @@ fn reject_unc_workspace(workspace: &Path) -> io::Result<()> {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            match thread.join() {
-                Ok(Ok(())) => (),
-                Ok(Err(error)) => eprintln!("desktop shutdown: {error}"),
-                Err(_) => eprintln!("desktop backend panicked"),
-            }
-        }
+        self.stop();
     }
 }
 

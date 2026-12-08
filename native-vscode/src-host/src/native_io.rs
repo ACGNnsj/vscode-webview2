@@ -53,7 +53,7 @@ use windows::{
             Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
             IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
             FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
         },
         UI::WindowsAndMessaging::SW_SHOWNORMAL,
     },
@@ -665,6 +665,7 @@ impl NativeIo {
         webview: &WebView,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
         open_files: impl Fn(String, bool) + Send + 'static,
+        open_folder: impl Fn(String) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
     ) -> windows::core::Result<Registration> {
@@ -716,6 +717,12 @@ impl NativeIo {
                 };
                 // A modal shell dialog must not run inside WebMessageReceived.
                 save_request(id.to_owned(), data.clone());
+            } else if kind == "native-io-open-folder" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                // A modal shell dialog must not run inside WebMessageReceived.
+                open_folder(id.to_owned());
             } else if kind == "native-io-reveal" {
                 let Some(path) = data["path"].as_str() else {
                     return Ok(());
@@ -922,6 +929,31 @@ impl NativeIo {
                 Ok(PathBuf::from(take_pwstr(path)))
             })
             .collect()
+    }
+
+    /// Native folder picker. Returns the chosen folder, or None when cancelled.
+    fn select_folder(
+        &self,
+        controller: &ICoreWebView2Controller,
+    ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+        // SAFETY: App::user_event calls this on the WebView's UI apartment.
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
+        unsafe {
+            dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+            let mut owner = Default::default();
+            controller.ParentWindow(&mut owner)?;
+            let shown = dialog.Show(Some(owner));
+            if let Err(error) = shown {
+                if picker_cancelled(&error) {
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
+            // SAFETY: the shell returns an initialized, owned path string.
+            let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            Ok(Some(PathBuf::from(take_pwstr(path))))
+        }
     }
 
     /// Resolves a shell path the page sends back ("/d:/work/a.txt") to a local path.
@@ -1554,6 +1586,38 @@ impl Registration {
                 json!({"kind":"native-io-save-file-result","channel":self.state.channel,"id":id,"error":error.to_string()})
             }
         };
+        post(&self.core, &value)
+    }
+
+    /// Shows the native folder picker on the UI thread (called from App::user_event).
+    pub fn pick_folder(&self) -> windows::core::Result<Option<PathBuf>> {
+        if !self.allowed_source()? {
+            return Ok(None);
+        }
+        self.state
+            .select_folder(&self.controller)
+            .map_err(|error| io::Error::other(error.to_string()))
+            .map_err(Into::into)
+    }
+
+    /// Answers a `native-io-open-folder` request; `path` is None on cancel.
+    pub fn answer_folder(
+        &self,
+        id: &str,
+        path: Option<&str>,
+        error: Option<&str>,
+    ) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        let mut value =
+            json!({"kind":"native-io-open-folder-result","channel":self.state.channel,"id":id});
+        if let Some(path) = path {
+            value["path"] = path.into();
+        }
+        if let Some(error) = error {
+            value["error"] = error.into();
+        }
         post(&self.core, &value)
     }
 
