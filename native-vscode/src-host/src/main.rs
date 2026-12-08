@@ -222,6 +222,12 @@ impl App {
             }
         };
         let id = window.id();
+        // Capture the normal rectangle before maximizing; winit reports the maximized
+        // rectangle through inner_size() once the state change settles.
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            position: window.outer_position().unwrap_or(position),
+        };
         window.set_maximized(maximized);
         let events = self.events.clone();
         let ipc_events = self.events.clone();
@@ -350,10 +356,6 @@ impl App {
                 eprintln!("attach native I/O: {error}");
                 return;
             }
-        };
-        let geometry = WindowGeometry {
-            size: window.inner_size(),
-            position: window.outer_position().unwrap_or(position),
         };
         self.active_window = Some(id);
         self.pages.insert(
@@ -495,14 +497,14 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Resized(size) => {
                 self.sync_chrome(id, false);
                 if let Some(page) = self.pages.get_mut(&id) {
-                    if !page.window.is_maximized() {
+                    if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
                         page.geometry.size = size;
                     }
                 }
             }
             WindowEvent::Moved(position) => {
                 if let Some(page) = self.pages.get_mut(&id) {
-                    if !page.window.is_maximized() {
+                    if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
                         page.geometry.position = position;
                     }
                 }
