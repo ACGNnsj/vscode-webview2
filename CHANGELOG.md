@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.3.2] - 2026-12-09
+
+### Added
+
+- `File > Open Folder` works in the window: the folder is chosen in the Windows folder picker, the backend restarts in place on the new folder and the window reloads there. The choice is saved as the next startup workspace, and cancelling the picker leaves the current workspace untouched.
+- The Workbench window remembers its geometry: size, position and maximized state are restored on the next launch, clamped to the visible desktop so a monitor change cannot strand the window off-screen.
+- Launching without a workspace argument reopens the last workspace instead of falling back to the bundled `demo-workspace`.
+
+### Changed
+
+- Folder changes are taken over at the navigation layer: the web Workbench opens a folder by navigating the window to `?folder=...`, so the host intercepts that same-origin navigation, matches scheme and authority exactly, and runs the two-phase switch instead of letting the page navigate away.
+
+### Fixed
+
+- The folder picker routes through `pickResource`, which is the seam `Open Folder` actually calls; the previous `showOpenDialog` seam never saw it.
+- A failed switch that falls back to another workspace no longer reopens the requested folder URL, which used to restart the backend in a loop.
+- The bare rooted path form (`/d:/work`) the Workbench sends is accepted as an absolute workspace path on Windows.
+
+### Documentation
+
+- The README lists what this host deliberately does not do: no breakpoint debugging (the bundled official web Workbench ships without the debug contribution), no UNC workspaces (the official Node extension host refuses every UNC host path), and no cross-device settings sync (the OSS product has no sync or auth service route).
+
 ## [0.3.1] - 2026-12-08
 
 ### Changed
@@ -70,7 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.2
 [0.3.1]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.1
 [0.3.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.2.0
