@@ -267,6 +267,9 @@ impl App {
             }
         };
         let origin = self.backend.url.trim_end_matches('/');
+        let nav_origin = origin.to_owned();
+        let nav_events = self.events.clone();
+        let nav_workspace = self.workspace.clone();
         // The WebView2 profile lives in the data root, so a portable install keeps
         // its localStorage and browser profile across upgrades.
         let profile = self.backend.data_root.join("webview2");
@@ -286,6 +289,23 @@ impl App {
                 include_str!("../../scripts/window-chrome.js")
                     .replace("__WORKBENCH_ORIGIN__", origin),
             )
+            .with_navigation_handler(move |target| {
+                // The Workbench switches folders by navigating this window to
+                // `?folder=...`, which never reaches window.open; take it over
+                // here and let the two-phase switch run instead.
+                if !target.starts_with(&nav_origin) {
+                    return true;
+                }
+                match Self::folder_from_open_url(&target, &nav_origin) {
+                    Some(folder)
+                        if folder.is_dir() && !Self::same_workspace(&folder, &nav_workspace) =>
+                    {
+                        let _ = nav_events.send_event(AppEvent::Open(target));
+                        false
+                    }
+                    _ => true,
+                }
+            })
             .with_new_window_req_handler(|url, _features| {
                 if allow_auxiliary_popup(&url) {
                     NewWindowResponse::Allow
@@ -571,7 +591,9 @@ impl App {
                 None if !decoded.is_empty() => decoded,
                 _ => continue,
             };
-            let folder = PathBuf::from(path);
+            // The Workbench sends a bare folder as a rooted path (`/d:/work/app`),
+            // which Windows does not treat as absolute on its own.
+            let folder = PathBuf::from(path.strip_prefix('/').unwrap_or(path.as_str()));
             if folder.is_absolute() {
                 return Some(folder);
             }
@@ -1125,6 +1147,12 @@ mod tests {
         assert_eq!(App::folder_from_open_url(foreign, backend), None);
         let file = "http://localhost:51789/?openFile=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fa.rs";
         assert_eq!(App::folder_from_open_url(file, backend), None);
+        // The Workbench itself sends the bare rooted form.
+        let rooted = "http://localhost:51789/?folder=/d:/work/app";
+        assert_eq!(
+            App::folder_from_open_url(rooted, backend),
+            Some(PathBuf::from("d:/work/app"))
+        );
     }
 
     #[test]

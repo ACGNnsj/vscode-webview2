@@ -34,7 +34,8 @@ async function main() {
   const { chromium } = require(path.join(process.env.VSCODE_REFERENCE, 'node_modules/playwright'));
   const browser = await chromium.connectOverCDP(process.env.VSCODE_CDP || 'http://127.0.0.1:9227');
   try {
-    const page = browser.contexts().flatMap(c => c.pages()).find(p => /^http:\/\/localhost:\d+\/$/.test(p.url()));
+    // A switched window carries ?folder=, so match the origin rather than the bare path.
+    const page = browser.contexts().flatMap(c => c.pages()).find(p => /^http:\/\/localhost:\d+\/(\?|$)/.test(p.url()));
     assert(page, 'Native Workbench page missing');
     page.setDefaultTimeout(30000);
     const cdp = await page.context().newCDPSession(page);
@@ -163,6 +164,67 @@ async function main() {
       await page.locator('.tabs-container .tab.active').filter({ hasText: 'test.js' }).waitFor();
       await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.replaceAll(String.fromCharCode(160), ' ').includes('function')));
       console.log(JSON.stringify({ mode, opened: 'test.js', errors }));
+      return;
+    }
+    if (mode === 'openfolder') {
+      // The native picker is a Windows modal, so stub the bridge and assert the
+      // File menu follow-up open request really moves the backend to that folder.
+      const target = process.env.VSCODE_OPEN_FOLDER;
+      assert(target, 'Set VSCODE_OPEN_FOLDER to a second disposable folder');
+      const slash = text => text.split(String.fromCharCode(92)).join('/');
+      const current = await page.evaluate(() => JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri);
+      const next = slash(path.resolve(target));
+      // `D:/ofb` becomes the remote path `/d:/ofb`; the drive colon stays.
+      const nextUri = { ...current, path: '/' + next[0].toLowerCase() + ':' + next.slice(2) };
+      const settingsOf = async candidate => {
+        try {
+          return await candidate.evaluate(() => {
+            const el = document.getElementById('vscode-workbench-web-configuration');
+            return el ? JSON.parse(el.getAttribute('data-settings')) : null;
+          });
+        } catch { return null; } // The page is navigating or already closed.
+      };
+      const sameFolder = (settings, uri) => (settings?.folderUri?.path || '').toLowerCase() === uri.path.toLowerCase();
+      assert(sameFolder(await settingsOf(page), current), 'the host did not start on the first folder');
+      await page.evaluate(uri => { globalThis.__nativeOpenFolder = async () => uri; }, nextUri);
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+Shift+p');
+      await page.keyboard.type('Open Folder', { delay: 40 });
+      const item = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /Open Folder/ }).first();
+      await item.waitFor({ state: 'visible' });
+      await item.click();
+      // The switch stops the old backend, so the window that answers is a new one.
+      let switched = null;
+      const deadline = Date.now() + 180000;
+      while (Date.now() < deadline && !switched) {
+        // The switch replaces the window, so the original CDP session stops
+        // seeing pages; reconnect and look again.
+        const fresh = await chromium.connectOverCDP(process.env.VSCODE_CDP || 'http://127.0.0.1:9227').catch(() => null);
+        const pages = fresh ? fresh.contexts().flatMap(c => c.pages()) : [];
+        for (const candidate of pages) {
+          if (sameFolder(await settingsOf(candidate), nextUri)) { switched = candidate; break; }
+        }
+        if (!switched) await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      assert(switched, 'the host did not switch to the picked folder');
+      await switched.locator('.monaco-workbench').waitFor();
+      const saved = path.join(process.env.VSCODE_DATA || '', 'rust-host/workspace-state.json');
+      if (process.env.VSCODE_DATA) {
+        // The host stores the remote spelling (`d:/ofb`), so compare case-insensitively.
+        assert.equal(path.resolve(JSON.parse(fs.readFileSync(saved, 'utf8')).workspace).toLowerCase(), path.resolve(target).toLowerCase(), 'the switch was not persisted');
+      }
+      // Cancelling must leave the new workspace untouched.
+      switched.setDefaultTimeout(30000);
+      await switched.evaluate(() => { globalThis.__nativeOpenFolder = async () => undefined; });
+      await switched.keyboard.press('Escape');
+      await switched.keyboard.press('Control+Shift+p');
+      await switched.keyboard.type('Open Folder', { delay: 40 });
+      const cancel = switched.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /Open Folder/ }).first();
+      await cancel.waitFor({ state: 'visible' });
+      await cancel.click();
+      await switched.waitForTimeout(5000);
+      assert(sameFolder(await settingsOf(switched), nextUri), 'cancelling the dialog moved the workspace');
+      console.log(JSON.stringify({ mode, folder: nextUri.path, cancelled: true, errors }));
       return;
     }
     if (mode === 'tabs') {

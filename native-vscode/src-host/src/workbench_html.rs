@@ -25,9 +25,26 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
             "unsupported native Workbench file-dialog seam",
         ));
     }
-    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder){const a=await globalThis.__nativeOpenFolder();return a?[L.revive(a)]:void 0}if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
+    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
 }
 
+/// File > Open Folder goes through `pickResource`, not `showOpenDialog`, so
+/// the native folder picker needs its own branch on that seam.
+pub fn rewrite_native_folder_pick(script: &str) -> Result<String> {
+    // ponytail: pinned fd90a6de folder-pick seam; reverify when updating VS Code.
+    let seam = "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench folder-pick seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "pickResource(o){if(o?.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder)return globalThis.__nativeOpenFolder().then(a=>a?[L.revive(a)]:void 0);return this.getSimpleFileDialog().showOpenDialog(o)}",
+        1,
+    ))
+}
 pub fn rewrite_native_save_dialog(script: &str) -> Result<String> {
     // ponytail: pinned fd90a6de save-dialog seam; reverify when updating VS Code.
     let seam = "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);";
@@ -201,8 +218,19 @@ mod tests {
         let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
         let script = format!("prefix {seam} suffix");
         let out = rewrite_native_file_dialog(&script).unwrap();
-        assert!(out.contains("canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder"));
-        assert!(out.contains("[L.revive(a)]"));
         assert!(out.contains("canSelectFiles&&globalThis.__nativeOpenFiles"));
+        assert!(out.contains("a?.map(L.revive)"));
+    }
+
+    #[test]
+    fn folder_pick_routes_folders_to_the_native_picker() {
+        // ponytail: the seam is pinned; upstream changes fail loudly in rewrite.
+        let seam = "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}";
+        let script = format!("prefix {seam} suffix");
+        let out = rewrite_native_folder_pick(&script).unwrap();
+        assert!(
+            out.contains("o?.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder")
+        );
+        assert!(out.contains("then(a=>a?[L.revive(a)]:void 0)"));
     }
 }
