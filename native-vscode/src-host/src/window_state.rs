@@ -129,7 +129,7 @@ mod tests {
         }
     }
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::ENV_LOCK;
 
     #[test]
     fn round_trips_through_the_data_root() {
