@@ -60,7 +60,7 @@ function runAll() {
     process.env.VSCODE_HOST_PID = String(found.stdout || '').trim();
   }
   assert.match(process.env.VSCODE_HOST_PID, /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host (no native-vscode window found)');
-  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'openfolder'];
+  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'window', 'openfolder'];
   for (const m of modes) {
     console.log('== ' + m);
     const r = spawnSync(process.execPath, [__filename, m], { stdio: 'inherit', timeout: 330000 });
@@ -249,6 +249,23 @@ async function main() {
       await page.keyboard.press('Control+Shift+v');
       await page.waitForTimeout(1500);
       console.log(JSON.stringify({ mode, preview: 'rendered', closed: !(await rendered()), errors }));
+      return;
+    }
+    if (mode === 'window') {
+      const allPages = () => browser.contexts().flatMap(c => c.pages());
+      const before = allPages().length;
+      const opened = await page.evaluate(() => window.open(location.origin + '/') !== null);
+      assert(opened, 'window.open returned null');
+      let extra = null;
+      for (let i = 0; i < 40 && !extra; i++) {
+        await page.waitForTimeout(500);
+        extra = allPages().find(p => p !== page) || null;
+      }
+      assert(extra, 'the new window did not appear');
+      await extra.close();
+      for (let i = 0; i < 20 && allPages().length > before; i++) await page.waitForTimeout(500);
+      assert.equal(allPages().length, before, 'the new window did not close');
+      console.log(JSON.stringify({ mode, before, errors }));
       return;
     }
     if (mode === 'terminal') {

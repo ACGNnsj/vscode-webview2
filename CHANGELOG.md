@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The real-host acceptance suite runs end to end with one command (`test-native-workbench.cjs all`): missing environment is defaulted or discovered up front, and the modes run in a safe order instead of each needing its own manual setup.
+- The real-host acceptance suite runs end to end with one command (`test-native-workbench.cjs all`): missing environment is defaulted or discovered up front, and the modes run in a safe order instead of each needing its own manual setup. A new `window` mode covers `window.open`, which until now had only manual verification.
 
 ## [0.3.7] - 2026-12-09
 
