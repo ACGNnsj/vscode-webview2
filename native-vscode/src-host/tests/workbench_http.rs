@@ -32,6 +32,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                     "function aI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
                     "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
                     "async sign(o){try{return await this.signValue(o)}catch{}return o}",
+                    "async vsda(){let e=new IC,[t]=await Promise.all([",
                     "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();",
                     "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);",
                     "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);",
