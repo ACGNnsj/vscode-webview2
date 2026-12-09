@@ -36,6 +36,25 @@ pub fn rewrite_native_vsda(script: &str) -> Result<String> {
     ))
 }
 
+/// The bundled Copilot extension reads its CLI plugin inventory from an agent
+/// host this payload does not have. It throws, warns and retries three times
+/// before settling on an empty list, so answer the same empty list up front.
+pub fn rewrite_native_copilot_plugins(script: &str) -> Result<String> {
+    // ponytail: pinned fd90a6de Copilot plugin-discovery seam; reverify when updating VS Code.
+    let seam = "if(!this._agentHostService.listPluginInstallations)throw new Error(d(16882,null));";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench Copilot plugin seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "if(!this._agentHostService.listPluginInstallations)return [];",
+        1,
+    ))
+}
+
 pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
     // ponytail: pinned fd90a6de file-dialog seam; reverify when updating VS Code.
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
@@ -242,6 +261,18 @@ mod tests {
         assert!(out.contains("async vsda(){throw new Error("));
         assert!(out.contains("rest()};suffix"));
         assert!(!out.contains(seam));
+    }
+
+    #[test]
+    fn copilot_plugin_discovery_answers_an_empty_inventory() {
+        // No agent host exists in this payload, so the extension must not warn
+        // and retry three times before settling on the same empty list.
+        let seam =
+            "if(!this._agentHostService.listPluginInstallations)throw new Error(d(16882,null));";
+        let script = format!("prefix {seam} suffix");
+        let out = rewrite_native_copilot_plugins(&script).unwrap();
+        assert!(out.contains("if(!this._agentHostService.listPluginInstallations)return [];"));
+        assert!(!out.contains("throw new Error(d(16882,null))"));
     }
 
     #[test]
