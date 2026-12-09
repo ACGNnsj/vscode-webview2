@@ -179,6 +179,7 @@ struct App {
     initial_url: String,
     active_window: Option<WindowId>,
     update: Option<Update>,
+    monitors: Vec<window_state::Rect>,
 }
 
 /// What an open request means for this window.
@@ -207,6 +208,18 @@ impl App {
                 eprintln!("update native window controls: {error}");
             }
         }
+    }
+
+    fn refresh_monitors(&mut self, event_loop: &ActiveEventLoop) {
+        self.monitors = event_loop
+            .available_monitors()
+            .map(|m| window_state::Rect {
+                x: m.position().x,
+                y: m.position().y,
+                width: m.size().width,
+                height: m.size().height,
+            })
+            .collect();
     }
 
     /// Posts the release hint to one window, if that window still exists.
@@ -912,26 +925,36 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.refresh_monitors(event_loop);
         if self.pages.is_empty() {
             let url = self.initial_url.clone();
             self.open(event_loop, &url);
         }
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.close(id),
             WindowEvent::Resized(size) => {
+                self.refresh_monitors(event_loop);
                 self.sync_chrome(id, false);
                 if let Some(page) = self.pages.get_mut(&id) {
                     if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
                         page.geometry.size = size;
+                        if let Ok(position) = page.window.outer_position() {
+                            if window_state::on_screen(&self.monitors, position.x, position.y) {
+                                page.geometry.position = position;
+                            }
+                        }
                     }
                 }
             }
             WindowEvent::Moved(position) => {
                 if let Some(page) = self.pages.get_mut(&id) {
-                    if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
+                    if !page.window.is_maximized()
+                        && page.window.is_minimized() != Some(true)
+                        && window_state::on_screen(&self.monitors, position.x, position.y)
+                    {
                         page.geometry.position = position;
                     }
                 }
@@ -1125,6 +1148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         initial_url,
         active_window: None,
         update: None,
+        monitors: Vec::new(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
