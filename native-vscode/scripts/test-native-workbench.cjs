@@ -25,6 +25,7 @@ if (mode === 'prepare') {
   for (let i = 0; i + line.length <= size; i += line.length) line.copy(large, i);
   fs.writeFileSync(path.join(workspace, 'large.txt'), large);
   fs.writeFileSync(path.join(workspace, 'drop.txt'), 'native external drop\n');
+  fs.writeFileSync(path.join(workspace, 'preview.md'), ['# Preview test', 'Hello **world**.', '- item one', '- item two', ''].join(String.fromCharCode(10)));
   fs.writeFileSync(path.join(workspace, '.vscode/tasks.json'), JSON.stringify({
     version: '2.0.0',
     tasks: [{ label: 'native shell task', type: 'shell', command: 'cmd', args: ['/c', 'echo ok>task-marker.txt'], problemMatcher: [] }]
@@ -177,6 +178,44 @@ async function main() {
       await page.locator('.tabs-container .tab.active').filter({ hasText: 'test.js' }).waitFor();
       await page.waitForFunction(() => [...document.querySelectorAll('.view-lines')].some(e => e.textContent.replaceAll(String.fromCharCode(160), ' ').includes('function')));
       console.log(JSON.stringify({ mode, opened: 'test.js', errors }));
+      return;
+    }
+    if (mode === 'preview') {
+      // The preview is a pane with a cross-origin webview, so assert the
+      // rendered frame instead of a tab or a class on the host document.
+      const rendered = async () => {
+        for (const frame of page.frames()) {
+          let body = '';
+          try { body = await frame.locator('body').innerText({ timeout: 1500 }); } catch {}
+          if (body.includes('Hello world.')) return body;
+        }
+        return '';
+      };
+      await open('preview.md');
+      let body = await rendered();
+      if (!body) {
+        // Ctrl+Shift+V toggles the preview, so only press it when it is closed.
+        await page.keyboard.press('Control+Shift+v');
+        // A cold start loads the 2 MB markdown extension bundle first, so give
+        // the webview time to come up.
+        const deadline = Date.now() + 60000;
+        while (!body && Date.now() < deadline) {
+          await page.waitForTimeout(1000);
+          body = await rendered();
+        }
+      }
+      assert(body, 'Markdown preview did not render');
+      assert(body.includes('Preview test'), 'preview text mismatch');
+      assert(!body.includes('**'), 'preview shows markdown source instead of rendered text');
+      const iframe = page.locator('iframe.webview');
+      await iframe.waitFor({ state: 'visible' });
+      const box = await iframe.boundingBox();
+      assert(box && box.width > 0 && box.height > 0, 'preview webview has no size');
+      // Close the pane again so the following modes start from a clean editor.
+      try { await editor.locator('.view-lines').first().click({ timeout: 5000 }); } catch {}
+      await page.keyboard.press('Control+Shift+v');
+      await page.waitForTimeout(1500);
+      console.log(JSON.stringify({ mode, preview: 'rendered', closed: !(await rendered()), errors }));
       return;
     }
     if (mode === 'openfolder') {
