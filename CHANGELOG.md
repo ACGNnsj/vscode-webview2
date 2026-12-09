@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A workspace switch in progress is no longer silently discarded when another folder is handed off or opened: the later request is refused (logged for the window, rejected for the CLI) instead of starting a second backend whose target then vanishes. A CLI refusal now exits at once instead of falling back to a second startup against the live profile, which used to hang without a window and overwrite the saved workspace.
+
 ## [0.3.9] - 2026-12-10
 
 ### Fixed

@@ -261,13 +261,21 @@ pub enum HandoffMode {
     Reuse,
 }
 
-/// Hand a serialized `OpenRequest` to the running instance. Returns true on success.
-pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> bool {
+/// The running instance's answer to one handoff request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffOutcome {
+    Accepted,
+    Rejected,
+    Unavailable,
+}
+
+/// Hand a serialized `OpenRequest` to the running instance.
+pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> HandoffOutcome {
     let Some((port, token, _)) = read_rendezvous(data_root) else {
-        return false;
+        return HandoffOutcome::Unavailable;
     };
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
+        return HandoffOutcome::Unavailable;
     };
     let flag = if mode == HandoffMode::New {
         "new"
@@ -278,35 +286,37 @@ pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> b
         .write_all(format!("{token} {flag} {request_json}\n").as_bytes())
         .is_err()
     {
-        return false;
+        return HandoffOutcome::Unavailable;
     }
-    // Require an explicit acceptance; EOF, rejection or a slow receiver must
-    // not be reported as a successful handoff.
     read_ack(&mut stream)
 }
 
-/// Read the two-byte acknowledgement within a single total deadline. A peer
-/// that splits `ok` across packets is accepted; a partial or missing reply is
-/// not.
-fn read_ack(stream: &mut TcpStream) -> bool {
+/// Read either two-byte answer within a single total deadline.
+fn read_ack(stream: &mut TcpStream) -> HandoffOutcome {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut ack = [0u8; 2];
     let mut read = 0;
     while read < ack.len() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return false;
+            return HandoffOutcome::Unavailable;
         }
         if stream.set_read_timeout(Some(remaining)).is_err() {
-            return false;
+            return HandoffOutcome::Unavailable;
         }
         match stream.read(&mut ack[read..]) {
-            Ok(0) => return false,
+            Ok(0) => return HandoffOutcome::Unavailable,
             Ok(n) => read += n,
-            Err(_) => return false,
+            Err(_) => return HandoffOutcome::Unavailable,
         }
     }
-    &ack == b"ok"
+    if &ack == b"ok" {
+        HandoffOutcome::Accepted
+    } else if &ack == b"no" {
+        HandoffOutcome::Rejected
+    } else {
+        HandoffOutcome::Unavailable
+    }
 }
 
 /// Parse a control frame `token mode url` and return `(mode, url)` when the token matches.
@@ -331,8 +341,10 @@ pub fn bind_control() -> io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", CONTROL_PORT))
 }
 
-/// The callback returns true when the request was accepted; only then is the
-/// acknowledgement written, so the launcher can fall back to its own startup.
+/// The callback reports whether the running instance accepted the request.
+/// Both answers are written explicitly: a live instance that says no must not
+/// look unavailable to the launcher, or it would fall back to a doomed second
+/// startup against the same profile.
 pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
     listener: TcpListener,
     token: &str,
@@ -345,12 +357,9 @@ pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
         let accepted =
             read_control_frame(&mut stream).and_then(|line| parse_control_frame(&line, token));
         if let Some((mode, url)) = accepted {
-            if on_request(mode, url) {
-                let _ = stream.write_all(b"ok");
-            }
+            let answer: &[u8] = if on_request(mode, url) { b"ok" } else { b"no" };
+            let _ = stream.write_all(answer);
         }
-        // Rejected frames get no acknowledgement, so the launcher falls back
-        // to starting its own backend.
     }
 }
 
@@ -534,11 +543,33 @@ mod tests {
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf);
         });
-        assert!(!try_handoff(
-            &dir,
-            &encode_request(&empty_request()),
-            HandoffMode::New
-        ));
+        assert_eq!(
+            try_handoff(&dir, &encode_request(&empty_request()), HandoffMode::New),
+            HandoffOutcome::Unavailable
+        );
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_reports_an_explicit_rejection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = temp_rendezvous("launch-reject", port);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream.write_all(b"n").unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(b"o").unwrap();
+            stream.flush().unwrap();
+        });
+        assert_eq!(
+            try_handoff(&dir, &encode_request(&empty_request()), HandoffMode::New),
+            HandoffOutcome::Rejected
+        );
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -558,11 +589,10 @@ mod tests {
             stream.write_all(b"k").unwrap();
             stream.flush().unwrap();
         });
-        assert!(try_handoff(
-            &dir,
-            &encode_request(&empty_request()),
-            HandoffMode::New
-        ));
+        assert_eq!(
+            try_handoff(&dir, &encode_request(&empty_request()), HandoffMode::New),
+            HandoffOutcome::Accepted
+        );
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -602,6 +632,25 @@ mod tests {
         assert_eq!(client.read(&mut buf).unwrap(), 2);
         assert_eq!(&buf, b"ok");
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(server);
+
+        // A refused frame still gets an explicit answer, so the launcher can
+        // tell a live refusal apart from a missing instance.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            serve_control(listener, "tok", move |_mode, _url| false);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"tok new http://localhost:51789/\n")
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 2];
+        assert_eq!(client.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"no");
         drop(server);
     }
 

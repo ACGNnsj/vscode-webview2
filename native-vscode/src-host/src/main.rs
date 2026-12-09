@@ -1168,12 +1168,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             } else {
                 cli::HandoffMode::Reuse
             };
-            if cli::try_handoff(&data_root, &cli::encode_request(&req), mode) {
-                // A handed-off folder still becomes the next startup's workspace.
-                if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
-                    native_vscode_host::workspace_state::save(&vendor, folder);
+            match cli::try_handoff(&data_root, &cli::encode_request(&req), mode) {
+                cli::HandoffOutcome::Accepted => {
+                    // A handed-off folder still becomes the next startup's workspace.
+                    if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
+                        native_vscode_host::workspace_state::save(&vendor, folder);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                // The live instance refused this request (for example, a
+                // folder switch is already in progress). A second host
+                // against the same profile cannot succeed, so report the
+                // refusal instead of falling back to startup.
+                cli::HandoffOutcome::Rejected => {
+                    eprintln!("the running native-vscode instance refused this request");
+                    std::process::exit(2);
+                }
+                cli::HandoffOutcome::Unavailable => {}
             }
         }
     }
