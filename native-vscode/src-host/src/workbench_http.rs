@@ -295,17 +295,26 @@ fn rewrite_fs_manifest(text: &str) -> Result<String, ErrorBox> {
 }
 
 fn is_remote_resource_path(path: &str) -> bool {
-    const RESOURCE_PATH: &str = "/vscode-remote-resource";
+    const RESOURCE_PATH: &str = "vscode-remote-resource";
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
     if path == RESOURCE_PATH {
         return true;
     }
-    let Some(commit) = path
-        .strip_prefix("/stable-")
-        .and_then(|path| path.strip_suffix(RESOURCE_PATH))
-    else {
+    // The workbench prefixes the request with its server product segment,
+    // `<product>-<commit>`: `stable-…` for a release build, `oss-…` for the
+    // open-source build this host serves.
+    let Some((segment, rest)) = path.split_once('/') else {
         return false;
     };
-    commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    let Some((product, commit)) = segment.split_once('-') else {
+        return false;
+    };
+    !product.is_empty()
+        && rest == RESOURCE_PATH
+        && commit.len() == 40
+        && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn resource_relative_path(root: &Path, requested: &str) -> Option<PathBuf> {
@@ -406,7 +415,7 @@ fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body>
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::{resource_relative_path, rewrite_fs_manifest};
+    use super::{is_remote_resource_path, resource_relative_path, rewrite_fs_manifest};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -429,6 +438,28 @@ mod tests {
             manifest["contributes"]["menus"]["explorer/context"][0]["command"],
             "native-vscode.revealFileInOS"
         );
+    }
+
+    #[test]
+    fn remote_resource_paths_accept_any_product_segment() {
+        let commit = "fd90a6deb021003d28f232fd2199a70348aa3d28";
+        assert!(is_remote_resource_path("/vscode-remote-resource"));
+        assert!(is_remote_resource_path(&format!(
+            "/stable-{commit}/vscode-remote-resource"
+        )));
+        assert!(is_remote_resource_path(&format!(
+            "/oss-{commit}/vscode-remote-resource"
+        )));
+        for path in [
+            "/oss-/vscode-remote-resource".to_owned(),
+            format!("/oss-{commit}/vscode-remote-resource/extra"),
+            format!("/oss-{commit}/other"),
+            format!("/{commit}/vscode-remote-resource"),
+            "/oss-fd90a6deb021003d28f232fd2199a70348aa3d2/vscode-remote-resource".to_owned(),
+            "/oss-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/vscode-remote-resource".to_owned(),
+        ] {
+            assert!(!is_remote_resource_path(&path), "{path}");
+        }
     }
 
     #[test]
