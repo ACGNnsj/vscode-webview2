@@ -218,6 +218,36 @@ async function main() {
       console.log(JSON.stringify({ mode, preview: 'rendered', closed: !(await rendered()), errors }));
       return;
     }
+    if (mode === 'terminal') {
+      // xterm paints into a canvas, so the DOM carries no transcript; assert the
+      // command's side effect instead of reading the screen.
+      const marker = path.join(workspace, 'terminal-marker.txt');
+      if (fs.existsSync(marker)) fs.unlinkSync(marker);
+      const before = await page.locator('.terminal').count();
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+Shift+p');
+      await page.keyboard.type('Terminal: Create New Terminal', { delay: 40 });
+      await page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /Create New Terminal/ }).first().click();
+      const opened = Date.now() + 30000;
+      while ((await page.locator('.terminal').count()) <= before) {
+        if (Date.now() > opened) throw Error('the integrated terminal did not open');
+        await page.waitForTimeout(500);
+      }
+      const count = await page.locator('.terminal').count();
+      await page.locator('.terminal').nth(count - 1).locator('.xterm-helper-textarea').focus();
+      // A brand new shell drops keys until it has printed its prompt, so retype.
+      const command = 'cmd /c "echo ok>' + marker + '"';
+      const deadline = Date.now() + 60000;
+      while (!fs.existsSync(marker)) {
+        if (Date.now() > deadline) throw Error('the integrated terminal did not run the command');
+        await page.keyboard.type(command, { delay: 15 });
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(2000);
+      }
+      assert.match(fs.readFileSync(marker, 'utf8'), /ok/);
+      console.log(JSON.stringify({ mode, terminals: count, marker: 'ok', errors }));
+      return;
+    }
     if (mode === 'openfolder') {
       // The native picker is a Windows modal, so stub the bridge and assert the
       // File menu follow-up open request really moves the backend to that folder.
