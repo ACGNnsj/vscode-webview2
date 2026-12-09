@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Remote extension resources such as extension icons are served locally when the Workbench requests them under the open-source product segment (`oss-<commit>`), not only the release `stable-` segment. The old check sent those requests upstream, which answered 404.
+
 ## [0.3.3] - 2026-12-09
 
 ### Fixed
