@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-09
+
 ### Fixed
 
 - The native bridge no longer drops a healthy extension host on a cold start: the WebSocket upgrade, the authentication handshake and the extension host pipe share one 30 s budget, so a first-run ESM compile or an antivirus scan cannot push the connection past the old 5 s limit. The extension host stdout and stderr are kept in `eh-logs/ext-host.log` instead of being discarded.
@@ -96,7 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.3
 [0.3.2]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.2
 [0.3.1]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.1
 [0.3.0]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.0
