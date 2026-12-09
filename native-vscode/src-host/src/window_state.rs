@@ -19,6 +19,18 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// Whether a point lies on a known monitor. Geometry updates require this:
+/// a maximize can report Moved before is_maximized() flips, with the
+/// maximized origin (-13,-13) that must never be saved as the normal rect.
+pub fn on_screen(monitors: &[Rect], x: i32, y: i32) -> bool {
+    monitors.iter().any(|m| {
+        x >= m.x
+            && x < m.x.saturating_add(m.width as i32)
+            && y >= m.y
+            && y < m.y.saturating_add(m.height as i32)
+    })
+}
+
 pub fn path(vendor: &Path) -> PathBuf {
     crate::data_root::state(vendor).join("window-state.json")
 }
@@ -148,6 +160,29 @@ mod tests {
         assert_eq!(load(&vendor), Some(original));
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn on_screen_matches_monitor_bounds() {
+        let monitors = [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Rect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert!(on_screen(&monitors, 300, 200));
+        assert!(on_screen(&monitors, -100, 50));
+        assert!(!on_screen(&monitors, -13, -13));
+        assert!(!on_screen(&monitors, 99999, 0));
+        assert!(!on_screen(&[], 0, 0));
     }
 
     #[test]
