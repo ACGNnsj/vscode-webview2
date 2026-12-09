@@ -9,6 +9,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
+use windows::{
+    core::PCWSTR,
+    Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK},
+};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -122,6 +126,8 @@ enum AppEvent {
         std::sync::mpsc::Sender<bool>,
     ),
     Open(String),
+    /// A recent entry or CLI open named a folder that is no longer on disk.
+    MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),
     Update(Update),
     PageReady(WindowId),
@@ -173,6 +179,17 @@ struct App {
     initial_url: String,
     active_window: Option<WindowId>,
     update: Option<Update>,
+}
+
+/// What an open request means for this window.
+#[derive(Debug, PartialEq)]
+enum OpenIntent {
+    /// Load the URL here: no workspace, or the one already open.
+    InPlace,
+    /// A different folder that exists: switch the backend to it.
+    Switch(PathBuf),
+    /// A different folder that is gone: refuse instead of navigating to it.
+    Missing(PathBuf),
 }
 
 impl App {
@@ -312,14 +329,17 @@ impl App {
                 if !Self::same_window_origin(&uri, &nav_source) {
                     return true;
                 }
-                match Self::folder_from_open_url(&target, &nav_authority) {
-                    Some(folder)
-                        if folder.is_dir() && !Self::same_workspace(&folder, &nav_workspace) =>
-                    {
+                match Self::open_intent(&target, &nav_authority, &nav_workspace) {
+                    OpenIntent::Switch(_) => {
                         let _ = nav_events.send_event(AppEvent::Open(target));
                         false
                     }
-                    _ => true,
+                    // Navigate nowhere: the backend cannot serve that folder.
+                    OpenIntent::Missing(folder) => {
+                        let _ = nav_events.send_event(AppEvent::MissingFolder(folder));
+                        false
+                    }
+                    OpenIntent::InPlace => true,
                 }
             })
             .with_new_window_req_handler(|url, _features| {
@@ -596,6 +616,46 @@ impl App {
         target.scheme() == source.scheme() && target.authority() == source.authority()
     }
 
+    /// Classifies an open request once, so navigation and IPC agree on it.
+    /// A recent entry whose folder was deleted is the case that matters: the
+    /// backend cannot serve it, and navigating there leaves a half-broken window.
+    fn open_intent(url: &str, backend_url: &str, workspace: &Path) -> OpenIntent {
+        let Some(folder) = Self::folder_from_open_url(url, backend_url) else {
+            return OpenIntent::InPlace;
+        };
+        if Self::same_workspace(&folder, workspace) {
+            return OpenIntent::InPlace;
+        }
+        if folder.is_dir() {
+            OpenIntent::Switch(folder)
+        } else {
+            OpenIntent::Missing(folder)
+        }
+    }
+
+    /// Tells the user why the window stayed put, with the path they picked.
+    fn report_missing_folder(folder: &Path) {
+        let message = format!(
+            "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
+            folder.display()
+        );
+        let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = "Open Folder"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // ponytail: blocking message box on the UI thread; a recent list is a
+        // user gesture, so nothing else needs that thread until it is dismissed.
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(wide.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+
     /// The workspace a window URL opens, if it opens one: folder and workspace
     /// URLs carry it percent-encoded in the query, plain window URLs carry none.
     fn folder_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
@@ -651,11 +711,28 @@ impl App {
         String::from_utf8(decoded).ok()
     }
 
+    /// Spelling used when a path cannot be canonicalized: slashes unified,
+    /// drive letter lowercased, trailing slash dropped — enough to tell
+    /// the same folder written two ways.
+    fn normalize_path(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.trim_end_matches('/');
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+                drive.to_ascii_lowercase().to_string() + ":" + chars.as_str()
+            }
+            _ => text.to_owned(),
+        }
+    }
+
     /// Compares workspace paths by their canonical form, so /d:/ and D:\ match.
     fn same_workspace(left: &Path, right: &Path) -> bool {
         match (left.canonicalize(), right.canonicalize()) {
             (Ok(left), Ok(right)) => left == right,
-            _ => false,
+            // A deleted folder cannot canonicalize; fall back to a normalized
+            // spelling so the folder that is already open still counts as itself.
+            _ => Self::normalize_path(left) == Self::normalize_path(right),
         }
     }
 }
@@ -787,18 +864,16 @@ impl ApplicationHandler<AppEvent> for App {
                 // URL switches first. Pickers alone never reach this path
                 // with a workspace, so extensions cannot move the backend
                 // unless they really open one.
-                match Self::folder_from_open_url(&url, &self.backend.url) {
-                    Some(folder)
-                        if folder.is_dir() && !Self::same_workspace(&folder, &self.workspace) =>
-                    {
-                        self.start_folder_switch(folder, Some(url));
-                    }
-                    _ => {
+                match Self::open_intent(&url, &self.backend.url, &self.workspace) {
+                    OpenIntent::Switch(folder) => self.start_folder_switch(folder, Some(url)),
+                    OpenIntent::Missing(folder) => Self::report_missing_folder(&folder),
+                    OpenIntent::InPlace => {
                         self.open(event_loop, &url);
                     }
                 }
             }
 
+            AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Update(update) => {
                 for id in self.pages.keys().copied() {
@@ -1077,6 +1152,49 @@ mod tests {
             OsString::from("--reuse-window")
         ])
         .is_err());
+    }
+
+    #[test]
+    fn a_recent_entry_whose_folder_is_gone_does_not_navigate() {
+        // The Workbench keeps a recent list in localStorage, so an entry can
+        // outlive its folder. Navigating there used to load a workspace the
+        // backend cannot serve; the intent must be Missing, not InPlace.
+        let backend = "http://localhost:51789";
+        let gone = std::env::temp_dir().join("native-open-intent-gone");
+        let _ = std::fs::remove_dir_all(&gone);
+        let url = format!(
+            "{backend}/?folder={}",
+            crate::cli::url_encode(&format!(
+                "vscode-remote://localhost:51789/{}",
+                gone.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+            ))
+        );
+        let here = Path::new("D:/work/current");
+        assert_eq!(
+            App::open_intent(&url, backend, here),
+            OpenIntent::Missing(gone.clone())
+        );
+        // The folder that is already open stays put even if it later vanishes.
+        let current = format!(
+            "{backend}/?folder={}",
+            crate::cli::url_encode(&format!(
+                "vscode-remote://localhost:51789/{}",
+                here.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+            ))
+        );
+        assert_eq!(
+            App::open_intent(&current, backend, here),
+            OpenIntent::InPlace
+        );
+        // A plain window URL never moves the backend.
+        assert_eq!(
+            App::open_intent(backend, backend, here),
+            OpenIntent::InPlace
+        );
     }
 
     #[test]

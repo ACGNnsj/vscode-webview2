@@ -16,7 +16,7 @@ node native-vscode/scripts/build-native.cjs
 & native-vscode/dist/native-vscode.exe D:\work\my-project
 ```
 
-便携目录不带环境变量，宿主默认打开自带的 `demo-workspace`；把文件夹作为唯一参数传入即可打开自己的工作区（等价于设置 `VSCODE_WORKSPACE`）。窗口内的「文件 > 打开文件夹」同样走原生目录选择框（仅选目录，不做最近列表）：确认后保存工作区、重启后端并在同窗口重载到新工作区，取消则停留在原工作区；所选路径无效时拒绝切换并保持原窗口。
+便携目录不带环境变量，宿主默认打开自带的 `demo-workspace`；把文件夹作为唯一参数传入即可打开自己的工作区（等价于设置 `VSCODE_WORKSPACE`）。窗口内的「文件 > 打开文件夹」同样走原生目录选择框（仅选目录）：确认后保存工作区、重启后端并在同窗口重载到新工作区，取消则停留在原工作区；所选路径无效时拒绝切换并保持原窗口。「文件 > 打开最近文件」的列表由 Workbench 自己维护，点击其中已不存在的目录同样被拦截：提示目录不可用，并停留在当前工作区，不会切到无法提供服务的空工作区。
 
 首次运行用自带的启动器 `launch.cmd`：它只用 Windows 自带的 `powershell.exe` 按 `runtime-manifest.json` 下载并校验 Prettier VSIX、用官方 Server CLI 装进数据根，成功后才启动宿主：
 
