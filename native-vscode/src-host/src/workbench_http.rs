@@ -277,7 +277,8 @@ async fn proxy(
         let script = crate::workbench_html::rewrite_native_save_dialog(&script)?;
         let script = crate::workbench_html::rewrite_native_save_pick(&script)?;
         let script = crate::workbench_html::rewrite_native_sign(&script)?;
-        crate::workbench_html::rewrite_native_vsda(&script)?
+        let script = crate::workbench_html::rewrite_native_vsda(&script)?;
+        crate::workbench_html::rewrite_native_copilot_plugins(&script)?
     } else if manifest {
         rewrite_fs_manifest(std::str::from_utf8(&html)?)?
     } else {
