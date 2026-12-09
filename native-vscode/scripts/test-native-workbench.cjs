@@ -1,6 +1,7 @@
 'use strict';
 // Prepare a disposable workspace, then attach to the real WebView2 host on :9227.
 // VSCODE_WORKSPACE selects the fixture; VSCODE_REFERENCE supplies existing Playwright.
+// The openfolder mode moves the host to VSCODE_OPEN_FOLDER, so run it last.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,6 +10,8 @@ assert(workspace, 'Set VSCODE_WORKSPACE to a disposable test directory');
 const before = "function   hello(  name  )  {\nconsole.log(  'hi '+name  )\n}\nhello(  'world'  )\n";
 const expected = 'function hello(name) {\n  console.log("hi " + name);\n}\nhello("world");\n';
 const mode = process.argv[2] || 'smoke';
+// The openfolder mode alone can spend three minutes waiting for the window to switch.
+const RUN_BUDGET_MS = 300000;
 if (mode === 'prepare') {
   fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
   fs.writeFileSync(path.join(workspace, '.vscode/settings.json'), JSON.stringify({
@@ -28,7 +31,17 @@ if (mode === 'prepare') {
   }, null, 2));
   console.log(JSON.stringify({ prepared: workspace, largeBytes: size }));
 } else {
-  main().catch(error => { console.error(error); process.exitCode = 1; });
+  // The CDP connection keeps the event loop alive, so leave explicitly once the
+  // mode is done; flush both streams first so the result is not truncated.
+  const finish = code => {
+    process.stderr.write('', () => process.stdout.write('', () => process.exit(code)));
+  };
+  // A stuck page or a dead host must fail the run instead of hanging forever.
+  const watchdog = setTimeout(() => {
+    console.error(new Error('acceptance run exceeded ' + Math.round(RUN_BUDGET_MS / 1000) + 's'));
+    finish(1);
+  }, RUN_BUDGET_MS);
+  main().then(() => { clearTimeout(watchdog); finish(0); }).catch(error => { clearTimeout(watchdog); console.error(error); finish(1); });
 }
 async function main() {
   const { chromium } = require(path.join(process.env.VSCODE_REFERENCE, 'node_modules/playwright'));
@@ -213,12 +226,12 @@ async function main() {
       const targetPath = nextUri.path.replace(/^\/+/, '').toLowerCase();
       const deadline = Date.now() + 180000;
       while (Date.now() < deadline && !switched) {
-        // A CDP connection snapshots its pages, so poll the HTTP endpoint and
-        // connect only once the switched window is actually listed; one
-        // connection per second for three minutes would leak them all.
-        const targets = await fetch(cdp + '/json/list').then(response => response.json()).catch(() => []);
+        // The switched window is a new target and the open connection does not
+        // see it, so poll the HTTP endpoint and connect only once the window is
+        // listed. One connection per poll would leak them all.
+        const targets = await fetch(cdp + '/json/list', { signal: AbortSignal.timeout(5000) }).then(response => response.json()).catch(() => []);
         if (targets.some(entry => entry.type === 'page' && folderOf(entry.url) === targetPath)) {
-          const fresh = await chromium.connectOverCDP(cdp).catch(() => null);
+          const fresh = await chromium.connectOverCDP(cdp, { timeout: 10000 }).catch(() => null);
           const pages = fresh ? fresh.contexts().flatMap(c => c.pages()) : [];
           switched = pages.find(candidate => folderOf(candidate.url()) === targetPath) || null;
         }
