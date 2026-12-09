@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    fs::OpenOptions,
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
     process::Command,
     time::timeout,
@@ -35,12 +36,21 @@ impl ExtensionHost {
             "locale": "en", "availableLanguages": {}, "userLocale": "en", "osLocale": "en",
             "resolvedLanguage": "en", "defaultMessagesFile": out.join("nls.messages.json")
         });
+        let output = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs.join("ext-host.log"))
+            .await?
+            .into_std()
+            .await;
+        let errors = output.try_clone()?;
         let mut command = Command::new(server.join("node.exe"));
         for name in [
             "NODE_OPTIONS",
             "NODE_CHANNEL_FD",
             "ELECTRON_RUN_AS_NODE",
             "VSCODE_EXTHOST_IPC_SOCKET",
+            "VSCODE_EXTHOST_WILL_SEND_SOCKET",
             "VSCODE_WILL_SEND_MESSAGE_PORT",
         ] {
             command.env_remove(name);
@@ -59,8 +69,8 @@ impl ExtensionHost {
             .env("VSCODE_EXTHOST_IPC_HOOK", &pipe_name)
             .env("VSCODE_NLS_CONFIG", nls.to_string())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::from(errors))
             .kill_on_drop(true);
         let mut child = crate::process_tree::spawn(&mut command)?;
         timeout(budget, async {
