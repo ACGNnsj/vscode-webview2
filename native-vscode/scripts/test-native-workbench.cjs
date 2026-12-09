@@ -12,7 +12,9 @@ const expected = 'function hello(name) {\n  console.log("hi " + name);\n}\nhello
 const mode = process.argv[2] || 'smoke';
 // The openfolder mode alone can spend three minutes waiting for the window to switch.
 const RUN_BUDGET_MS = 300000;
-if (mode === 'prepare') {
+if (mode === 'all') {
+  runAll();
+} else if (mode === 'prepare') {
   fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
   fs.writeFileSync(path.join(workspace, '.vscode/settings.json'), JSON.stringify({
     'editor.defaultFormatter': 'esbenp.prettier-vscode', 'editor.formatOnSave': false,
@@ -43,6 +45,28 @@ if (mode === 'prepare') {
     finish(1);
   }, RUN_BUDGET_MS);
   main().then(() => { clearTimeout(watchdog); finish(0); }).catch(error => { clearTimeout(watchdog); console.error(error); finish(1); });
+}
+function runAll() {
+  const { spawnSync } = require('node:child_process');
+  process.env.VSCODE_REFERENCE ||= path.join(__dirname, '..', '..', 'reference', 'vscode');
+  assert(fs.existsSync(path.join(process.env.VSCODE_REFERENCE, 'node_modules/playwright')),
+    'Set VSCODE_REFERENCE to a checkout with node_modules/playwright (repo reference/vscode by default)');
+  process.env.VSCODE_OPEN_FOLDER ||= path.resolve(workspace, '..', path.basename(workspace) + '-second');
+  fs.mkdirSync(process.env.VSCODE_OPEN_FOLDER, { recursive: true });
+  if (!/^[0-9]+$/.test(process.env.VSCODE_HOST_PID || '')) {
+    const found = spawnSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoProfile', '-Command',
+      '(Get-Process native-vscode* -ErrorAction SilentlyContinue | Where-Object MainWindowHandle | Select-Object -First 1 -ExpandProperty Id)'],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    process.env.VSCODE_HOST_PID = String(found.stdout || '').trim();
+  }
+  assert.match(process.env.VSCODE_HOST_PID, /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host (no native-vscode window found)');
+  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'openfolder'];
+  for (const m of modes) {
+    console.log('== ' + m);
+    const r = spawnSync(process.execPath, [__filename, m], { stdio: 'inherit', timeout: 330000 });
+    if (r.status !== 0) { console.error('all: mode ' + m + ' failed'); process.exit(1); }
+  }
+  console.log(JSON.stringify({ mode: 'all', passed: modes.length }));
 }
 async function main() {
   const { chromium } = require(path.join(process.env.VSCODE_REFERENCE, 'node_modules/playwright'));
