@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The Workbench proxy no longer gives up on the upstream after five seconds, so a cold start that makes the local VS Code server busy cannot break a large asset request. The 6 MB TypeScript worker script used to fail its first load with an `importScripts` error, which left the language service unavailable until the page was reloaded.
+
 ## [0.3.4] - 2026-12-09
 
 ### Fixed
