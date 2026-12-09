@@ -870,28 +870,43 @@ impl ApplicationHandler<AppEvent> for App {
                 if named.as_ref().is_some_and(|folder| !folder.is_dir()) {
                     let _ = reply.send(false);
                 } else if let Some(folder) = switch_folder {
-                    // The newest folder wins, but files a queued handoff
-                    // already named ride along into the replacement switch.
-                    let carried = self
+                    // A different folder is already switching: refuse instead
+                    // of overwriting its pending target. Fail closed so the
+                    // launcher reports failure rather than a false success.
+                    let busy_elsewhere = self
                         .pending_switch
-                        .take()
-                        .and_then(|pending| pending.handoff);
-                    self.start_folder_switch(folder, None);
-                    if let Some(pending) = &mut self.pending_switch {
-                        let mut merged = request.clone();
-                        if let Some(mut carried) = carried {
-                            carried.files.extend(merged.files);
-                            merged.files = carried.files;
-                            if merged.goto.is_none() {
-                                merged.goto = carried.goto.take();
+                        .as_ref()
+                        .is_some_and(|pending| !Self::same_workspace(&pending.folder, &folder));
+                    if busy_elsewhere {
+                        eprintln!(
+                            "folder switch already in progress; refusing {}",
+                            folder.display()
+                        );
+                        let _ = reply.send(false);
+                    } else {
+                        // Files a queued handoff already named ride along into
+                        // the replacement switch.
+                        let carried = self
+                            .pending_switch
+                            .take()
+                            .and_then(|pending| pending.handoff);
+                        self.start_folder_switch(folder, None);
+                        if let Some(pending) = &mut self.pending_switch {
+                            let mut merged = request.clone();
+                            if let Some(mut carried) = carried {
+                                carried.files.extend(merged.files);
+                                merged.files = carried.files;
+                                if merged.goto.is_none() {
+                                    merged.goto = carried.goto.take();
+                                }
                             }
+                            pending.handoff = Some(merged);
                         }
-                        pending.handoff = Some(merged);
+                        // Acknowledge at queue time: the launcher ack budget
+                        // (5s) is far shorter than a vetoed switch, and the
+                        // timeout path tells the user if the switch aborts.
+                        let _ = reply.send(true);
                     }
-                    // Acknowledge at queue time: the launcher ack budget
-                    // (5s) is far shorter than a vetoed switch, and the
-                    // timeout path tells the user if the switch aborts.
-                    let _ = reply.send(true);
                 } else if self.pending_switch.is_some() {
                     // A switch is already closing the old windows: queue the
                     // files for the replacement instead of opening them on
@@ -982,7 +997,24 @@ impl ApplicationHandler<AppEvent> for App {
                 // with a workspace, so extensions cannot move the backend
                 // unless they really open one.
                 match Self::open_intent(&url, &self.backend.url, &self.workspace) {
-                    OpenIntent::Switch(folder) => self.start_folder_switch(folder, Some(url)),
+                    OpenIntent::Switch(folder) => {
+                        // A switch is already closing the old windows; starting
+                        // another would overwrite it and strand its target.
+                        // ponytail: refuse instead of queueing; the user can
+                        // repeat the open once the switch settles.
+                        let same_or = self
+                            .pending_switch
+                            .as_ref()
+                            .is_none_or(|pending| Self::same_workspace(&pending.folder, &folder));
+                        if same_or {
+                            self.start_folder_switch(folder, Some(url));
+                        } else {
+                            eprintln!(
+                                "folder switch already in progress; ignoring {} until it settles",
+                                folder.display()
+                            );
+                        }
+                    }
                     OpenIntent::Missing(folder) => Self::report_missing_folder(&folder),
                     OpenIntent::InPlace => {
                         self.open(event_loop, &url);
