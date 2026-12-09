@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The real-host acceptance suite covers the integrated terminal: the new `terminal` mode creates a terminal from the command palette, runs a command in it and asserts the marker file it writes. The terminal paints into a canvas, so the suite asserts the command's effect instead of reading the screen.
+
 ## [0.3.5] - 2026-12-09
 
 ### Fixed
