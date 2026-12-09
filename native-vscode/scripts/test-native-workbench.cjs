@@ -115,6 +115,11 @@ async function main() {
     }
     if (mode === 'dirty-close') {
       assert.match(process.env.VSCODE_HOST_PID || '', /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host');
+      // An aborted run leaves the typed edit on disk, so reset the fixture instead
+      // of trusting prepare; the mode must pass however many times it is rerun.
+      const dropFile = path.join(workspace, 'drop.txt');
+      const pristine = 'native external drop' + String.fromCharCode(10);
+      fs.writeFileSync(dropFile, pristine);
       await open('drop.txt');
       await editor.locator('.view-lines').first().click();
       await page.keyboard.press('End');
@@ -123,8 +128,12 @@ async function main() {
       await edit.waitFor();
       await page.evaluate(() => { window.onbeforeunload = event => event.preventDefault(); });
       const dialog = page.waitForEvent('dialog');
+      // The promise rejects when the close is not vetoed; keep that from becoming
+      // an unhandled rejection that would hide the assertion below.
+      dialog.catch(() => {});
+      // The dev build is native-vscode-host and the packaged one is native-vscode.
       const result = require('node:child_process').spawnSync('pwsh.exe', ['-NoProfile', '-Command',
-        '$p = Get-Process -Id $env:VSCODE_HOST_PID; if ($p.ProcessName -ne "native-vscode-host" -or !$p.CloseMainWindow()) { exit 1 }'
+        '$p = Get-Process -Id $env:VSCODE_HOST_PID; if ($p.ProcessName -notin @("native-vscode", "native-vscode-host") -or !$p.CloseMainWindow()) { exit 1 }'
       ], { windowsHide: true, timeout: 5000 });
       assert.equal(result.status, 0, String(result.stderr || result.error));
       const prompt = await dialog;
@@ -132,7 +141,7 @@ async function main() {
       await prompt.dismiss();
       await edit.waitFor();
       await page.evaluate(() => { window.onbeforeunload = null; });
-      assert.equal(fs.readFileSync(path.join(workspace, 'drop.txt'), 'utf8'), 'native external drop' + String.fromCharCode(10));
+      assert.equal(fs.readFileSync(dropFile, 'utf8'), pristine);
       await page.keyboard.press('Control+z');
       await edit.waitFor({ state: 'hidden' });
       console.log(JSON.stringify({ mode, vetoed: true }));
@@ -255,7 +264,15 @@ async function main() {
       assert(target, 'Set VSCODE_OPEN_FOLDER to a second disposable folder');
       const slash = text => text.split(String.fromCharCode(92)).join('/');
       const current = await page.evaluate(() => JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri);
-      const next = slash(path.resolve(target));
+      // A previous run leaves the host starting on the target, and the mode needs a
+      // real change to observe; fall back to a sibling folder so reruns still pass.
+      const first = slash(path.resolve(target));
+      const currentPath = String(current.path || '').replace(/^\/+/, '').toLowerCase();
+      const target_ = currentPath === first.replace(/^\/+/, '').toLowerCase()
+        ? slash(path.resolve(target + '-alt'))
+        : first;
+      fs.mkdirSync(path.resolve(target + '-alt'), { recursive: true });
+      const next = target_;
       // `D:/ofb` becomes the remote path `/d:/ofb`; the drive colon stays.
       const nextUri = { ...current, path: '/' + next[0].toLowerCase() + ':' + next.slice(2) };
       const settingsOf = async candidate => {
@@ -311,7 +328,7 @@ async function main() {
       const saved = path.join(process.env.VSCODE_DATA || '', 'rust-host/workspace-state.json');
       if (process.env.VSCODE_DATA) {
         // The host stores the remote spelling (`d:/ofb`), so compare case-insensitively.
-        assert.equal(path.resolve(JSON.parse(fs.readFileSync(saved, 'utf8')).workspace).toLowerCase(), path.resolve(target).toLowerCase(), 'the switch was not persisted');
+        assert.equal(path.resolve(JSON.parse(fs.readFileSync(saved, 'utf8')).workspace).toLowerCase(), path.resolve(next).toLowerCase(), 'the switch was not persisted');
       }
       // Cancelling must leave the new workspace untouched.
       switched.setDefaultTimeout(30000);
