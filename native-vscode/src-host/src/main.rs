@@ -163,6 +163,9 @@ struct PendingSwitch {
     request: Option<String>,
     id: Option<WindowId>,
     open_url: Option<String>,
+    /// Files a second instance named with the folder; granted and opened
+    /// once the replacement backend and window are up.
+    handoff: Option<cli::OpenRequest>,
     gen: u64,
 }
 
@@ -563,6 +566,7 @@ impl App {
             request: None,
             id: None,
             open_url,
+            handoff: None,
             gen: self.switch_seq,
         };
         // The window cap is rechecked when the replacement opens; closing
@@ -609,11 +613,32 @@ impl App {
         // serving a different workspace must not load the requested folder's
         // `?folder=` URL, which would ask for the same switch again and loop.
         let url = if Self::same_workspace(&workspace, &requested) {
-            pending
-                .open_url
-                .clone()
-                .unwrap_or_else(|| self.backend.url.clone())
+            // A CLI handoff that switched the backend also named files (or
+            // a goto): grant them against the new backend and open them
+            // with the replacement window, like a first-instance launch.
+            if let Some(handoff) = &pending.handoff {
+                let authority = self
+                    .backend
+                    .url
+                    .trim_start_matches("http://")
+                    .trim_end_matches(char::from(47));
+                grant_request_files(&self.backend.native_io, handoff, authority);
+                let payload = if let Some(spec) = &handoff.goto {
+                    cli::goto_payload(authority, spec)
+                } else {
+                    cli::files_payload(authority, &handoff.files)
+                };
+                cli::with_payload(&self.backend.url, payload.as_deref())
+            } else {
+                pending
+                    .open_url
+                    .clone()
+                    .unwrap_or_else(|| self.backend.url.clone())
+            }
         } else {
+            if pending.handoff.is_some() {
+                eprintln!("folder switch fell back; handed-off files not opened");
+            }
             self.backend.url.clone()
         };
         if !self.open(event_loop, &url) {
@@ -646,19 +671,11 @@ impl App {
         }
     }
 
-    /// Tells the user why the window stayed put, with the path they picked.
-    fn report_missing_folder(folder: &Path) {
-        let message = format!(
-            "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
-            folder.display()
-        );
+    /// Blocking dialog on the UI thread; every caller is a user gesture,
+    /// so nothing else needs that thread until it is dismissed.
+    fn show_message(title: &str, message: &str) {
         let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-        let title: Vec<u16> = "Open Folder"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        // ponytail: blocking message box on the UI thread; a recent list is a
-        // user gesture, so nothing else needs that thread until it is dismissed.
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             MessageBoxW(
                 None,
@@ -667,6 +684,29 @@ impl App {
                 MB_OK | MB_ICONWARNING,
             );
         }
+    }
+
+    /// Tells the user why the window stayed put, with the path they picked.
+    fn report_missing_folder(folder: &Path) {
+        Self::show_message(
+            "Open Folder",
+            &format!(
+                "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
+                folder.display()
+            ),
+        );
+    }
+
+    /// A CLI folder switch held open by a vetoed window is over; the
+    /// second instance already exited, so only a dialog tells its user.
+    fn notify_switch_aborted(folder: &Path) {
+        Self::show_message(
+            "Open Folder",
+            &format!(
+                "{}\n\nThe folder switch was aborted because a window stayed open. The current workspace is unchanged.",
+                folder.display()
+            ),
+        );
     }
 
     /// The workspace a window URL opens, if it opens one: folder and workspace
@@ -787,6 +827,12 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     if let Some(pending) = self.pending_switch.take() {
                         eprintln!("folder switch aborted: a window stayed open");
+                        // A CLI-initiated switch has no dialog to answer and
+                        // its launcher already exited; tell the user here.
+                        if pending.handoff.is_some() {
+                            let folder = pending.folder.clone();
+                            Self::notify_switch_aborted(&folder);
+                        }
                         if let (Some(request), Some(id)) = (pending.request, pending.id) {
                             if let Some(page) = self.pages.get(&id) {
                                 let _ = page.native_io.answer_folder(
@@ -800,12 +846,70 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::CliHandoff(mode, request, reply) => {
-                // Folder handoff is unsupported: the receiver cannot
-                // reconfigure its backend to a different workspace.
-                // Rejecting it makes the launcher start its own
-                // backend instead of reporting success.
-                if !request.folders.is_empty() {
+                // One backend serves one workspace. A folder named by a
+                // second instance therefore runs the same two-phase switch
+                // an in-window open does; rejecting it would make the
+                // launcher start its own backend on this data root, whose
+                // WebView2 profile this instance already holds, so the
+                // second window would never appear.
+                if request.folders.len() > 1 {
+                    eprintln!(
+                        "multiple folders handed off; only the first opens: {}",
+                        request.folders[1..]
+                            .iter()
+                            .map(|folder| folder.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                let named = request.folders.first().cloned();
+                let switch_folder = named
+                    .as_ref()
+                    .filter(|folder| !Self::same_workspace(folder, &self.workspace))
+                    .cloned();
+                if named.as_ref().is_some_and(|folder| !folder.is_dir()) {
                     let _ = reply.send(false);
+                } else if let Some(folder) = switch_folder {
+                    // The newest folder wins, but files a queued handoff
+                    // already named ride along into the replacement switch.
+                    let carried = self
+                        .pending_switch
+                        .take()
+                        .and_then(|pending| pending.handoff);
+                    self.start_folder_switch(folder, None);
+                    if let Some(pending) = &mut self.pending_switch {
+                        let mut merged = request.clone();
+                        if let Some(mut carried) = carried {
+                            carried.files.extend(merged.files);
+                            merged.files = carried.files;
+                            if merged.goto.is_none() {
+                                merged.goto = carried.goto.take();
+                            }
+                        }
+                        pending.handoff = Some(merged);
+                    }
+                    // Acknowledge at queue time: the launcher ack budget
+                    // (5s) is far shorter than a vetoed switch, and the
+                    // timeout path tells the user if the switch aborts.
+                    let _ = reply.send(true);
+                } else if self.pending_switch.is_some() {
+                    // A switch is already closing the old windows: queue the
+                    // files for the replacement instead of opening them on
+                    // the backend that is about to stop.
+                    if let Some(pending) = &mut self.pending_switch {
+                        let slot = pending.handoff.get_or_insert_with(|| cli::OpenRequest {
+                            folders: vec![],
+                            files: vec![],
+                            goto: None,
+                            new_window: false,
+                            reuse_window: false,
+                        });
+                        slot.files.extend(request.files.iter().cloned());
+                        if slot.goto.is_none() {
+                            slot.goto = request.goto.clone();
+                        }
+                    }
+                    let _ = reply.send(true);
                 } else {
                     // The receiver owns the file service, so it must grant
                     // the files the launcher asked for.
