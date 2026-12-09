@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Opening a recent folder that no longer exists no longer navigates the window into a half-broken empty workspace. The host refuses the navigation, shows which folder is gone, and stays on the current workspace.
+
 - The real-host acceptance suite can be rerun. `dirty-close` no longer assumes the development binary name or trusts a fixture an aborted run left behind, and `openfolder` picks a sibling folder when the host already starts on the target, so a second run observes a real switch.
 
 ## [0.3.6] - 2026-12-09
