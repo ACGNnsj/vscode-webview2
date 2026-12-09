@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-09
+
 ### Fixed
 
 - Remote extension resources such as extension icons are served locally when the Workbench requests them under the open-source product segment (`oss-<commit>`), not only the release `stable-` segment. The old check sent those requests upstream, which answered 404.
@@ -102,7 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.4
 [0.3.3]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.3
 [0.3.2]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.2
 [0.3.1]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.1
