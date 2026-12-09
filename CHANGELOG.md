@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-09
+
 ### Fixed
 
-- The Workbench proxy no longer gives up on the upstream after five seconds, so a cold start that makes the local VS Code server busy cannot break a large asset request. The 6 MB TypeScript worker script used to fail its first load with an `importScripts` error, which left the language service unavailable until the page was reloaded.
+- The Workbench proxy no longer gives up on the upstream after five seconds, so a cold start that makes the local VS Code server busy cannot break a large asset request. The 6 MB TypeScript worker script used to fail its first load with an `importScripts` error, which left the language service unavailable until the page was reloaded. The same cut-off dropped the 2 MB Markdown extension bundle on a cold start, which left the Markdown preview command missing.
+
+### Changed
+
+- The acceptance script no longer hangs when the host switches to another folder, and it now checks that the Markdown preview really renders in the webview.
 
 ## [0.3.4] - 2026-12-09
 
@@ -108,7 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.5
 [0.3.4]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.4
 [0.3.3]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.3
 [0.3.2]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.2
