@@ -21,6 +21,13 @@ use tokio::{net::TcpStream, time::timeout};
 type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
+/// The upstream is a loopback VS Code server, but on a cold start it is busy
+/// loading the workbench and its extensions, so a large asset (the 25 MB
+/// workbench bundle, the 6 MB TypeScript worker script) can need more than a
+/// few seconds to answer. The old five second deadline turned that into a
+/// hard failure, so give the upstream room.
+const UPSTREAM_BUDGET: Duration = Duration::from_secs(30);
+
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
     serve_with_upgrade(io, upstream, authority, None, None, None, None, |_| async {
     })
@@ -218,7 +225,7 @@ async fn proxy(
             req.headers_mut().remove(name);
         }
     }
-    let response = timeout(Duration::from_secs(5), async {
+    let response = timeout(UPSTREAM_BUDGET, async {
         let io = TcpStream::connect(upstream).await?;
         let (mut tx, connection) = conn::http1::handshake(TokioIo::new(io)).await?;
         tokio::spawn(connection);
@@ -249,7 +256,7 @@ async fn proxy(
         return Ok(Response::from_parts(parts, full(Bytes::new())));
     }
     let html = timeout(
-        Duration::from_secs(5),
+        UPSTREAM_BUDGET,
         Limited::new(
             body,
             if bundle {
