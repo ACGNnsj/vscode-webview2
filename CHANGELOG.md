@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The Workbench no longer asks for the two `vsda` assets the open-source payload does not ship, so a cold start leaves no pair of 404s in the console. The signer already fell back to the native connection token when the loader failed, so signing behaves exactly as before.
+
 ### Added
 
 - The real-host acceptance suite covers the integrated terminal: the new `terminal` mode creates a terminal from the command palette, runs a command in it and asserts the marker file it writes. The terminal paints into a canvas, so the suite asserts the command's effect instead of reading the screen.

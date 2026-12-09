@@ -16,6 +16,26 @@ pub fn rewrite_native_sign(script: &str) -> Result<String> {
     ))
 }
 
+/// The OSS payload ships no `vsda`, so the Workbench signer's lazy loader always
+/// fails; `sign` and `createNewMessage` already catch that and fall back to the
+/// native token. Make it fail without fetching the two missing assets, which
+/// otherwise leave a 404 for each in the console on every cold start.
+pub fn rewrite_native_vsda(script: &str) -> Result<String> {
+    // ponytail: pinned fd90a6de vsda loader seam; reverify when updating VS Code.
+    let seam = "async vsda(){let e=new IC,[t]=await Promise.all([";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench vsda seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "async vsda(){throw new Error(\"vsda is not part of the native payload\");let e=new IC,[t]=await Promise.all([",
+        1,
+    ))
+}
+
 pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
     // ponytail: pinned fd90a6de file-dialog seam; reverify when updating VS Code.
     let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
@@ -211,6 +231,18 @@ pub fn rewrite_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsda_loader_fails_before_it_fetches_the_missing_assets() {
+        // The payload has no vsda; the signer already falls back on failure, so
+        // the rewrite only needs to fail before the two fetches.
+        let seam = "async vsda(){let e=new IC,[t]=await Promise.all([";
+        let script = format!("prefix {seam}rest()}};suffix");
+        let out = rewrite_native_vsda(&script).unwrap();
+        assert!(out.contains("async vsda(){throw new Error("));
+        assert!(out.contains("rest()};suffix"));
+        assert!(!out.contains(seam));
+    }
 
     #[test]
     fn file_dialog_routes_folders_to_the_native_picker() {
