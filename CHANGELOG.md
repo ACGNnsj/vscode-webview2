@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Launching a second instance with a folder (`native-vscode <folder>`) now switches the running window to that folder instead of starting a doomed second backend that never got a window. Files named alongside the folder open in the switched window, and a switch held open by an unsaved window says so when it is abandoned.
+
 ### Changed
 
 - The real-host acceptance suite runs end to end with one command (`test-native-workbench.cjs all`): missing environment is defaulted or discovered up front, and the modes run in a safe order instead of each needing its own manual setup. A new `window` mode covers `window.open`, which until now had only manual verification.
