@@ -69,7 +69,7 @@ pub async fn run(
                                 helper
                             });
                             let connection = async {
-                                match bridge_ws::authenticate(&mut socket,helper,&connection_token,Duration::from_secs(5)).await? {
+                                match bridge_ws::authenticate(&mut socket,helper,&connection_token,bridge_ws::BRIDGE_BUDGET).await? {
                                     bridge_ws::Role::Management => {
                                         let events = data.events();
                                         let terminal = crate::terminal::connect(&vendor, script.with_file_name("terminal-host.cjs"));
@@ -89,7 +89,7 @@ pub async fn run(
                                 result = connection => result,
                             };
                             if let Err(error)=result {
-                                if !is_client_gone(error.as_ref()) {eprintln!("bridge connection: {error}");}
+                                if !is_client_gone(error.as_ref()) {eprintln!("bridge connection: {error}");let mut source=error.source();while let Some(cause)=source{eprintln!("  caused by: {cause}");source=cause.source();}}
                             }
                         }
                     }).await;

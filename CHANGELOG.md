@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The native bridge no longer drops a healthy extension host on a cold start: the WebSocket upgrade, the authentication handshake and the extension host pipe share one 30 s budget, so a first-run ESM compile or an antivirus scan cannot push the connection past the old 5 s limit. The extension host stdout and stderr are kept in `eh-logs/ext-host.log` instead of being discarded.
 
 ## [0.3.2] - 2026-12-09
 

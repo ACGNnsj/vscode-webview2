@@ -24,6 +24,11 @@ use tokio_tungstenite::{
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const CONTROL_LIMIT: usize = 16 * 1024;
 
+/// The browser and the extension host can be busy on a cold start (first ESM
+/// compile, antivirus scan). Upstream sets no deadline here, so keep ours
+/// generous instead of dropping a healthy connection.
+pub const BRIDGE_BUDGET: Duration = Duration::from_secs(30);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Role {
     Management,
@@ -53,7 +58,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     Ok(timeout(
-        Duration::from_secs(5),
+        BRIDGE_BUDGET,
         accept_hdr_async_with_config(io, check_origin, Some(config)),
     )
     .await??)
@@ -181,7 +186,7 @@ pub async fn serve_extension_host<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await??;
     let crate::eh_pipe::ExtensionHost { pipe, mut child } =
-        crate::eh_pipe::ExtensionHost::start(vendor, Duration::from_secs(5)).await?;
+        crate::eh_pipe::ExtensionHost::start(vendor, BRIDGE_BUDGET).await?;
     let result = crate::relay::run(socket, pipe).await;
     if child.try_wait()?.is_none() {
         timeout(Duration::from_secs(1), child.kill()).await??;
