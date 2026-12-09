@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-09
+
 ### Fixed
 
 - Opening a recent folder that no longer exists no longer navigates the window into a half-broken empty workspace. The host refuses the navigation, shows which folder is gone, and stays on the current workspace.
@@ -134,7 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.6
 [0.3.5]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.5
 [0.3.4]: https://github.com/ACGNnsj/vscode-webview2/releases/tag/v0.3.4
