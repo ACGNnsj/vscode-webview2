@@ -68,11 +68,17 @@ impl Extensions {
         Ok(Value::Array(self.inventory(directory)?))
     }
 
-    pub fn scanned(&self) -> io::Result<Value> {
-        self.scanned_in(&self.directory)
+    /// System (built-in) extensions shipped in the payload. The local
+    /// extension management service asks for these by type, so they must
+    /// come from the payload inventory, not the profile index.
+    pub fn system(&self) -> io::Result<Value> {
+        Ok(Value::Array(self.builtin_inventory()?))
     }
 
-    pub fn scanned_in(&self, directory: &Path) -> io::Result<Value> {
+    /// User and system extensions merged, user entries winning on id
+    /// collisions. This is the untyped `getInstalled` answer upstream
+    /// sends, and the base list `scanned_in` reshapes into manifests.
+    pub fn installed_all_in(&self, directory: &Path) -> io::Result<Value> {
         let mut result = self.inventory(directory)?;
         let user_ids: HashSet<String> = result
             .iter()
@@ -84,6 +90,19 @@ impl Extensions {
                 result.push(extension);
             }
         }
+        Ok(Value::Array(result))
+    }
+
+    pub fn scanned(&self) -> io::Result<Value> {
+        self.scanned_in(&self.directory)
+    }
+
+    pub fn scanned_in(&self, directory: &Path) -> io::Result<Value> {
+        let mut result = self
+            .installed_all_in(directory)?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         for extension in &mut result {
             let mut manifest = extension["manifest"].take();
             manifest["id"] = extension["identifier"]["id"].clone();

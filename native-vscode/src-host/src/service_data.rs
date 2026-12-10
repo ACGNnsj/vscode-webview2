@@ -321,11 +321,25 @@ impl Data {
                     .and_then(|v| v.json().ok())
                     .filter(|v| !v.is_null());
                 return match kind.and_then(Value::as_u64) {
-                    Some(0) => Ok(Some(json!([]).into())),
-                    Some(1) | None if kind.is_none() || kind == Some(&json!(1)) => Ok(Some(
+                    // ExtensionType::System. Built-in extensions live in the
+                    // payload, not the profile index, so they are served
+                    // from the payload inventory.
+                    Some(0) => Ok(Some(self.extensions.system()?.into())),
+                    Some(1) if kind == Some(&json!(1)) => Ok(Some(
                         match directory {
                             Some(directory) => self.extensions.installed_in(&directory)?,
                             None => self.extensions.installed()?,
+                        }
+                        .into(),
+                    )),
+                    // Untyped getInstalled means every installed extension:
+                    // user extensions plus the built-in system ones.
+                    None if kind.is_none() => Ok(Some(
+                        match directory {
+                            Some(directory) => self.extensions.installed_all_in(&directory)?,
+                            None => self
+                                .extensions
+                                .installed_all_in(&self.state.join("extensions"))?,
                         }
                         .into(),
                     )),
