@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- On a fresh profile the Output panel no longer misses the remote extension host log channels (Git, GitHub Authentication, TypeScript, ...). The logger service answered the workbench's startup `getRegisteredLoggers` before the extension host had written any log files and never pushed `onDidChangeLoggers` events, so channels created after startup stayed unregistered until the next restart. A background watcher now polls the profile `logs/exthost` tree and emits the change event for new log files.
+
 ## [0.3.12] - 2026-12-10
 
 ### Fixed
