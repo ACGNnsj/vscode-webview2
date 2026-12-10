@@ -143,7 +143,8 @@ impl Data {
                 }
             }
             ("NativeMcpDiscoveryHelper", "load") => return Ok(None),
-            (_, "getInstalled") | (_, "getRegisteredLoggers") => json!([]),
+            ("logger", "getRegisteredLoggers") => self.registered_loggers(),
+            (_, "getInstalled") => json!([]),
             (_, "getExtensionsControlManifest") => {
                 json!({"malicious":[],"deprecated":{},"search":[]})
             }
@@ -162,6 +163,52 @@ impl Data {
             }
         };
         Ok(Some(value.into()))
+    }
+
+    /// Remote extension host log files below `logs/exthost` become Output
+    /// channels through the logger service; mirror the files that exist.
+    fn registered_loggers(&self) -> Value {
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if path.extension().is_some_and(|ext| ext == "log") {
+                        out.push(path);
+                    }
+                } else if path.is_dir() {
+                    collect(&path, out, depth + 1);
+                }
+            }
+        }
+        let root = self.state.join("logs").join("exthost");
+        let mut files = Vec::new();
+        collect(&root, &mut files, 0);
+        files.sort();
+        json!(files
+            .iter()
+            .map(|path| {
+                let rel = path.strip_prefix(&root).unwrap_or(path);
+                let parts: Vec<String> = rel
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                let file = parts.last().cloned().unwrap_or_default();
+                let name = file.strip_suffix(".log").unwrap_or(&file).to_owned();
+                let mut id_parts = parts[..parts.len().saturating_sub(1)].to_vec();
+                id_parts.push(name.clone());
+                json!({
+                    "resource": uri(path, &self.authority),
+                    "id": id_parts.join("/"),
+                    "name": name,
+                })
+            })
+            .collect::<Vec<_>>())
     }
 
     pub fn events(&self) -> tokio::sync::broadcast::Receiver<crate::management::Event> {
