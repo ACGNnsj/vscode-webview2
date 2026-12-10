@@ -105,6 +105,55 @@ mod safety {
     }
 
     #[test]
+    fn logger_change_event_fires_for_new_log_files() {
+        use management::Value;
+        use std::time::{Duration, Instant};
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let mut rx = data.events();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let exthost = data_root::state(&vendor).join("logs/exthost");
+
+        // The watcher polls every 500ms; a file appearing after load must
+        // arrive as an onDidChangeLoggers event so the workbench registers
+        // the channel without a restart (fresh profiles log after startup).
+        fs::create_dir_all(exthost.join("vscode.git")).unwrap();
+        fs::write(exthost.join("vscode.git/Git.log"), b"git\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut event = None;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if ev.channel == "logger" && ev.name == "onDidChangeLoggers" {
+                        event = Some(ev);
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+        let ev = event.expect("logger change event for the new Git.log file");
+        let added = ev.body["added"].as_array().expect("added array");
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0]["id"], "vscode.git/Git");
+        assert_eq!(added[0]["name"], "Git");
+        assert_eq!(ev.body["removed"], json!([]));
+
+        // A later getRegisteredLoggers call refreshes the known set, so the
+        // same file never produces a second event.
+        let _ = data
+            .route("logger", "getRegisteredLoggers", &Value::Undefined)
+            .unwrap()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn external_grants_allow_only_exact_file_read_save_and_watch() {
         use management::Value;
         use std::io::ErrorKind;

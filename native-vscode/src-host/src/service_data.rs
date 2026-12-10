@@ -7,10 +7,10 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Read,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use std::{
     io::{Error, ErrorKind, Result},
@@ -23,6 +23,7 @@ pub struct Data {
     operations: Mutex<()>,
     profiles: Mutex<()>,
     watches: Mutex<HashMap<String, crate::native_io::Watch>>,
+    known_loggers: Arc<Mutex<HashSet<PathBuf>>>,
     events: tokio::sync::broadcast::Sender<crate::management::Event>,
     stopped: tokio::sync::watch::Receiver<bool>,
     state: PathBuf,
@@ -40,6 +41,90 @@ fn request_resource_path(query: &str) -> Option<String> {
         .get("requestResourcePath")?
         .as_str()
         .map(str::to_owned)
+}
+
+fn scan_logger_paths(state: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if path.extension().is_some_and(|ext| ext == "log") {
+                    out.push(path);
+                }
+            } else if path.is_dir() {
+                collect(&path, out, depth + 1);
+            }
+        }
+    }
+    let root = state.join("logs").join("exthost");
+    let mut files = Vec::new();
+    collect(&root, &mut files, 0);
+    files.sort();
+    files
+}
+
+fn logger_item(path: &Path, root: &Path, authority: &str) -> Value {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let parts: Vec<String> = rel
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let file = parts.last().cloned().unwrap_or_default();
+    let name = file.strip_suffix(".log").unwrap_or(&file).to_owned();
+    let mut id_parts = parts[..parts.len().saturating_sub(1)].to_vec();
+    id_parts.push(name.clone());
+    json!({
+        "resource": uri(path, authority),
+        "id": id_parts.join("/"),
+        "name": name,
+    })
+}
+
+fn spawn_logger_watcher(
+    state: PathBuf,
+    authority: String,
+    events: tokio::sync::broadcast::Sender<crate::management::Event>,
+    known: Arc<Mutex<HashSet<PathBuf>>>,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("logger-watcher".into())
+        .spawn(move || {
+            let root = state.join("logs").join("exthost");
+            loop {
+                if *stopped.borrow() {
+                    break;
+                }
+                let current: HashSet<PathBuf> = scan_logger_paths(&state).into_iter().collect();
+                let added: Vec<Value> = {
+                    let mut known = known.lock().unwrap();
+                    let added: Vec<PathBuf> = current.difference(&*known).cloned().collect();
+                    if !added.is_empty() {
+                        known.extend(current.iter().cloned());
+                    }
+                    let mut sorted = added;
+                    sorted.sort();
+                    sorted
+                        .iter()
+                        .map(|path| logger_item(path, &root, &authority))
+                        .collect::<Vec<_>>()
+                };
+                if !added.is_empty() {
+                    let _ = events.send(crate::management::Event {
+                        channel: "logger".into(),
+                        name: "onDidChangeLoggers".into(),
+                        body: json!({ "added": added, "removed": [] }),
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
 }
 
 impl Data {
@@ -90,13 +175,27 @@ impl Data {
         ] {
             environment[key] = r(file);
         }
+        let (events_sender, _) = tokio::sync::broadcast::channel(128);
+        let known_loggers = Arc::new(Mutex::new(
+            scan_logger_paths(&state)
+                .into_iter()
+                .collect::<HashSet<PathBuf>>(),
+        ));
+        spawn_logger_watcher(
+            state.clone(),
+            authority.to_owned(),
+            events_sender.clone(),
+            known_loggers.clone(),
+            stopped.clone(),
+        );
         Ok(Self {
             environment,
             extensions: crate::extensions::Extensions::new(&vendor, &state, authority)?,
             operations: Mutex::new(()),
             profiles: Mutex::new(()),
             watches: Mutex::new(HashMap::new()),
-            events: tokio::sync::broadcast::channel(128).0,
+            events: events_sender,
+            known_loggers,
             stopped,
             state,
             _state_dirs: state_dirs,
@@ -168,46 +267,15 @@ impl Data {
     /// Remote extension host log files below `logs/exthost` become Output
     /// channels through the logger service; mirror the files that exist.
     fn registered_loggers(&self) -> Value {
-        fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
-            if depth > 4 {
-                return;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if path.extension().is_some_and(|ext| ext == "log") {
-                        out.push(path);
-                    }
-                } else if path.is_dir() {
-                    collect(&path, out, depth + 1);
-                }
-            }
-        }
         let root = self.state.join("logs").join("exthost");
-        let mut files = Vec::new();
-        collect(&root, &mut files, 0);
-        files.sort();
+        let files = scan_logger_paths(&self.state);
+        let mut known = self.known_loggers.lock().unwrap();
+        known.clear();
+        known.extend(files.iter().cloned());
+        drop(known);
         json!(files
             .iter()
-            .map(|path| {
-                let rel = path.strip_prefix(&root).unwrap_or(path);
-                let parts: Vec<String> = rel
-                    .components()
-                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                    .collect();
-                let file = parts.last().cloned().unwrap_or_default();
-                let name = file.strip_suffix(".log").unwrap_or(&file).to_owned();
-                let mut id_parts = parts[..parts.len().saturating_sub(1)].to_vec();
-                id_parts.push(name.clone());
-                json!({
-                    "resource": uri(path, &self.authority),
-                    "id": id_parts.join("/"),
-                    "name": name,
-                })
-            })
+            .map(|path| logger_item(path, &root, &self.authority))
             .collect::<Vec<_>>())
     }
 
