@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- File-service atomic writes, appends, atomic renames, and copies over the remote filesystem channel now work instead of failing or silently corrupting data. The workbench client advertises the atomic-write, atomic-rename, copy, and append capabilities; the host rejected every non-`false` `atomic` option and ignored `append: true` (overwriting instead of appending). The host write path already commits through a staged file plus rename, so atomic options are now accepted, appends concatenate onto the existing bytes, and the previously unimplemented `renameFileAtomic` and `copy` channel methods are served.
+
 ## [0.3.14] - 2026-12-10
 
 ### Fixed
