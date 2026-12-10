@@ -162,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.10...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.11...HEAD
+[0.3.11]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.7...v0.3.8
