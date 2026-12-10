@@ -1029,13 +1029,16 @@ impl Data {
         let count = match method {
             "stat" | "readdir" | "mkdir" => 1,
             "readFile" | "delete" => 2,
-            "writeFile" | "rename" => 3,
+            "writeFile" | "rename" | "renameFileAtomic" | "copy" => 3,
             _ => return Err(unsupported()),
         };
         if args.len() != count {
             return Err(invalid());
         }
-        let write = matches!(method, "writeFile" | "mkdir" | "rename" | "delete");
+        let write = matches!(
+            method,
+            "writeFile" | "mkdir" | "rename" | "renameFileAtomic" | "copy" | "delete"
+        );
         let path = match self.path(&args[0], write, method == "writeFile") {
             Ok(path) => path,
             // The file service stats the parent of a Save As target before writing.
@@ -1127,21 +1130,41 @@ impl Data {
                 let options = args[2].json()?;
                 let create = boolean(options, "create")?;
                 let overwrite = boolean(options, "overwrite")?;
-                if options
-                    .get("atomic")
-                    .is_some_and(|v| v != &Value::Bool(false))
-                    || options["unlock"] == true
-                {
+                if options["unlock"] == true {
                     return Err(unsupported());
                 }
-                NativeIo::write(&locked()?, bytes, create, overwrite)?;
+                // NativeIo::write already commits via a staged temp file + rename,
+                // so an `atomic` write request is satisfied without extra work.
+                let guard = locked()?;
+                let payload: Vec<u8>;
+                let (create, overwrite) = if options["append"] == true {
+                    let mut combined = match open_no_follow(&path, OpenOptions::new().read(true)) {
+                        Ok(mut file) => {
+                            if file.metadata()?.is_dir() {
+                                return Err(Error::from(ErrorKind::IsADirectory));
+                            }
+                            let mut old = Vec::new();
+                            file.read_to_end(&mut old)?;
+                            old
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+                        Err(error) => return Err(error),
+                    };
+                    combined.extend_from_slice(bytes);
+                    payload = combined;
+                    (true, true)
+                } else {
+                    payload = bytes.clone();
+                    (create, overwrite)
+                };
+                NativeIo::write(&guard, &payload, create, overwrite)?;
                 return Ok(None);
             }
             "mkdir" => {
                 LockedPath::directory(&path, true)?;
                 return Ok(None);
             }
-            "rename" => {
+            "rename" | "renameFileAtomic" => {
                 let target = self.path(&args[1], true, false)?;
                 let overwrite = boolean(args[2].json()?, "overwrite")?;
                 if path == target {
@@ -1159,14 +1182,38 @@ impl Data {
                 rename_handle(&open_for_change(&path)?, &destination, overwrite)?;
                 return Ok(None);
             }
+            "copy" => {
+                let target = self.path(&args[1], true, false)?;
+                let overwrite = boolean(args[2].json()?, "overwrite")?;
+                if path == target {
+                    return Ok(None);
+                }
+                let _source = locked()?;
+                let destination = LockedPath::new(&target, false)?;
+                let mut source = open_no_follow(&path, OpenOptions::new().read(true))?;
+                if source.metadata()?.is_dir() {
+                    // ponytail: recursive folder copy is not implemented; file copy
+                    // covers the copyFile path. Add a walk when folder copy over
+                    // this channel is actually exercised.
+                    return Err(unsupported());
+                }
+                let mut bytes = Vec::new();
+                source.read_to_end(&mut bytes)?;
+                if bytes.len() > crate::eh_frame::MAX_PAYLOAD - 32 {
+                    return Err(Error::new(
+                        ErrorKind::FileTooLarge,
+                        "file exceeds RPC payload limit",
+                    ));
+                }
+                NativeIo::write(&destination, &bytes, true, overwrite)?;
+                return Ok(None);
+            }
             "delete" => {
                 let options = args[1].json()?;
                 let recursive = boolean(options, "recursive")?;
-                if options["useTrash"] == true
-                    || options
-                        .get("atomic")
-                        .is_some_and(|v| v != &Value::Bool(false))
-                {
+                // An atomic delete only renames aside first; the end state is the
+                // same deletion, so accept it. Trash moves are still unsupported.
+                if options["useTrash"] == true {
                     return Err(unsupported());
                 }
                 let _guard = locked()?;

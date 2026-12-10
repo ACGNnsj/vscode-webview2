@@ -1454,6 +1454,18 @@ async fn storage_roundtrip_rejects_bad_requests_without_losing_connection() {
         let mut renamed=resource.clone(); renamed["path"]=json!(format!("{}.backup",resource["path"].as_str().unwrap()));
         assert_eq!(call(&mut client,&mut id,"rename",args(vec![resource.clone().into(),renamed.clone().into(),json!({"overwrite":true}).into()])).await[3],201);
         assert_eq!(call(&mut client,&mut id,"readFile",args(vec![resource.clone().into(),Value::Undefined])).await[3],202);
+        assert_eq!(call(&mut client,&mut id,"writeFile",args(vec![renamed.clone().into(),Value::Buffer(b"atomic".to_vec()),json!({"create":true,"overwrite":true,"atomic":{"postfix":".vsctmp"},"unlock":false}).into()])).await[3],201);
+        assert_eq!(call(&mut client,&mut id,"writeFile",args(vec![renamed.clone().into(),Value::Buffer(b"!".to_vec()),json!({"create":false,"overwrite":false,"append":true}).into()])).await[3],201);
+        let reply=call(&mut client,&mut id,"readFile",args(vec![renamed.clone().into(),Value::Undefined])).await;
+        assert_eq!(&reply[9..],b"atomic!");
+        let mut moved=resource.clone(); moved["path"]=json!(format!("{}.moved",resource["path"].as_str().unwrap()));
+        assert_eq!(call(&mut client,&mut id,"renameFileAtomic",args(vec![renamed.clone().into(),moved.clone().into(),json!({"overwrite":true}).into()])).await[3],201);
+        let mut copied=resource.clone(); copied["path"]=json!(format!("{}.copy",resource["path"].as_str().unwrap()));
+        assert_eq!(call(&mut client,&mut id,"copy",args(vec![moved.clone().into(),copied.clone().into(),json!({"overwrite":true}).into()])).await[3],201);
+        let reply=call(&mut client,&mut id,"readFile",args(vec![copied.clone().into(),Value::Undefined])).await;
+        assert_eq!(&reply[9..],b"atomic!");
+        assert_eq!(call(&mut client,&mut id,"delete",args(vec![copied.into(),json!({"recursive":false,"atomic":{"postfix":".vscdtmp"},"useTrash":false}).into()])).await[3],201);
+        assert_eq!(call(&mut client,&mut id,"readFile",args(vec![moved.clone().into(),Value::Undefined])).await[3],201);
         resource["path"]=json!(format!("{}/nested",dir["path"].as_str().unwrap()));
         assert_eq!(call(&mut client,&mut id,"mkdir",args(vec![resource.clone().into()])).await[3],201);
         assert_eq!(call(&mut client,&mut id,"readdir",args(vec![dir.clone().into()])).await[3],201);
@@ -1464,10 +1476,10 @@ async fn storage_roundtrip_rejects_bad_requests_without_losing_connection() {
             ("delete",args(vec![json!({"scheme":"vscode-remote","authority":"localhost:8015","path":format!("{}///",dir["path"].as_str().unwrap().strip_suffix("/workspaceStorage").unwrap())}).into(),json!({"recursive":true,"atomic":false,"useTrash":false}).into()])),
             ("open",args(vec![])),
         ] { assert_eq!(call(&mut client,&mut id,method,body).await[3],202); }
-        let reply=call(&mut client,&mut id,"readFile",args(vec![renamed.clone().into(),Value::Undefined])).await;
-        assert_eq!(reply[3],201); assert_eq!(&reply[9..],content);
+        let reply=call(&mut client,&mut id,"readFile",args(vec![moved.clone().into(),Value::Undefined])).await;
+        assert_eq!(reply[3],201, "tail read reply: {}", String::from_utf8_lossy(&reply)); assert_eq!(&reply[9..],b"atomic!");
         let delete=json!({"recursive":true,"useTrash":false,"atomic":false});
-        assert_eq!(call(&mut client,&mut id,"delete",args(vec![renamed.into(),delete.clone().into()])).await[3],201);
+        assert_eq!(call(&mut client,&mut id,"delete",args(vec![moved.into(),delete.clone().into()])).await[3],201);
         assert_eq!(call(&mut client,&mut id,"delete",args(vec![resource.into(),delete.into()])).await[3],201);
         client.close(None).await.unwrap(); task.await.unwrap().unwrap();
     }).await.unwrap();
