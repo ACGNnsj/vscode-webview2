@@ -154,6 +154,60 @@ mod safety {
     }
 
     #[test]
+    fn read_file_honors_position_and_length() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let exthost = data_root::state(&vendor).join("logs/exthost");
+        fs::create_dir_all(exthost.join("vscode.git")).unwrap();
+        let target = exthost.join("vscode.git/Git.log");
+        fs::write(&target, b"0123456789").unwrap();
+        let resource_json = native_io::uri(&target, "localhost:8015");
+        let read = |options: Value| {
+            data.route(
+                "remoteFilesystem",
+                "readFile",
+                &Value::Array(vec![resource_json.clone().into(), options]),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        assert_eq!(
+            read(Value::Undefined),
+            Value::Buffer(b"0123456789".to_vec()),
+            "no options reads the whole file"
+        );
+        assert_eq!(
+            read(json!({"position": 3}).into()),
+            Value::Buffer(b"3456789".to_vec()),
+            "position skips the already-consumed prefix"
+        );
+        assert_eq!(
+            read(json!({"position": 3, "length": 2}).into()),
+            Value::Buffer(b"34".to_vec()),
+            "length caps the read after the position"
+        );
+        assert_eq!(
+            read(json!({"length": 4}).into()),
+            Value::Buffer(b"0123".to_vec()),
+            "length alone reads from the start"
+        );
+        assert_eq!(
+            read(json!({"position": 99}).into()),
+            Value::Buffer(Vec::new()),
+            "a position past EOF reads nothing"
+        );
+        assert_eq!(
+            read(json!({"position": 3, "length": 0}).into()),
+            Value::Buffer(Vec::new()),
+            "a zero length reads nothing"
+        );
+    }
+
+    #[test]
     fn external_grants_allow_only_exact_file_read_save_and_watch() {
         use management::Value;
         use std::io::ErrorKind;

@@ -1086,17 +1086,32 @@ impl Data {
                 json!(entries)
             }
             "readFile" => {
-                if !matches!(&args[1], WireValue::Undefined) && !args[1].json()?.is_object() {
-                    return Err(invalid());
+                let mut positioned = false;
+                let mut offset = 0u64;
+                let mut limit = crate::eh_frame::MAX_PAYLOAD - 31;
+                if !matches!(&args[1], WireValue::Undefined) {
+                    let Some(options) = args[1].json()?.as_object() else {
+                        return Err(invalid());
+                    };
+                    if let Some(position) = options.get("position").and_then(Value::as_u64) {
+                        positioned = true;
+                        offset = position;
+                    }
+                    if let Some(length) = options.get("length").and_then(Value::as_u64) {
+                        limit = std::cmp::min(limit as u64, length) as usize;
+                    }
                 }
                 let _guard = locked()?;
-                let file = open_no_follow(&path, OpenOptions::new().read(true))?;
+                let mut file = open_no_follow(&path, OpenOptions::new().read(true))?;
                 if file.metadata()?.is_dir() {
                     return Err(Error::from(ErrorKind::IsADirectory));
                 }
+                if positioned {
+                    use std::io::{Seek, SeekFrom};
+                    file.seek(SeekFrom::Start(offset))?;
+                }
                 let mut bytes = Vec::new();
-                file.take((crate::eh_frame::MAX_PAYLOAD - 31) as u64)
-                    .read_to_end(&mut bytes)?;
+                file.take(limit as u64).read_to_end(&mut bytes)?;
                 if bytes.len() > crate::eh_frame::MAX_PAYLOAD - 32 {
                     return Err(Error::new(
                         ErrorKind::FileTooLarge,
