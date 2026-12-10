@@ -58,6 +58,14 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
         "legacy vendor slot must be ignored"
     );
     package(
+        vendor.join("vscode-server/extensions/example.builtin"),
+        json!({"publisher":"example","name":"builtin","version":"1.0.0","activationEvents":["*"]}),
+    )?;
+    let builtins = inventory.scanned()?;
+    assert_eq!(builtins.as_array().unwrap().len(), 1);
+    assert_eq!(builtins[0]["identifier"]["id"], "example.builtin");
+    assert_eq!(builtins[0]["isBuiltin"], true);
+    package(
         directory.join("esbenp.prettier-vscode-2.0.0"),
         prettier("2.0.0"),
     )?;

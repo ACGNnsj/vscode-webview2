@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The source control view now lists the built-in Git provider instead of "No source control providers registered." The remote extension scan only ever returned profile extensions, so the built-in extensions in the payload (git and the language features) never reached the node extension host, and opening a Git folder showed an empty SCM panel.
+
 ## [0.3.9] - 2026-12-10
 
 ### Fixed
