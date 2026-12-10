@@ -99,6 +99,21 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
     let installed = inventory.installed()?;
     assert_eq!(installed.as_array().unwrap().len(), 2);
     assert_eq!(installed[0]["manifest"]["version"], "1.0.0");
+    // The built-in payload extension stays out of the user inventory;
+    // installed() is the user-only answer install checks rely on.
+    let system = inventory.system()?;
+    assert_eq!(system.as_array().unwrap().len(), 1);
+    assert_eq!(system[0]["identifier"]["id"], "example.builtin");
+    assert_eq!(system[0]["type"], 0);
+    assert_eq!(system[0]["isBuiltin"], true);
+    let all = inventory.installed_all_in(&directory)?;
+    assert_eq!(
+        all.as_array().unwrap().len(),
+        installed.as_array().unwrap().len() + 1
+    );
+    assert_eq!(all[2]["identifier"]["id"], "example.builtin");
+    assert_eq!(all[2]["type"], 0);
+    assert_eq!(all[2]["isBuiltin"], true);
     assert_eq!(installed[1]["identifier"]["uuid"], "gallery-id");
     assert_eq!(installed[1]["targetPlatform"], "win32-x64");
     assert_eq!(installed[1]["installedTimestamp"], 10);

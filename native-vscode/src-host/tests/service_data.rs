@@ -338,6 +338,16 @@ mod safety {
         )
         .unwrap();
         fs::write(extensions.join("extensions.json"), json!([{"identifier":{"id":"esbenp.prettier-vscode"},"version":"1.0.0","relativeLocation":"esbenp.prettier-vscode-1.0.0"}]).to_string()).unwrap();
+        // A built-in payload extension, served from the vendor tree.
+        let builtin = fixture
+            .0
+            .join("vendor/vscode-server/extensions/example.builtin");
+        fs::create_dir_all(&builtin).unwrap();
+        fs::write(
+            builtin.join("package.json"),
+            br#"{"name":"builtin","publisher":"example","version":"1.0.0"}"#,
+        )
+        .unwrap();
         let data = fixture.load().unwrap();
         let env = data
             .route(
@@ -358,16 +368,24 @@ mod safety {
             "esbenp.prettier-vscode"
         );
         assert_eq!(users.json().unwrap()[0]["type"], 1);
-        assert_eq!(
-            installed(vec![json!(0).into(), profile.clone().into()])
-                .unwrap()
-                .unwrap()
-                .json()
-                .unwrap(),
-            &json!([])
-        );
+        let system = installed(vec![json!(0).into(), profile.clone().into()])
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(system.as_array().unwrap().len(), 1);
+        assert_eq!(system[0]["identifier"]["id"], "example.builtin");
+        assert_eq!(system[0]["type"], 0);
+        assert_eq!(system[0]["isBuiltin"], true);
         for args in [vec![], vec![Value::Undefined], vec![json!(null).into()]] {
-            assert_eq!(installed(args).unwrap().unwrap(), users);
+            let all = installed(args).unwrap().unwrap().json().unwrap().clone();
+            assert_eq!(all.as_array().unwrap().len(), 2);
+            assert_eq!(all[0]["identifier"]["id"], "esbenp.prettier-vscode");
+            assert_eq!(all[0]["type"], 1);
+            assert_eq!(all[1]["identifier"]["id"], "example.builtin");
+            assert_eq!(all[1]["type"], 0);
+            assert_eq!(all[1]["isBuiltin"], true);
         }
         for kind in [json!(2), json!(-1), json!("1")] {
             assert_eq!(
