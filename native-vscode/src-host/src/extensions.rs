@@ -47,13 +47,15 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
 
 pub struct Extensions {
     directory: PathBuf,
+    builtin: PathBuf,
     authority: String,
 }
 
 impl Extensions {
-    pub fn new(_vendor: &Path, state: &Path, authority: &str) -> io::Result<Self> {
+    pub fn new(vendor: &Path, state: &Path, authority: &str) -> io::Result<Self> {
         Ok(Self {
             directory: std::path::absolute(state)?.join("extensions"),
+            builtin: vendor.join("vscode-server/extensions"),
             authority: authority.to_owned(),
         })
     }
@@ -72,6 +74,16 @@ impl Extensions {
 
     pub fn scanned_in(&self, directory: &Path) -> io::Result<Value> {
         let mut result = self.inventory(directory)?;
+        let user_ids: HashSet<String> = result
+            .iter()
+            .filter_map(|extension| extension["identifier"]["id"].as_str().map(str::to_owned))
+            .collect();
+        for extension in self.builtin_inventory()? {
+            let id = extension["identifier"]["id"].as_str().unwrap_or_default();
+            if !user_ids.contains(id) {
+                result.push(extension);
+            }
+        }
         for extension in &mut result {
             let mut manifest = extension["manifest"].take();
             manifest["id"] = extension["identifier"]["id"].clone();
@@ -103,6 +115,45 @@ impl Extensions {
             *extension = manifest;
         }
         Ok(Value::Array(result))
+    }
+
+    /// The remote scanner upstream scans serves the node extension host, so
+    /// it must carry the built-in extensions that ship in the payload
+    /// (git, language features, ...) as system extensions, not only the
+    /// profile inventory: an empty remote list leaves the remote host with
+    /// nothing to activate and the SCM view has no provider at all.
+    fn builtin_inventory(&self) -> io::Result<Vec<Value>> {
+        let entries = match std::fs::read_dir(&self.builtin) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut budget = 64 * 1024 * 1024;
+        let mut result = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let manifest: Value = match read_json(&path.join("package.json"), &mut budget) {
+                Ok(manifest) => manifest,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let id = match (manifest.get("publisher"), manifest.get("name")) {
+                (Some(publisher), Some(name)) => match (publisher.as_str(), name.as_str()) {
+                    (Some(publisher), Some(name)) if !publisher.is_empty() && !name.is_empty() => {
+                        format!("{publisher}.{name}").to_ascii_lowercase()
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let row = json!({"identifier":{"id":id},"metadata":{"isSystem":true}});
+            result.push(self.describe(&path, manifest, &id, None, &row)?);
+        }
+        Ok(result)
     }
 
     fn inventory(&self, directory: &Path) -> io::Result<Vec<Value>> {
