@@ -68,6 +68,43 @@ mod safety {
     }
 
     #[test]
+    fn registered_loggers_mirror_exthost_log_files() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let exthost = data_root::state(&vendor).join("logs/exthost");
+
+        // A fresh profile has no log files yet.
+        let empty = data
+            .route("logger", "getRegisteredLoggers", &Value::Undefined)
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty.json().unwrap(), &json!([]));
+
+        fs::create_dir_all(exthost.join("vscode.git")).unwrap();
+        fs::write(exthost.join("remoteexthost.log"), b"boot\n").unwrap();
+        fs::write(exthost.join("vscode.git/Git.log"), b"git\n").unwrap();
+        fs::write(exthost.join("vscode.git/notes.txt"), b"not a log\n").unwrap();
+
+        let wire = data
+            .route("logger", "getRegisteredLoggers", &Value::Undefined)
+            .unwrap()
+            .unwrap();
+        let items = wire.json().unwrap().as_array().unwrap().clone();
+        assert_eq!(items.len(), 2);
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["remoteexthost", "vscode.git/Git"]);
+        assert_eq!(items[0]["name"], "remoteexthost");
+        assert_eq!(items[1]["name"], "Git");
+        assert_eq!(items[1]["resource"]["scheme"], "vscode-remote");
+    }
+
+    #[test]
     fn external_grants_allow_only_exact_file_read_save_and_watch() {
         use management::Value;
         use std::io::ErrorKind;
