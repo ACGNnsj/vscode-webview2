@@ -59,7 +59,11 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
     );
     package(
         vendor.join("vscode-server/extensions/example.builtin"),
-        json!({"publisher":"example","name":"builtin","version":"1.0.0","activationEvents":["*"]}),
+        json!({"publisher":"example","name":"builtin","displayName":"%builtin.displayName%","version":"1.0.0","activationEvents":["*"]}),
+    )?;
+    fs::write(
+        vendor.join("vscode-server/extensions/example.builtin/package.nls.json"),
+        br#"{"builtin.displayName":"Example Builtin"}"#,
     )?;
     let builtins = inventory.scanned()?;
     assert_eq!(builtins.as_array().unwrap().len(), 1);
@@ -106,6 +110,7 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
     assert_eq!(system[0]["identifier"]["id"], "example.builtin");
     assert_eq!(system[0]["type"], 0);
     assert_eq!(system[0]["isBuiltin"], true);
+    assert_eq!(system[0]["manifest"]["displayName"], "Example Builtin");
     let all = inventory.installed_all_in(&directory)?;
     assert_eq!(
         all.as_array().unwrap().len(),
@@ -114,6 +119,7 @@ fn inventory_follows_the_live_profile_index() -> std::io::Result<()> {
     assert_eq!(all[2]["identifier"]["id"], "example.builtin");
     assert_eq!(all[2]["type"], 0);
     assert_eq!(all[2]["isBuiltin"], true);
+    assert_eq!(all[2]["manifest"]["displayName"], "Example Builtin");
     assert_eq!(installed[1]["identifier"]["uuid"], "gallery-id");
     assert_eq!(installed[1]["targetPlatform"], "win32-x64");
     assert_eq!(installed[1]["installedTimestamp"], 10);
