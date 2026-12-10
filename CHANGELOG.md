@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - File-service atomic writes, appends, atomic renames, and copies over the remote filesystem channel now work instead of failing or silently corrupting data. The workbench client advertises the atomic-write, atomic-rename, copy, and append capabilities; the host rejected every non-`false` `atomic` option and ignored `append: true` (overwriting instead of appending). The host write path already commits through a staged file plus rename, so atomic options are now accepted, appends concatenate onto the existing bytes, and the previously unimplemented `renameFileAtomic` and `copy` channel methods are served.
 
+## [0.3.15] - 2026-12-11
+
+### Fixed
+
+- File-service atomic writes, appends, atomic renames, and copies over the remote filesystem channel now work instead of failing or silently corrupting data. The workbench client advertises the atomic-write, atomic-rename, copy, and append capabilities; the host rejected every non-`false` `atomic` option and ignored `append: true` (overwriting instead of appending). The host write path already commits through a staged file plus rename, so atomic options are now accepted, appends concatenate onto the existing bytes, and the previously unimplemented `renameFileAtomic` and `copy` channel methods are served.
+
 ## [0.3.14] - 2026-12-10
 
 ### Fixed
@@ -187,7 +193,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.14...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.15...HEAD
+[0.3.15]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.14...v0.3.15
 [0.3.14]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.13...v0.3.14
 [0.3.13]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.11...v0.3.12
