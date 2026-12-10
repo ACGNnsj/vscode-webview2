@@ -170,7 +170,14 @@ impl Extensions {
                 _ => continue,
             };
             let row = json!({"identifier":{"id":id},"metadata":{"isSystem":true}});
-            result.push(self.describe(&path, manifest, &id, None, &row)?);
+            let mut extension = self.describe(&path, manifest, &id, None, &row)?;
+            match read_json(&path.join("package.nls.json"), &mut budget) {
+                Ok(messages) => localize_manifest(&mut extension["manifest"], &messages),
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(error),
+                Err(error) => eprintln!("extension manifest localization: {error}"),
+            }
+            result.push(extension);
         }
         Ok(result)
     }
