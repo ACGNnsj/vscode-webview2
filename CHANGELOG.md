@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-10
+
 ### Fixed
 
 - The source control view now lists the built-in Git provider instead of "No source control providers registered." The remote extension scan only ever returned profile extensions, so the built-in extensions in the payload (git and the language features) never reached the node extension host, and opening a Git folder showed an empty SCM panel.
@@ -156,7 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.9...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.10...HEAD
+[0.3.10]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.6...v0.3.7
