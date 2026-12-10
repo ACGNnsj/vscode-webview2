@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Extensions view now lists the built-in extensions shipped in the payload (Git, TypeScript language features, Emmet, ...). The local extension management service returned only profile extensions for an untyped `getInstalled` and an empty list for the system type, so the built-in extensions that the remote host activation already served never appeared in the Extensions view.
+- Built-in extension names are now localized from each extension's `package.nls.json`, so the Extensions view shows real display names instead of raw `%displayName%` placeholders.
 
 ## [0.3.10] - 2026-12-10
 
