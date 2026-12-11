@@ -41,7 +41,7 @@ fn string<'a>(input: &mut &'a [u8]) -> Result<&'a str> {
     std::str::from_utf8(text).map_err(|_| invalid())
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Json(serde_json::Value),
     Buffer(Vec<u8>),
@@ -119,12 +119,13 @@ pub fn request(mut input: &[u8]) -> Result<(u32, &str, &str, Value)> {
 pub struct Event {
     pub channel: String,
     pub name: String,
-    pub body: serde_json::Value,
+    pub destination: Option<u32>,
+    pub body: Value,
 }
 
 enum Incoming {
     Call(u32, Result<(String, String, Value)>),
-    Listen(u32, Result<(String, String)>),
+    Listen(u32, Result<(String, String, Value)>),
     Dispose(u32),
     Cancel(u32),
     Notification,
@@ -163,11 +164,11 @@ fn incoming(mut input: &[u8], first: bool) -> Result<Incoming> {
             let channel = string(&mut input)?.to_owned();
             let name = string(&mut input)?.to_owned();
             // The four-item header is followed by the serialized event arguments.
-            value(&mut input, 0, &mut 65536)?;
+            let params = value(&mut input, 0, &mut 65536)?;
             if !input.is_empty() {
                 return Err(invalid());
             }
-            Ok((channel, name))
+            Ok((channel, name, params))
         })();
         return Ok(Incoming::Listen(id, subscription));
     }
@@ -328,14 +329,51 @@ impl Forward {
 }
 
 pub async fn serve_with_forward<S, F>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    route: F,
+    events: tokio::sync::broadcast::Receiver<Event>,
+    forward: Option<Forward>,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(&str, &str, &Value) -> Result<Option<Value>> + Send + Sync + 'static,
+{
+    serve_impl(
+        socket,
+        route,
+        |_channel, _name, _args, _id| Ok(None),
+        events,
+        forward,
+    )
+    .await
+}
+
+pub async fn serve_with_forward_listen<S, F, G>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    route: F,
+    listen: G,
+    events: tokio::sync::broadcast::Receiver<Event>,
+    forward: Option<Forward>,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: Fn(&str, &str, &Value) -> Result<Option<Value>> + Send + Sync + 'static,
+    G: Fn(&str, &str, &Value, u32) -> Result<Option<Value>> + Send + Sync + 'static,
+{
+    serve_impl(socket, route, listen, events, forward).await
+}
+
+async fn serve_impl<S, F, G>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     route: F,
+    listen: G,
     mut events: tokio::sync::broadcast::Receiver<Event>,
     mut forward: Option<Forward>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: Fn(&str, &str, &Value) -> Result<Option<Value>> + Send + Sync + 'static,
+    G: Fn(&str, &str, &Value, u32) -> Result<Option<Value>> + Send + Sync + 'static,
 {
     use crate::eh_frame::{self, Frame, HEADER_LEN, MAX_PAYLOAD};
     use futures_util::{SinkExt, StreamExt};
@@ -363,7 +401,8 @@ where
     let mut pending = Vec::new();
     let route = std::sync::Arc::new(route);
     let mut calls: tokio::task::JoinSet<(u32, Result<Option<Value>>)> = tokio::task::JoinSet::new();
-    let mut subscriptions = std::collections::HashMap::new();
+    let mut subscriptions: std::collections::HashMap<u32, (String, String, Option<u32>)> =
+        std::collections::HashMap::new();
     let mut forwarded_calls = std::collections::HashSet::new();
     let mut forwarded_events = std::collections::HashSet::new();
     let mut events_open = true;
@@ -403,9 +442,12 @@ where
             event = events.recv(), if events_open => {
                 match event {
                     Ok(event) => {
-                        for (&id, (channel, name)) in &subscriptions {
-                            if *channel == event.channel && *name == event.name {
-                                let payload = reply(id, 204, Some(&Value::Json(event.body.clone())))
+                        for (&id, (channel, name, destination)) in &subscriptions {
+                            if *channel == event.channel
+                                && *name == event.name
+                                && destination.is_none_or(|d| d == id)
+                            {
+                                let payload = reply(id, 204, Some(&event.body))
                                     .or_else(|error| error_response(id, error))?;
                                 socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
                             }
@@ -453,7 +495,7 @@ where
                                             }
                                         }
                                     }
-                                    Incoming::Listen(id, Ok((channel, _))) if channel == "remoteterminal" && forward.is_some() => {
+                                    Incoming::Listen(id, Ok((channel, _, _))) if channel == "remoteterminal" && forward.is_some() => {
                                         if forwarded_events.len() >= TERMINAL_QUEUE || forwarded_events.contains(&id) || forwarded_calls.contains(&id) {
                                             Some((id, Error::other("terminal subscription limit exceeded")))
                                         } else {
@@ -471,12 +513,21 @@ where
                                     }
                                     Incoming::Call(id, Ok(_)) => Some((id, Error::other("management RPC concurrency limit exceeded"))),
                                     Incoming::Call(id, Err(error)) | Incoming::Listen(id, Err(error)) => Some((id, error)),
-                                    Incoming::Listen(id, Ok(subscription)) => {
+                                    Incoming::Listen(id, Ok((channel, name, params))) => {
                                         if subscriptions.len() >= 256 && !subscriptions.contains_key(&id) {
                                             Some((id, Error::other("management subscription limit exceeded")))
                                         } else {
-                                            subscriptions.insert(id, subscription);
-                                            None
+                                            match listen(&channel, &name, &params, id) {
+                                                Ok(Some(_)) => {
+                                                    subscriptions.insert(id, (channel, name, Some(id)));
+                                                    None
+                                                }
+                                                Ok(None) => {
+                                                    subscriptions.insert(id, (channel, name, None));
+                                                    None
+                                                }
+                                                Err(error) => Some((id, error)),
+                                            }
                                         }
                                     }
                                     Incoming::Dispose(id) => {

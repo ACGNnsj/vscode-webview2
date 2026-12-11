@@ -240,7 +240,8 @@ async fn events_and_independent_calls_do_not_block_transport() {
             .send(management::Event {
                 channel: "test".into(),
                 name: "changed".into(),
-                body: serde_json::json!({"v":1}),
+                destination: None,
+                body: serde_json::json!({"v":1}).into(),
             })
             .unwrap();
         let data = client.next().await.unwrap().unwrap().into_data();
@@ -275,7 +276,8 @@ async fn events_and_independent_calls_do_not_block_transport() {
             .send(management::Event {
                 channel: "test".into(),
                 name: "changed".into(),
-                body: serde_json::json!({"v":2}),
+                destination: None,
+                body: serde_json::json!({"v":2}).into(),
             })
             .unwrap();
         // Broadcast ordering makes this marker fence the canceled event without a sleep.
@@ -283,7 +285,8 @@ async fn events_and_independent_calls_do_not_block_transport() {
             .send(management::Event {
                 channel: "test".into(),
                 name: "marker".into(),
-                body: serde_json::json!({"v":3}),
+                destination: None,
+                body: serde_json::json!({"v":3}).into(),
             })
             .unwrap();
         let data = client.next().await.unwrap().unwrap().into_data();

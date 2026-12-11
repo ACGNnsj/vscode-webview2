@@ -137,11 +137,14 @@ mod safety {
             }
         }
         let ev = event.expect("logger change event for the new Git.log file");
-        let added = ev.body["added"].as_array().expect("added array");
+        let management::Value::Json(body) = &ev.body else {
+            panic!("logger event body must be JSON")
+        };
+        let added = body["added"].as_array().expect("added array");
         assert_eq!(added.len(), 1);
         assert_eq!(added[0]["id"], "vscode.git/Git");
         assert_eq!(added[0]["name"], "Git");
-        assert_eq!(ev.body["removed"], json!([]));
+        assert_eq!(body["removed"], json!([]));
 
         // A later getRegisteredLoggers call refreshes the known set, so the
         // same file never produces a second event.
@@ -205,6 +208,106 @@ mod safety {
             Value::Buffer(Vec::new()),
             "a zero length reads nothing"
         );
+    }
+
+    #[test]
+    fn clone_file_and_realpath_are_served() {
+        use management::Value;
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let exthost = data_root::state(&vendor).join("logs/exthost");
+        fs::create_dir_all(exthost.join("vscode.git")).unwrap();
+        let source = exthost.join("vscode.git/Git.log");
+        let target = exthost.join("vscode.git/Git-clone.log");
+        fs::write(&source, b"clone-me").unwrap();
+        let src_json = native_io::uri(&source, "localhost:8015");
+        let dst_json = native_io::uri(&target, "localhost:8015");
+        data.route(
+            "remoteFilesystem",
+            "cloneFile",
+            &Value::Array(vec![src_json.clone().into(), dst_json.clone().into()]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"clone-me");
+        let real = data
+            .route(
+                "remoteFilesystem",
+                "realpath",
+                &Value::Array(vec![src_json.clone().into(), Value::Undefined]),
+            )
+            .unwrap()
+            .unwrap();
+        let expect = source
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_eq!(
+            real.json().unwrap().as_str().unwrap(),
+            expect,
+            "realpath returns canonical path"
+        );
+    }
+    #[test]
+    fn readable_file_serves_readfile_stream_end_and_error() {
+        use management::Value;
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let exthost = data_root::state(&vendor).join("logs/exthost");
+        fs::create_dir_all(exthost.join("vscode.git")).unwrap();
+        let target = exthost.join("vscode.git/Git.log");
+        fs::write(&target, b"stream-data").unwrap();
+        let resource_json = native_io::uri(&target, "localhost:8015");
+        let mut rx = data.events();
+        let args = Value::Array(vec![
+            resource_json.clone().into(),
+            json!({"position": 2, "length": 3}).into(),
+        ]);
+        let dest = data
+            .start_listen("remoteFilesystem", "readFileStream", &args)
+            .unwrap()
+            .unwrap();
+        let id = u32::try_from(dest.json().unwrap().as_u64().unwrap()).unwrap();
+        fn next_stream(
+            rx: &mut tokio::sync::broadcast::Receiver<management::Event>,
+        ) -> management::Event {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) if ev.name == "readFileStream" => return ev,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        assert!(Instant::now() < deadline, "stream event timed out");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("stream receiver error: {e}"),
+                }
+            }
+        }
+        let first = next_stream(&mut rx);
+        assert_eq!(first.channel, "remoteFilesystem");
+        assert_eq!(first.destination, Some(id));
+        assert_eq!(first.body, Value::Buffer(b"rea".to_vec()));
+        let second = next_stream(&mut rx);
+        assert_eq!(second.body, Value::Json(json!("end")));
+        let missing = exthost.join("vscode.git/Missing.log");
+        let missing_json = native_io::uri(&missing, "localhost:8015");
+        let miss_args = Value::Array(vec![missing_json.into(), Value::Undefined]);
+        match data.start_listen("remoteFilesystem", "readFileStream", &miss_args) {
+            Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+            Ok(_) => {
+                let ev = next_stream(&mut rx);
+                let Value::Json(body) = &ev.body else {
+                    panic!("error event must be JSON")
+                };
+                assert_eq!(body["code"], "EntryNotFound");
+                assert_eq!(body["name"], "EntryNotFound (FileSystemError)");
+            }
+        }
     }
 
     #[test]
@@ -746,7 +849,8 @@ mod safety {
                     "onUninstallExtension"
                 }
             );
-            assert_eq!(started.body["profileLocation"], profile);
+            let started_body = started.body.json().unwrap().clone();
+            assert_eq!(started_body["profileLocation"], profile);
             let finished = events.try_recv().unwrap();
             assert_eq!(
                 finished.name,
@@ -756,10 +860,11 @@ mod safety {
                     "onDidUninstallExtension"
                 }
             );
+            let finished_body = finished.body.json().unwrap().clone();
             let result = if installing {
-                &finished.body[0]
+                &finished_body[0]
             } else {
-                &finished.body
+                &finished_body
             };
             assert_eq!(result["profileLocation"], profile);
             assert!(result["error"]["message"]
@@ -796,11 +901,15 @@ mod safety {
             )
             .unwrap_err();
         assert!(error.to_string().contains("cancelled"), "{error}");
-        assert_eq!(events.try_recv().unwrap().body["profileLocation"], profile);
+        assert_eq!(
+            events.try_recv().unwrap().body.json().unwrap()["profileLocation"],
+            profile
+        );
         let finished = events.try_recv().unwrap();
         assert_eq!(finished.name, "onDidInstallExtensions");
-        assert_eq!(finished.body[0]["profileLocation"], profile);
-        assert!(finished.body[0]["error"]["message"]
+        let finished_body2 = finished.body.json().unwrap().clone();
+        assert_eq!(finished_body2[0]["profileLocation"], profile);
+        assert!(finished_body2[0]["error"]["message"]
             .as_str()
             .unwrap()
             .contains("cancelled"));
@@ -833,7 +942,8 @@ mod safety {
             assert_eq!(events.try_recv().unwrap().name, "onUninstallExtension");
             let finished = events.try_recv().unwrap();
             assert_eq!(finished.name, "onDidUninstallExtension");
-            assert!(finished.body["error"]["message"]
+            let finished_body3 = finished.body.json().unwrap().clone();
+            assert!(finished_body3["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("cancelled"));
@@ -1057,7 +1167,8 @@ mod safety {
                 Ok(event) => {
                     assert_eq!(event.channel, "remoteFilesystem");
                     assert_eq!(event.name, "fileChange");
-                    for change in event.body.as_array().unwrap() {
+                    let changes = event.body.json().unwrap().clone();
+                    for change in changes.as_array().unwrap() {
                         let kind = change["type"].as_u64().unwrap_or(9);
                         assert!(kind <= 1, "unexpected change kind {kind}");
                         assert!(change["resource"]["path"]
@@ -1155,7 +1266,10 @@ mod safety {
         let change = events.try_recv().unwrap();
         assert_eq!(change.channel, "userDataProfiles");
         assert_eq!(change.name, "onDidChangeProfiles");
-        assert_eq!(change.body["all"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            change.body.json().unwrap()["all"].as_array().unwrap().len(),
+            2
+        );
         // Bad names, unknown profiles and unknown methods fail without touching disk.
         for (method, args, kind) in [
             (
