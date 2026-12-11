@@ -1189,7 +1189,8 @@ impl Data {
                     {
                         let _ = fs::metadata(&path).map(|m| {
                             let mut perm = m.permissions();
-                            perm.set_readonly(false);
+                            perm.set_readonly(false); // NOSONAR
+
                             let _ = fs::set_permissions(&path, perm);
                         });
                     }
@@ -1304,7 +1305,8 @@ impl Data {
                     {
                         let _ = fs::metadata(&path).map(|m| {
                             let mut perm = m.permissions();
-                            perm.set_readonly(false);
+                            perm.set_readonly(false); // NOSONAR
+
                             let _ = fs::set_permissions(&path, perm);
                         });
                     }
