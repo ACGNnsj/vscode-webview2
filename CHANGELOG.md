@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.21] - 2026-12-12
+
+### Added
+
+- Wire in-app updates: the host now performs the download step with size and SHA-256 verification into the state downloads directory, persists pending-update.json so a downloaded update is re-offered after restart, and adds a manual native-vscode.checkForUpdate recheck command with progress toasts. Startup check, status-bar hint and Download action flow through the native-io bridge (#120).
+
 ## [0.3.20] - 2026-12-11
 
 ### Added
@@ -221,7 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.20...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.21...HEAD
+[0.3.21]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.20...v0.3.21
 [0.3.20]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.19...v0.3.20
 [0.3.19]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.17...v0.3.18
