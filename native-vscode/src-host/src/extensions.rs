@@ -68,6 +68,71 @@ impl Extensions {
         Ok(Value::Array(self.inventory(directory)?))
     }
 
+    /// Merges new metadata into the stored extension row matching id and
+    /// version, persists the profile index, and returns the refreshed
+    /// local entry. Mirrors the profile scanner updateMetadata upstream:
+    /// a missing row is NotFound, never a silent append.
+    pub fn update_metadata_in(
+        &self,
+        directory: &Path,
+        id: &str,
+        version: Option<&str>,
+        new_metadata: &Value,
+    ) -> io::Result<Value> {
+        let index = directory.join("extensions.json");
+        let mut budget = 64 * 1024 * 1024;
+        let mut rows = match read_json(&index, &mut budget)? {
+            Value::Array(rows) => rows,
+            _ => {
+                return Err(invalid(format!(
+                    "{}: expected a JSON array",
+                    index.display()
+                )))
+            }
+        };
+        let new_fields = new_metadata
+            .as_object()
+            .ok_or_else(|| invalid("metadata must be an object"))?;
+        let mut merged_row: Option<Value> = None;
+        for row in &mut rows {
+            let row_id = row["identifier"]["id"].as_str().unwrap_or_default();
+            if !row_id.eq_ignore_ascii_case(id) {
+                continue;
+            }
+            if let Some(version) = version {
+                if row["version"].as_str() != Some(version) {
+                    continue;
+                }
+            }
+            let mut merged = metadata(&row["metadata"])?;
+            for (key, value) in new_fields {
+                merged.insert(key.clone(), value.clone());
+            }
+            row["metadata"] = Value::Object(merged);
+            merged_row = Some(row.clone());
+            break;
+        }
+        let row = merged_row.ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("extension {id} not found in {}", index.display()),
+            )
+        })?;
+        let entry = LockedPath::new(&index, true)?;
+        crate::native_io::NativeIo::write(
+            &entry,
+            Value::Array(rows).to_string().as_bytes(),
+            true,
+            true,
+        )?;
+        let mut budget = 64 * 1024 * 1024;
+        let relative = required_string(&row["relativeLocation"], "relativeLocation")?;
+        let version = row["version"].as_str();
+        let directory = directory.join(relative);
+        let manifest: Value = read_json(&directory.join("package.json"), &mut budget)?;
+        self.describe(&directory, manifest, id, version, &row)
+    }
+
     /// System (built-in) extensions shipped in the payload. The local
     /// extension management service asks for these by type, so they must
     /// come from the payload inventory, not the profile index.
