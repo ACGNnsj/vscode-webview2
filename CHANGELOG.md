@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.19] - 2026-12-11
+
 ### Fixed
 
 - Serve `extensions.updateMetadata` by merging the update into the stored `extensions.json` row (matched by identifier id and version), persisting the profile index, returning the refreshed local entry, and emitting `onDidUpdateExtensionMetadata`. The workbench pins, pre-release toggles, application-scope toggles, and profile sync all go through this call, but the host rejected it as unsupported; the abstract toggle/reset service built on it failed transitively. Unknown ids now return `EntryNotFound` instead of silently writing nothing.
@@ -213,7 +215,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.18...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.19...HEAD
+[0.3.19]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.17...v0.3.18
 [0.3.16]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.15...v0.3.16
 [0.3.17]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.16...v0.3.17
