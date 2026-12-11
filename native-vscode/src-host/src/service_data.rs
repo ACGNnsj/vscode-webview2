@@ -1383,10 +1383,50 @@ impl Data {
                 let destination = LockedPath::new(&target, false)?;
                 let mut source = open_no_follow(&path, OpenOptions::new().read(true))?;
                 if source.metadata()?.is_dir() {
-                    // ponytail: recursive folder copy is not implemented; file copy
-                    // covers the copyFile path. Add a walk when folder copy over
-                    // this channel is actually exercised.
-                    return Err(unsupported());
+                    // ponytail: symlinks inside a copied tree are rejected rather
+                    // than followed; add symlink support when actually exercised.
+                    fn copy_tree(
+                        source: &Path,
+                        target: &Path,
+                        overwrite: bool,
+                        method: &str,
+                    ) -> Result<()> {
+                        fs::create_dir_all(target)?;
+                        if !target.is_dir() {
+                            return Err(ErrorKind::AlreadyExists.into());
+                        }
+                        for entry in fs::read_dir(source)? {
+                            let entry = entry?;
+                            let kind = entry.file_type()?;
+                            let dest = target.join(entry.file_name());
+                            if kind.is_symlink() {
+                                return Err(Error::new(
+                                    ErrorKind::Unsupported,
+                                    format!("unsupported remoteFilesystem operation or option: {method}"),
+                                ));
+                            } else if kind.is_dir() {
+                                copy_tree(&entry.path(), &dest, overwrite, method)?;
+                            } else {
+                                if !overwrite && dest.exists() {
+                                    return Err(ErrorKind::AlreadyExists.into());
+                                }
+                                fs::copy(entry.path(), &dest)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    drop(source);
+                    if !overwrite && target.exists() {
+                        return Err(ErrorKind::AlreadyExists.into());
+                    }
+                    if target.starts_with(&path) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "cannot copy a folder into itself",
+                        ));
+                    }
+                    copy_tree(&path, &target, overwrite, method)?;
+                    return Ok(None);
                 }
                 let mut bytes = Vec::new();
                 source.read_to_end(&mut bytes)?;

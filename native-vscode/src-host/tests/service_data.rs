@@ -361,6 +361,57 @@ mod safety {
             .is_err());
     }
     #[test]
+    fn folder_copy_is_served_recursively() {
+        use management::Value;
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let base = data_root::state(&vendor).join("logs/exthost/treesrc");
+        let nested = base.join("sub/deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(base.join("top.txt"), b"top").unwrap();
+        fs::write(nested.join("deep.txt"), b"deep").unwrap();
+        let dest = data_root::state(&vendor).join("logs/exthost/treedst");
+        let src = native_io::uri(&base, "localhost:8015");
+        let dst = native_io::uri(&dest, "localhost:8015");
+        data.route(
+            "remoteFilesystem",
+            "copy",
+            &Value::Array(vec![
+                src.clone().into(),
+                dst.clone().into(),
+                json!({"overwrite": false}).into(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("top.txt")).unwrap(), b"top");
+        assert_eq!(fs::read(dest.join("sub/deep/deep.txt")).unwrap(), b"deep");
+        // no overwrite on existing tree errors;
+        let again = data.route(
+            "remoteFilesystem",
+            "copy",
+            &Value::Array(vec![
+                src.clone().into(),
+                dst.clone().into(),
+                json!({"overwrite": false}).into(),
+            ]),
+        );
+        assert!(again.is_err());
+        // overwrite replaces file contents.
+        fs::write(dest.join("top.txt"), b"stale").unwrap();
+        data.route(
+            "remoteFilesystem",
+            "copy",
+            &Value::Array(vec![
+                src.clone().into(),
+                dst.clone().into(),
+                json!({"overwrite": true}).into(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("top.txt")).unwrap(), b"top");
+    }
+    #[test]
     fn clone_file_and_realpath_are_served() {
         use management::Value;
         let fixture = Fixture::new();
