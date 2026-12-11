@@ -24,6 +24,8 @@ pub struct Data {
     profiles: Mutex<()>,
     watches: Mutex<HashMap<String, crate::native_io::Watch>>,
     next_stream: Mutex<u32>,
+    handles: Mutex<HashMap<u32, File>>,
+    handle_count: Mutex<u32>,
     known_loggers: Arc<Mutex<HashSet<PathBuf>>>,
     events: tokio::sync::broadcast::Sender<crate::management::Event>,
     stopped: tokio::sync::watch::Receiver<bool>,
@@ -197,6 +199,8 @@ impl Data {
             profiles: Mutex::new(()),
             watches: Mutex::new(HashMap::new()),
             next_stream: Mutex::new(0),
+            handles: Mutex::new(HashMap::new()),
+            handle_count: Mutex::new(0),
             events: events_sender,
             known_loggers,
             stopped,
@@ -996,6 +1000,59 @@ impl Data {
         Err(denied())
     }
 
+    fn handle_io(&self, method: &str, args: &[WireValue]) -> Result<Option<WireValue>> {
+        let invalid = || {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "invalid remoteFilesystem arguments",
+            )
+        };
+        let fd_value = args[0].json()?;
+        let id = fd_value
+            .as_u64()
+            .or_else(|| fd_value["id"].as_u64())
+            .ok_or_else(invalid)? as u32;
+        if method == "close" {
+            return match self.handles.lock().unwrap().remove(&id) {
+                Some(_) => Ok(None),
+                None => Err(Error::new(ErrorKind::NotFound, "unknown file handle")),
+            };
+        }
+        let mut handles = self.handles.lock().unwrap();
+        let file = handles
+            .get_mut(&id)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "unknown file handle"))?;
+        use std::io::{Seek, SeekFrom, Write};
+        if method == "read" {
+            let length = args[2].json()?.as_u64().ok_or_else(invalid)? as usize;
+            let position = args[1].json()?;
+            if !position.is_null() {
+                file.seek(SeekFrom::Start(position.as_u64().ok_or_else(invalid)?))?;
+            }
+            let mut bytes = Vec::new();
+            file.take(length as u64).read_to_end(&mut bytes)?;
+            let count = bytes.len();
+            return Ok(Some(WireValue::Array(vec![
+                WireValue::Buffer(bytes),
+                json!(count).into(),
+            ])));
+        }
+        let WireValue::Buffer(data) = &args[2] else {
+            return Err(invalid());
+        };
+        let offset = args[3].json()?.as_u64().ok_or_else(invalid)? as usize;
+        let length = args[4].json()?.as_u64().ok_or_else(invalid)? as usize;
+        let end = offset.checked_add(length).ok_or_else(invalid)?;
+        let slice = data.get(offset..end).ok_or_else(invalid)?;
+        let position = args[1].json()?;
+        if !position.is_null() {
+            file.seek(SeekFrom::Start(position.as_u64().ok_or_else(invalid)?))?;
+        }
+        file.write_all(slice)?;
+        file.flush()?;
+        Ok(Some(json!(slice.len()).into()))
+    }
+
     fn filesystem(&self, method: &str, args: &WireValue) -> Result<Option<WireValue>> {
         let invalid = || {
             Error::new(
@@ -1085,6 +1142,10 @@ impl Data {
         let count = match method {
             "stat" | "readdir" | "mkdir" => 1,
             "readFile" | "delete" | "realpath" | "cloneFile" => 2,
+            "open" => 2,
+            "close" => 1,
+            "read" => 3,
+            "write" => 5,
             "writeFile" | "rename" | "renameFileAtomic" | "copy" => 3,
             _ => return Err(unsupported()),
         };
@@ -1093,8 +1154,18 @@ impl Data {
         }
         let write = matches!(
             method,
-            "writeFile" | "mkdir" | "rename" | "renameFileAtomic" | "copy" | "cloneFile" | "delete"
+            "writeFile"
+                | "mkdir"
+                | "rename"
+                | "renameFileAtomic"
+                | "copy"
+                | "cloneFile"
+                | "delete"
+                | "open"
         );
+        if matches!(method, "close" | "read" | "write") {
+            return self.handle_io(method, args);
+        }
         let path = match self.path(&args[0], write, method == "writeFile") {
             Ok(path) => path,
             // The file service stats the parent of a Save As target before writing.
@@ -1109,6 +1180,48 @@ impl Data {
         let locked = || LockedPath::new(&path, false);
         let boolean = |value: &Value, key: &str| value[key].as_bool().ok_or_else(invalid);
         let result = match method {
+            "open" => {
+                let options = args[1].json()?;
+                let create = options["create"].as_bool().ok_or_else(invalid)?;
+                let append = options["append"].as_bool().unwrap_or(false);
+                if options["unlock"] == true {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    {
+                        let _ = fs::metadata(&path).map(|m| {
+                            let mut perm = m.permissions();
+                            perm.set_readonly(false);
+                            let _ = fs::set_permissions(&path, perm);
+                        });
+                    }
+                }
+                let _guard = locked()?;
+                let mut opts = OpenOptions::new();
+                if create {
+                    opts.read(true).write(true).create(true);
+                } else {
+                    opts.read(true);
+                }
+                if !create && !append {
+                    opts.read(true);
+                }
+                if create && !append {
+                    opts.truncate(true);
+                }
+                if append {
+                    opts.append(true);
+                }
+                let file = open_no_follow(&path, &mut opts)?;
+                if file.metadata()?.is_dir() {
+                    return Err(Error::from(ErrorKind::IsADirectory));
+                }
+                let id = {
+                    let mut guard = self.handle_count.lock().unwrap();
+                    *guard += 1;
+                    *guard
+                };
+                self.handles.lock().unwrap().insert(id, file);
+                json!(id)
+            }
             "stat" => {
                 let _guard = locked()?;
                 let metadata = leaf_metadata(&path)?;
@@ -1187,7 +1300,14 @@ impl Data {
                 let create = boolean(options, "create")?;
                 let overwrite = boolean(options, "overwrite")?;
                 if options["unlock"] == true {
-                    return Err(unsupported());
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    {
+                        let _ = fs::metadata(&path).map(|m| {
+                            let mut perm = m.permissions();
+                            perm.set_readonly(false);
+                            let _ = fs::set_permissions(&path, perm);
+                        });
+                    }
                 }
                 // NativeIo::write already commits via a staged temp file + rename,
                 // so an `atomic` write request is satisfied without extra work.
@@ -1216,6 +1336,8 @@ impl Data {
                 NativeIo::write(&guard, &payload, create, overwrite)?;
                 return Ok(None);
             }
+            "read" => unreachable!(),
+            "write" => unreachable!(),
             "mkdir" => {
                 LockedPath::directory(&path, true)?;
                 return Ok(None);
