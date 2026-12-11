@@ -553,6 +553,10 @@ mod tests {
             "native-vscode.revealFileInOS"
         );
         assert_eq!(
+            manifest["contributes"]["commands"][1]["command"],
+            "native-vscode.checkForUpdate"
+        );
+        assert_eq!(
             manifest["contributes"]["menus"]["explorer/context"][0]["command"],
             "native-vscode.revealFileInOS"
         );

@@ -31,7 +31,7 @@
       const vscode = require('vscode');
       // The extension host worker is created per window, so its blob URL scopes
       // this channel to one window and drops never leak into another window.
-      const channel = new BroadcastChannel(channelName + ':' + (self.location?.href || ''));
+      const channel = new BroadcastChannel(channelName);
       let updateItem;
       let announced = '';
       function showUpdate(data) {
@@ -61,7 +61,7 @@
         void vscode.window.showInformationMessage(
           'native-vscode ' + version + ' is available (sha256 ' + sha256.slice(0, 12) + ').',
           'Download', 'Copy SHA-256').then(choice => {
-            if (choice === 'Download') return vscode.env.openExternal(vscode.Uri.parse(url));
+            if (choice === 'Download') { channel.postMessage(message('update-download')); return undefined; }
             if (choice === 'Copy SHA-256') return vscode.env.clipboard.writeText(sha256);
             return undefined;
           });
@@ -75,9 +75,24 @@
         // The page owns the native channel; the extension host only forwards.
         channel.postMessage(message('reveal', { path: String(path) }));
       };
+      function showUpdateProgress(data) {
+        const state = String(data.state || '');
+        const version = String(data.version || '');
+        const file = String(data.file || '');
+        const detail = String(data.message || '');
+        if (state === 'checking') void vscode.window.showInformationMessage('Checking for native-vscode updates\u2026');
+        else if (state === 'downloading') void vscode.window.showInformationMessage('Downloading native-vscode ' + version + '\u2026');
+        else if (state === 'up-to-date') void vscode.window.showInformationMessage('native-vscode is up to date.');
+        else if (state === 'downloaded') void vscode.window.showInformationMessage('native-vscode ' + version + ' downloaded to ' + file + '. Close native-vscode and run the downloaded installer to upgrade.');
+        else if (state === 'failed' && detail) void vscode.window.showWarningMessage('native-vscode update: ' + detail);
+      }
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.checkForUpdate', () => {
+        channel.postMessage(message('update-check'));
+      }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.revealFileInOS', reveal));
       channel.onmessage = ({ data }) => {
         if (matches(data, 'update')) { showUpdate(data); return; }
+        if (matches(data, 'update-progress')) { showUpdateProgress(data); return; }
         if (!matches(data, 'drop')) return;
         if (data.error) { void vscode.window.showWarningMessage(data.error); return; }
         const resources = Array.isArray(data.resources) ? data.resources : [];
@@ -100,15 +115,18 @@
     // The extension host worker is created per window; its blob URL scopes the
     // BroadcastChannel to this window, so a drop stays where it was dropped.
     let channel;
+    const pendingRelay = [];
     const NativeWorker = window.Worker;
     window.Worker = class extends NativeWorker {
       constructor(url, options) {
         super(url, options);
         if (channel) return;
-        channel = new BroadcastChannel(channelName + ':' + String(url));
+        channel = new BroadcastChannel(channelName);
+        for (const data of pendingRelay.splice(0)) channel.postMessage(data);
         channel.onmessage = ({ data }) => {
           if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose') ||
-              matches(data, 'reveal')) parent.postMessage(data, origin);
+              matches(data, 'reveal') || matches(data, 'update-download') ||
+              matches(data, 'update-check')) parent.postMessage(data, origin);
         };
       }
     };
@@ -117,11 +135,11 @@
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
-            matches(event.data, 'update'))) return;
+            matches(event.data, 'update') || matches(event.data, 'update-progress'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
-      channel?.postMessage(event.data);
+      if (channel) channel.postMessage(event.data); else pendingRelay.push(event.data);
     }, true);
     return;
   }
@@ -178,6 +196,12 @@
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(update, dropRelay.target);
       else pendingDrops.push(update);
+    }
+    if (matches(data, 'native-io-update-progress')) {
+      const progress = message('update-progress', { state: data.state, version: data.version, file: data.file, message: data.message });
+      if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
+      if (dropRelay) dropRelay.source.postMessage(progress, dropRelay.target);
+      else pendingDrops.push(progress);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {
@@ -263,6 +287,16 @@
     try { webview.postMessage(JSON.stringify(message('native-io-save-file', { id, defaultUri: options?.defaultUri, title: options?.title, filters: options?.filters }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
   });
+
+  globalThis.__nativeUpdateDownload = () => {
+    try { webview.postMessage(JSON.stringify(message('native-io-update-download'))); }
+    catch { /* Best effort: the host answers with progress messages. */ }
+  };
+
+  globalThis.__nativeUpdateCheck = () => {
+    try { webview.postMessage(JSON.stringify(message('native-io-update-check'))); }
+    catch { /* Best effort. */ }
+  };
 
   globalThis.__nativeReveal = path => {
     try { webview.postMessage(JSON.stringify(message('native-io-reveal', { path: String(path) }))); }
@@ -399,6 +433,18 @@
   };
   addEventListener('message', async event => {
     const { data, source, origin: target } = event;
+    if (matches(data, 'update-download')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      globalThis.__nativeUpdateDownload?.();
+      return;
+    }
+    if (matches(data, 'update-check')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      globalThis.__nativeUpdateCheck?.();
+      return;
+    }
     if (matches(data, 'dispose')) {
       cancelReads('Native I/O disposed');
       if (dropRelay?.source === source && dropRelay.target === target) {

@@ -130,6 +130,8 @@ enum AppEvent {
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),
     Update(Update),
+    /// The page asked for an update action: "download" or "check".
+    UpdateRequest(String),
     PageReady(WindowId),
 }
 
@@ -182,6 +184,12 @@ struct App {
     initial_url: String,
     active_window: Option<WindowId>,
     update: Option<Update>,
+    update_pending: bool,
+    update_file: String,
+    update_busy: bool,
+    update_state: PathBuf,
+    update_vendor: PathBuf,
+    update_scripts: PathBuf,
     monitors: Vec<window_state::Rect>,
 }
 
@@ -235,6 +243,92 @@ impl App {
                 &update.url,
             );
         }
+    }
+
+    /// Posts an update progress message to one window.
+    fn hint_update_progress(
+        &self,
+        id: WindowId,
+        state: &str,
+        version: &str,
+        file: &str,
+        message: &str,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            let _ = page
+                .native_io
+                .notify_update_progress(state, version, file, message);
+        }
+    }
+
+    /// Starts a background release check; the caller decides how the result
+    /// is announced (startup stays silent, manual reports up-to-date/failed).
+    fn spawn_update_check(&self) {
+        let proxy = self.events.clone();
+        let vendor = self.update_vendor.clone();
+        let scripts = self.update_scripts.clone();
+        std::thread::spawn(move || {
+            match native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION")) {
+                Some(update) => {
+                    let _ = proxy.send_event(AppEvent::Update(update));
+                }
+                None => {
+                    let _ = proxy.send_event(AppEvent::UpdateRequest(
+                        "check-failed:could not reach the release server or the manifest is invalid"
+                            .to_owned(),
+                    ));
+                }
+            }
+        });
+    }
+
+    /// Starts a background download into the state downloads directory.
+    fn spawn_update_download(&self) {
+        let proxy = self.events.clone();
+        let vendor = self.update_vendor.clone();
+        let scripts = self.update_scripts.clone();
+        let state = self.update_state.clone();
+        std::thread::spawn(move || {
+            let directory = native_vscode_host::update::download_directory(&state);
+            if std::fs::create_dir_all(&directory).is_err() {
+                let _ = proxy.send_event(AppEvent::UpdateRequest(
+                    "failed:download directory unavailable".to_owned(),
+                ));
+                return;
+            }
+            match native_vscode_host::update::download(
+                &vendor,
+                &scripts,
+                &directory,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Some(updated) => {
+                    let pending = native_vscode_host::update::Pending {
+                        version: updated.update.version.clone(),
+                        sha256: updated.update.sha256.clone(),
+                        bytes: updated.update.bytes,
+                        url: updated.update.url.clone(),
+                        file: updated.file.clone(),
+                    };
+                    if native_vscode_host::update::save_pending(&state, &pending).is_ok() {
+                        let _ = proxy.send_event(AppEvent::Update(updated.update));
+                        let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
+                            "downloaded:{}",
+                            updated.file.display()
+                        )));
+                    } else {
+                        let _ = proxy.send_event(AppEvent::UpdateRequest(
+                            "failed:could not persist the downloaded update".to_owned(),
+                        ));
+                    }
+                }
+                None => {
+                    let _ = proxy.send_event(AppEvent::UpdateRequest(
+                        "failed:download or verification failed".to_owned(),
+                    ));
+                }
+            }
+        });
     }
 
     /// Opens a Workbench window at `url` and wires its chrome, native I/O and watch.
@@ -456,6 +550,12 @@ impl App {
                     events
                         .send_event(AppEvent::FilesChanged(id, changes, ack))
                         .is_ok()
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |action| {
+                    let _ = events.send_event(AppEvent::UpdateRequest(action));
                 }
             },
         ) {
@@ -1025,16 +1125,85 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Update(update) => {
-                for id in self.pages.keys().copied() {
-                    self.hint_update(id, &update);
+                self.update_busy = false;
+                if update.version.is_empty() {
+                    // Defensive: an empty update never clears a downloaded
+                    // pending hint; it only reports up-to-date.
+                    for id in self.pages.keys().copied() {
+                        self.hint_update_progress(id, "up-to-date", "", "", "");
+                    }
+                } else {
+                    self.update = Some(update.clone());
+                    self.update_pending = false;
+                    for id in self.pages.keys().copied() {
+                        self.hint_update(id, &update);
+                    }
                 }
-                self.update = Some(update);
+            }
+            AppEvent::UpdateRequest(action) => {
+                if action == "check" {
+                    if !self.update_busy {
+                        self.update_busy = true;
+                        for id in self.pages.keys().copied() {
+                            self.hint_update_progress(id, "checking", "", "", "");
+                        }
+                        self.spawn_update_check();
+                    }
+                } else if action == "download" {
+                    if self.update_busy {
+                        eprintln!("update download already in progress");
+                    } else if self.update.is_none() {
+                        eprintln!("update download requested with no available update");
+                    } else {
+                        self.update_busy = true;
+                        let version = self
+                            .update
+                            .as_ref()
+                            .map(|u| u.version.clone())
+                            .unwrap_or_default();
+                        for id in self.pages.keys().copied() {
+                            self.hint_update_progress(id, "downloading", &version, "", "");
+                        }
+                        self.spawn_update_download();
+                    }
+                } else if let Some(file) = action.strip_prefix("downloaded:") {
+                    self.update_busy = false;
+                    self.update_pending = true;
+                    self.update_file = file.to_owned();
+                    let version = self
+                        .update
+                        .as_ref()
+                        .map(|u| u.version.clone())
+                        .unwrap_or_default();
+                    for id in self.pages.keys().copied() {
+                        self.hint_update_progress(id, "downloaded", &version, file, "");
+                    }
+                } else if let Some(message) = action.strip_prefix("check-failed:") {
+                    self.update_busy = false;
+                    for id in self.pages.keys().copied() {
+                        self.hint_update_progress(id, "failed", "", "", message);
+                    }
+                } else if let Some(message) = action.strip_prefix("failed:") {
+                    self.update_busy = false;
+                    for id in self.pages.keys().copied() {
+                        self.hint_update_progress(id, "failed", "", "", message);
+                    }
+                }
             }
             AppEvent::PageReady(id) => {
                 // The check can finish before the Workbench exists, so the hint
                 // is posted again once the page is ready.
                 if let Some(update) = &self.update {
                     self.hint_update(id, update);
+                    if self.update_pending {
+                        self.hint_update_progress(
+                            id,
+                            "downloaded",
+                            &update.version,
+                            &self.update_file,
+                            "",
+                        );
+                    }
                 }
             }
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
@@ -1249,10 +1418,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let events = event_loop.create_proxy();
     {
         let proxy = events.clone();
+        let check_vendor = update_vendor.clone();
+        let check_scripts = update_scripts.clone();
         std::thread::spawn(move || {
             if let Some(update) = native_vscode_host::update::check(
-                &update_vendor,
-                &update_scripts,
+                &check_vendor,
+                &check_scripts,
                 env!("CARGO_PKG_VERSION"),
             ) {
                 let _ = proxy.send_event(AppEvent::Update(update));
@@ -1282,6 +1453,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             });
         }
     }
+    let update_state = native_vscode_host::data_root::state(&state_vendor);
+    let initial_pending =
+        native_vscode_host::update::load_pending(&update_state).unwrap_or_default();
     let mut app = App {
         pages: HashMap::new(),
         backend,
@@ -1294,7 +1468,20 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         events: event_loop.create_proxy(),
         initial_url,
         active_window: None,
-        update: None,
+        update: initial_pending.as_ref().map(|pending| Update {
+            version: pending.version.clone(),
+            sha256: pending.sha256.clone(),
+            bytes: pending.bytes,
+            url: pending.url.clone(),
+        }),
+        update_pending: initial_pending.is_some(),
+        update_file: initial_pending
+            .as_ref()
+            .map_or_else(String::new, |pending| pending.file.display().to_string()),
+        update_busy: false,
+        update_state,
+        update_vendor,
+        update_scripts,
         monitors: Vec::new(),
     };
     event_loop.run_app(&mut app)?;

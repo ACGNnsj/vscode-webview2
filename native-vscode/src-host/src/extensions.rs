@@ -27,6 +27,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         json!([{
             "command": "native-vscode.revealFileInOS",
             "title": "Reveal in File Explorer"
+        }, {
+            "command": "native-vscode.checkForUpdate",
+            "title": "Check for native-vscode Update"
         }]),
     );
     contributes.insert(
