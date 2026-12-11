@@ -536,6 +536,59 @@ impl Data {
                 return Ok(Some(crate::vsix::manifest(&vsix)?.into()));
             }
             "install" => return self.install_vsix(args),
+            "updateMetadata" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let local = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .ok_or_else(invalid)?;
+                let new_metadata = args
+                    .get(1)
+                    .and_then(|v| v.json().ok())
+                    .filter(|v| v.is_object())
+                    .ok_or_else(invalid)?;
+                let id = local["identifier"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?
+                    .to_owned();
+                let version = local["version"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let (directory, profile) =
+                    if let Some(directory) = self.extension_directory(args, 2)? {
+                        let profile = args[2].json().map_err(|_| invalid())?.clone();
+                        (directory, profile)
+                    } else {
+                        (
+                            self.state.join("extensions"),
+                            uri(
+                                &self.state.join("extensions/extensions.json"),
+                                &self.authority,
+                            ),
+                        )
+                    };
+                let _operation = self.operations.try_lock().map_err(|_| {
+                    Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another extension operation is running; retry when it completes",
+                    )
+                })?;
+                let updated = self.extensions.update_metadata_in(
+                    &directory,
+                    &id,
+                    version.as_deref(),
+                    new_metadata,
+                )?;
+                self.emit(
+                    "onDidUpdateExtensionMetadata",
+                    json!({"local": updated, "profileLocation": profile}),
+                );
+                return Ok(Some(updated.into()));
+            }
             "installFromGallery"
             | "installGalleryExtensions"
             | "uninstall"

@@ -1204,6 +1204,83 @@ mod safety {
     }
 
     #[test]
+    fn extension_metadata_update_is_merged_and_persisted() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let mut events = data.events();
+        let root = fixture.0.join(".srv-data/rust-host");
+        let ext_dir = root.join("extensions");
+        let row_dir = ext_dir.join("example.demo-1.0.0");
+        fs::create_dir_all(&row_dir).unwrap();
+        fs::write(
+            row_dir.join("package.json"),
+            br#"{"publisher":"example","name":"demo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ext_dir.join("extensions.json"),
+            json!([{
+                "identifier": {"id": "example.demo"},
+                "version": "1.0.0",
+                "relativeLocation": "example.demo-1.0.0",
+                "metadata": {"pinned": false, "keep": "me"}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let env = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap();
+        let profile_uri = env.json().unwrap()["profiles"]["all"][0]["extensionsResource"].clone();
+        let local = json!({"identifier": {"id": "example.demo"}, "version": "1.0.0"});
+        let updated_metadata = json!({"pinned": true, "preRelease": true});
+        let args = Value::Array(vec![
+            local.clone().into(),
+            updated_metadata.clone().into(),
+            profile_uri.clone().into(),
+        ]);
+        let reply = data
+            .route("extensions", "updateMetadata", &args)
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(reply["identifier"]["id"], "example.demo");
+        assert_eq!(reply["metadata"]["pinned"], true);
+        assert_eq!(reply["metadata"]["keep"], "me");
+        assert_eq!(reply["pinned"], true);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(ext_dir.join("extensions.json")).unwrap()).unwrap();
+        assert_eq!(stored[0]["metadata"]["pinned"], true);
+        assert_eq!(stored[0]["metadata"]["preRelease"], true);
+        assert_eq!(stored[0]["metadata"]["keep"], "me");
+        assert_eq!(stored[0]["version"], "1.0.0");
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.name, "onDidUpdateExtensionMetadata");
+        let body = event.body.json().unwrap().clone();
+        assert_eq!(body["local"]["identifier"]["id"], "example.demo");
+        assert_eq!(body["profileLocation"], profile_uri);
+        // Unknown extension ids are an error, never a silent write.
+        let ghost = json!({"identifier": {"id": "example.ghost"}, "version": "1.0.0"});
+        let args = Value::Array(vec![
+            ghost.into(),
+            updated_metadata.into(),
+            profile_uri.into(),
+        ]);
+        let error = data
+            .route("extensions", "updateMetadata", &args)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    }
+    #[test]
     fn failed_save_commit_preserves_previous_bytes() {
         use std::os::windows::fs::OpenOptionsExt;
         let fixture = Fixture::new();

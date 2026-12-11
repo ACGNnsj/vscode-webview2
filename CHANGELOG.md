@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Serve `extensions.updateMetadata` by merging the update into the stored `extensions.json` row (matched by identifier id and version), persisting the profile index, returning the refreshed local entry, and emitting `onDidUpdateExtensionMetadata`. The workbench pins, pre-release toggles, application-scope toggles, and profile sync all go through this call, but the host rejected it as unsupported; the abstract toggle/reset service built on it failed transitively. Unknown ids now return `EntryNotFound` instead of silently writing nothing.
+
 ## [0.3.18] - 2026-12-11
 
 ### Fixed
