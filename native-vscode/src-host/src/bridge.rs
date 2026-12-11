@@ -73,13 +73,14 @@ pub async fn run(
                                     bridge_ws::Role::Management => {
                                         let events = data.events();
                                         let terminal = crate::terminal::connect(&vendor, script.with_file_name("terminal-host.cjs"));
-                                        management::serve_with_forward(socket,move |channel,method,args| {
+                                        let listen_data = data.clone();
+                                        management::serve_with_forward_listen(socket,move |channel,method,args| {
                                         // Telemetry pings arrive every few seconds; logging them buries real failures.
                                         if method != "ping" {
                                             eprintln!("management {channel}.{method}");
                                         }
                                         data.route(channel,method,args)
-                                    }, events, Some(terminal)).await
+                                    },move |channel,name,args,_id| listen_data.start_listen(channel,name,args), events, Some(terminal)).await
                                     },
                                     bridge_ws::Role::ExtensionHost => bridge_ws::serve_extension_host(socket,&vendor).await,
                                 }

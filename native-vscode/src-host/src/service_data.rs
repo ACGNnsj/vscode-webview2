@@ -23,6 +23,7 @@ pub struct Data {
     operations: Mutex<()>,
     profiles: Mutex<()>,
     watches: Mutex<HashMap<String, crate::native_io::Watch>>,
+    next_stream: Mutex<u32>,
     known_loggers: Arc<Mutex<HashSet<PathBuf>>>,
     events: tokio::sync::broadcast::Sender<crate::management::Event>,
     stopped: tokio::sync::watch::Receiver<bool>,
@@ -119,7 +120,8 @@ fn spawn_logger_watcher(
                     let _ = events.send(crate::management::Event {
                         channel: "logger".into(),
                         name: "onDidChangeLoggers".into(),
-                        body: json!({ "added": added, "removed": [] }),
+                        destination: None,
+                        body: WireValue::Json(json!({ "added": added, "removed": [] })),
                     });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -194,6 +196,7 @@ impl Data {
             operations: Mutex::new(()),
             profiles: Mutex::new(()),
             watches: Mutex::new(HashMap::new()),
+            next_stream: Mutex::new(0),
             events: events_sender,
             known_loggers,
             stopped,
@@ -283,14 +286,64 @@ impl Data {
         self.events.subscribe()
     }
 
-    fn emit(&self, name: &str, body: Value) {
-        self.emit_on("extensions", name, body);
+    /// Client `channel.listen('readFileStream', [resource, opts])`: stream the
+    /// slice as one Buffer event per 256 KiB chunk, then an "end" event. The
+    /// returned destination id routes every event to this subscription only.
+    pub fn start_listen(
+        &self,
+        channel: &str,
+        name: &str,
+        args: &WireValue,
+    ) -> Result<Option<WireValue>> {
+        if channel != "remoteFilesystem" || name != "readFileStream" {
+            return Ok(None);
+        }
+        let invalid = || Error::new(ErrorKind::InvalidInput, "invalid readFileStream arguments");
+        let WireValue::Array(args) = args else {
+            return Err(invalid());
+        };
+        if args.len() != 2 {
+            return Err(invalid());
+        }
+        let path = self.path(&args[0], false, false)?;
+        let options = args[1].clone();
+        let id = {
+            let mut next = self.next_stream.lock().unwrap();
+            *next += 1;
+            *next
+        };
+        let sender = self.events.clone();
+        std::thread::spawn(move || {
+            let send = |body: WireValue| {
+                let _ = sender.send(crate::management::Event {
+                    channel: "remoteFilesystem".into(),
+                    name: "readFileStream".into(),
+                    destination: Some(id),
+                    body,
+                });
+            };
+            match stream_slice(&path, &options) {
+                Ok(bytes) => {
+                    for chunk in bytes.chunks(256 * 1024) {
+                        send(WireValue::Buffer(chunk.to_vec()));
+                    }
+                    send(WireValue::Json(json!("end")));
+                }
+                Err(error) => send(WireValue::Json(stream_error(&error))),
+            }
+        });
+        Ok(Some(json!(id).into()))
     }
 
-    fn emit_on(&self, channel: &str, name: &str, body: Value) {
+    fn emit(&self, name: &str, body: Value) {
+        self.emit_on("extensions", name, WireValue::Json(body));
+    }
+
+    fn emit_on(&self, channel: &str, name: &str, body: WireValue) {
         let _ = self.events.send(crate::management::Event {
             channel: channel.into(),
             name: name.into(),
+            destination: None,
             body,
         });
     }
@@ -349,7 +402,7 @@ impl Data {
                 self.emit_on(
                     "userDataProfiles",
                     "onDidChangeProfiles",
-                    json!({"added":[], "removed":[], "updated":[profile], "all":self.all_profiles()?}),
+                    WireValue::Json(json!({"added":[], "removed":[], "updated":[profile], "all":self.all_profiles()?})),
                 );
                 Ok(Some(profile.into()))
             }
@@ -363,7 +416,7 @@ impl Data {
                 self.emit_on(
                     "userDataProfiles",
                     "onDidChangeProfiles",
-                    json!({"added":[], "removed":[profile], "updated":[], "all":self.all_profiles()?}),
+                    WireValue::Json(json!({"added":[], "removed":[profile], "updated":[], "all":self.all_profiles()?})),
                 );
                 Ok(None)
             }
@@ -413,7 +466,9 @@ impl Data {
         self.emit_on(
             "userDataProfiles",
             "onDidChangeProfiles",
-            json!({"added":[profile], "removed":[], "updated":[], "all":self.all_profiles()?}),
+            WireValue::Json(
+                json!({"added":[profile], "removed":[], "updated":[], "all":self.all_profiles()?}),
+            ),
         );
         Ok(Some(profile.into()))
     }
@@ -1013,7 +1068,8 @@ impl Data {
                     let _ = sender.send(Event {
                         channel: "remoteFilesystem".into(),
                         name: "fileChange".into(),
-                        body: json!(changes),
+                        destination: None,
+                        body: WireValue::Json(json!(changes)),
                     });
                 }
                 true
@@ -1028,7 +1084,7 @@ impl Data {
         }
         let count = match method {
             "stat" | "readdir" | "mkdir" => 1,
-            "readFile" | "delete" => 2,
+            "readFile" | "delete" | "realpath" | "cloneFile" => 2,
             "writeFile" | "rename" | "renameFileAtomic" | "copy" => 3,
             _ => return Err(unsupported()),
         };
@@ -1037,7 +1093,7 @@ impl Data {
         }
         let write = matches!(
             method,
-            "writeFile" | "mkdir" | "rename" | "renameFileAtomic" | "copy" | "delete"
+            "writeFile" | "mkdir" | "rename" | "renameFileAtomic" | "copy" | "cloneFile" | "delete"
         );
         let path = match self.path(&args[0], write, method == "writeFile") {
             Ok(path) => path,
@@ -1182,9 +1238,20 @@ impl Data {
                 rename_handle(&open_for_change(&path)?, &destination, overwrite)?;
                 return Ok(None);
             }
-            "copy" => {
+            "realpath" => {
+                let _guard = locked()?;
+                let canonical = fs::canonicalize(&path)?;
+                return Ok(Some(
+                    json!(canonical.to_string_lossy().replace('\\', "/")).into(),
+                ));
+            }
+            "copy" | "cloneFile" => {
                 let target = self.path(&args[1], true, false)?;
-                let overwrite = boolean(args[2].json()?, "overwrite")?;
+                let overwrite = if method == "cloneFile" {
+                    true
+                } else {
+                    boolean(args[2].json()?, "overwrite")?
+                };
                 if path == target {
                     return Ok(None);
                 }
@@ -1226,6 +1293,44 @@ impl Data {
     }
 }
 
+fn stream_slice(path: &Path, options: &WireValue) -> Result<Vec<u8>> {
+    let invalid = || Error::new(ErrorKind::InvalidInput, "invalid readFileStream options");
+    let mut offset = 0u64;
+    let mut limit = u64::MAX;
+    if !matches!(options, WireValue::Undefined) {
+        let Some(options) = options.json()?.as_object() else {
+            return Err(invalid());
+        };
+        if let Some(position) = options.get("position").and_then(Value::as_u64) {
+            offset = position;
+        }
+        if let Some(length) = options.get("length").and_then(Value::as_u64) {
+            limit = length;
+        }
+    }
+    let _guard = LockedPath::new(path, false)?;
+    let mut file = open_no_follow(path, OpenOptions::new().read(true))?;
+    if file.metadata()?.is_dir() {
+        return Err(Error::from(ErrorKind::IsADirectory));
+    }
+    use std::io::Seek;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn stream_error(error: &Error) -> Value {
+    let (name, code) = match error.kind() {
+        ErrorKind::NotFound => ("EntryNotFound (FileSystemError)", "EntryNotFound"),
+        ErrorKind::IsADirectory => ("EntryIsADirectory (FileSystemError)", "EntryIsADirectory"),
+        ErrorKind::PermissionDenied => ("NoPermissions (FileSystemError)", "NoPermissions"),
+        _ => ("Error", "Unknown"),
+    };
+    json!({"name": name, "message": error.to_string(), "code": code})
+}
 const DEFAULT_PROFILE_ID: &str = "__default__";
 const PROFILE_STORE: &str = "profiles/profiles.json";
 
