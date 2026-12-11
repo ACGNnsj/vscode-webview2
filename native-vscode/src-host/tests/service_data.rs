@@ -211,6 +211,156 @@ mod safety {
     }
 
     #[test]
+    fn open_read_write_close_are_served() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let vendor = fixture.0.join("vendor").canonicalize().unwrap();
+        let file = data_root::state(&vendor).join("open-io.txt");
+        fs::write(&file, b"hello world").unwrap();
+        let uri = native_io::uri(&file, "localhost:8015");
+
+        // read handle: positioned read does not move the cursor,
+        // null position advances it.
+        let fd = data
+            .route(
+                "remoteFilesystem",
+                "open",
+                &Value::Array(vec![uri.clone().into(), json!({"create": false}).into()]),
+            )
+            .unwrap()
+            .unwrap();
+        let fd = fd.json().unwrap().as_u64().unwrap();
+        let read = |pos: serde_json::Value| {
+            data.route(
+                "remoteFilesystem",
+                "read",
+                &Value::Array(vec![json!(fd).into(), pos.into(), json!(5).into()]),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let parts = |v: &Value| -> (Vec<u8>, u64) {
+            match v {
+                Value::Array(a) => {
+                    let bytes = match &a[0] {
+                        Value::Buffer(b) => b.clone(),
+                        other => panic!("expected buffer: {other:?}"),
+                    };
+                    let count = a[1].json().unwrap().as_u64().unwrap();
+                    (bytes, count)
+                }
+                other => panic!("expected [buffer, count]: {other:?}"),
+            }
+        };
+        let first = read(json!(null));
+        let (bytes, count) = parts(&first);
+        assert_eq!(count, 5);
+        assert_eq!(bytes, b"hello");
+        let second = read(json!(null));
+        let (bytes, _) = parts(&second);
+        assert_eq!(bytes, b" worl");
+        let third = read(json!(0));
+        let (bytes, _) = parts(&third);
+        assert_eq!(bytes, b"hello");
+        let eof = read(json!(99));
+        let (bytes, count) = parts(&eof);
+        assert_eq!(count, 0);
+        assert!(bytes.is_empty());
+        data.route(
+            "remoteFilesystem",
+            "close",
+            &Value::Array(vec![json!(fd).into()]),
+        )
+        .unwrap();
+
+        // write handle: create+truncate, positioned write, append mode.
+        let wfd = data
+            .route(
+                "remoteFilesystem",
+                "open",
+                &Value::Array(vec![
+                    uri.clone().into(),
+                    json!({"create": true, "unlock": true, "append": false}).into(),
+                ]),
+            )
+            .unwrap()
+            .unwrap();
+        let wfd = wfd.json().unwrap().as_u64().unwrap();
+        let written = data
+            .route(
+                "remoteFilesystem",
+                "write",
+                &Value::Array(vec![
+                    json!(wfd).into(),
+                    json!(0).into(),
+                    Value::Buffer(b"HELLO".to_vec()),
+                    json!(0).into(),
+                    json!(5).into(),
+                ]),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.json().unwrap(), 5);
+        data.route(
+            "remoteFilesystem",
+            "close",
+            &Value::Array(vec![json!(wfd).into()]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"HELLO");
+        let afd = data
+            .route(
+                "remoteFilesystem",
+                "open",
+                &Value::Array(vec![
+                    uri.clone().into(),
+                    json!({"create": true, "append": true}).into(),
+                ]),
+            )
+            .unwrap()
+            .unwrap();
+        let afd = afd.json().unwrap().as_u64().unwrap();
+        let written = data
+            .route(
+                "remoteFilesystem",
+                "write",
+                &Value::Array(vec![
+                    json!(afd).into(),
+                    json!(0).into(),
+                    Value::Buffer(b"!".to_vec()),
+                    json!(0).into(),
+                    json!(1).into(),
+                ]),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.json().unwrap(), 1);
+        data.route(
+            "remoteFilesystem",
+            "close",
+            &Value::Array(vec![json!(afd).into()]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"HELLO!");
+        // unknown handle errors, and a second close fails.
+        assert!(data
+            .route(
+                "remoteFilesystem",
+                "read",
+                &Value::Array(vec![
+                    json!(424242).into(),
+                    json!(null).into(),
+                    json!(1).into()
+                ])
+            )
+            .is_err());
+        assert!(data
+            .route("remoteFilesystem", "close", &json!([wfd]).into())
+            .is_err());
+    }
+    #[test]
     fn clone_file_and_realpath_are_served() {
         use management::Value;
         let fixture = Fixture::new();

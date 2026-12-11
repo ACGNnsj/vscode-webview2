@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Serve the `open`/`read`/`write`/`close` handle family on `remoteFilesystem` (positioned and cursor-advancing reads, buffered writes with append and truncate semantics), and accept `unlock: true` on `writeFile` and handle opens by clearing the readonly bit. The disk provider client advertises `FileOpenReadWriteClose` and the file service writes empty or streamed files through a handle, but the host rejected every handle call as unsupported and refused `unlock`, so those writes failed.
 - Serve `readFileStream` over the management listen channel (256 KiB Buffer chunks, then `end`; errors as `EntryNotFound`/`EntryIsADirectory`/`NoPermissions` events), `realpath` (canonical path), and `cloneFile` (file copy with overwrite) on `remoteFilesystem`, matching the capabilities the disk provider client declares.
 - File-service atomic writes, appends, atomic renames, and copies over the remote filesystem channel now work instead of failing or silently corrupting data. The workbench client advertises the atomic-write, atomic-rename, copy, and append capabilities; the host rejected every non-`false` `atomic` option and ignored `append: true` (overwriting instead of appending). The host write path already commits through a staged file plus rename, so atomic options are now accepted, appends concatenate onto the existing bytes, and the previously unimplemented `renameFileAtomic` and `copy` channel methods are served.
 
