@@ -96,6 +96,10 @@ async function main() {
 
     const downloaded = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.equal(downloaded.status, 0, downloaded.stderr);
+    const published = JSON.parse(downloaded.stdout);
+    assert.equal(published.version, '9.9.9', 'the version comes from the manifest');
+    assert.equal(published.artifact, good.artifact.file, 'the artifact name comes from the manifest');
+    assert.match(published.url, /artifact[.]zip$/, 'the url comes from the release asset');
     assert.deepEqual(fs.readFileSync(target), payload);
     assert.deepEqual(staging(), [], 'the staging file is gone');
 

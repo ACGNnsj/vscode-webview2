@@ -32,7 +32,7 @@ async function main() {
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
-  const saveCalls = [], saveResults = [], revealed = [], registered = [];
+  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [];
   const pickerResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -51,6 +51,7 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
+      if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check') { updateRequests.push(data.kind); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
@@ -315,7 +316,13 @@ async function main() {
   assert.match(infos[0][0], /9[.]9[.]9/);
   assert.equal(infos[0][1].length, 2);
   assert.equal(infos[0][1][0], 'Download');
-  assert.deepEqual(openedExternally, [update.url]);
+  assert.deepEqual(updateRequests, ['native-io-update-download'], 'Download must ask the host to download instead of opening the release page');
+  assert.deepEqual(openedExternally, [], 'Download no longer opens the release page externally');
+  const checkCommand = registered.find(([name]) => name === 'native-vscode.checkForUpdate');
+  assert(checkCommand, 'a manual recheck command must be registered');
+  checkCommand[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(updateRequests, ['native-io-update-download', 'native-io-update-check'], 'manual recheck must ask the host to check again');
   webviewListeners.message({ data: update });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(infos.length, 1, 'the same release must not raise a second toast');
@@ -323,6 +330,10 @@ async function main() {
   webviewListeners.message({ data: { ...update, sha256: 'b'.repeat(64) } });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(copied, ['b'.repeat(64)]);
+  // Progress hints reach the live worker through the shared channel.
+  webviewListeners.message({ data: { kind: 'native-io-update-progress', channel, state: 'checking', version: '' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert(infos.some(([text]) => text.includes('Checking for native-vscode updates')), 'progress hint must toast in the worker');
   const disposedEvents = [];
   provider.onDidChangeFile(value => disposedEvents.push(...value));
   const disposing = provider.readFile(uri('/chunk/dispose'));

@@ -28,7 +28,7 @@ const ALLOWED_HOSTS = new Set([
 ]);
 
 function parseArgs(argv) {
-  const options = { command: argv[0], repo: REPO, api: API, current: '', out: '' };
+  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', out: '' };
   for (let index = 1; index < argv.length; index++) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -136,7 +136,7 @@ async function download(options) {
       throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
     }
     fs.renameSync(part, target);
-    process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash }));
+    process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash, artifact: manifest.artifact.file, version: manifest.version, url: asset.browser_download_url }));
   } finally {
     // The staging file never survives this call, not even when the
     // publication fails.

@@ -660,6 +660,7 @@ impl NativeIo {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // ponytail: callbacks one per host feature; a struct when a ninth arrives
     pub fn attach(
         &self,
         webview: &WebView,
@@ -668,6 +669,7 @@ impl NativeIo {
         open_folder: impl Fn(String) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
+        update_request: impl Fn(String) + Send + 'static,
     ) -> windows::core::Result<Registration> {
         let state = self.clone();
         let sessions = ReadSessions::default();
@@ -723,6 +725,10 @@ impl NativeIo {
                 };
                 // A modal shell dialog must not run inside WebMessageReceived.
                 open_folder(id.to_owned());
+            } else if kind == "native-io-update-download" {
+                update_request("download".to_owned());
+            } else if kind == "native-io-update-check" {
+                update_request("check".to_owned());
             } else if kind == "native-io-reveal" {
                 let Some(path) = data["path"].as_str() else {
                     return Ok(());
@@ -1652,6 +1658,32 @@ impl Registration {
                 "sha256": sha256,
                 "bytes": bytes,
                 "url": url
+            }),
+        )
+    }
+
+    /// Reports an update check/download outcome. `state` is one of
+    /// checking/downloading/up-to-date/downloaded/failed; the message is the
+    /// human-readable detail for the last two.
+    pub fn notify_update_progress(
+        &self,
+        state: &str,
+        version: &str,
+        file: &str,
+        message: &str,
+    ) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        post(
+            &self.core,
+            &json!({
+                "kind": "native-io-update-progress",
+                "channel": self.state.channel,
+                "state": state,
+                "version": version,
+                "file": file,
+                "message": message
             }),
         )
     }
