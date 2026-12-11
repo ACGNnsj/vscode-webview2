@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-11
+
 ### Added
 
 - Serve a local extension gallery from the loopback workbench router: the injected product config now points `extensionsGallery.serviceUrl` at `http://{authority}/gallery`, and the host answers `POST /gallery/extensionquery`, `GET /gallery/vscode/{publisher}/{name}/latest`, and VSIX downloads under `/gallery/vsix/...` from a local catalog built from the pinned `runtime-manifest.json` entry and the `.prepare/*.vsix` files already on disk. The Extensions search box now returns results offline (#121 found it rendered but empty), and installing a catalog entry prefers the prepared local VSIX, falling back to the official Server CLI by id.
@@ -219,7 +221,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.19...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.20...HEAD
+[0.3.20]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.19...v0.3.20
 [0.3.19]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.17...v0.3.18
 [0.3.16]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.15...v0.3.16
