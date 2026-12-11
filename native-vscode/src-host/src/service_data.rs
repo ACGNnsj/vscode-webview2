@@ -20,6 +20,7 @@ use std::{
 pub struct Data {
     environment: Value,
     extensions: crate::extensions::Extensions,
+    gallery: crate::gallery::Gallery,
     operations: Mutex<()>,
     profiles: Mutex<()>,
     watches: Mutex<HashMap<String, crate::native_io::Watch>>,
@@ -195,6 +196,7 @@ impl Data {
         Ok(Self {
             environment,
             extensions: crate::extensions::Extensions::new(&vendor, &state, authority)?,
+            gallery: crate::gallery::Gallery::load(&vendor, &state),
             operations: Mutex::new(()),
             profiles: Mutex::new(()),
             watches: Mutex::new(HashMap::new()),
@@ -675,16 +677,34 @@ impl Data {
                 },
                 json!({"identifier":identifier,"source":extension,"profileLocation":profile}),
             );
-            let cli = crate::extension_cli::run(
-                &self.vendor,
-                &self.state,
-                &directory,
-                if installing { "install" } else { "uninstall" },
-                id,
-                version.filter(|_| options["installGivenVersion"] == true),
-                options["installPreReleaseVersion"] == true,
-                self.stopped.clone(),
-            );
+            let local_vsix = if installing {
+                self.gallery.local_vsix(
+                    id,
+                    version.filter(|_| options["installGivenVersion"] == true),
+                )
+            } else {
+                None
+            };
+            let cli = if let Some(vsix) = local_vsix {
+                crate::extension_cli::install_vsix(
+                    &self.vendor,
+                    &self.state,
+                    &directory,
+                    &vsix,
+                    self.stopped.clone(),
+                )
+            } else {
+                crate::extension_cli::run(
+                    &self.vendor,
+                    &self.state,
+                    &directory,
+                    if installing { "install" } else { "uninstall" },
+                    id,
+                    version.filter(|_| options["installGivenVersion"] == true),
+                    options["installPreReleaseVersion"] == true,
+                    self.stopped.clone(),
+                )
+            };
             let after = self.extensions.installed_in(&directory)?;
             let mut notifications = Vec::new();
             if installing {

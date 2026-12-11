@@ -29,8 +29,17 @@ type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 const UPSTREAM_BUDGET: Duration = Duration::from_secs(30);
 
 pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(io, upstream, authority, None, None, None, None, |_| async {
-    })
+    serve_with_upgrade(
+        io,
+        upstream,
+        authority,
+        None,
+        None,
+        None,
+        None,
+        None,
+        |_| async {},
+    )
     .await
 }
 
@@ -43,6 +52,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
+    gallery: Option<&crate::gallery::Gallery>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -81,6 +91,7 @@ where
                         product,
                         workspace,
                         resource_root,
+                        gallery,
                     )
                     .await
                     {
@@ -99,6 +110,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy(
     mut req: Request<Incoming>,
     upstream: SocketAddr,
@@ -107,6 +119,7 @@ async fn proxy(
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
+    gallery: Option<&crate::gallery::Gallery>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -123,6 +136,69 @@ async fn proxy(
             StatusCode::FORBIDDEN,
             "Unexpected Workbench authority",
         ));
+    }
+    if let Some(gallery) = gallery.filter(|_| public_host == authority) {
+        let path = req.uri().path().to_owned();
+        if *req.method() == Method::POST && path == "/gallery/extensionquery" {
+            let (_parts, body) = req.into_parts();
+            let collected = Limited::new(body, 1024 * 1024).collect().await;
+            let bytes = match collected {
+                Ok(collected) => collected.to_bytes(),
+                Err(_) => {
+                    return Ok(reply(StatusCode::BAD_REQUEST, "Invalid gallery query"));
+                }
+            };
+            let query = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(query) => query,
+                Err(_) => {
+                    return Ok(reply(StatusCode::BAD_REQUEST, "Invalid gallery query"));
+                }
+            };
+            let mut response = Response::new(full(
+                serde_json::to_string(&gallery.query(&query, authority)).unwrap_or_default(),
+            ));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            return Ok(response);
+        }
+        if *req.method() == Method::GET || *req.method() == Method::HEAD {
+            if let Some(rest) = path.strip_prefix("/gallery/vscode/") {
+                if let Some((publisher, name)) = rest
+                    .strip_suffix("/latest")
+                    .and_then(|rest| rest.split_once('/'))
+                {
+                    return Ok(match gallery.latest(publisher, name, authority) {
+                        Some(value) => {
+                            let mut response = Response::new(full(
+                                serde_json::to_string(&value).unwrap_or_default(),
+                            ));
+                            response.headers_mut().insert(
+                                header::CONTENT_TYPE,
+                                header::HeaderValue::from_static("application/json; charset=utf-8"),
+                            );
+                            response
+                        }
+                        None => reply(StatusCode::NOT_FOUND, "Gallery extension not found"),
+                    });
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/gallery/vsix/") {
+                let mut segments = rest.split('/');
+                if let (Some(publisher), Some(name), Some(version)) =
+                    (segments.next(), segments.next(), segments.next())
+                {
+                    return Ok(serve_gallery_vsix(
+                        gallery,
+                        publisher,
+                        name,
+                        version,
+                        *req.method() == Method::HEAD,
+                    ));
+                }
+            }
+        }
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return Ok(reply(
@@ -358,6 +434,39 @@ fn resource_relative_path(root: &Path, requested: &str) -> Option<PathBuf> {
         .components()
         .all(|component| matches!(component, Component::Normal(_)))
         .then(|| relative.to_owned())
+}
+
+fn serve_gallery_vsix(
+    gallery: &crate::gallery::Gallery,
+    publisher: &str,
+    name: &str,
+    version: &str,
+    head: bool,
+) -> Response<Body> {
+    let Some(path) = gallery.vsix_path(publisher, name, version) else {
+        return reply(StatusCode::NOT_FOUND, "Gallery VSIX not found");
+    };
+    const MAX_VSIX_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(metadata) = fs::metadata(&path) else {
+        return reply(StatusCode::NOT_FOUND, "Gallery VSIX not found");
+    };
+    if !metadata.is_file() || metadata.len() > MAX_VSIX_BYTES {
+        return reply(StatusCode::NOT_FOUND, "Gallery VSIX not found");
+    }
+    if head {
+        return Response::new(full(Bytes::new()));
+    }
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let mut response = Response::new(full(Bytes::from(bytes)));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/octet-stream"),
+            );
+            response
+        }
+        Err(_) => reply(StatusCode::NOT_FOUND, "Gallery VSIX not found"),
+    }
 }
 
 fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body> {

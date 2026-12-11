@@ -87,7 +87,7 @@ $env:VSCODE_DATA = "$env:LOCALAPPDATA\vscode-webview2"
 
 ## 插件管理
 
-扩展页读取本仓 OSS 构建的 product.json，其 extensionsGallery 为空，因此扩展页没有市场搜索框、不能浏览或安装扩展；安装历史版本走宿主转发的官方 Server CLI（native-vscode/src-host/src/service_data.rs:351-354、:437-446），Rust 把扩展写入数据根下的 `rust-host/extensions` 目录（默认 `.srv-data/rust-host/extensions`），工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动，旧固定 Prettier 槽位不再参与扫描。
+扩展页通过宿主的本地 gallery 浏览目录（不直连官方市场、不要账号）：宿主把注入页面的 `extensionsGallery.serviceUrl` 改写为本机回环路由的 `/gallery`，目录条目来自发布清单固定的扩展条目（`runtime-manifest.json`）与数据根 `rust-host/.prepare` 里已下载的 VSIX，搜索在本地按 id/发布者/名称匹配。从搜索结果安装时优先用已备好的本地 VSIX 落盘，目录里没有时回落到宿主转发的官方 Server CLI 按 id 安装；Rust 把扩展写入数据根下的 `rust-host/extensions` 目录（默认 `.srv-data/rust-host/extensions`），工作区扩展在官方 Node Extension Host 中运行。首次安装保留 Workbench 的发布者确认。空扩展目录可以启动。
 
 `Extensions: Install from VSIX...` 直接在窗口里选中本地 .vsix 即可安装：Rust 只读取压缩包里的 `extension/package.json` 供 Workbench 预览，落盘交给官方 Server CLI，因此安装结果、索引与商店安装完全一致。安装后需重载窗口才会激活新扩展。
 

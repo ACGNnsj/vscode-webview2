@@ -172,6 +172,18 @@ pub fn rewrite_with_product(
     rewrite_native(html, upstream, authority, product, None)
 }
 
+/// The local gallery serves this host, so the vendor gallery config
+/// loses any upstream serviceUrl in favor of the loopback router.
+fn gallery_config(product: &serde_json::Value, authority: &str) -> serde_json::Value {
+    let mut gallery = product["extensionsGallery"].clone();
+    if gallery.is_object() {
+        gallery["serviceUrl"] = serde_json::json!(format!("http://{authority}/gallery"));
+    } else {
+        gallery = serde_json::json!({ "serviceUrl": format!("http://{authority}/gallery") });
+    }
+    gallery
+}
+
 pub fn rewrite_native(
     html: &str,
     upstream: &str,
@@ -205,7 +217,7 @@ pub fn rewrite_native(
         .insert("remoteAuthority".into(), authority.into());
     if let Some(product) = product {
         let product_config = &mut config["productConfiguration"];
-        product_config["extensionsGallery"] = product["extensionsGallery"].clone();
+        product_config["extensionsGallery"] = gallery_config(product, authority);
         // The upstream server hands the web client a minimal product configuration
         // without extensionEnabledApiProposals, so extensions that rely on proposed
         // APIs (Jupyter, Python) get their proposals nulled and fail to activate.
