@@ -32,7 +32,7 @@ fn rewrites_only_workbench_configuration() {
     let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(
         settings["productConfiguration"]["extensionsGallery"],
-        product["extensionsGallery"]
+        serde_json::json!({"serviceUrl":"http://localhost:8015/gallery","resourceUrlTemplate":"https://registry.example/{path}"})
     );
     assert_eq!(
         settings["productConfiguration"]["extensionEnabledApiProposals"]["ms-toolsai.jupyter"],

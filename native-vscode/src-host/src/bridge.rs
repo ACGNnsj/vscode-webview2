@@ -33,6 +33,10 @@ pub async fn run(
     loaded.set_external_files(external);
     let data = Arc::new(loaded);
     let resource_root = crate::data_root::state(&vendor).join("extensions");
+    let gallery = Arc::new(crate::gallery::Gallery::load(
+        &vendor,
+        &crate::data_root::state(&vendor),
+    ));
     let product: serde_json::Value = serde_json::from_reader(std::fs::File::open(
         vendor.join("vscode-server/product.json"),
     )?)?;
@@ -51,11 +55,12 @@ pub async fn run(
                 let stopped = stopped.clone(); let sessions = sessions.clone();
                 let extension = extension.clone();
                 let product = product.clone();
+                let gallery = gallery.clone();
                 let workspace = workspace.clone();
                 let resource_root = resource_root.clone();
                 let connection_token = connection_token.clone();
                 tasks.spawn(async move {
-                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&product),workspace.as_deref(),Some(&resource_root),move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&product),workspace.as_deref(),Some(&resource_root),Some(&gallery),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let connection_token = connection_token.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();

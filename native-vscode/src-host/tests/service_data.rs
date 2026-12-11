@@ -8,6 +8,8 @@ mod eh_frame;
 mod extension_cli;
 #[path = "../src/extensions.rs"]
 mod extensions;
+#[path = "../src/gallery.rs"]
+mod gallery;
 #[path = "../src/management.rs"]
 mod management;
 #[path = "../src/native_io.rs"]

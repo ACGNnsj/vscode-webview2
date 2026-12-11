@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Serve a local extension gallery from the loopback workbench router: the injected product config now points `extensionsGallery.serviceUrl` at `http://{authority}/gallery`, and the host answers `POST /gallery/extensionquery`, `GET /gallery/vscode/{publisher}/{name}/latest`, and VSIX downloads under `/gallery/vsix/...` from a local catalog built from the pinned `runtime-manifest.json` entry and the `.prepare/*.vsix` files already on disk. The Extensions search box now returns results offline (#121 found it rendered but empty), and installing a catalog entry prefers the prepared local VSIX, falling back to the official Server CLI by id.
+
 ## [0.3.19] - 2026-12-11
 
 ### Fixed

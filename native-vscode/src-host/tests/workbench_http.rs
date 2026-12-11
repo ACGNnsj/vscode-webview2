@@ -3,8 +3,12 @@
 mod eh_frame;
 #[path = "../src/extensions.rs"]
 mod extensions;
+#[path = "../src/gallery.rs"]
+mod gallery;
 #[path = "../src/native_io.rs"]
 mod native_io;
+#[path = "../src/vsix.rs"]
+mod vsix;
 #[path = "../src/workbench_html.rs"]
 mod workbench_html;
 #[path = "../src/workbench_http.rs"]
@@ -84,6 +88,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                 None,
                 Some(std::path::Path::new("D:/Native Workspace")),
                 None,
+                Some(&gallery()),
                 |_| async {},
             )
             .await
@@ -154,6 +159,7 @@ async fn upgrades_only_the_workbench_origin() {
                 None,
                 None,
                 None,
+                Some(&gallery()),
                 |_| async {},
             )
             .await
@@ -286,6 +292,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
                 None,
                 None,
                 Some(&root_for_server),
+                Some(&gallery()),
                 |_| async {},
             )
             .await
@@ -442,4 +449,102 @@ async fn serves_only_files_inside_the_extension_resource_root() {
 
     server.await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
+}
+fn gallery() -> gallery::Gallery {
+    let dir = std::env::temp_dir().join(format!("gallery-http-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".prepare")).unwrap();
+    std::fs::write(
+        dir.join("runtime-manifest.json"),
+        r#"{"prettier":{"id":"esbenp.prettier-vscode","version":"12.4.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".prepare/esbenp.prettier-vscode-12.4.0.vsix"),
+        b"fake-vsix",
+    )
+    .unwrap();
+    gallery::Gallery::load(&dir, &dir)
+}
+
+#[tokio::test]
+async fn serves_local_gallery() {
+    let (listener, _socket) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), ());
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let authority = format!("localhost:{port}");
+    let server_authority = authority.clone();
+    let shared = std::sync::Arc::new(gallery());
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (io, _) = listener.accept().await.unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                addr,
+                &server_authority,
+                None,
+                None,
+                None,
+                None,
+                Some(shared.as_ref()),
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    let payload = r#"{"filters":[{"criteria":[{"filterType":"SearchText","value":"prett"}],"pageNumber":1,"pageSize":50}],"flags":658}"#;
+    io.write_all(
+        format!(
+            "POST /gallery/extensionquery HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    io.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.contains("\"extensionName\":\"prettier-vscode\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"count\":1") && text.contains("\"name\":\"TotalCount\""),
+        "{text}"
+    );
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    io.write_all(
+        format!(
+            "GET /gallery/vscode/esbenp/prettier-vscode/latest HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    io.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("\"version\":\"12.4.0\""), "{text}");
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    io.write_all(
+        format!(
+            "GET /gallery/vsix/esbenp/prettier-vscode/12.4.0/Microsoft.VisualStudio.Services.VSIXPackage HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    io.read_to_end(&mut response).await.unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(response.ends_with(b"fake-vsix"));
+    server.await.unwrap();
 }
