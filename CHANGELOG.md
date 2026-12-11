@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Serve recursive folder copies on `remoteFilesystem` `copy`/`cloneFile`: the client advertises `FileFolderCopy`, so the file service sends whole folders to `copy`, but the host rejected directory sources as unsupported. A directory source now walks the tree creating subfolders and copying files, honoring `overwrite` (existing tree without overwrite is an error); symlinks inside a copied tree are rejected instead of followed.
 - Serve the `open`/`read`/`write`/`close` handle family on `remoteFilesystem` (positioned and cursor-advancing reads, buffered writes with append and truncate semantics), and accept `unlock: true` on `writeFile` and handle opens by clearing the readonly bit. The disk provider client advertises `FileOpenReadWriteClose` and the file service writes empty or streamed files through a handle, but the host rejected every handle call as unsupported and refused `unlock`, so those writes failed.
 
 ## [0.3.17] - 2026-12-11
