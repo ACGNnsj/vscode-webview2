@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "native-vscode-host"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "flate2",
  "futures-util",
