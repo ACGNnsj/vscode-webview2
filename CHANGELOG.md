@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.18] - 2026-12-11
+
 ### Fixed
 
 - Serve recursive folder copies on `remoteFilesystem` `copy`/`cloneFile`: the client advertises `FileFolderCopy`, so the file service sends whole folders to `copy`, but the host rejected directory sources as unsupported. A directory source now walks the tree creating subfolders and copying files, honoring `overwrite` (existing tree without overwrite is an error); symlinks inside a copied tree are rejected instead of followed.
-- Serve the `open`/`read`/`write`/`close` handle family on `remoteFilesystem` (positioned and cursor-advancing reads, buffered writes with append and truncate semantics), and accept `unlock: true` on `writeFile` and handle opens by clearing the readonly bit. The disk provider client advertises `FileOpenReadWriteClose` and the file service writes empty or streamed files through a handle, but the host rejected every handle call as unsupported and refused `unlock`, so those writes failed.
 
 ## [0.3.17] - 2026-12-11
 
@@ -208,7 +209,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.17...HEAD
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.18...HEAD
+[0.3.18]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.17...v0.3.18
 [0.3.16]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.15...v0.3.16
 [0.3.17]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.16...v0.3.17
 [0.3.15]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.14...v0.3.15
