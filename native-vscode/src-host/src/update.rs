@@ -7,6 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// The release a newer published build advertises.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -177,6 +178,21 @@ pub fn save_pending(state: &Path, pending: &Pending) -> std::io::Result<()> {
 /// # Errors
 /// Returns the underlying I/O error when the record exists but cannot be read.
 #[must_use = "load the pending update or continue with no hint"]
+fn sha256_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
 pub fn load_pending(state: &Path) -> std::io::Result<Option<Pending>> {
     let path = pending_path(state);
     let Ok(body) = fs::read_to_string(&path) else {
@@ -191,7 +207,8 @@ pub fn load_pending(state: &Path) -> std::io::Result<Option<Pending>> {
     if metadata.len() != pending.bytes {
         return Ok(None);
     }
-    Ok(Some(pending))
+    Ok(Some(pending)
+        .filter(|pending| sha256_file(&pending.file).as_deref() == Some(pending.sha256.as_str())))
 }
 
 /// Reads the helper's answer. Only a newer release with a complete manifest
@@ -267,13 +284,15 @@ mod tests {
         fs::write(&file, b"payload").expect("artifact");
         let pending = Pending {
             version: "9.9.9".to_owned(),
-            sha256: "a".repeat(64),
+            sha256: sha256_file(&file).expect("hash"),
             bytes: 7,
             url: "https://example.invalid/x.zip".to_owned(),
             file: file.clone(),
         };
         save_pending(&state, &pending).expect("save");
-        assert_eq!(load_pending(&state).expect("load"), Some(pending));
+        assert_eq!(load_pending(&state).expect("load"), Some(pending.clone()));
+        fs::write(&file, b"payloaD").expect("tamper");
+        assert_eq!(load_pending(&state).expect("load"), None);
         fs::write(&file, b"payload!").expect("tamper");
         assert_eq!(load_pending(&state).expect("load"), None);
         let _ = fs::remove_dir_all(&state);
