@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Complete the extensions management surface: the host now serves installFromLocation (install an unpacked extension directory into a profile, registered with source: "resource"), installExtensionsFromProfile and copyExtensions (copy extension directories and index rows between the default and named profiles, excluding application-scoped entries from full copies), toggleApplicationScope (flip the application-scoped flag in the default profile and mirror it to the source profile), resetPinnedStateForAllUserExtensions, and canInstall platform checks. installFromGallery already routed through the local gallery VSIX-first install chain (#122) and is confirmed not a stub (#127).
+
 ## [0.3.21] - 2026-12-12
 
 ### Added

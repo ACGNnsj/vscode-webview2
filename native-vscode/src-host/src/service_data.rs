@@ -466,6 +466,45 @@ impl Data {
         ))
     }
 
+    /// Resolves an optional profileLocation wire argument to its extension
+    /// directory plus the resource echoed back in events. A present but
+    /// unknown profile is Unsupported, like the gallery install flow.
+    fn profile_target(&self, args: &[WireValue], index: usize) -> Result<Option<(PathBuf, Value)>> {
+        let resource: Option<Value> = args
+            .get(index)
+            .and_then(|value| value.json().ok())
+            .filter(|value| !value.is_null())
+            .cloned();
+        resource
+            .map(|resource| {
+                let directory = self.extension_index(&resource).map_err(|_| {
+                    Error::new(
+                        ErrorKind::Unsupported,
+                        "Only a known profile extension index is supported",
+                    )
+                })?;
+                Ok((directory, resource))
+            })
+            .transpose()
+    }
+
+    fn profile_target_or_default(
+        &self,
+        args: &[WireValue],
+        index: usize,
+    ) -> Result<(PathBuf, Value)> {
+        Ok(match self.profile_target(args, index)? {
+            Some(target) => target,
+            None => (
+                self.state.join("extensions"),
+                uri(
+                    &self.state.join("extensions/extensions.json"),
+                    &self.authority,
+                ),
+            ),
+        })
+    }
+
     fn add_profile(&self, id: &str, name: &str) -> Result<Option<WireValue>> {
         validate_profile_id(id)?;
         let profile = create_profile(&self.state, &self.authority, id, name)?;
@@ -590,6 +629,345 @@ impl Data {
                     json!({"local": updated, "profileLocation": profile}),
                 );
                 return Ok(Some(updated.into()));
+            }
+            "installFromLocation" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let location = self.path(args.first().ok_or_else(invalid)?, false, false)?;
+                let (directory, profile) = self.profile_target_or_default(args, 1)?;
+                let _operation = self.operations.try_lock().map_err(|_| {
+                    Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another extension operation is running; retry when it completes",
+                    )
+                })?;
+                let local = self
+                    .extensions
+                    .install_from_location_in(&directory, &location)?;
+                self.emit(
+                    "onDidInstallExtensions",
+                    json!([{
+                        "identifier": local["identifier"],
+                        "source": args[0].json()?,
+                        "operation": 2,
+                        "local": local,
+                        "profileLocation": profile,
+                    }]),
+                );
+                return Ok(Some(local.into()));
+            }
+            "installExtensionsFromProfile" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let identifiers: Vec<Value> = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .and_then(|v| match v {
+                        Value::Array(items) => Some(items),
+                        _ => None,
+                    })
+                    .ok_or_else(invalid)?
+                    .to_vec();
+                let (from_directory, _) = self.profile_target_or_default(args, 1)?;
+                let (directory, profile) = self.profile_target_or_default(args, 2)?;
+                let _operation = self.operations.try_lock().map_err(|_| {
+                    Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another extension operation is running; retry when it completes",
+                    )
+                })?;
+                let installed = self.extensions.installed_in(&from_directory)?;
+                let mut results = Vec::new();
+                let mut notifications = Vec::new();
+                for identifier in &identifiers {
+                    let id = identifier["id"].as_str().ok_or_else(invalid)?;
+                    let present = installed.as_array().ok_or_else(invalid)?.iter().any(|e| {
+                        e["identifier"]["id"]
+                            .as_str()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(id))
+                    });
+                    if !present {
+                        continue;
+                    }
+                    let local =
+                        self.extensions
+                            .copy_to_profile(&from_directory, &directory, id, None)?;
+                    notifications.push(json!({"identifier": local["identifier"], "source": local["location"], "operation": 4, "local": local, "profileLocation": profile}));
+                    results.push(local);
+                }
+                if !notifications.is_empty() {
+                    self.emit("onDidInstallExtensions", json!(notifications));
+                }
+                return Ok(Some(json!(results).into()));
+            }
+            "copyExtensions" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let (from_directory, _) = self.profile_target_or_default(args, 0)?;
+                let (directory, profile) = self.profile_target_or_default(args, 1)?;
+                let _operation = self.operations.try_lock().map_err(|_| {
+                    Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another extension operation is running; retry when it completes",
+                    )
+                })?;
+                let installed = self.extensions.installed_in(&from_directory)?;
+                let mut notifications = Vec::new();
+                for local in installed.as_array().ok_or_else(invalid)? {
+                    if local["isApplicationScoped"] == true {
+                        continue;
+                    }
+                    let id = local["identifier"]["id"].as_str().ok_or_else(invalid)?;
+                    let copied =
+                        self.extensions
+                            .copy_to_profile(&from_directory, &directory, id, None)?;
+                    notifications.push(json!({"identifier": copied["identifier"], "source": copied["location"], "operation": 4, "local": copied, "profileLocation": profile}));
+                }
+                if !notifications.is_empty() {
+                    self.emit("onDidInstallExtensions", json!(notifications));
+                }
+                return Ok(None);
+            }
+            "toggleApplicationScope" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let local = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .ok_or_else(invalid)?;
+                let id = local["identifier"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?
+                    .to_owned();
+                let version = local["version"].as_str().map(str::to_owned);
+                let scoped = local["isApplicationScoped"] == true;
+                let language_pack = local["manifest"]["contributes"]["localizations"]
+                    .as_array()
+                    .is_some_and(|values| !values.is_empty());
+                if language_pack || local["isBuiltin"] == true {
+                    return Ok(Some(local.clone().into()));
+                }
+                let default_directory = self.state.join("extensions");
+                let default_profile =
+                    uri(&default_directory.join("extensions.json"), &self.authority);
+                let from_directory = match self.profile_target(args, 1)? {
+                    Some((directory, _)) => directory,
+                    None => default_directory.clone(),
+                };
+                let _operation = self.operations.try_lock().map_err(|_| {
+                    Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another extension operation is running; retry when it completes",
+                    )
+                })?;
+                if !scoped {
+                    if from_directory == default_directory {
+                        let updated = self.extensions.update_metadata_in(
+                            &default_directory,
+                            &id,
+                            version.as_deref(),
+                            &json!({"isApplicationScoped": true}),
+                        )?;
+                        self.emit(
+                            "onDidUpdateExtensionMetadata",
+                            json!({"local": updated, "profileLocation": default_profile}),
+                        );
+                        return Ok(Some(updated.into()));
+                    }
+                    let copied = self.extensions.copy_to_profile(
+                        &from_directory,
+                        &default_directory,
+                        &id,
+                        Some(&json!({"isApplicationScoped": true})),
+                    )?;
+                    self.emit(
+                        "onDidInstallExtensions",
+                        json!([{"identifier": copied["identifier"], "operation": 2, "local": copied, "profileLocation": default_profile, "applicationScoped": true}]),
+                    );
+                    return Ok(Some(copied.into()));
+                }
+                let updated = self.extensions.update_metadata_in(
+                    &default_directory,
+                    &id,
+                    version.as_deref(),
+                    &json!({"isApplicationScoped": false}),
+                )?;
+                self.emit(
+                    "onDidUpdateExtensionMetadata",
+                    json!({"local": updated, "profileLocation": default_profile.clone()}),
+                );
+                if from_directory != default_directory {
+                    match self.extensions.copy_to_profile(
+                        &default_directory,
+                        &from_directory,
+                        &id,
+                        None,
+                    ) {
+                        Ok(copied) => self.emit(
+                            "onDidUpdateExtensionMetadata",
+                            json!({"local": copied, "profileLocation": uri(&from_directory.join("extensions.json"), &self.authority)}),
+                        ),
+                        Err(_) => {
+                            if let Ok(refreshed) = self.extensions.update_metadata_in(
+                                &from_directory,
+                                &id,
+                                version.as_deref(),
+                                &json!({"isApplicationScoped": false}),
+                            ) {
+                                self.emit(
+                                    "onDidUpdateExtensionMetadata",
+                                    json!({"local": refreshed, "profileLocation": uri(&from_directory.join("extensions.json"), &self.authority)}),
+                                );
+                            }
+                        }
+                    }
+                }
+                for (profile_id, _) in stored_profiles(&self.state)? {
+                    let directory = self
+                        .state
+                        .join("profiles")
+                        .join(&profile_id)
+                        .join("extensions");
+                    if directory == default_directory || directory == from_directory {
+                        continue;
+                    }
+                    let profile = uri(&directory.join("extensions.json"), &self.authority);
+                    let present = self
+                        .extensions
+                        .installed_in(&directory)
+                        .ok()
+                        .and_then(|installed| {
+                            installed.as_array().cloned().map(|rows| {
+                                rows.iter().any(|e| {
+                                    e["identifier"]["id"]
+                                        .as_str()
+                                        .is_some_and(|v| v.eq_ignore_ascii_case(&id))
+                                })
+                            })
+                        })
+                        .unwrap_or(false);
+                    if present {
+                        if let Ok(refreshed) = self.extensions.update_metadata_in(
+                            &directory,
+                            &id,
+                            version.as_deref(),
+                            &json!({"isApplicationScoped": false}),
+                        ) {
+                            self.emit(
+                                "onDidUpdateExtensionMetadata",
+                                json!({"local": refreshed, "profileLocation": profile}),
+                            );
+                        }
+                    } else {
+                        self.emit(
+                            "onDidUninstallExtension",
+                            json!({"identifier": local["identifier"], "profileLocation": profile}),
+                        );
+                    }
+                }
+                return Ok(Some(updated.into()));
+            }
+            "resetPinnedStateForAllUserExtensions" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let pinned = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(invalid)?;
+                let _operation = self.operations.try_lock().map_err(|_| {
+                    Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another extension operation is running; retry when it completes",
+                    )
+                })?;
+                let mut directories = vec![self.state.join("extensions")];
+                for (profile_id, _) in stored_profiles(&self.state)? {
+                    directories.push(
+                        self.state
+                            .join("profiles")
+                            .join(profile_id)
+                            .join("extensions"),
+                    );
+                }
+                let mut failure: Option<Error> = None;
+                for directory in &directories {
+                    let installed = match self.extensions.installed_in(directory) {
+                        Ok(installed) => installed,
+                        Err(error) => {
+                            if failure.is_none() {
+                                failure = Some(error);
+                            }
+                            continue;
+                        }
+                    };
+                    let profile = uri(&directory.join("extensions.json"), &self.authority);
+                    for local in installed.as_array().ok_or_else(invalid)? {
+                        if local["pinned"] == pinned {
+                            continue;
+                        }
+                        let Some(id) = local["identifier"]["id"].as_str() else {
+                            continue;
+                        };
+                        match self.extensions.update_metadata_in(
+                            directory,
+                            id,
+                            None,
+                            &json!({"pinned": pinned}),
+                        ) {
+                            Ok(updated) => self.emit(
+                                "onDidUpdateExtensionMetadata",
+                                json!({"local": updated, "profileLocation": profile}),
+                            ),
+                            Err(error) => {
+                                if failure.is_none() {
+                                    failure = Some(error);
+                                }
+                            }
+                        }
+                    }
+                }
+                return match failure {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
+            }
+            "canInstall" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let extension = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .ok_or_else(invalid)?;
+                let platforms: Vec<String> = extension["allTargetPlatforms"]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let compatible = platforms.is_empty()
+                    || platforms
+                        .iter()
+                        .any(|p| p == "win32-x64" || p == "universal" || p == "undefined");
+                if compatible {
+                    return Ok(Some(json!(true).into()));
+                }
+                let name = extension["displayName"]
+                    .as_str()
+                    .or_else(|| extension["identifier"]["id"].as_str())
+                    .unwrap_or("extension");
+                return Ok(Some(json!({"value": format!("The '{name}' extension is not available for the win32-x64 platform.")}).into()));
             }
             "installFromGallery"
             | "installGalleryExtensions"
