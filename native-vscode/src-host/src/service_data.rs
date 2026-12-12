@@ -470,9 +470,12 @@ impl Data {
     /// directory plus the resource echoed back in events. A present but
     /// unknown profile is Unsupported, like the gallery install flow.
     fn profile_target(&self, args: &[WireValue], index: usize) -> Result<Option<(PathBuf, Value)>> {
-        args.get(index)
+        let resource: Option<Value> = args
+            .get(index)
             .and_then(|value| value.json().ok())
             .filter(|value| !value.is_null())
+            .cloned();
+        resource
             .map(|resource| {
                 let directory = self.extension_index(&resource).map_err(|_| {
                     Error::new(
@@ -650,14 +653,15 @@ impl Data {
                 let WireValue::Array(args) = args else {
                     return Err(invalid());
                 };
-                let identifiers = args
+                let identifiers: Vec<Value> = args
                     .first()
                     .and_then(|v| v.json().ok())
                     .and_then(|v| match v {
                         Value::Array(items) => Some(items),
                         _ => None,
                     })
-                    .ok_or_else(invalid)?;
+                    .ok_or_else(invalid)?
+                    .to_vec();
                 let from_directory = match self.profile_target(args, 1)? {
                     Some((directory, _)) => directory,
                     None => self.state.join("extensions"),
@@ -762,7 +766,7 @@ impl Data {
                     .as_array()
                     .is_some_and(|values| !values.is_empty());
                 if language_pack || local["isBuiltin"] == true {
-                    return Ok(Some(local.into()));
+                    return Ok(Some(local.clone().into()));
                 }
                 let default_directory = self.state.join("extensions");
                 let default_profile =
@@ -949,6 +953,37 @@ impl Data {
                     Some(error) => Err(error),
                     None => Ok(None),
                 };
+            }
+            "canInstall" => {
+                let WireValue::Array(args) = args else {
+                    return Err(invalid());
+                };
+                let extension = args
+                    .first()
+                    .and_then(|v| v.json().ok())
+                    .ok_or_else(invalid)?;
+                let platforms: Vec<String> = extension["allTargetPlatforms"]
+                    .as_array()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let compatible = platforms.is_empty()
+                    || platforms
+                        .iter()
+                        .any(|p| p == "win32-x64" || p == "universal" || p == "undefined");
+                if compatible {
+                    return Ok(Some(json!(true).into()));
+                }
+                let name = extension["displayName"]
+                    .as_str()
+                    .or_else(|| extension["identifier"]["id"].as_str())
+                    .unwrap_or("extension");
+                return Ok(Some(json!({"value": format!("The '{name}' extension is not available for the win32-x64 platform.")}).into()));
             }
             "installFromGallery"
             | "installGalleryExtensions"

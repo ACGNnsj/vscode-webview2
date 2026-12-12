@@ -2,9 +2,10 @@ use crate::native_io::{open_no_follow, validate_name, LockedPath, NativeIo};
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashSet,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::{self, Error, ErrorKind, Read},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
@@ -134,6 +135,163 @@ impl Extensions {
         let directory = directory.join(relative);
         let manifest: Value = read_json(&directory.join("package.json"), &mut budget)?;
         self.describe(&directory, manifest, id, version, &row)
+    }
+
+    /// Copies an unpacked extension directory into a profile index
+    /// (upstream installFromLocation): the directory lands at
+    /// {id}-{version} inside the profile and is registered with
+    /// source: "resource", mirroring the profile scanner.
+    pub fn install_from_location_in(&self, directory: &Path, location: &Path) -> io::Result<Value> {
+        let mut budget = 64 * 1024 * 1024;
+        let manifest: Value = match read_json(&location.join("package.json"), &mut budget) {
+            Ok(manifest) => manifest,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "Cannot find a valid extension from the location {}",
+                        location.display()
+                    ),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let publisher = required_string(&manifest["publisher"], "publisher")?;
+        let name = required_string(&manifest["name"], "name")?;
+        let version = required_string(&manifest["version"], "version")?.to_owned();
+        let id = format!("{publisher}.{name}").to_ascii_lowercase();
+        let relative = format!("{id}-{version}");
+        validate_name(&relative)?;
+        let target = directory.join(&relative);
+        if location != target {
+            copy_tree(location, &target)?;
+        }
+        let installed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let row = json!({
+            "identifier": {"id": id, "value": id, "_lower": id},
+            "version": version,
+            "relativeLocation": relative,
+            "metadata": {"source": "resource", "installedTimestamp": installed},
+        });
+        self.upsert_row(directory, &row)?;
+        self.describe(&target, manifest, &id, Some(&version), &row)
+    }
+
+    /// Copies one installed extension (directory plus index row, with the
+    /// given metadata merged over the source row) from one profile index
+    /// to another and returns the refreshed entry in the target profile.
+    /// Same-directory copies only refresh the row.
+    pub fn copy_to_profile(
+        &self,
+        from: &Path,
+        to: &Path,
+        id: &str,
+        new_metadata: Option<&Value>,
+    ) -> io::Result<Value> {
+        let index = from.join("extensions.json");
+        let mut budget = 64 * 1024 * 1024;
+        let rows = match read_json(&index, &mut budget)? {
+            Value::Array(rows) => rows,
+            _ => {
+                return Err(invalid(format!(
+                    "{}: expected a JSON array",
+                    index.display()
+                )))
+            }
+        };
+        let row = rows
+            .iter()
+            .find(|row| {
+                row["identifier"]["id"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(id))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!("extension {id} not found in {}", index.display()),
+                )
+            })?;
+        let row_id = required_string(&row["identifier"]["id"], "identifier.id")?.to_owned();
+        let version = required_string(&row["version"], "version")?.to_owned();
+        let relative = required_string(&row["relativeLocation"], "relativeLocation")?.to_owned();
+        let dest_relative = if validate_name(&relative).is_ok() {
+            relative.clone()
+        } else {
+            format!("{}-{version}", row_id.to_ascii_lowercase())
+        };
+        let source = from.join(&relative);
+        let target = to.join(&dest_relative);
+        if source != target {
+            copy_tree(&source, &target)?;
+        }
+        let mut merged = metadata(&row["metadata"])?;
+        if let Some(extra) = new_metadata {
+            for (key, value) in extra
+                .as_object()
+                .ok_or_else(|| invalid("metadata must be an object"))?
+            {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        let new_row = json!({
+            "identifier": row["identifier"].clone(),
+            "version": version,
+            "relativeLocation": dest_relative,
+            "metadata": Value::Object(merged),
+        });
+        self.upsert_row(to, &new_row)?;
+        let mut budget = 64 * 1024 * 1024;
+        let manifest: Value = read_json(&target.join("package.json"), &mut budget)?;
+        self.describe(&target, manifest, &row_id, Some(&version), &new_row)
+    }
+
+    /// Inserts or replaces the row for the same identifier and version,
+    /// dropping other versions of the same identifier, then persists the
+    /// profile index. Mirrors the profile scanner's add semantics.
+    fn upsert_row(&self, directory: &Path, new_row: &Value) -> io::Result<()> {
+        fs::create_dir_all(directory)?;
+        let index = directory.join("extensions.json");
+        let mut budget = 64 * 1024 * 1024;
+        let mut rows = match read_json(&index, &mut budget) {
+            Ok(Value::Array(rows)) => rows,
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "{}: expected a JSON array",
+                    index.display()
+                )))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let new_id = new_row["identifier"]["id"].as_str().unwrap_or_default();
+        let new_version = new_row["version"].as_str().unwrap_or_default();
+        rows.retain(|row| {
+            let row_id = row["identifier"]["id"].as_str().unwrap_or_default();
+            !(row_id.eq_ignore_ascii_case(new_id) && row["version"].as_str() != Some(new_version))
+        });
+        if let Some(slot) = rows.iter_mut().find(|row| {
+            row["identifier"]["id"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(new_id))
+                && row["version"].as_str() == Some(new_version)
+        }) {
+            *slot = new_row.clone();
+        } else {
+            rows.push(new_row.clone());
+        }
+        let entry = LockedPath::new(&index, true)?;
+        NativeIo::write(
+            &entry,
+            Value::Array(rows).to_string().as_bytes(),
+            true,
+            true,
+        )
+        .map(|_| ())
     }
 
     /// System (built-in) extensions shipped in the payload. The local
@@ -446,6 +604,24 @@ fn required_string<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid(format!("invalid or missing {name}")))
+}
+
+fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    if target.exists() {
+        fs::remove_dir_all(target)?;
+    }
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_json(path: &Path, budget: &mut u64) -> io::Result<Value> {
