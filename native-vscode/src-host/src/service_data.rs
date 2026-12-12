@@ -488,6 +488,23 @@ impl Data {
             .transpose()
     }
 
+    fn profile_target_or_default(
+        &self,
+        args: &[WireValue],
+        index: usize,
+    ) -> Result<(PathBuf, Value)> {
+        Ok(match self.profile_target(args, index)? {
+            Some(target) => target,
+            None => (
+                self.state.join("extensions"),
+                uri(
+                    &self.state.join("extensions/extensions.json"),
+                    &self.authority,
+                ),
+            ),
+        })
+    }
+
     fn add_profile(&self, id: &str, name: &str) -> Result<Option<WireValue>> {
         validate_profile_id(id)?;
         let profile = create_profile(&self.state, &self.authority, id, name)?;
@@ -618,16 +635,7 @@ impl Data {
                     return Err(invalid());
                 };
                 let location = self.path(args.first().ok_or_else(invalid)?, false, false)?;
-                let (directory, profile) = match self.profile_target(args, 1)? {
-                    Some(target) => target,
-                    None => (
-                        self.state.join("extensions"),
-                        uri(
-                            &self.state.join("extensions/extensions.json"),
-                            &self.authority,
-                        ),
-                    ),
-                };
+                let (directory, profile) = self.profile_target_or_default(args, 1)?;
                 let _operation = self.operations.try_lock().map_err(|_| {
                     Error::new(
                         ErrorKind::WouldBlock,
@@ -662,20 +670,8 @@ impl Data {
                     })
                     .ok_or_else(invalid)?
                     .to_vec();
-                let from_directory = match self.profile_target(args, 1)? {
-                    Some((directory, _)) => directory,
-                    None => self.state.join("extensions"),
-                };
-                let (directory, profile) = match self.profile_target(args, 2)? {
-                    Some(target) => target,
-                    None => (
-                        self.state.join("extensions"),
-                        uri(
-                            &self.state.join("extensions/extensions.json"),
-                            &self.authority,
-                        ),
-                    ),
-                };
+                let (from_directory, _) = self.profile_target_or_default(args, 1)?;
+                let (directory, profile) = self.profile_target_or_default(args, 2)?;
                 let _operation = self.operations.try_lock().map_err(|_| {
                     Error::new(
                         ErrorKind::WouldBlock,
@@ -710,20 +706,8 @@ impl Data {
                 let WireValue::Array(args) = args else {
                     return Err(invalid());
                 };
-                let from_directory = match self.profile_target(args, 0)? {
-                    Some((directory, _)) => directory,
-                    None => self.state.join("extensions"),
-                };
-                let (directory, profile) = match self.profile_target(args, 1)? {
-                    Some(target) => target,
-                    None => (
-                        self.state.join("extensions"),
-                        uri(
-                            &self.state.join("extensions/extensions.json"),
-                            &self.authority,
-                        ),
-                    ),
-                };
+                let (from_directory, _) = self.profile_target_or_default(args, 0)?;
+                let (directory, profile) = self.profile_target_or_default(args, 1)?;
                 let _operation = self.operations.try_lock().map_err(|_| {
                     Error::new(
                         ErrorKind::WouldBlock,
