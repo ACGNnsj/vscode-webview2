@@ -43,7 +43,13 @@ async function packageRelease(options = {}) {
   // empty directory yields the runnable host next to its vendor and scripts.
   // The two excluded names are state a test run leaves behind: the WebView2 user
   // profile and the extension host's .srv-data. Both are recreated on first launch.
-  await run(build.TAR, ['-a', '-c', '-f', zip, '-C', dist, '--exclude', '.srv-data', '--exclude', 'native-vscode.exe.WebView2', '.'], out);
+  // Performance (#141): this artifact targets win32-x64 only. Debug
+  // symbols (*.pdb), source maps (*.map) and prebuilds for other
+  // platforms are never loaded here, so they stay out of the zip
+  // (~30 MB uncompressed on the 0.3.23 tree); the packed dist is
+  // untouched. bsdtar matches '*' across '/', so the patterns below
+  // hit at any depth, while a bare name like 'win32-x64' is kept.
+  await run(build.TAR, ['-a', '-c', '-f', zip, '-C', dist, '--exclude', '.srv-data', '--exclude', 'native-vscode.exe.WebView2', '--exclude', '*.pdb', '--exclude', '*.map', '--exclude', '*win32-arm64*', '--exclude', '*darwin-*', '--exclude', '*linux-x64*', '--exclude', '*linux-arm64*', '--exclude', '*android-*', '--exclude', '*ios-*', '.'], out);
   const sha256 = await build.sha256File(zip);
   const { size } = await fs.stat(zip);
   const manifest = {
