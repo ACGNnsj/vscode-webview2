@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.24] - 2026-12-13
+
+### Fixed
+
+- Shrink the release zip: the win32-x64 packager now excludes debug symbols (`*.pdb`), source maps (`*.map`), and prebuilds for other platforms (`win32-arm64`, `darwin-*`, `linux-*`, `android-*`, `ios-*`) from `native-vscode-<version>-win32-x64.zip`. The packed dist tree is unchanged; the zip drops 30218975 bytes uncompressed (907880128 -> 877661153) and 6918217 bytes compressed (303070705 -> 296152488 on the 0.3.23 tree). Two prompts and one ARM64 token binary that happen to carry the platform names also stay out; none load on win32-x64 (#141, PERF-SIZE).
+
 ## [0.3.23] - 2026-12-12
 
 ### Fixed
