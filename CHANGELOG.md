@@ -7,13 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.23] - 2026-12-12
+
+### Fixed
+
+- Reuse an already-downloaded verified update on restart: when the pending update matches the latest manifest version and SHA-256, the download step is skipped and the cached artifact is re-offered (previously a re-check mentioned the same release again and cleared its downloaded state, forcing a re-download). Pending-file hashes are now re-verified on load, so a same-size tampered artifact is not trusted (#127).
+- Fix a CHANGELOG error from 0.3.22: the 0.3.22 header was duplicated for the extensions entry and the in-app-update wired entry, and the 0.3.21 section title was overwritten in the process. The in-app-update entry is restored as the 0.3.21 section on this release.
+
 ## [0.3.22] - 2026-12-12
 
 ### Added
 
 - Complete the extensions management surface: the host now serves installFromLocation (install an unpacked extension directory into a profile, registered with source: "resource"), installExtensionsFromProfile and copyExtensions (copy extension directories and index rows between the default and named profiles, excluding application-scoped entries from full copies), toggleApplicationScope (flip the application-scoped flag in the default profile and mirror it to the source profile), resetPinnedStateForAllUserExtensions, and canInstall platform checks. installFromGallery already routed through the local gallery VSIX-first install chain (#122) and is confirmed not a stub (#127).
 
-## [0.3.22] - 2026-12-12
+## [0.3.21] - 2026-12-12
 
 ### Added
 
@@ -233,9 +240,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bridge sockets are authenticated with a 128-bit random token that is regenerated per process, injected only into the native WebView target origin, and never sent in an HTTP response.
 
-[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.22...HEAD
-[0.3.21]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.20...v0.3.21
+[Unreleased]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.23...HEAD
+[0.3.23]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.22...v0.3.23
 [0.3.22]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.21...v0.3.22
+[0.3.21]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.20...v0.3.21
 [0.3.20]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.19...v0.3.20
 [0.3.19]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.18...v0.3.19
 [0.3.18]: https://github.com/ACGNnsj/vscode-webview2/compare/v0.3.17...v0.3.18
