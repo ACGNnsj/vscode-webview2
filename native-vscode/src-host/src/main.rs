@@ -288,7 +288,22 @@ impl App {
         let vendor = self.update_vendor.clone();
         let scripts = self.update_scripts.clone();
         let state = self.update_state.clone();
+        let known = self.update.clone();
         std::thread::spawn(move || {
+            // A verified artifact from an earlier run is reused as-is; the
+            // network is not touched again for the same release.
+            if let Some(known) = &known {
+                if let Ok(Some(pending)) = native_vscode_host::update::load_pending(&state) {
+                    if pending.version == known.version && pending.sha256 == known.sha256 {
+                        let _ = proxy.send_event(AppEvent::Update(known.clone()));
+                        let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
+                            "downloaded:{}",
+                            pending.file.display()
+                        )));
+                        return;
+                    }
+                }
+            }
             let directory = native_vscode_host::update::download_directory(&state);
             if std::fs::create_dir_all(&directory).is_err() {
                 let _ = proxy.send_event(AppEvent::UpdateRequest(
@@ -1133,8 +1148,17 @@ impl ApplicationHandler<AppEvent> for App {
                         self.hint_update_progress(id, "up-to-date", "", "", "");
                     }
                 } else {
+                    // A check that re-announces the already-downloaded release
+                    // must not clear its downloaded state.
+                    let same_pending = self.update_pending
+                        && self.update.as_ref().is_some_and(|current| {
+                            current.version == update.version && current.sha256 == update.sha256
+                        });
                     self.update = Some(update.clone());
-                    self.update_pending = false;
+                    self.update_pending = same_pending;
+                    if !same_pending {
+                        self.update_file = String::new();
+                    }
                     for id in self.pages.keys().copied() {
                         self.hint_update(id, &update);
                     }
