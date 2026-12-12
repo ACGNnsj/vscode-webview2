@@ -26,6 +26,22 @@ async function fakeDist(root) {
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, '');
   }
+  // Perf S1 (#141): debug symbols, source maps and non-target prebuilds
+  // must not ship; the win32-x64 prebuild must stay.
+  for (const sample of [
+    'vendor/node_modules/node-pty/prebuilds/win32-x64/conpty/conpty.pdb',
+    'vendor/node_modules/node-pty/prebuilds/win32-arm64/conpty/conpty.pdb',
+    'vendor/node_modules/node-pty/prebuilds/win32-arm64/conpty/conpty.node',
+    'vendor/node_modules/node-pty/prebuilds/win32-x64/conpty/conpty.node',
+    'vendor/node_modules/node-pty/prebuilds/darwin-x64/pty.node',
+    'vendor/node_modules/node-pty/prebuilds/linux-x64/pty.node',
+    'vendor/node_modules/xterm/dist/a.js.map',
+    'vendor/node_modules/xterm/dist/a.js',
+  ]) {
+    const file = path.join(root, sample);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, 'x');
+  }
 }
 
 async function main() {
@@ -47,6 +63,13 @@ async function main() {
     assert.ok(entries.includes('./native-vscode.exe'), entries.slice(0, 3).join(' '));
     assert.ok(entries.every((entry) => !entry.startsWith('/')), entries.slice(0, 3).join(' '));
     assert.ok(entries.every((entry) => !/\.srv-data|WebView2/.test(entry)), 'the zip carries launch state');
+    assert.ok(entries.every((entry) => !entry.endsWith('.pdb')), 'the zip carries debug symbols');
+    assert.ok(entries.every((entry) => !entry.endsWith('.map')), 'the zip carries source maps');
+    assert.ok(entries.every((entry) => !entry.includes('/prebuilds/win32-arm64/')), 'the zip carries win32-arm64 prebuilds');
+    assert.ok(entries.every((entry) => !entry.includes('/prebuilds/darwin-')), 'the zip carries darwin prebuilds');
+    assert.ok(entries.every((entry) => !entry.includes('/prebuilds/linux-')), 'the zip carries linux prebuilds');
+    assert.ok(entries.some((entry) => entry.endsWith('/prebuilds/win32-x64/conpty/conpty.node')), 'the zip lost the win32-x64 prebuild');
+    assert.ok(entries.some((entry) => entry.endsWith('/xterm/dist/a.js')), 'the zip lost runtime files');
     console.log(JSON.stringify({ mode: 'package-release', zip: path.basename(result.zip), sha256: result.sha256, entries: entries.length }));
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
