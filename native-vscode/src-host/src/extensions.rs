@@ -1,4 +1,4 @@
-use crate::native_io::{open_no_follow, validate_name, LockedPath};
+use crate::native_io::{open_no_follow, validate_name, LockedPath, NativeIo};
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashSet,

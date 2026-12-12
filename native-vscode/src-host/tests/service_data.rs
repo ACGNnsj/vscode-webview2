@@ -1283,6 +1283,244 @@ mod safety {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
     }
     #[test]
+    fn profile_copy_toggle_reset_and_location_install_roundtrip() {
+        use management::Value;
+
+        let fixture = Fixture::new();
+        let data = fixture.load().unwrap();
+        let mut events = data.events();
+        let root = fixture.0.join(".srv-data/rust-host");
+        let ext_dir = root.join("extensions");
+        let row_dir = ext_dir.join("example.demo-1.0.0");
+        fs::create_dir_all(&row_dir).unwrap();
+        fs::write(
+            row_dir.join("package.json"),
+            br#"{"publisher":"example","name":"demo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ext_dir.join("extensions.json"),
+            json!([{
+                "identifier": {"id": "example.demo"},
+                "version": "1.0.0",
+                "relativeLocation": "example.demo-1.0.0",
+                "metadata": {"pinned": false}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let env = data
+            .route(
+                "remoteextensionsenvironment",
+                "getEnvironmentData",
+                &Value::Undefined,
+            )
+            .unwrap()
+            .unwrap();
+        let default_profile =
+            env.json().unwrap()["profiles"]["all"][0]["extensionsResource"].clone();
+        let work = data
+            .route(
+                "userDataProfiles",
+                "createNamedProfile",
+                &Value::Array(vec![json!("Work").into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        let work_dir = root.join(format!(
+            "profiles/{}/extensions",
+            work["id"].as_str().unwrap()
+        ));
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(work_dir.join("extensions.json"), b"[]").unwrap();
+        let work_profile = work["extensionsResource"].clone();
+
+        let copied = data
+            .route(
+                "extensions",
+                "installExtensionsFromProfile",
+                &Value::Array(vec![
+                    json!([{"id": "example.demo"}]).into(),
+                    default_profile.clone().into(),
+                    work_profile.clone().into(),
+                ]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(copied.as_array().unwrap().len(), 1);
+        assert_eq!(copied[0]["identifier"]["id"], "example.demo");
+        assert!(work_dir.join("example.demo-1.0.0/package.json").exists());
+        let work_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(work_dir.join("extensions.json")).unwrap()).unwrap();
+        assert_eq!(work_rows.as_array().unwrap().len(), 1);
+        assert_eq!(work_rows[0]["metadata"]["pinned"], false);
+        while events.try_recv().is_ok() {}
+
+        let toggled = data
+            .route(
+                "extensions",
+                "toggleApplicationScope",
+                &Value::Array(vec![copied[0].clone().into(), work_profile.clone().into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(toggled["isApplicationScoped"], true);
+        let default_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(ext_dir.join("extensions.json")).unwrap()).unwrap();
+        assert_eq!(default_rows[0]["metadata"]["isApplicationScoped"], true);
+        while events.try_recv().is_ok() {}
+
+        let untoggled = data
+            .route(
+                "extensions",
+                "toggleApplicationScope",
+                &Value::Array(vec![toggled.into(), work_profile.clone().into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(untoggled["isApplicationScoped"], false);
+        let default_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(ext_dir.join("extensions.json")).unwrap()).unwrap();
+        assert_eq!(default_rows[0]["metadata"]["isApplicationScoped"], false);
+        let work_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(work_dir.join("extensions.json")).unwrap()).unwrap();
+        assert_eq!(work_rows[0]["metadata"]["isApplicationScoped"], false);
+        while events.try_recv().is_ok() {}
+
+        let loose = root.join("loose-ext");
+        fs::create_dir_all(loose.join("sub")).unwrap();
+        fs::write(
+            loose.join("package.json"),
+            br#"{"publisher":"example","name":"loose","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(loose.join("sub/data.txt"), b"payload").unwrap();
+        let suffix = format!(
+            "/profiles/{}/extensions/extensions.json",
+            work["id"].as_str().unwrap()
+        );
+        let state_path = work_profile["path"]
+            .as_str()
+            .unwrap()
+            .strip_suffix(&suffix)
+            .unwrap();
+        let source = json!({
+            "scheme": work_profile["scheme"],
+            "authority": work_profile["authority"],
+            "path": format!("{state_path}/loose-ext")
+        });
+        let installed = data
+            .route(
+                "extensions",
+                "installFromLocation",
+                &Value::Array(vec![source.into(), work_profile.clone().into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(installed["identifier"]["id"], "example.loose");
+        assert_eq!(installed["source"], "resource");
+        assert!(work_dir.join("example.loose-2.0.0/sub/data.txt").exists());
+        while events.try_recv().is_ok() {}
+
+        let reply = data
+            .route(
+                "extensions",
+                "copyExtensions",
+                &Value::Array(vec![
+                    work_profile.clone().into(),
+                    default_profile.clone().into(),
+                ]),
+            )
+            .unwrap();
+        assert!(reply.is_none());
+        let default_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(ext_dir.join("extensions.json")).unwrap()).unwrap();
+        assert!(default_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["identifier"]["id"] == "example.loose"));
+        while events.try_recv().is_ok() {}
+
+        let reply = data
+            .route(
+                "extensions",
+                "resetPinnedStateForAllUserExtensions",
+                &Value::Array(vec![json!(true).into()]),
+            )
+            .unwrap();
+        assert!(reply.is_none());
+        let default_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(ext_dir.join("extensions.json")).unwrap()).unwrap();
+        let demo = default_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identifier"]["id"] == "example.demo")
+            .unwrap();
+        assert_eq!(demo["metadata"]["pinned"], true);
+        let work_rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(work_dir.join("extensions.json")).unwrap()).unwrap();
+        let demo = work_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identifier"]["id"] == "example.demo")
+            .unwrap();
+        assert_eq!(demo["metadata"]["pinned"], true);
+        let mut saw_metadata = false;
+        while let Ok(event) = events.try_recv() {
+            if event.name == "onDidUpdateExtensionMetadata" {
+                saw_metadata = true;
+            }
+        }
+        assert!(saw_metadata);
+
+        let yes = data
+            .route(
+                "extensions",
+                "canInstall",
+                &Value::Array(vec![json!({"identifier": {"id": "example.demo"}, "allTargetPlatforms": ["win32-x64"]}).into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert_eq!(yes, true);
+        let no = data
+            .route(
+                "extensions",
+                "canInstall",
+                &Value::Array(vec![json!({"identifier": {"id": "example.demo"}, "displayName": "Demo", "allTargetPlatforms": ["linux-x64"]}).into()]),
+            )
+            .unwrap()
+            .unwrap()
+            .json()
+            .unwrap()
+            .clone();
+        assert!(
+            no["value"].as_str().unwrap().contains("not available"),
+            "{no}"
+        );
+    }
+
+    #[test]
     fn failed_save_commit_preserves_previous_bytes() {
         use std::os::windows::fs::OpenOptionsExt;
         let fixture = Fixture::new();
