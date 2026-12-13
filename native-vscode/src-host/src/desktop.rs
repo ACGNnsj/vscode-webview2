@@ -66,6 +66,24 @@ pub fn default_reference(native: &Path) -> PathBuf {
 /// localStorage, which the browser partitions by origin.
 const BRIDGE_PORT: u16 = 51789;
 
+static PERF_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PERF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Cold-start timing origin (P1); called on the first line of main().
+pub fn perf_init() {
+    let _ = PERF_T0.set(std::time::Instant::now());
+}
+
+/// Emit one relative-ms timing point when VSCODE_PERF_TIMING is set.
+pub fn perf_mark(label: &str) {
+    let on = PERF_ON
+        .get_or_init(|| std::env::var_os("VSCODE_PERF_TIMING").is_some_and(|value| value != "0"));
+    if *on {
+        if let Some(origin) = PERF_T0.get() {
+            eprintln!("[perf] {label} {}ms", origin.elapsed().as_millis());
+        }
+    }
+}
 pub struct Desktop {
     pub url: String,
     pub native_io: crate::native_io::NativeIo,
@@ -127,6 +145,7 @@ impl Desktop {
                     Err(io::Error::other("static server exited before ready"))
                 })
                 .await??;
+                perf_mark("P3 node-ready");
                 // The Workbench keeps profiles, layout and every other UI setting in
                 // localStorage, which is keyed by origin. A random port would give each
                 // run a fresh origin and throw all of it away, so the bridge prefers a
@@ -143,6 +162,7 @@ impl Desktop {
                 let native_io = crate::native_io::NativeIo::new(&workspace, &url)?;
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
+                perf_mark("P3 bridge-ready");
                 ready
                     .send(Ok((url, native_io)))
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
