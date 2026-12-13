@@ -1,5 +1,5 @@
 use native_vscode_host::{
-    desktop::{default_reference, install_root, runtime_root, Desktop},
+    desktop::{default_reference, install_root, perf_init, perf_mark, runtime_root, Desktop},
     native_io::{LargeRead, NativeIo, Registration},
     update::Update,
     window_state::{self, WindowState},
@@ -137,7 +137,10 @@ enum AppEvent {
 
 fn window_message(message: &str) -> Option<Chrome> {
     Some(match message {
-        "window:ready" => Chrome::Ready,
+        "window:ready" => {
+            perf_mark("P6 window-ready");
+            Chrome::Ready
+        }
         "window:minimize" => Chrome::Minimize,
         "window:maximize" => Chrome::ToggleMaximize,
         "window:close" => Chrome::Close,
@@ -490,6 +493,10 @@ impl App {
                 }
             })
             .with_on_page_load_handler(move |event, loaded| {
+                match event {
+                    PageLoadEvent::Started => perf_mark("P5 page-start"),
+                    PageLoadEvent::Finished => perf_mark("P5 page-finish"),
+                }
                 if !matches!(event, PageLoadEvent::Finished) {
                     return;
                 }
@@ -512,6 +519,7 @@ impl App {
                 }
             }
         }
+        perf_mark("P4 build-start");
         let webview = match self.backend.native_io.register(builder).build(&window) {
             Ok(webview) => webview,
             Err(error) => {
@@ -519,6 +527,7 @@ impl App {
                 return false;
             }
         };
+        perf_mark("P4 build-done");
         // Chromium would otherwise show its own permission prompt for APIs
         // such as the Local Font Access API and leave the page pending.
         if let Err(error) = native_vscode_host::permissions::install(&webview) {
@@ -1316,6 +1325,7 @@ fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authori
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    perf_init();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let command = match parse_command(&args) {
         Ok(command) => command,
@@ -1408,6 +1418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
     let app_reference = reference.clone();
+    perf_mark("P2 start-desktop");
     let backend = Desktop::start(vendor, workspace.clone(), reference)?;
     native_vscode_host::workspace_state::save(&state_vendor, &workspace);
     // Files outside the workspace need an explicit grant before the file service
