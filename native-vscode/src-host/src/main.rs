@@ -1343,14 +1343,21 @@ fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authori
 /// HKCU (ticket #156), so editor links can wake the host. First instance
 /// only: second instances hand off and exit before reaching the call.
 /// Failures are silent on purpose — a broken registry must not block launch.
-fn register_vscode_protocol() {
+fn register_vscode_protocol(data_root: &Path) {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ,
     };
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let command = format!("\"{}\" \"%1\"", exe.display());
+    // Protocol-activated processes inherit no VSCODE_DATA, so pin the
+    // registration to this instance's data root; without it the new
+    // process computes a different root and the handoff misses.
+    let command = format!(
+        r#"cmd /c set VSCODE_DATA={}& "{}" "%1""#,
+        data_root.display(),
+        exe.display()
+    );
     let set = |hkey: HKEY, name: &str, value: &str| {
         let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let data_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1477,7 +1484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     }
-    register_vscode_protocol();
+    register_vscode_protocol(&data_root);
     let workspace = if let Some(folder) = req.folders.first() {
         if !folder.is_dir() {
             let reason = if folder.exists() {
