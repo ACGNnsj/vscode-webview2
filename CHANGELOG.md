@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.25] - 2026-12-13
+
+### Fixed
+
+- Faster small-file access over the native I/O channel: protocol requests now run on a reused worker pool and reuse cached root directory handles instead of spawning a thread and reopening every ancestor directory per request (#144, PERF-IO). Large transfers still run under the same concurrency limiter and per-request isolation.
+
+### Added
+
+- Optional cold-start timing for diagnostics: with `VSCODE_PERF_TIMING=1` the host prints per-stage startup marks (node ready, bridge ready, page load finish, window ready) with elapsed milliseconds to stderr (#142, PERF-COLD). Off by default; no behavior change when unset.
+
 ## [0.3.24] - 2026-12-13
 
 ### Fixed
