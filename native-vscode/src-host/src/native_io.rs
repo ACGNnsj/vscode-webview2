@@ -75,6 +75,7 @@ const SCRIPT: &str = include_str!("../../scripts/native-io.js");
 pub struct NativeIo {
     root: Arc<PathBuf>,
     root_handle: Arc<File>,
+    root_dirs: Arc<Vec<File>>,
     origin: String,
     channel: String,
     script: String,
@@ -285,6 +286,7 @@ impl NativeIo {
         let origin = format!("http://localhost:{}", uri.port_u16().unwrap());
         let root_handle = open_dir(workspace.as_ref())?;
         let root = final_path(&root_handle)?;
+        let root_dirs = Arc::new(LockedPath::directory(&root, false)?);
         let channel = format!("native-io-{:032x}", rand::random::<u128>());
         let script = SCRIPT
             .replace("__NATIVE_IO_CHANNEL__", &channel)
@@ -292,6 +294,7 @@ impl NativeIo {
         Ok(Self {
             root: Arc::new(root),
             root_handle: Arc::new(root_handle),
+            root_dirs,
             origin,
             channel,
             script,
@@ -344,15 +347,35 @@ impl NativeIo {
 
     pub fn register<'a>(&self, builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         let state = self.clone();
+        // ponytail: fixed pool of 8 protocol workers instead of a thread per
+        // request; raise the count if startup queueing shows up in timing.
+        let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let queue = Arc::new(std::sync::Mutex::new(queue));
+        for _ in 0..8 {
+            let queue = queue.clone();
+            thread::spawn(move || loop {
+                let job = {
+                    let lock = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    lock.recv()
+                };
+                match job {
+                    Ok(job) => job(),
+                    Err(_) => break,
+                }
+            });
+        }
         builder
             .with_asynchronous_custom_protocol("nativeio".into(), move |_, request, responder| {
                 let state = state.clone();
                 // The Workbench opens dozens of transfers at once on startup;
                 // queue past the limit instead of failing the request.
-                thread::spawn(move || {
+                let job: Box<dyn FnOnce() + Send> = Box::new(move || {
                     let _permit = state.transfers.acquire();
                     responder.respond(state.protocol(request));
                 });
+                if let Err(error) = jobs.send(job) {
+                    thread::spawn(move || error.0());
+                }
             })
             .with_initialization_script_for_main_only(self.script.clone(), false)
     }
@@ -387,8 +410,21 @@ impl NativeIo {
         };
         let mut ancestors: Vec<_> = parent.ancestors().filter(|p| p.has_root()).collect();
         let mut dirs = Vec::with_capacity(ancestors.len());
+        // ponytail: reuse the cached root-chain handles (try_clone) instead of
+        // reopening every ancestor on every request; sub-root dirs still open fresh.
+        let prefix_len = self.root_dirs.len();
+        let mut index = 0usize;
         while let Some(dir) = ancestors.pop() {
-            dirs.push(open_dir(dir)?);
+            let handle = if index < prefix_len {
+                match self.root_dirs[index].try_clone() {
+                    Ok(file) => file,
+                    Err(_) => open_dir(dir)?,
+                }
+            } else {
+                open_dir(dir)?
+            };
+            dirs.push(handle);
+            index += 1;
         }
         if final_path(&self.root_handle)? != *self.root {
             return Err(denied("selected workspace moved"));
