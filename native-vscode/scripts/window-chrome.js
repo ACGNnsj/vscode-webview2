@@ -16,7 +16,13 @@
   window.close = () => send('close');
   window.open = (url, targetName, features) => {
     if (url === 'about:blank') return browserOpen(url, targetName, features);
-    if (url && !url.startsWith(location.origin + '/')) return null;
+    if (url && !url.startsWith(location.origin + '/')) {
+      // External links: the Workbench's default opener sends http/https here
+      // (mailto: arrives via location.href and is caught host-side). Hand the
+      // URL to the OS and fall through to the stub window below.
+      if (!/^(?:https?:\/\/|mailto:)/i.test(url)) return null;
+      send('open-external ' + url);
+    }
     let href = url || 'about:blank';
     const target = {
       closed: false,

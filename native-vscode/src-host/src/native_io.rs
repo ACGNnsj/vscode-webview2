@@ -1069,6 +1069,50 @@ impl NativeIo {
         Ok(Some(PathBuf::from(take_pwstr(path))))
     }
 
+    /// Opens an http/https/mailto URL with the OS default handler (#155).
+    /// ponytail: scheme whitelist only; file: stays on the workspace reveal path.
+    pub fn open_external(url: &str) -> io::Result<()> {
+        if !Self::external_url_ok(url) {
+            return Err(denied("external scheme not allowed"));
+        }
+        let mut wide: Vec<u16> = url.encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: the URL buffer is NUL-terminated and outlives the call; with
+        // no parameters buffer there is no command line to inject into.
+        let code = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if code.0 as isize <= 32 {
+            return Err(io::Error::other(format!("open failed with {code:?}")));
+        }
+        Ok(())
+    }
+
+    pub fn external_url_ok(url: &str) -> bool {
+        if url.is_empty() || url.len() > 2048 || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return false;
+        }
+        let Some((scheme, rest)) = url.split_once(':') else {
+            return false;
+        };
+        if scheme.eq_ignore_ascii_case("mailto") {
+            return !rest.is_empty();
+        }
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && rest.strip_prefix("//").is_some_and(|host| {
+                host.bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+            })
+    }
+
     /// Opens Explorer with the file selected. Only the workspace and granted files qualify.
     fn reveal(&self, text: &str) -> io::Result<()> {
         let path = Self::local_path(text).ok_or_else(|| denied("invalid reveal path"))?;
@@ -1978,6 +2022,32 @@ mod tests {
         })();
         let cleanup = fs::remove_dir_all(&root).and_then(|_| fs::remove_dir_all(&external));
         result.and(cleanup)
+    }
+
+    #[test]
+    fn external_url_whitelist() {
+        for ok in [
+            "https://example.com/x",
+            "http://a.b",
+            "mailto:a@b.com",
+            "HTTPS://EXAMPLE.COM",
+        ] {
+            assert!(NativeIo::external_url_ok(ok), "{ok}");
+        }
+        for no in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///C:/x",
+            "vbscript:x",
+            "https:example.com",
+            "https://",
+            "mailto:",
+            " https://example.com",
+            "https://exa mple.com",
+            "",
+        ] {
+            assert!(!NativeIo::external_url_ok(no), "{no}");
+        }
     }
 
     #[test]
