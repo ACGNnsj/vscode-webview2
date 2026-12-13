@@ -456,6 +456,15 @@ impl App {
                 // Exact origin match: a prefix test would accept look-alike
                 // hosts such as `localhost:517890` or `localhost:51789@evil`.
                 if !Self::same_window_origin(&uri, &nav_source) {
+                    // External links the opener sends via location.href
+                    // (mailto:, ...) go to the OS handler; cancel the navigation
+                    // so WebView2 does not try to load the scheme itself.
+                    if NativeIo::external_url_ok(&target) {
+                        if let Err(error) = NativeIo::open_external(&target) {
+                            eprintln!("open-external rejected: {error}");
+                        }
+                        return false;
+                    }
                     return true;
                 }
                 match Self::open_intent(&target, &nav_authority, &nav_workspace) {
@@ -489,6 +498,11 @@ impl App {
                 let body = request.body();
                 if let Some(target) = body.strip_prefix("window:open ") {
                     let _ = ipc_events.send_event(AppEvent::Open(target.to_owned()));
+                } else if let Some(target) = body.strip_prefix("window:open-external ") {
+                    match NativeIo::open_external(target) {
+                        Ok(()) => eprintln!("open-external: {target}"),
+                        Err(error) => eprintln!("open-external rejected: {error}"),
+                    }
                 } else if let Some(command) = window_message(body) {
                     let _ = ipc_events.send_event(AppEvent::Chrome(id, command));
                 }
