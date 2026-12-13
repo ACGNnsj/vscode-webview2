@@ -1339,6 +1339,77 @@ fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authori
     }
 }
 
+/// Register this executable as the `vscode://` protocol handler under
+/// HKCU (ticket #156), so editor links can wake the host. First instance
+/// only: second instances hand off and exit before reaching the call.
+/// Failures are silent on purpose — a broken registry must not block launch.
+fn register_vscode_protocol() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ,
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    let set = |hkey: HKEY, name: &str, value: &str| {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let data_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr().cast(),
+                (data_w.len() * 2) as u32,
+            ) == 0
+        }
+    };
+    unsafe {
+        let subkey_w: Vec<u16> = "Software\\Classes\\vscode"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return;
+        }
+        let _ = set(hkey, "", "URL:vscode");
+        let _ = set(hkey, "URL Protocol", "1");
+        let cmd_w: Vec<u16> = "shell\\open\\command"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmd_key: HKEY = std::ptr::null_mut();
+        if RegCreateKeyExW(
+            hkey,
+            cmd_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut cmd_key,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            let _ = set(cmd_key, "", &command);
+            let _ = RegCloseKey(cmd_key);
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     perf_init();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -1406,6 +1477,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     }
+    register_vscode_protocol();
     let workspace = if let Some(folder) = req.folders.first() {
         if !folder.is_dir() {
             let reason = if folder.exists() {

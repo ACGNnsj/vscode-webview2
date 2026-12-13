@@ -70,6 +70,26 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             }
             "--new-window" => req.new_window = true,
             "--reuse-window" => req.reuse_window = true,
+            // OS `vscode://` links arrive as one positional argument; map
+            // them onto the same open/goto request a CLI launch builds, so
+            // handoff and cold start share one path (ticket #156).
+            _ if text
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("vscode://")) =>
+            {
+                match vscode_url_request(&text) {
+                    Some((path, goto)) => {
+                        if goto.is_some() && req.goto.is_some() {
+                            return Err(format!("--goto specified more than once\n{USAGE}"));
+                        }
+                        if goto.is_some() {
+                            req.goto = goto;
+                        }
+                        req.files.push(path);
+                    }
+                    None => return Err(format!("invalid vscode:// URL: {text}\n{USAGE}")),
+                }
+            }
             _ if text.starts_with(char::from(45)) => {
                 return Err(format!("unknown option: {text}\n{USAGE}"))
             }
@@ -187,6 +207,64 @@ pub fn parse_line_col(spec: &str) -> Option<(String, Option<u32>, Option<u32>)> 
     } else {
         Some((trimmed.to_owned(), None, None))
     }
+}
+
+/// Percent-decode a URI path component. `+` stays literal, as in a path.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = input.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse an OS `vscode://` link into a file path and an optional
+/// `file:line[:col]` goto spec. Accepts `vscode://file/<path>`,
+/// `vscode://file:<path>` and bare `vscode://<path>`; anything else
+/// (empty path, control/space bytes, overlong input) is rejected, so a
+/// hostile link can never smuggle a command or a flag into the parser.
+pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
+    if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let rest = spec.get(9..)?;
+    let lower = rest.to_ascii_lowercase();
+    let raw = if lower.starts_with("file://") {
+        &rest[7..]
+    } else if lower.starts_with("file:/") || lower.starts_with("file:") {
+        &rest[5..]
+    } else if lower.starts_with("file/") {
+        &rest[4..]
+    } else {
+        rest
+    };
+    let (raw_path, line, col) = parse_line_col(raw)?;
+    let mut decoded = percent_decode(&raw_path)?;
+    if decoded.is_empty() {
+        return None;
+    }
+    // `/D:/x` is a rooted drive path, not a drive-relative one.
+    let bytes = decoded.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        decoded.remove(0);
+    }
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let goto = line.map(|line| match col {
+        Some(col) => format!("{decoded}:{line}:{col}"),
+        None => format!("{decoded}:{line}"),
+    });
+    Some((PathBuf::from(decoded), goto))
 }
 
 /// Build the official Web `?payload=` JSON for `--goto`.
@@ -496,6 +574,29 @@ mod tests {
             }
             _ => panic!("expected an open request"),
         }
+    }
+    #[test]
+    fn vscode_url_opens_file_at_position() {
+        let args = [std::ffi::OsString::from("vscode://file/D:/x/test.js:2")];
+        match parse_args(&args) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(req.files, vec![PathBuf::from("D:/x/test.js")]);
+                assert_eq!(req.goto.as_deref(), Some("D:/x/test.js:2"));
+            }
+            _ => panic!("expected an open request"),
+        }
+        // Column, uppercase scheme, percent-decoding and bare-path forms.
+        let (path, goto) = vscode_url_request("VSCODE://FILE/D:/my%20file.js:3:5").unwrap();
+        assert_eq!(path, PathBuf::from("D:/my file.js"));
+        assert_eq!(goto.as_deref(), Some("D:/my file.js:3:5"));
+        let (path, goto) = vscode_url_request("vscode://D:/x/test.js").unwrap();
+        assert_eq!(path, PathBuf::from("D:/x/test.js"));
+        assert_eq!(goto, None);
+        // Empty, hostless, spaced and overlong links never become requests.
+        for bad in ["vscode://", "vscode://file/", "vscode://file/D:/a b.js"] {
+            assert!(vscode_url_request(bad).is_none(), "{bad}");
+        }
+        assert!(vscode_url_request(&format!("vscode://file/D:/{}", "a".repeat(2100))).is_none());
     }
     #[test]
     fn remote_uri_encodes_reserved_filename_characters() {
