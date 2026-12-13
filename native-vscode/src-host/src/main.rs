@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 use native_vscode_host::{
     desktop::{default_reference, install_root, perf_init, perf_mark, runtime_root, Desktop},
     native_io::{LargeRead, NativeIo, Registration},
