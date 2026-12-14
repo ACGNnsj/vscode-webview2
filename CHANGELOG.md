@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.26] - 2026-12-15
+
+### Fixed
+
+- Save Current Profile As now works: the web Workbench refused to copy extensions while a remote server exists (`Not Supported`), which made profile creation silently roll back. Extension copy now routes to the remote extension service, so the new profile is kept and receives the non-application-scoped extensions from the source profile; profile resources written through `vscode-userdata:` URIs are mapped onto the host state tree (#161).
+- No empty console window: the host executable now builds as a Windows GUI-subsystem process, so double-clicking or running `launch.cmd` no longer opens a black console next to the window; redirected stdout/stderr from a parent console or CI still works (#153).
+
+### Added
+
+- `vscode://` links open in the running instance: the first instance registers itself as the HKCU `vscode` protocol handler (pinned to its data root), and a `vscode://file/<path>:<line>:<col>` activation hands the file and cursor position to the existing single-instance handoff; invalid URLs are rejected cleanly (#156).
+- `http`/`https`/`mailto` links from `window.open` and `location.href` open in the OS default handler through a whitelist; `javascript:`/`data:`/`file:` are rejected (#155).
+
 ## [0.3.25] - 2026-12-13
 
 ### Fixed
