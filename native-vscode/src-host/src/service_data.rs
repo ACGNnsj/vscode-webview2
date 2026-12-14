@@ -1390,6 +1390,12 @@ impl Data {
                 "resource outside advertised filesystem roots",
             )
         };
+        // Local (browser) profiles use vscode-userdata:/User/... URIs, and the
+        // profile import/export flow hands those to this channel, so map them
+        // onto the state tree instead of rejecting them as foreign.
+        if resource["scheme"].as_str() == Some("vscode-userdata") {
+            return Self::userdata_path(state, resource);
+        }
         let path = Self::request_path(resource, authority)?;
         let path = path.as_str();
         for root in [state, vendor] {
@@ -1449,6 +1455,66 @@ impl Data {
             }
         }
         Err(denied())
+    }
+
+    /// Map a vscode-userdata:/User/... resource onto the state tree the way
+    /// profile_paths lays it out: /User/profiles/<id>/* -> profiles/<id>/*,
+    /// /User/extensions.json -> extensions/extensions.json, every other
+    /// /User/* -> profiles/default/*. The web workbench keeps a profile's
+    /// extension index at its root while the host keeps it under
+    /// extensions/, so a trailing extensions.json gains that directory. A
+    /// negative hash id is a legal segment and passes through unchanged.
+    fn userdata_path(state: &Path, resource: &Value) -> Result<PathBuf> {
+        let denied = || {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "resource outside advertised filesystem roots",
+            )
+        };
+        if resource
+            .get("authority")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            != ""
+            || resource.get("fragment").is_some_and(|v| v != "")
+            || resource.get("query").is_some_and(|v| v != "")
+        {
+            return Err(denied());
+        }
+        let encoded = resource["path"]
+            .as_str()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "URI path missing"))?;
+        let path = decode_percent(encoded).unwrap_or_else(|| encoded.to_owned());
+        let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        if segments.first() != Some(&"User") {
+            return Err(denied());
+        }
+        let rest = &segments[1..];
+        let nested = rest.len() > 1 && rest[0] == "profiles";
+        let shared_index = rest.len() == 1 && rest[0] == "extensions.json";
+        let mut target = if nested {
+            validate_profile_id(rest[1])?;
+            state.join("profiles").join(rest[1])
+        } else if shared_index {
+            state.join("extensions")
+        } else {
+            state.join("profiles").join("default")
+        };
+        let tail: &[&str] = if nested {
+            &rest[2..]
+        } else if shared_index {
+            &rest[..]
+        } else {
+            rest
+        };
+        if nested && tail.len() == 1 && tail[0] == "extensions.json" {
+            target.push("extensions");
+        }
+        for part in tail {
+            validate_name(part)?;
+            target.push(part);
+        }
+        Ok(target)
     }
 
     fn handle_io(&self, method: &str, args: &[WireValue]) -> Result<Option<WireValue>> {
@@ -2254,6 +2320,72 @@ mod tests {
         assert_eq!(
             Data::authorized_path(&state, &vendor, authority, &external, &parent, false, false)
                 .expect_err("parent is not a granted file")
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn userdata_uris_map_onto_the_state_tree() {
+        let root = scratch("userdata");
+        let state = root.join("state");
+        let vendor = root.join("vendor");
+        fs::create_dir_all(&state).expect("state");
+        fs::create_dir_all(&vendor).expect("vendor");
+        let external = ExternalFiles::default();
+        let authority = "localhost:12345";
+        let resource = |path: &str| serde_json::json!({"$mid": 1, "scheme": "vscode-userdata", "authority": "", "path": path, "query": "", "fragment": ""});
+
+        // A negative hash id from the web profile service must survive intact.
+        let settings = resource("/User/profiles/-17cc1411/settings.json");
+        assert_eq!(
+            Data::authorized_path(&state, &vendor, authority, &external, &settings, true, true)
+                .expect("profile settings")
+                .as_path(),
+            state.join("profiles/-17cc1411/settings.json").as_path()
+        );
+
+        let index = resource("/User/profiles/-17cc1411/extensions.json");
+        assert_eq!(
+            Data::authorized_path(&state, &vendor, authority, &external, &index, false, false)
+                .expect("profile extension index")
+                .as_path(),
+            state
+                .join("profiles/-17cc1411/extensions/extensions.json")
+                .as_path()
+        );
+
+        let shared = resource("/User/extensions.json");
+        assert_eq!(
+            Data::authorized_path(&state, &vendor, authority, &external, &shared, false, false)
+                .expect("shared extension index")
+                .as_path(),
+            state.join("extensions/extensions.json").as_path()
+        );
+
+        let defaults = resource("/User/settings.json");
+        assert_eq!(
+            Data::authorized_path(&state, &vendor, authority, &external, &defaults, true, true)
+                .expect("default settings")
+                .as_path(),
+            state.join("profiles/default/settings.json").as_path()
+        );
+
+        // Traversal and non-/User paths stay denied.
+        for path in ["/User/profiles/../../settings.json", "/etc/passwd"] {
+            let denied = resource(path);
+            assert!(
+                Data::authorized_path(&state, &vendor, authority, &external, &denied, false, false)
+                    .is_err(),
+                "{path} must be denied"
+            );
+        }
+        let foreign = serde_json::json!({"$mid": 1, "scheme": "vscode-userdata", "authority": "evil", "path": "/User/settings.json", "query": "", "fragment": ""});
+        assert_eq!(
+            Data::authorized_path(&state, &vendor, authority, &external, &foreign, false, false)
+                .expect_err("foreign authority")
                 .kind(),
             ErrorKind::PermissionDenied
         );
