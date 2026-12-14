@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --new-window              open in a new window\n  --reuse-window            reuse the current window\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  -h, --help                print this help";
 
 /// Control port the first instance listens on for handoff requests.
 const CONTROL_PORT: u16 = 51790;
@@ -68,8 +68,8 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 req.goto = Some(value.unwrap().into_owned());
                 i += 1;
             }
-            "--new-window" => req.new_window = true,
-            "--reuse-window" => req.reuse_window = true,
+            "--new-window" | "-n" => req.new_window = true,
+            "--reuse-window" | "-r" => req.reuse_window = true,
             // OS `vscode://` links arrive as one positional argument; map
             // them onto the same open/goto request a CLI launch builds, so
             // handoff and cold start share one path (ticket #156).
@@ -555,6 +555,28 @@ mod tests {
     #[test]
     fn percent_encoding_matches_encode_uri_component() {
         assert_eq!(url_encode("a b+c/d"), "a%20b%2Bc%2Fd");
+    }
+    #[test]
+    fn window_flags_accept_the_short_aliases() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        match parse(&["-n"]) {
+            Ok(LaunchArgs::Open(req)) => assert!(req.new_window && !req.reuse_window),
+            _ => panic!("expected -n to open a new window"),
+        }
+        match parse(&["-r"]) {
+            Ok(LaunchArgs::Open(req)) => assert!(req.reuse_window && !req.new_window),
+            _ => panic!("expected -r to reuse the window"),
+        }
+        assert!(parse(&["-n", "-r"]).is_err());
+        assert!(parse(&["-n", "--reuse-window"]).is_err());
+        assert!(USAGE.contains("-n") && USAGE.contains("-r"));
     }
     #[test]
     fn goto_rejects_a_flag_as_its_operand() {
