@@ -158,6 +158,26 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
     ))
 }
 
+/// In the web Workbench the common extension service refuses to copy extensions
+/// whenever a remote server exists, which makes Save Current Profile As throw
+/// 'Not Supported' and silently roll the new profile back. Route the copy to the
+/// remote server, which forwards it to the host's profile extension index.
+pub fn rewrite_native_profile_copy(script: &str) -> Result<String> {
+    // ponytail: pinned fd90a6de Workbench profile-copy seam; reverify when updating VS Code.
+    let seam = "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");";
+    if script.matches(seam).count() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "unsupported native Workbench profile-copy seam",
+        ));
+    }
+    Ok(script.replacen(
+        seam,
+        "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)return this.extensionManagementServerService.remoteExtensionManagementServer.extensionManagementService.copyExtensions(e,t);",
+        1,
+    ))
+}
+
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
 pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
     rewrite_with_product(html, upstream, authority, None)
