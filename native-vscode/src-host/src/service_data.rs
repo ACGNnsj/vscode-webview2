@@ -1471,11 +1471,11 @@ impl Data {
                 "resource outside advertised filesystem roots",
             )
         };
-        if resource
+        if !resource
             .get("authority")
             .and_then(Value::as_str)
             .unwrap_or("")
-            != ""
+            .is_empty()
             || resource.get("fragment").is_some_and(|v| v != "")
             || resource.get("query").is_some_and(|v| v != "")
         {
@@ -1500,13 +1500,7 @@ impl Data {
         } else {
             state.join("profiles").join("default")
         };
-        let tail: &[&str] = if nested {
-            &rest[2..]
-        } else if shared_index {
-            &rest[..]
-        } else {
-            rest
-        };
+        let tail: &[&str] = if nested { &rest[2..] } else { rest };
         if nested && tail.len() == 1 && tail[0] == "extensions.json" {
             target.push("extensions");
         }
