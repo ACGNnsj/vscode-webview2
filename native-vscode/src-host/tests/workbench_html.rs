@@ -214,12 +214,28 @@ fn rewrites_only_the_pinned_native_open_file() {
 }
 
 #[test]
+fn routes_profile_copy_to_the_remote_extension_service() {
+    let seam = "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");";
+    let native = workbench_html::rewrite_native_profile_copy(seam).unwrap();
+    assert!(native.contains(
+        "if(this.extensionManagementServerService.remoteExtensionManagementServer)return this.extensionManagementServerService.remoteExtensionManagementServer.extensionManagementService.copyExtensions(e,t);"
+    ));
+    assert!(!native.contains("throw new Error(\"Not Supported\")"));
+    assert!(workbench_html::rewrite_native_profile_copy("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_profile_copy(&seam.repeat(2)).is_err());
+}
+
+#[test]
 #[ignore = "requires VSCODE_VENDOR"]
 fn rewrites_real_v1_148_native_bundle() {
     let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
     let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
     let script = std::fs::read_to_string(path).unwrap();
     let native = workbench_html::rewrite_native_bundle(&script).unwrap();
+    let native = workbench_html::rewrite_native_profile_copy(&native).unwrap();
+    assert!(native.contains(
+        "remoteExtensionManagementServer.extensionManagementService.copyExtensions(e,t)"
+    ));
     let native = workbench_html::rewrite_native_sign(&native).unwrap();
     assert!(native.contains("return globalThis.__nativeConnectionToken??o"));
     assert_eq!(

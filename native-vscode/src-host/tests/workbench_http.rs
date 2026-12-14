@@ -43,6 +43,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                     "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);",
                     "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}",
                     "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);if(o.defaultUri||(o.defaultUri=await this.defaultFilePath(e)),this.shouldUseSimplified(e))return super.pickFileAndOpenSimplified(e,o,!1);let t=Ko();if(!af.supported(t))return this.showUnsupportedBrowserWarning(\"open\");",
+                    "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");",
                     "return kf(n)&&(i=n.value*Za.MB),{size:i??t}"
                 ),
             ),
