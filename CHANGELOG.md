@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.27] - 2026-12-15
+
 ### Added
 
 - `-n` and `-r` short aliases for `--new-window` and `--reuse-window`, matching the upstream VS Code CLI (`new-window` alias `n`, `reuse-window` alias `r`); `--help` lists them and passing both remains an error (#40).
