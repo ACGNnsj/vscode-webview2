@@ -83,7 +83,8 @@ pub enum Policy {
 impl Policy {
     /// Reads the comma-separated configuration: `deny:camera,local-fonts` denies
     /// those and allows the rest, `allow:local-fonts` allows only those, and a
-    /// bare list is a deny list. An empty or missing value allows everything.
+    /// bare list is a deny list. An empty value keeps the default policy: the
+    /// sensitive kinds stay denied.
     pub fn parse(value: &str) -> Result<Self, String> {
         let value = value.trim();
         if value.is_empty() {
@@ -133,13 +134,19 @@ impl Policy {
 }
 
 fn configured() -> Policy {
-    match std::env::var(ENV) {
-        Ok(value) => Policy::parse(&value).unwrap_or_else(|error| {
-            // Fail closed: a typo must never silently allow the sensitive kinds.
-            eprintln!("{ENV}: {error}; denying every permission");
-            Policy::Only(Vec::new())
-        }),
-        Err(_) => Policy::Except(DEFAULT_DENIED.to_vec()),
+    match std::env::var_os(ENV) {
+        Some(value) => match value.into_string() {
+            Ok(value) => Policy::parse(&value).unwrap_or_else(|error| {
+                // Fail closed: a typo must never silently allow the sensitive kinds.
+                eprintln!("{ENV}: {error}; denying every permission");
+                Policy::Only(Vec::new())
+            }),
+            Err(_) => {
+                eprintln!("{ENV}: value is not valid Unicode; denying every permission");
+                Policy::Only(Vec::new())
+            }
+        },
+        None => Policy::Except(DEFAULT_DENIED.to_vec()),
     }
 }
 
