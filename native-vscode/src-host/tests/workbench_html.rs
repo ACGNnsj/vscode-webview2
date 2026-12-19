@@ -232,8 +232,11 @@ fn rewrites_real_v1_151_native_bundle() {
     // A stale vendor would keep this test green against an old upstream, so the
     // payload must match the pin before any seam is exercised.
     let manifest: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime-manifest.json"))
-            .unwrap(),
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../runtime-manifest.json"
+        ))
+        .unwrap(),
     )
     .unwrap();
     let server: serde_json::Value = serde_json::from_str(
@@ -245,18 +248,15 @@ fn rewrites_real_v1_151_native_bundle() {
     )
     .unwrap();
     assert_eq!(
-        server["version"],
-        manifest["upstream"]["version"],
+        server["version"], manifest["upstream"]["version"],
         "vendor server version must match runtime-manifest.json"
     );
     assert_eq!(
-        server["commit"],
-        manifest["upstream"]["commit"],
+        server["commit"], manifest["upstream"]["commit"],
         "vendor server commit must match runtime-manifest.json"
     );
     assert_eq!(
-        web["version"],
-        manifest["upstream"]["version"],
+        web["version"], manifest["upstream"]["version"],
         "vendor web version must match runtime-manifest.json"
     );
     let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
