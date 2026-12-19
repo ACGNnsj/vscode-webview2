@@ -112,6 +112,20 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     Ok(LaunchArgs::Open(req))
 }
 
+/// Protocol activation (`vscode://` from the registry) carries no environment,
+/// so the registered command passes the instance data root explicitly. Remove
+/// `--data-root <path>` from the arguments before the normal parse; a flag
+/// without a value stays behind and is rejected as an unknown option.
+pub fn take_data_root(args: &mut Vec<std::ffi::OsString>) -> Option<PathBuf> {
+    let index = args.iter().position(|arg| arg == "--data-root")?;
+    if index + 1 >= args.len() {
+        return None;
+    }
+    let value = args.remove(index + 1);
+    args.remove(index);
+    Some(PathBuf::from(value))
+}
+
 /// Resolve one CLI path against the invoking process CWD. The file does
 /// not have to exist; Windows drive-relative paths (`C:src\main.rs`) resolve
 /// against that drive's current directory, the way the shell does.
@@ -577,6 +591,23 @@ mod tests {
         assert!(parse(&["-n", "-r"]).is_err());
         assert!(parse(&["-n", "--reuse-window"]).is_err());
         assert!(USAGE.contains("-n") && USAGE.contains("-r"));
+    }
+    #[test]
+    fn takes_the_data_root_out_of_the_arguments() {
+        let mut args = vec![
+            std::ffi::OsString::from("--data-root"),
+            std::ffi::OsString::from(r"D:\portable data"),
+            std::ffi::OsString::from("--new-window"),
+        ];
+        assert_eq!(
+            take_data_root(&mut args),
+            Some(PathBuf::from(r"D:\portable data"))
+        );
+        assert_eq!(args, vec![std::ffi::OsString::from("--new-window")]);
+        // A flag without a value is left for the normal parser to reject.
+        let mut missing = vec![std::ffi::OsString::from("--data-root")];
+        assert_eq!(take_data_root(&mut missing), None);
+        assert_eq!(missing, vec![std::ffi::OsString::from("--data-root")]);
     }
     #[test]
     fn goto_rejects_a_flag_as_its_operand() {

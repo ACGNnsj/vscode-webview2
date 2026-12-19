@@ -4,8 +4,9 @@
 //! permission prompt, and the page's promise stays pending until that prompt is
 //! dismissed. The Workbench never sees the request, so the user gets a dialog
 //! that looks unrelated to anything they asked for. The host answers every
-//! request itself instead: allow by default, and let `VSCODE_WEBVIEW2_PERMISSIONS`
-//! restrict that.
+//! request itself instead: camera, microphone, location and the other device
+//! sensors are denied by default, and `VSCODE_WEBVIEW2_PERMISSIONS` overrides
+//! the whole policy.
 
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
@@ -58,10 +59,20 @@ const KINDS: &[(&str, COREWEBVIEW2_PERMISSION_KIND)] = &[
     ),
 ];
 
+/// Kinds denied when `VSCODE_WEBVIEW2_PERMISSIONS` does not say otherwise:
+/// device capture, location and sensor access have no default use in the editor.
+const DEFAULT_DENIED: &[COREWEBVIEW2_PERMISSION_KIND] = &[
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+    COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+];
+
 /// What the host answers for permission requests it receives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// Answer every request with allow. The default.
+    /// Answer every request with allow (an explicit policy).
     All,
     /// Allow only the listed kinds and deny the rest (`allow:...`).
     Only(Vec<COREWEBVIEW2_PERMISSION_KIND>),
@@ -72,11 +83,12 @@ pub enum Policy {
 impl Policy {
     /// Reads the comma-separated configuration: `deny:camera,local-fonts` denies
     /// those and allows the rest, `allow:local-fonts` allows only those, and a
-    /// bare list is a deny list. An empty or missing value allows everything.
+    /// bare list is a deny list. An empty value keeps the default policy: the
+    /// sensitive kinds stay denied.
     pub fn parse(value: &str) -> Result<Self, String> {
         let value = value.trim();
         if value.is_empty() {
-            return Ok(Self::All);
+            return Ok(Self::Except(DEFAULT_DENIED.to_vec()));
         }
         let (allow, names) = match value.split_once(':') {
             Some(("allow", names)) => (true, names),
@@ -122,12 +134,19 @@ impl Policy {
 }
 
 fn configured() -> Policy {
-    match std::env::var(ENV) {
-        Ok(value) => Policy::parse(&value).unwrap_or_else(|error| {
-            eprintln!("{ENV}: {error}; allowing every permission");
-            Policy::All
-        }),
-        Err(_) => Policy::All,
+    match std::env::var_os(ENV) {
+        Some(value) => match value.into_string() {
+            Ok(value) => Policy::parse(&value).unwrap_or_else(|error| {
+                // Fail closed: a typo must never silently allow the sensitive kinds.
+                eprintln!("{ENV}: {error}; denying every permission");
+                Policy::Only(Vec::new())
+            }),
+            Err(_) => {
+                eprintln!("{ENV}: value is not valid Unicode; denying every permission");
+                Policy::Only(Vec::new())
+            }
+        },
+        None => Policy::Except(DEFAULT_DENIED.to_vec()),
     }
 }
 
@@ -163,10 +182,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_everything_without_configuration() {
-        assert_eq!(Policy::parse("").unwrap(), Policy::All);
-        assert_eq!(Policy::parse("   ").unwrap(), Policy::All);
-        assert!(Policy::All.allows(COREWEBVIEW2_PERMISSION_KIND_CAMERA));
+    fn denies_sensitive_kinds_without_configuration() {
+        let policy = Policy::parse("").unwrap();
+        assert_eq!(policy, Policy::Except(DEFAULT_DENIED.to_vec()));
+        assert_eq!(Policy::parse("   ").unwrap(), policy);
+        for kind in [
+            COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+        ] {
+            assert!(!policy.allows(kind));
+        }
+        assert!(policy.allows(COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS));
+        assert!(policy.allows(COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY));
     }
 
     #[test]

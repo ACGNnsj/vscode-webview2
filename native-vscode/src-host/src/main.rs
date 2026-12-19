@@ -1339,6 +1339,19 @@ fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authori
     }
 }
 
+/// Quote one Windows command-line argument. Backslashes are literal except
+/// right before the closing quote, where each must be doubled so the parser
+/// does not read `\"` as an escaped quote (a data root like `D:\` ends that way).
+fn quote_arg(value: &str) -> String {
+    let trailing = value.chars().rev().take_while(|c| *c == '\\').count();
+    let mut quoted = String::with_capacity(value.len() + trailing + 2);
+    quoted.push('"');
+    quoted.push_str(value);
+    quoted.extend(std::iter::repeat_n('\\', trailing));
+    quoted.push('"');
+    quoted
+}
+
 /// Register this executable as the `vscode://` protocol handler under
 /// HKCU (ticket #156), so editor links can wake the host. First instance
 /// only: second instances hand off and exit before reaching the call.
@@ -1350,13 +1363,14 @@ fn register_vscode_protocol(data_root: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    // Protocol-activated processes inherit no VSCODE_DATA, so pin the
-    // registration to this instance's data root; without it the new
-    // process computes a different root and the handoff misses.
+    // Protocol-activated processes inherit no VSCODE_DATA, so the command
+    // passes this instance's data root explicitly; without it the new process
+    // computes a different root and the handoff misses. No shell: both paths
+    // are quoted arguments, so cmd metacharacters in them stay literal.
     let command = format!(
-        r#"cmd /c set VSCODE_DATA={}& "{}" "%1""#,
-        data_root.display(),
-        exe.display()
+        "{} --data-root {} \"%1\"",
+        quote_arg(&exe.to_string_lossy()),
+        quote_arg(&data_root.to_string_lossy())
     );
     let set = |hkey: HKEY, name: &str, value: &str| {
         let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1419,7 +1433,12 @@ fn register_vscode_protocol(data_root: &Path) {
 }
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     perf_init();
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Registry activation starts us without an environment, so the protocol
+    // command passes the data root as an argument instead of a `cmd /c set`.
+    if let Some(root) = cli::take_data_root(&mut args) {
+        std::env::set_var("VSCODE_DATA", root);
+    }
     let command = match parse_command(&args) {
         Ok(command) => command,
         Err(message) => {
@@ -1620,6 +1639,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_registry_arguments_without_losing_trailing_backslashes() {
+        assert_eq!(
+            quote_arg(r"C:\app\native-vscode.exe"),
+            r#""C:\app\native-vscode.exe""#
+        );
+        // A root ending in a separator must not turn its quote into an escape.
+        assert_eq!(quote_arg(r"D:\portable data\"), r#""D:\portable data\\""#);
+        assert_eq!(quote_arg(r"D:\"), r#""D:\\""#);
+    }
 
     #[test]
     fn command_line_selects_the_workspace_folder() {
