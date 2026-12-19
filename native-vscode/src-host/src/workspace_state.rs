@@ -18,15 +18,8 @@ pub fn save(vendor: &Path, workspace: &Path) {
     let Some(text) = workspace.to_str() else {
         return;
     };
-    let file = path(vendor);
-    let Some(parent) = file.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    // ponytail: direct write; load() rejects a truncated file, so a crash
-    // costs one restore, not a broken host. Switch to temp-rename if it matters.
     let json = serde_json::json!({ "workspace": text });
-    if let Err(error) = std::fs::write(&file, json.to_string()) {
+    if let Err(error) = crate::data_root::write_atomic(&path(vendor), &json.to_string()) {
         eprintln!("save workspace state: {error}");
     }
 }
@@ -81,6 +74,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("workspace-state.json"), "{not json").unwrap();
         assert_eq!(load(&vendor), None);
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_save_replaces_a_corrupt_state_file_atomically() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let dir = crate::data_root::state(&vendor);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("workspace-state.json"), "{truncated").unwrap();
+        let workspace = base.join("work");
+        save(&vendor, &workspace);
+        assert_eq!(load(&vendor), Some(workspace));
+        assert!(!dir.join(".workspace-state.json.tmp").exists());
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }
