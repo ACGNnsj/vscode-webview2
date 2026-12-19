@@ -2,7 +2,8 @@ name: ci
 
 # Native host gate. The blocking lane checks formatting, the build and the test
 # suite on every pull request; the integration lane rebuilds the portable package
-# against the pinned upstream bundle on master pushes.
+# against the pinned upstream bundle on master pushes, the nightly schedule, or a
+# pull request labeled "integration".
 
 on:
   pull_request:
@@ -14,6 +15,8 @@ on:
     paths:
       - "native-vscode/**"
       - ".github/workflows/ci.yml"
+  schedule:
+    - cron: "0 18 * * *"
   workflow_dispatch:
 
 permissions:
@@ -57,7 +60,7 @@ jobs:
 
   integration:
     name: portable build against the pinned upstream bundle
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'integration')
     runs-on: windows-latest
     timeout-minutes: 180
     defaults:
