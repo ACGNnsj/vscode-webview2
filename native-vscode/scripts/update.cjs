@@ -43,15 +43,28 @@ function parseArgs(argv) {
   return options;
 }
 
+// Transient network failures get a few attempts; deterministic errors (a bad
+// manifest, a refused host) surface after the last one.
+async function retrying(attempt, tries = 3) {
+  for (let index = 1; ; index++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (index >= tries) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250 * index));
+    }
+  }
+}
+
 async function fetchJson(url) {
   const target = new URL(url);
   if (!ALLOWED_HOSTS.has(target.hostname)) {
     throw new Error('refusing to fetch ' + target.hostname);
   }
-  const response = await fetch(target, {
+  const response = await retrying(() => fetch(target, {
     headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'native-vscode-update' },
     signal: AbortSignal.timeout(TIMEOUT)
-  });
+  }));
   if (!response.ok) throw new Error('request failed with status ' + response.status);
   return response.json();
 }
@@ -110,38 +123,45 @@ async function download(options) {
   if (!target.startsWith(base)) {
     throw new Error('the output must stay inside ' + base);
   }
-  // Every run stages under its own name, so two runs cannot publish
-  // bytes they did not hash.
-  const part = target + '.' + crypto.randomBytes(8).toString('hex') + '.part';
   const source = new URL(asset.browser_download_url);
   if (!ALLOWED_HOSTS.has(source.hostname)) {
     throw new Error('refusing to fetch ' + source.hostname);
   }
-  const response = await fetch(source, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
-  if (!response.ok) throw new Error('download failed with status ' + response.status);
-  const digest = crypto.createHash('sha256');
-  let bytes = 0;
-  const counter = new Transform({
-    transform(chunk, encoding, callback) {
-      digest.update(chunk);
-      bytes += chunk.length;
-      callback(null, chunk);
+  await retrying(async () => {
+    // Every attempt stages under its own name, so two runs cannot publish
+    // bytes they did not hash.
+    const part = target + '.' + crypto.randomBytes(8).toString('hex') + '.part';
+    try {
+      const response = await fetch(source, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
+      if (!response.ok) throw new Error('download failed with status ' + response.status);
+      const digest = crypto.createHash('sha256');
+      let bytes = 0;
+      const counter = new Transform({
+        transform(chunk, encoding, callback) {
+          bytes += chunk.length;
+          // Stop at the published size instead of accepting unbounded bytes.
+          if (bytes > manifest.artifact.bytes) {
+            callback(new Error('download exceeds the manifest size'));
+            return;
+          }
+          digest.update(chunk);
+          callback(null, chunk);
+        }
+      });
+      await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part));
+      const hash = digest.digest('hex');
+      if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
+        // Fail closed: the artifact is rejected, so nothing is published.
+        throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
+      }
+      fs.renameSync(part, target);
+      process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash, artifact: manifest.artifact.file, version: manifest.version, url: asset.browser_download_url }));
+    } finally {
+      // The staging file never survives this attempt, not even when the
+      // publication fails.
+      fs.rmSync(part, { force: true });
     }
   });
-  try {
-    await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part));
-    const hash = digest.digest('hex');
-    if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
-      // Fail closed: the artifact is rejected, so nothing is published.
-      throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
-    }
-    fs.renameSync(part, target);
-    process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash, artifact: manifest.artifact.file, version: manifest.version, url: asset.browser_download_url }));
-  } finally {
-    // The staging file never survives this call, not even when the
-    // publication fails.
-    fs.rmSync(part, { force: true });
-  }
 }
 
 async function main(argv) {

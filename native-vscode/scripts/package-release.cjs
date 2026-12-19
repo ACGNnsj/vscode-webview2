@@ -21,6 +21,15 @@ function gitCommit(repo) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
+// Tracked changes only: build output and local scratch are untracked, so they
+// must not block a release, but uncommitted source would make the recorded
+// commit a lie.
+function gitStatus(repo) {
+  const result = spawnSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: repo, encoding: 'utf8' }); // NOSONAR: a developer runs the packager from a shell, so git comes from its PATH by design.
+  assert.equal(result.status, 0, 'git status failed: ' + result.stderr);
+  return result.stdout.trim();
+}
+
 function run(command, args, cwd) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, stdio: 'inherit' });
@@ -35,10 +44,18 @@ async function packageRelease(options = {}) {
   const repo = options.repo || path.resolve(NATIVE, '..');
   await build.assertLayout(dist);
   const version = await hostVersion();
+  // A release names exactly one revision: an unknown HEAD or a dirty tracked
+  // tree would ship bytes the manifest cannot identify.
+  const commit = gitCommit(repo);
+  assert.ok(commit, 'the repository has no readable HEAD commit');
+  assert.equal(gitStatus(repo), '', 'the working tree has tracked changes; commit or stash them before packaging');
   await fs.mkdir(out, { recursive: true });
   const name = 'native-vscode-' + version + '-win32-x64';
   const zip = path.join(out, name + '.zip');
-  await fs.rm(zip, { force: true });
+  const stage = path.join(out, '.' + name + '.zip.tmp');
+  const manifestPath = path.join(out, 'release-manifest.json');
+  const manifestStage = path.join(out, '.release-manifest.json.tmp');
+  await fs.rm(stage, { force: true });
   // bsdtar writes the zip from the portable tree itself, so unzipping into an
   // empty directory yields the runnable host next to its vendor and scripts.
   // The two excluded names are state a test run leaves behind: the WebView2 user
@@ -49,19 +66,23 @@ async function packageRelease(options = {}) {
   // (~30 MB uncompressed on the 0.3.23 tree); the packed dist is
   // untouched. bsdtar matches '*' across '/', so the patterns below
   // hit at any depth, while a bare name like 'win32-x64' is kept.
-  await run(build.TAR, ['-a', '-c', '-f', zip, '-C', dist, '--exclude', '.srv-data', '--exclude', 'native-vscode.exe.WebView2', '--exclude', '*.pdb', '--exclude', '*.map', '--exclude', '*win32-arm64*', '--exclude', '*darwin-*', '--exclude', '*linux-x64*', '--exclude', '*linux-arm64*', '--exclude', '*android-*', '--exclude', '*ios-*', '.'], out);
-  const sha256 = await build.sha256File(zip);
-  const { size } = await fs.stat(zip);
+  await run(build.TAR, ['-a', '-c', '-f', stage, '-C', dist, '--exclude', '.srv-data', '--exclude', 'native-vscode.exe.WebView2', '--exclude', '*.pdb', '--exclude', '*.map', '--exclude', '*win32-arm64*', '--exclude', '*darwin-*', '--exclude', '*linux-x64*', '--exclude', '*linux-arm64*', '--exclude', '*android-*', '--exclude', '*ios-*', '.'], out);
+  // Verify the staged archive before it replaces the previous release.
+  const listed = spawnSync(build.TAR, ['-tf', stage], { encoding: 'utf8' });
+  assert.equal(listed.status, 0, 'the staged archive is not readable: ' + listed.stderr);
+  const sha256 = await build.sha256File(stage);
+  const { size } = await fs.stat(stage);
   const manifest = {
     name: 'native-vscode',
     version,
     platform: 'win32-x64',
-    gitCommit: gitCommit(repo),
+    gitCommit: commit,
     upstream: { version: build.VERSION, commit: build.COMMIT, referenceCommit: build.REFERENCE_COMMIT },
     artifact: { file: path.basename(zip), bytes: size, sha256 },
   };
-  const manifestPath = path.join(out, 'release-manifest.json');
-  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  await fs.writeFile(manifestStage, JSON.stringify(manifest, null, 2) + '\n');
+  await fs.rename(stage, zip);
+  await fs.rename(manifestStage, manifestPath);
   return { zip, sha256, manifestPath, manifest };
 }
 
