@@ -65,16 +65,16 @@ fn rewrites_only_workbench_configuration() {
         serde_json::json!(64)
     );
     let script = concat!(
-        "function aI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
+        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
         "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-        "return kf(n)&&(i=n.value*Za.MB),{size:i??t}"
+        "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
     );
     let native = workbench_html::rewrite_native_bundle(script).unwrap();
-    assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),aI)"));
-    assert!(native.contains("return (kf(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*Za.MB),{size:i??t}"));
+    assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)"));
+    assert!(native.contains("return (sg(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*dc.MB),{size:i??t}"));
     assert!(!native.contains("n.defaultValue"));
     assert!(workbench_html::rewrite_native_bundle(&format!(
-        "{script}return kf(n)&&(i=n.value*Za.MB),{{size:i??t}}"
+        "{script}return sg(n)&&(i=n.value*dc.MB),{{size:i??t}}"
     ))
     .is_err());
     assert!(workbench_html::rewrite_native_bundle(
@@ -82,9 +82,9 @@ fn rewrites_only_workbench_configuration() {
     )
     .is_err());
     assert!(workbench_html::rewrite_native_bundle("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_bundle("function aI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))").is_err());
+    assert!(workbench_html::rewrite_native_bundle("function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))").is_err());
     assert!(
-        workbench_html::rewrite_native_bundle(&format!("function aI(s,o={{}}){{}};{script}"))
+        workbench_html::rewrite_native_bundle(&format!("function vI(s,o={{}}){{}};{script}"))
             .is_err()
     );
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
@@ -120,9 +120,9 @@ fn merges_the_server_proposed_api_allowlist() {
 #[test]
 fn mirrors_new_local_profiles_to_the_host() {
     let script = concat!(
-        "function aI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
+        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
         "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-        "return kf(n)&&(i=n.value*Za.MB),{size:i??t}"
+        "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
     );
     let native = workbench_html::rewrite_native_bundle(script).unwrap();
     assert!(native.contains("for(let t of e.added)"));
@@ -227,7 +227,7 @@ fn routes_profile_copy_to_the_remote_extension_service() {
 
 #[test]
 #[ignore = "requires VSCODE_VENDOR"]
-fn rewrites_real_v1_148_native_bundle() {
+fn rewrites_real_v1_151_native_bundle() {
     let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
     let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
     let script = std::fs::read_to_string(path).unwrap();
@@ -240,12 +240,12 @@ fn rewrites_real_v1_148_native_bundle() {
     assert!(native.contains("return globalThis.__nativeConnectionToken??o"));
     assert_eq!(
         native
-            .matches("globalThis.__nativeWorkspaceProvider(new s(a,i),aI)")
+            .matches("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)")
             .count(),
         1
     );
     assert!(native
-        .contains("(kf(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*Za.MB)"));
+        .contains("(sg(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*dc.MB)"));
     let native = workbench_html::rewrite_native_file_dialog(&native).unwrap();
     assert!(native.contains("return a?.map(L.revive)"));
     let native = workbench_html::rewrite_native_open_file(&native).unwrap();

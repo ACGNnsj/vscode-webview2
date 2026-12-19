@@ -7,10 +7,10 @@ const fs = require('node:fs/promises');
 const { createReadStream } = require('node:fs');
 const path = require('node:path');
 
-const VERSION = '1.149.0';
-const COMMIT = 'fd90a6deb021003d28f232fd2199a70348aa3d28';
+const VERSION = '1.151.1';
+const COMMIT = '5333c1dd678257d8b3d71cbd683e0923ad2d3d0d';
 const REFERENCE_COMMIT = '26b5cb1825f3168638e1d34e169cfcfdd7274b50';
-const PNPM = '12.16.0';
+const PNPM = '12.26.0';
 const NODE_VERSION = '24.22.3';
 const CARGO_TARGET = 'x86_64-pc-windows-msvc';
 // The build tool and the shipped runtime are the same official Node.js release.

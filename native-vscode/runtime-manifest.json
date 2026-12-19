@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "upstream": {
-    "version": "1.149.0",
-    "commit": "fd90a6deb021003d28f232fd2199a70348aa3d28"
+    "version": "1.151.1",
+    "commit": "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d"
   },
   "prettier": {
     "id": "esbenp.prettier-vscode",
