@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Track VS Code 1.151.1 (commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`): the Web and Windows x64 Server payloads come from the new upstream, pnpm moves to 12.26.0 (the version upstream pins), and the native Workbench seams are re-anchored to the renamed upstream identifiers.
+
 ## [0.3.27] - 2026-12-15
 
 ### Added

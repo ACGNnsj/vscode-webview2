@@ -6,7 +6,7 @@ Rust/wry 启动官方 Web Workbench，校验 Workbench 签名并按需拉起官�
 
 ## 启动
 
-准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell 和 Windows 自带的 tar.exe（bsdtar，用于解压官方 Server 包）。Web 与 Windows x64 Server 都使用 VS Code 1.149.0 / commit `fd90a6deb021003d28f232fd2199a70348aa3d28`。
+准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell 和 Windows 自带的 tar.exe（bsdtar，用于解压官方 Server 包）。Web 与 Windows x64 Server 都使用 VS Code 1.151.1 / commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`。
 
 从仓库根目录一条命令构建并启动便携目录：
 
@@ -24,7 +24,7 @@ node native-vscode/scripts/build-native.cjs
 & native-vscode/dist/launch.cmd D:\work\my-project
 ```
 
-脚本浅抓取固定 VS Code 与 vscode-test-web 提交，校验同提交官方 Server 的 SHA-256，执行 `pnpm@12.16.0 ... gulp vscode-web-min` 和 release Cargo 构建。输出为 `native-vscode/dist/` 下的独立宿主 EXE、运行脚本、Web/Server、编译后的 test-web 和示例工作区；Node 只保留在 `vendor/vscode-server/node.exe`。中间源码和缓存位于 `.scratch/native-build/`，最终产物不纳入 Git。失败不会用半成品替换已有 `dist/`。
+脚本浅抓取固定 VS Code 与 vscode-test-web 提交，校验同提交官方 Server 的 SHA-256，执行 `pnpm@12.26.0 ... gulp vscode-web-min` 和 release Cargo 构建。输出为 `native-vscode/dist/` 下的独立宿主 EXE、运行脚本、Web/Server、编译后的 test-web 和示例工作区；Node 只保留在 `vendor/vscode-server/node.exe`。中间源码和缓存位于 `.scratch/native-build/`，最终产物不纳入 Git。失败不会用半成品替换已有 `dist/`。
 
 源码开发仍可使用已有目录和环境覆盖：
 
