@@ -51,7 +51,7 @@ async function main() {
     const out = path.join(scratch, 'release');
     await fakeDist(dist);
     const git = (...args) => {
-      const result = spawnSync('git', args, { cwd: scratch, encoding: 'utf8' });
+      const result = spawnSync('git', args, { cwd: scratch, encoding: 'utf8' }); // NOSONAR: the test fixture shells out to the developer's git, as the packager does.
       assert.equal(result.status, 0, result.stderr);
       return result.stdout.trim();
     };

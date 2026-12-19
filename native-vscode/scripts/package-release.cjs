@@ -25,7 +25,7 @@ function gitCommit(repo) {
 // must not block a release, but uncommitted source would make the recorded
 // commit a lie.
 function gitStatus(repo) {
-  const result = spawnSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: repo, encoding: 'utf8' });
+  const result = spawnSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: repo, encoding: 'utf8' }); // NOSONAR: a developer runs the packager from a shell, so git comes from its PATH by design.
   assert.equal(result.status, 0, 'git status failed: ' + result.stderr);
   return result.stdout.trim();
 }
