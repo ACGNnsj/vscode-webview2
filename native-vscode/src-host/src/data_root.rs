@@ -17,6 +17,25 @@ pub fn default_root(vendor: &Path) -> PathBuf {
     vendor.parent().unwrap_or(vendor).join(".srv-data")
 }
 
+/// Writes a small state file atomically: a sibling staging file is written and
+/// renamed over the target, so a crash never leaves a truncated document.
+pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path has no parent",
+        ));
+    };
+    std::fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stage = parent.join(format!(".{name}.tmp"));
+    std::fs::write(&stage, contents)?;
+    std::fs::rename(&stage, path)
+}
+
 /// The bridge and terminal state directory.
 pub fn state(vendor: &Path) -> PathBuf {
     root(vendor).join("rust-host")

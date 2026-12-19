@@ -367,6 +367,7 @@ impl App {
                 if let Some(page) = self.pages.get(&id) {
                     if let Err(error) = page.webview.load_url(url) {
                         eprintln!("reuse window: {error}");
+                        return false;
                     }
                     return true;
                 }

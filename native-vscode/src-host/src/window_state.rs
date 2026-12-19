@@ -60,13 +60,6 @@ pub fn load(vendor: &Path) -> Option<WindowState> {
 }
 
 pub fn save(vendor: &Path, state: &WindowState) {
-    let file = path(vendor);
-    let Some(parent) = file.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    // ponytail: direct write; load() rejects a truncated file, so a crash costs
-    // one restore, not a broken host. Switch to write-temp-rename if it ever matters.
     let json = serde_json::json!({
         "width": state.width,
         "height": state.height,
@@ -74,7 +67,7 @@ pub fn save(vendor: &Path, state: &WindowState) {
         "y": state.y,
         "maximized": state.maximized,
     });
-    if let Err(error) = std::fs::write(&file, json.to_string()) {
+    if let Err(error) = crate::data_root::write_atomic(&path(vendor), &json.to_string()) {
         eprintln!("save window state: {error}");
     }
 }
