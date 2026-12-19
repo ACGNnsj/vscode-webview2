@@ -1350,13 +1350,14 @@ fn register_vscode_protocol(data_root: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    // Protocol-activated processes inherit no VSCODE_DATA, so pin the
-    // registration to this instance's data root; without it the new
-    // process computes a different root and the handoff misses.
+    // Protocol-activated processes inherit no VSCODE_DATA, so the command
+    // passes this instance's data root explicitly; without it the new process
+    // computes a different root and the handoff misses. No shell: both paths
+    // are quoted arguments, so cmd metacharacters in them stay literal.
     let command = format!(
-        r#"cmd /c set VSCODE_DATA={}& "{}" "%1""#,
-        data_root.display(),
-        exe.display()
+        r#""{}" --data-root "{}" "%1""#,
+        exe.display(),
+        data_root.display()
     );
     let set = |hkey: HKEY, name: &str, value: &str| {
         let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1419,7 +1420,12 @@ fn register_vscode_protocol(data_root: &Path) {
 }
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     perf_init();
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Registry activation starts us without an environment, so the protocol
+    // command passes the data root as an argument instead of a `cmd /c set`.
+    if let Some(root) = cli::take_data_root(&mut args) {
+        std::env::set_var("VSCODE_DATA", root);
+    }
     let command = match parse_command(&args) {
         Ok(command) => command,
         Err(message) => {
