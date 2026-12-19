@@ -50,12 +50,29 @@ async function main() {
     const dist = path.join(scratch, 'dist');
     const out = path.join(scratch, 'release');
     await fakeDist(dist);
+    const git = (...args) => {
+      const result = spawnSync('git', args, { cwd: scratch, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    git('init', '-q');
+    git('add', '-A');
+    git('-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', 'fixture');
     const result = await packageRelease({ dist, out, repo: scratch });
     assert.ok(result.zip.endsWith('.zip'));
     assert.equal(result.sha256, await build.sha256File(result.zip));
     assert.equal(result.manifest.artifact.sha256, result.sha256);
     assert.equal(result.manifest.upstream.commit, build.COMMIT);
     assert.equal(result.manifest.version, await hostVersion());
+    assert.equal(result.manifest.gitCommit, git('rev-parse', 'HEAD'));
+    assert.deepEqual(
+      (await fs.readdir(out)).filter((name) => name.endsWith('.tmp')),
+      [],
+      'the packager left a staging file'
+    );
+    // A dirty tracked tree makes the recorded commit a lie.
+    await fs.appendFile(path.join(dist, 'native-vscode.exe'), 'dirty');
+    await assert.rejects(packageRelease({ dist, out, repo: scratch }), /tracked changes/);
     const listed = spawnSync(build.TAR, ['-tf', result.zip], { encoding: 'utf8' });
     assert.equal(listed.status, 0, listed.stderr);
     const entries = listed.stdout.split(/\r?\n/).filter(Boolean);
