@@ -25,6 +25,7 @@ pub struct Data {
     profiles: Mutex<()>,
     watches: Mutex<HashMap<String, crate::native_io::Watch>>,
     next_stream: Mutex<u32>,
+    streams: Arc<Mutex<u32>>,
     handles: Mutex<HashMap<u32, File>>,
     handle_count: Mutex<u32>,
     known_loggers: Arc<Mutex<HashSet<PathBuf>>>,
@@ -201,6 +202,7 @@ impl Data {
             profiles: Mutex::new(()),
             watches: Mutex::new(HashMap::new()),
             next_stream: Mutex::new(0),
+            streams: Arc::new(Mutex::new(0)),
             handles: Mutex::new(HashMap::new()),
             handle_count: Mutex::new(0),
             events: events_sender,
@@ -318,25 +320,38 @@ impl Data {
             *next += 1;
             *next
         };
+        {
+            let mut active = self.streams.lock().unwrap();
+            if *active >= MAX_STREAMS {
+                return Err(Error::other("readFileStream concurrency limit exceeded"));
+            }
+            *active += 1;
+        }
         let sender = self.events.clone();
+        let streams = self.streams.clone();
+        let stopped = self.stopped.clone();
         std::thread::spawn(move || {
             let send = |body: WireValue| {
-                let _ = sender.send(crate::management::Event {
-                    channel: "remoteFilesystem".into(),
-                    name: "readFileStream".into(),
-                    destination: Some(id),
-                    body,
-                });
+                sender
+                    .send(crate::management::Event {
+                        channel: "remoteFilesystem".into(),
+                        name: "readFileStream".into(),
+                        destination: Some(id),
+                        body,
+                    })
+                    .is_ok()
             };
-            match stream_slice(&path, &options) {
-                Ok(bytes) => {
-                    for chunk in bytes.chunks(256 * 1024) {
-                        send(WireValue::Buffer(chunk.to_vec()));
-                    }
+            match stream_range(&path, &options, &stopped, |chunk| {
+                send(WireValue::Buffer(chunk))
+            }) {
+                Ok(()) => {
                     send(WireValue::Json(json!("end")));
                 }
-                Err(error) => send(WireValue::Json(stream_error(&error))),
+                Err(error) => {
+                    send(WireValue::Json(stream_error(&error)));
+                }
             }
+            *streams.lock().unwrap() -= 1;
         });
         Ok(Some(json!(id).into()))
     }
@@ -1968,7 +1983,18 @@ impl Data {
     }
 }
 
-fn stream_slice(path: &Path, options: &WireValue) -> Result<Vec<u8>> {
+/// A stream buffers at most one chunk, so a slow or vanished consumer cannot
+/// pin the whole file in memory.
+const STREAM_CHUNK: usize = 256 * 1024;
+/// Live streams at once; each holds one OS thread and one file handle.
+const MAX_STREAMS: u32 = 32;
+
+fn stream_range(
+    path: &Path,
+    options: &WireValue,
+    stopped: &tokio::sync::watch::Receiver<bool>,
+    mut send: impl FnMut(Vec<u8>) -> bool,
+) -> Result<()> {
     let invalid = || Error::new(ErrorKind::InvalidInput, "invalid readFileStream options");
     let mut offset = 0u64;
     let mut limit = u64::MAX;
@@ -1992,9 +2018,17 @@ fn stream_slice(path: &Path, options: &WireValue) -> Result<Vec<u8>> {
     if offset > 0 {
         file.seek(std::io::SeekFrom::Start(offset))?;
     }
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    let mut remaining = limit;
+    let mut buffer = vec![0u8; STREAM_CHUNK];
+    while remaining > 0 && !*stopped.borrow() {
+        let want = usize::try_from(remaining.min(STREAM_CHUNK as u64)).unwrap_or(STREAM_CHUNK);
+        let read = file.read(&mut buffer[..want])?;
+        if read == 0 || !send(buffer[..read].to_vec()) {
+            break;
+        }
+        remaining -= read as u64;
+    }
+    Ok(())
 }
 
 fn stream_error(error: &Error) -> Value {
@@ -2006,6 +2040,51 @@ fn stream_error(error: &Error) -> Value {
     };
     json!({"name": name, "message": error.to_string(), "code": code})
 }
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn streams_in_bounded_chunks_and_stops_with_the_consumer() {
+        let dir = std::env::temp_dir().join(format!("stream-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        let bytes: Vec<u8> = (0..STREAM_CHUNK * 2 + 17)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&file, &bytes).unwrap();
+        let (_sender, stopped) = tokio::sync::watch::channel(false);
+
+        let mut chunks = Vec::new();
+        stream_range(&file, &WireValue::Undefined, &stopped, |chunk| {
+            chunks.push(chunk);
+            true
+        })
+        .unwrap();
+        assert!(chunks.iter().all(|chunk| chunk.len() <= STREAM_CHUNK));
+        assert_eq!(chunks.concat(), bytes);
+
+        let mut seen = 0usize;
+        stream_range(&file, &WireValue::Undefined, &stopped, |chunk| {
+            seen += chunk.len();
+            false
+        })
+        .unwrap();
+        assert_eq!(seen, STREAM_CHUNK);
+
+        let options = WireValue::Json(json!({"position": 5, "length": 10}));
+        let mut sliced = Vec::new();
+        stream_range(&file, &options, &stopped, |chunk| {
+            sliced.extend(chunk);
+            true
+        })
+        .unwrap();
+        assert_eq!(sliced, &bytes[5..15]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 const DEFAULT_PROFILE_ID: &str = "__default__";
 const PROFILE_STORE: &str = "profiles/profiles.json";
 
