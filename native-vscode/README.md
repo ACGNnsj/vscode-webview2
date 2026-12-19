@@ -33,6 +33,7 @@ node native-vscode/scripts/build-native.cjs
 - `VSCODE_REFERENCE`：已构建的 `reference/vscode-test-web`（含 `out/server/main.js` 和项目依赖）。
 
 ```powershell
+# vendor 必须与 runtime-manifest.json 的上游版本/commit 一致（构建产物在 native-vscode/dist/vendor）。
 $env:VSCODE_VENDOR = (Resolve-Path native-vscode/vendor).Path
 $env:VSCODE_REFERENCE = (Resolve-Path reference/vscode-test-web).Path
 $env:VSCODE_WORKSPACE = (Resolve-Path native-vscode/demo-workspace).Path

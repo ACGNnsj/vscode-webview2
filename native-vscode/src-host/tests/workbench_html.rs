@@ -229,6 +229,36 @@ fn routes_profile_copy_to_the_remote_extension_service() {
 #[ignore = "requires VSCODE_VENDOR"]
 fn rewrites_real_v1_151_native_bundle() {
     let vendor = std::path::PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
+    // A stale vendor would keep this test green against an old upstream, so the
+    // payload must match the pin before any seam is exercised.
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime-manifest.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let server: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vendor.join("vscode-server/product.json")).unwrap(),
+    )
+    .unwrap();
+    let web: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vendor.join("vscode-web/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        server["version"],
+        manifest["upstream"]["version"],
+        "vendor server version must match runtime-manifest.json"
+    );
+    assert_eq!(
+        server["commit"],
+        manifest["upstream"]["commit"],
+        "vendor server commit must match runtime-manifest.json"
+    );
+    assert_eq!(
+        web["version"],
+        manifest["upstream"]["version"],
+        "vendor web version must match runtime-manifest.json"
+    );
     let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
     let script = std::fs::read_to_string(path).unwrap();
     let native = workbench_html::rewrite_native_bundle(&script).unwrap();
