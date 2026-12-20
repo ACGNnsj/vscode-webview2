@@ -125,6 +125,7 @@ fn spawn_logger_watcher(
                         channel: "logger".into(),
                         name: "onDidChangeLoggers".into(),
                         destination: None,
+                        session: None,
                         body: WireValue::Json(json!({ "added": added, "removed": [] })),
                     });
                 }
@@ -337,6 +338,7 @@ impl Data {
                         channel: "remoteFilesystem".into(),
                         name: "readFileStream".into(),
                         destination: Some(id),
+                        session: None,
                         body,
                     })
                     .is_ok()
@@ -365,6 +367,7 @@ impl Data {
             channel: channel.into(),
             name: name.into(),
             destination: None,
+            session: None,
             body,
         });
     }
@@ -1603,7 +1606,8 @@ impl Data {
                     .map(str::to_owned)
                     .ok_or_else(invalid)
             };
-            let key = format!("{}/{}", text(0)?, text(1)?);
+            let session = text(0)?;
+            let key = format!("{}/{}", session, text(1)?);
             if method == "unwatch" {
                 self.watches.lock().unwrap().remove(&key);
                 return Ok(None);
@@ -1652,6 +1656,7 @@ impl Data {
                         channel: "remoteFilesystem".into(),
                         name: "fileChange".into(),
                         destination: None,
+                        session: Some(session.clone()),
                         body: WireValue::Json(json!(changes)),
                     });
                 }
