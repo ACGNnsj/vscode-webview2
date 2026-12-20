@@ -42,6 +42,7 @@ async function main() {
   const good = { version: '9.9.9', artifact: { file: 'native-vscode-9.9.9-win32-x64.zip', bytes: payload.length, sha256: digest } };
   let manifest = good;
   let base = '';
+  let manifestUrl = '';
   const server = http.createServer((request, response) => {
     if (request.url.endsWith('/releases/latest')) {
       response.writeHead(200, { 'content-type': 'application/json' });
@@ -49,7 +50,7 @@ async function main() {
         tag_name: 'v9.9.9',
         assets: [
           // The API digest is deliberately wrong: the manifest is the authority.
-          { name: 'release-manifest.json', browser_download_url: base + '/release-manifest.json', digest: 'sha256:' + 'b'.repeat(64), size: 1 },
+          { name: 'release-manifest.json', browser_download_url: manifestUrl, digest: 'sha256:' + 'b'.repeat(64), size: 1 },
           { name: 'native-vscode-9.9.9-win32-x64.zip', browser_download_url: base + '/artifact.zip' }
         ]
       }));
@@ -58,6 +59,11 @@ async function main() {
     if (request.url === '/release-manifest.json') {
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
+      return;
+    }
+    if (request.url === '/redirect-manifest.json') {
+      response.writeHead(302, { location: 'http://example.com/release-manifest.json' });
+      response.end();
       return;
     }
     if (request.url === '/artifact.zip') {
@@ -70,6 +76,7 @@ async function main() {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   base = 'http://127.0.0.1:' + server.address().port;
+  manifestUrl = base + '/release-manifest.json';
   try {
     const same = await answer(await run(['check', '--current', '9.9.9', '--repo', repo, '--api-base', base], directory));
     assert.equal(same.update, false, 'the same version is not an update');
@@ -87,6 +94,13 @@ async function main() {
     const offline = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', 'http://127.0.0.1:1'], directory);
     assert.notEqual(offline.status, 0, 'an offline check fails');
     assert.equal(offline.stdout, '', 'an offline check stays silent');
+
+    // A redirect is followed only when every hop stays on the allowlist.
+    manifestUrl = base + '/redirect-manifest.json';
+    const redirected = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory);
+    assert.notEqual(redirected.status, 0, 'a redirect off the allowlist fails');
+    assert.match(redirected.stderr, /refusing to fetch example[.]com/);
+    manifestUrl = base + '/release-manifest.json';
 
     manifest = 'not json';
     const broken = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory);

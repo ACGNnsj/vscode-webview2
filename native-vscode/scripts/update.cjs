@@ -17,15 +17,20 @@ const MANIFEST = 'release-manifest.json';
 const TIMEOUT = 10000;
 // The artifact is hundreds of megabytes, so the download gets its own budget.
 const DOWNLOAD_TIMEOUT = 30 * 60 * 1000;
-// Only the release API and the assets it points at may be fetched. The
-// loopback host serves the mock release server used by the test.
+// Only the release API and the assets it points at may be fetched.
 const ALLOWED_HOSTS = new Set([
   'api.github.com',
   'github.com',
   'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  '127.0.0.1'
+  'release-assets.githubusercontent.com'
 ]);
+// The mock release server used by the test is loopback; it is trusted only
+// because the API base itself points there.
+function allowedHost(hostname, options) {
+  if (ALLOWED_HOSTS.has(hostname)) return true;
+  try { return hostname === '127.0.0.1' && new URL(options.api).hostname === '127.0.0.1'; }
+  catch { return false; }
+}
 
 function parseArgs(argv) {
   const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', out: '' };
@@ -44,39 +49,67 @@ function parseArgs(argv) {
 }
 
 // Transient network failures get a few attempts; deterministic errors (a bad
-// manifest, a refused host) surface after the last one.
+// manifest, a refused host, a hash mismatch) surface after the first one.
 async function retrying(attempt, tries = 3) {
   for (let index = 1; ; index++) {
     try {
       return await attempt();
     } catch (error) {
-      if (index >= tries) throw error;
+      if (index >= tries || !error.transient) throw error;
       await new Promise(resolve => setTimeout(resolve, 250 * index));
     }
   }
 }
 
-async function fetchJson(url) {
-  const target = new URL(url);
-  if (!ALLOWED_HOSTS.has(target.hostname)) {
-    throw new Error('refusing to fetch ' + target.hostname);
+function transient(message) {
+  const error = new Error(message);
+  error.transient = true;
+  return error;
+}
+
+// Follows redirects by hand so every hop is checked against the allowlist.
+async function fetchAllowed(url, init, options) {
+  let target = new URL(url);
+  for (let hop = 0; hop < 5; hop++) {
+    if (!allowedHost(target.hostname, options)) throw new Error('refusing to fetch ' + target.hostname);
+    const response = await fetch(target, { ...init, redirect: 'manual' });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get('location');
+    if (!location) return response;
+    await response.body?.cancel().catch(() => {});
+    target = new URL(location, target);
   }
-  const response = await retrying(() => fetch(target, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'native-vscode-update' },
-    signal: AbortSignal.timeout(TIMEOUT)
-  }));
-  if (!response.ok) throw new Error('request failed with status ' + response.status);
+  throw new Error('too many redirects');
+}
+
+async function fetchJson(url, options) {
+  const response = await retrying(async () => {
+    let response;
+    try {
+      response = await fetchAllowed(url, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'native-vscode-update' },
+        signal: AbortSignal.timeout(TIMEOUT)
+      }, options);
+    } catch (error) {
+      // A refused host or a malformed URL is deterministic; a network error is not.
+      if (!/refusing to fetch|too many redirects/.test(error.message)) error.transient = true;
+      throw error;
+    }
+    if (response.status >= 500 || response.status === 429) throw transient('request failed with status ' + response.status);
+    if (!response.ok) throw new Error('request failed with status ' + response.status);
+    return response;
+  });
   return response.json();
 }
 
 async function latestRelease(options) {
-  return fetchJson(options.api + '/repos/' + options.repo + '/releases/latest');
+  return fetchJson(options.api + '/repos/' + options.repo + '/releases/latest', options);
 }
 
-async function readManifest(release) {
+async function readManifest(release, options) {
   const asset = (release.assets || []).find(item => item.name === MANIFEST);
   if (!asset) throw new Error('release has no ' + MANIFEST);
-  const manifest = await fetchJson(asset.browser_download_url);
+  const manifest = await fetchJson(asset.browser_download_url, options);
   const artifact = manifest && manifest.artifact;
   if (!manifest || typeof manifest.version !== 'string' || !manifest.version) throw new Error('manifest has no version');
   if (!artifact || !/^[0-9a-f]{64}$/.test(String(artifact.sha256))) throw new Error('manifest has no artifact sha256');
@@ -98,7 +131,7 @@ function compareVersions(left, right) {
 
 async function check(options) {
   const release = await latestRelease(options);
-  const manifest = await readManifest(release);
+  const manifest = await readManifest(release, options);
   const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
   const result = {
     update: compareVersions(manifest.version, options.current) > 0,
@@ -113,7 +146,7 @@ async function check(options) {
 
 async function download(options) {
   const release = await latestRelease(options);
-  const manifest = await readManifest(release);
+  const manifest = await readManifest(release, options);
   const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
   if (!asset) throw new Error('release has no ' + manifest.artifact.file);
   // The artifact lands in the current directory. A name that tries to leave
@@ -123,16 +156,19 @@ async function download(options) {
   if (!target.startsWith(base)) {
     throw new Error('the output must stay inside ' + base);
   }
-  const source = new URL(asset.browser_download_url);
-  if (!ALLOWED_HOSTS.has(source.hostname)) {
-    throw new Error('refusing to fetch ' + source.hostname);
-  }
   await retrying(async () => {
     // Every attempt stages under its own name, so two runs cannot publish
     // bytes they did not hash.
     const part = target + '.' + crypto.randomBytes(8).toString('hex') + '.part';
     try {
-      const response = await fetch(source, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) });
+      let response;
+      try {
+        response = await fetchAllowed(asset.browser_download_url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT) }, options);
+      } catch (error) {
+        if (!/refusing to fetch|too many redirects/.test(error.message)) error.transient = true;
+        throw error;
+      }
+      if (response.status >= 500 || response.status === 429) throw transient('download failed with status ' + response.status);
       if (!response.ok) throw new Error('download failed with status ' + response.status);
       const digest = crypto.createHash('sha256');
       let bytes = 0;
@@ -148,7 +184,12 @@ async function download(options) {
           callback(null, chunk);
         }
       });
-      await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part));
+      await pipeline(Readable.fromWeb(response.body), counter, fs.createWriteStream(part)).catch(error => {
+        if (['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.code) || error.name === 'AbortError') {
+          error.transient = true;
+        }
+        throw error;
+      });
       const hash = digest.digest('hex');
       if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
         // Fail closed: the artifact is rejected, so nothing is published.

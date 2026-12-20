@@ -22,7 +22,8 @@ use windows_sys::Win32::{
         FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
         FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     },
     System::{
         Threading::CreateEventW,
@@ -35,6 +36,8 @@ pub(crate) type Changes = Vec<(String, u8)>;
 pub(crate) struct Watch {
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
+    // Kept open so Drop can cancel the pending directory read by handle.
+    cancel: Arc<File>,
 }
 
 impl Watch {
@@ -45,11 +48,15 @@ impl Watch {
     ) -> io::Result<Self> {
         let directory = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            // Deletion is how editors and build tools replace files; without
+            // FILE_SHARE_DELETE the handle blocks their deletes and renames.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
             )
             .open(root)?;
+        let directory = Arc::new(directory);
+        let cancel = directory.clone();
         // SAFETY: a successful call returns a uniquely owned event handle.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
@@ -70,6 +77,7 @@ impl Watch {
         Ok(Self {
             stop,
             task: Some(task),
+            cancel,
         })
     }
 }
@@ -77,13 +85,17 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Wake the pending ReadDirectoryChangesW now instead of waiting for
+        // its 100 ms poll timeout; the handle outlives the join below.
+        // SAFETY: `cancel` keeps the directory handle open until the thread ends.
+        unsafe { CancelIoEx(self.cancel.as_raw_handle(), std::ptr::null_mut()) };
         let _ = self.task.take().unwrap().join();
     }
 }
 
 fn watch(
     root: &Path,
-    file: File,
+    file: Arc<File>,
     event: OwnedHandle,
     recursive: bool,
     stop: &AtomicBool,
@@ -196,6 +208,16 @@ enum Entry {
     File(u64, u64, u64),
 }
 
+/// Heavy directories the Workbench watcher excludes by default.
+const IGNORED_DIRECTORIES: [&str; 6] = [
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
 #[derive(Default)]
 struct Snapshot(BTreeMap<String, Entry>);
 
@@ -214,6 +236,13 @@ impl Snapshot {
             let Some(name) = name.to_str().filter(|name| validate_name(name).is_ok()) else {
                 continue;
             };
+            // The Workbench excludes these from watching too; indexing them
+            // would exhaust the recovery budget on any real repository.
+            if item.file_type().is_ok_and(|kind| kind.is_dir())
+                && IGNORED_DIRECTORIES.contains(&name)
+            {
+                continue;
+            }
             self.scan_entry(&item.path(), format!("{prefix}{name}"), stop)?;
         }
         Ok(())

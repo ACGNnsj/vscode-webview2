@@ -51,9 +51,13 @@ async function main(serverRoot, state) {
   const pty = new m.PtyHostService(starter, config, log, logger);
   const extensions = { getInstalled: async () => {
     const directory = path.join(state, 'extensions');
-    return fs.readdirSync(directory, { withFileTypes: true }).filter(e => e.isDirectory()).flatMap(e => {
+    let entries;
+    try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    return entries.filter(e => e.isDirectory()).flatMap(e => {
       try { return [{ manifest: JSON.parse(fs.readFileSync(path.join(directory, e.name, 'package.json'), 'utf8')), location: m.URI.file(path.join(directory, e.name)) }]; }
-      catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+      // One broken extension manifest must not take the terminal channel down.
+      catch (error) { console.error('terminal-host: skipping extension ' + e.name + ': ' + error.message); return []; }
     });
   }};
   const channel = new m.RemoteTerminalChannel(env, log, pty, m.product, extensions, config);

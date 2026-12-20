@@ -106,7 +106,9 @@ impl Desktop {
         let (ready, received) = mpsc::sync_channel(1);
         let data_root = crate::data_root::root(&vendor);
         let thread = thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            // HTTP, WebSockets, the extension-host relay and the terminal
+            // relay all share this runtime; one thread would serialize them.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             let result = runtime.block_on(async {
@@ -126,8 +128,8 @@ impl Desktop {
                     .stdout
                     .take()
                     .ok_or_else(|| io::Error::other("static server stdout missing"))?;
+                let mut lines = BufReader::new(stdout).lines();
                 let upstream = tokio::time::timeout(Duration::from_secs(10), async {
-                    let mut lines = BufReader::new(stdout).lines();
                     while let Some(line) = lines.next_line().await? {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
                             if let Some(port) = value["port"]
@@ -145,6 +147,13 @@ impl Desktop {
                     Err(io::Error::other("static server exited before ready"))
                 })
                 .await??;
+                // Keep draining the pipe: a dropped reader would turn the
+                // server's next stdout write into EPIPE.
+                tokio::spawn(async move {
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        eprintln!("static server: {line}");
+                    }
+                });
                 perf_mark("P3 node-ready");
                 // The Workbench keeps profiles, layout and every other UI setting in
                 // localStorage, which is keyed by origin. A random port would give each

@@ -39,18 +39,19 @@ pub struct Pending {
 
 /// Ask the bundled Node runtime whether a newer release exists.
 ///
-/// Every failure is silent: the hint is optional, so an offline, slow or
-/// broken check must never disturb the startup path.
-pub fn check(vendor: &Path, scripts: &Path, current: &str) -> Option<Update> {
+/// `Ok(None)` means the helper answered that this build is current. Failures
+/// are errors: the caller decides whether to stay silent (startup) or report
+/// them (a manual check).
+pub fn check(vendor: &Path, scripts: &Path, current: &str) -> Result<Option<Update>, String> {
     let node = vendor.join("vscode-server").join("node.exe");
     let script = scripts.join("update.cjs");
     if !script.is_file() {
-        return None;
+        return Err("update helper is missing".to_owned());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .ok()?;
+        .map_err(|error| error.to_string())?;
     runtime.block_on(async {
         let mut command = tokio::process::Command::new(&node);
         command
@@ -62,11 +63,14 @@ pub fn check(vendor: &Path, scripts: &Path, current: &str) -> Option<Update> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let child = command.spawn().ok()?;
+        let child = command.spawn().map_err(|error| error.to_string())?;
         let output = tokio::time::timeout(CHECK_TIMEOUT, child.wait_with_output())
             .await
-            .ok()?
-            .ok()?;
+            .map_err(|_| "update check timed out".to_owned())?
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err("update helper failed".to_owned());
+        }
         parse(&String::from_utf8_lossy(&output.stdout))
     })
 }
@@ -122,9 +126,14 @@ pub fn download(vendor: &Path, scripts: &Path, directory: &Path, current: &str) 
 
 /// Reads the helper's download answer. Only a verified artifact inside the
 /// download directory counts.
-fn parse_download(text: &str, _directory: &Path) -> Option<Updated> {
+fn parse_download(text: &str, directory: &Path) -> Option<Updated> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let file = PathBuf::from(value.get("file")?.as_str()?);
+    // The helper names the artifact; never trust it outside the download dir.
+    let directory = std::path::absolute(directory).ok()?;
+    let file = std::path::absolute(value.get("file")?.as_str()?).ok()?;
+    if file == directory || !file.starts_with(&directory) {
+        return None;
+    }
     let sha256 = value.get("sha256")?.as_str()?.to_owned();
     let bytes = value.get("bytes")?.as_u64()?;
     if sha256.len() != 64 || bytes == 0 {
@@ -211,26 +220,44 @@ pub fn load_pending(state: &Path) -> std::io::Result<Option<Pending>> {
         .filter(|pending| sha256_file(&pending.file).as_deref() == Some(pending.sha256.as_str())))
 }
 
-/// Reads the helper's answer. Only a newer release with a complete manifest
-/// entry is an update.
-fn parse(text: &str) -> Option<Update> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if value.get("update").and_then(serde_json::Value::as_bool) != Some(true) {
-        return None;
+/// Reads the helper's answer. `Ok(None)` is an up-to-date answer; a broken or
+/// incomplete answer is an error.
+fn parse(text: &str) -> Result<Option<Update>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "invalid update answer".to_owned())?;
+    match value.get("update").and_then(serde_json::Value::as_bool) {
+        Some(true) => {}
+        Some(false) => return Ok(None),
+        None => return Err("invalid update answer".to_owned()),
     }
-    let version = value.get("version")?.as_str()?.to_owned();
-    let sha256 = value.get("sha256")?.as_str()?.to_owned();
-    let url = value.get("url")?.as_str()?.to_owned();
-    let bytes = value.get("bytes")?.as_u64()?;
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let sha256 = value
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let url = value
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = value
+        .get("bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     if version.is_empty() || url.is_empty() || bytes == 0 || sha256.len() != 64 {
-        return None;
+        return Err("incomplete update answer".to_owned());
     }
-    Some(Update {
+    Ok(Some(Update {
         version,
         sha256,
         bytes,
         url,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -242,17 +269,17 @@ mod tests {
 
     #[test]
     fn reads_a_newer_release() {
-        let update = parse(NEWER).expect("update");
+        let update = parse(NEWER).expect("answer").expect("update");
         assert_eq!(update.version, "0.4.0");
         assert_eq!(update.bytes, 12);
         assert_eq!(update.sha256.len(), 64);
     }
 
     #[test]
-    fn ignores_a_current_or_broken_answer() {
-        assert!(parse(CURRENT).is_none());
-        assert!(parse("not json").is_none());
-        assert!(parse("{}").is_none());
+    fn distinguishes_current_from_broken_answers() {
+        assert!(parse(CURRENT).expect("answer").is_none());
+        assert!(parse("not json").is_err());
+        assert!(parse("{}").is_err());
     }
 
     #[test]
@@ -266,6 +293,11 @@ mod tests {
     #[test]
     fn ignores_an_unverified_download_answer() {
         assert!(parse_download("{}", Path::new(r"C:\dl")).is_none());
+        assert!(parse_download(
+            r#"{"file":"C:\\elsewhere\\x.zip","bytes":12,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","artifact":"x.zip","version":"1","url":"u"}"#,
+            Path::new(r"C:\dl")
+        )
+        .is_none());
         assert!(parse_download(
             r#"{"file":"x","bytes":0,"sha256":"aaaa","artifact":"a","version":"1","url":"u"}"#,
             Path::new(r"C:\dl")
