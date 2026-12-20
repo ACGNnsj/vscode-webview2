@@ -83,6 +83,100 @@ fn token_handshake_without_vsda() {
 }
 
 #[test]
+fn rejects_malformed_control_frames() {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut trailing = eh_frame::encode(eh_frame::Frame {
+                kind: 2,
+                id: 0,
+                ack: 0,
+                payload: br#"{"type":"connectionType"}"#,
+            })
+            .unwrap();
+            trailing.push(0);
+            let cases: Vec<(&str, Message)> = vec![
+                (
+                    "wrong frame kind",
+                    Message::Binary(
+                        eh_frame::encode(eh_frame::Frame {
+                            kind: 1,
+                            id: 0,
+                            ack: 0,
+                            payload: br#"{"type":"connectionType"}"#,
+                        })
+                        .unwrap()
+                        .into(),
+                    ),
+                ),
+                (
+                    "invalid json",
+                    Message::Binary(
+                        eh_frame::encode(eh_frame::Frame {
+                            kind: 2,
+                            id: 0,
+                            ack: 0,
+                            payload: b"not json",
+                        })
+                        .unwrap()
+                        .into(),
+                    ),
+                ),
+                (
+                    "unexpected type",
+                    control(json!({"type":"auth", "data":"again"})),
+                ),
+                ("trailing bytes", Message::Binary(trailing.into())),
+                ("text message", Message::Text("hello".into())),
+                (
+                    "oversized frame",
+                    Message::Binary(vec![0u8; 20 * 1024].into()),
+                ),
+            ];
+            for (label, frame) in cases {
+                let (client, server) = duplex(8192);
+                let server = tokio::spawn(async move {
+                    let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
+                    bridge_ws::authenticate(&mut socket, None, TOKEN, Duration::from_secs(3)).await
+                });
+                let mut req = "ws://localhost:8015/".into_client_request().unwrap();
+                req.headers_mut().insert("origin", ORIGIN.parse().unwrap());
+                let (mut socket, _) = client_async(req, client).await.unwrap();
+                socket
+                    .send(control(json!({"type":"auth", "data":"test-peer"})))
+                    .await
+                    .unwrap();
+                let _ = socket.next().await.unwrap().unwrap();
+                socket.send(frame).await.unwrap();
+                assert!(server.await.unwrap().is_err(), "{label} must be rejected");
+            }
+        });
+}
+
+#[test]
+fn times_out_a_stalled_handshake() {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (client, server) = duplex(8192);
+            let server = tokio::spawn(async move {
+                let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
+                bridge_ws::authenticate(&mut socket, None, TOKEN, Duration::from_millis(200)).await
+            });
+            let mut req = "ws://localhost:8015/".into_client_request().unwrap();
+            req.headers_mut().insert("origin", ORIGIN.parse().unwrap());
+            let (socket, _) = client_async(req, client).await.unwrap();
+            // The client stays connected but sends nothing: only the budget can end it.
+            assert!(server.await.unwrap().is_err());
+            drop(socket);
+        });
+}
+
+#[test]
 #[ignore = "requires VSCODE_VENDOR"]
 fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
     let vendor = PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
