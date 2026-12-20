@@ -102,7 +102,7 @@ impl Gallery {
                 // Stable total order so equal semantic versions stay adjacent.
                 .then_with(|| a.version.cmp(&b.version))
         });
-        entries.dedup_by(|a, b| a.key() == b.key() && version_cmp(&a.version, &b.version).is_eq());
+        entries.dedup_by(|a, b| a.key() == b.key() && a.version == b.version);
         Self { entries }
     }
 
@@ -236,7 +236,8 @@ impl Gallery {
             if version.is_some_and(|want| entry.version != want) {
                 continue;
             }
-            if best.is_none_or(|current| version_cmp(&entry.version, &current.version).is_gt()) {
+            // Match max_by's tie policy: the last equal maximum wins.
+            if best.is_none_or(|current| version_cmp(&entry.version, &current.version).is_ge()) {
                 best = Some(entry);
             }
         }

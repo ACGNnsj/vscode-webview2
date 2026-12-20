@@ -303,8 +303,11 @@
     catch { /* Revealing is best effort. */ }
   };
 
-  globalThis.__nativeOpenFolder = () => new Promise((resolve, reject) => {
+  globalThis.__nativeOpenFolder = options => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
+    const fields = typeof options === 'object' && options
+      ? { defaultUri: options.defaultUri, title: options.title }
+      : {};
     // A native modal picker has no renderer-side deadline; the page owns cancellation.
     large.set(id, { reply: (path, error) => {
       if (error) { reject(new Error(error)); return; }
@@ -317,7 +320,7 @@
         : slash.startsWith('/') ? slash : '/' + slash;
       resolve({ scheme: 'vscode-remote', authority, path: rooted });
     }, timer: 0 });
-    try { webview.postMessage(JSON.stringify(message('native-io-open-folder', { id }))); }
+    try { webview.postMessage(JSON.stringify(message('native-io-open-folder', { id, ...fields }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
   });
 

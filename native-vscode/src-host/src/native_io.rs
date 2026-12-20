@@ -22,7 +22,7 @@ use std::{
 };
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    WebMessageReceivedEventHandler,
+    NavigationStartingEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::{
     core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR},
@@ -703,7 +703,7 @@ impl NativeIo {
         webview: &WebView,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
         open_files: impl Fn(String, Value) + Send + 'static,
-        open_folder: impl Fn(String) + Send + 'static,
+        open_folder: impl Fn(String, Value) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
         update_request: impl Fn(String) + Send + 'static,
@@ -761,7 +761,7 @@ impl NativeIo {
                     return Ok(());
                 };
                 // A modal shell dialog must not run inside WebMessageReceived.
-                open_folder(id.to_owned());
+                open_folder(id.to_owned(), data.clone());
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
@@ -964,7 +964,13 @@ impl NativeIo {
             .as_str()
             .and_then(Self::local_path)
         {
-            if let Some(parent) = default.parent().filter(|dir| dir.is_dir()) {
+            // An open dialog's defaultUri may name the directory itself.
+            let folder = if default.is_dir() {
+                Some(default.as_path())
+            } else {
+                default.parent()
+            };
+            if let Some(parent) = folder.filter(|dir| dir.is_dir()) {
                 let folder = HSTRING::from(parent.to_string_lossy().as_ref());
                 // SAFETY: the parsed shell item is owned by this UI apartment.
                 if let Ok(item) =
@@ -1010,12 +1016,37 @@ impl NativeIo {
     fn select_folder(
         &self,
         controller: &ICoreWebView2Controller,
+        options: &Value,
     ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
         // SAFETY: App::user_event calls this on the WebView's UI apartment.
         let dialog: IFileOpenDialog =
             unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
         unsafe {
             dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+        }
+        if let Some(title) = options["title"].as_str() {
+            unsafe { dialog.SetTitle(&HSTRING::from(title))? };
+        }
+        if let Some(default) = options["defaultUri"]["path"]
+            .as_str()
+            .and_then(Self::local_path)
+        {
+            let folder = if default.is_dir() {
+                default
+            } else {
+                default.parent().unwrap_or(&default).to_path_buf()
+            };
+            if folder.is_dir() {
+                let path = HSTRING::from(folder.to_string_lossy().as_ref());
+                // SAFETY: the parsed shell item is owned by this UI apartment.
+                if let Ok(item) =
+                    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None) }
+                {
+                    unsafe { dialog.SetFolder(&item)? };
+                }
+            }
+        }
+        unsafe {
             let mut owner = Default::default();
             controller.ParentWindow(&mut owner)?;
             let shown = dialog.Show(Some(owner));
@@ -1644,13 +1675,32 @@ pub fn watch_navigation_completed(
     // SAFETY: Wry created the controller on this UI apartment; the handler runs
     // on the same apartment and only owns the callback.
     let core = unsafe { webview.controller().CoreWebView2()? };
+    // A close aborts whatever navigation was in flight, and that older
+    // navigation completes as cancelled after the about:blank one started.
+    // Only the latest started navigation can be the close itself.
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let latest = started.clone();
+    let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let mut id = 0u64;
+        if let Some(args) = args {
+            // SAFETY: WebView2 hands a live arguments object to its callback.
+            unsafe { args.NavigationId(&mut id)? };
+        }
+        latest.store(id, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: WebView2 keeps its own reference to the handler for the life of the webview.
+    unsafe { core.add_NavigationStarting(&starting, &mut token)? };
     let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
         let mut success = BOOL(0);
+        let mut id = 0u64;
         if let Some(args) = args {
             // SAFETY: WebView2 hands a live arguments object to its callback.
             unsafe { args.IsSuccess(&mut success)? };
+            unsafe { args.NavigationId(&mut id)? };
         }
-        if !success.as_bool() {
+        if !success.as_bool() && id == started.load(std::sync::atomic::Ordering::Relaxed) {
             cancelled();
         }
         Ok(())
@@ -1751,12 +1801,12 @@ impl Registration {
     }
 
     /// Shows the native folder picker on the UI thread (called from App::user_event).
-    pub fn pick_folder(&self) -> windows::core::Result<Option<PathBuf>> {
+    pub fn pick_folder(&self, options: &Value) -> windows::core::Result<Option<PathBuf>> {
         if !self.allowed_source()? {
             return Ok(None);
         }
         self.state
-            .select_folder(&self.controller)
+            .select_folder(&self.controller, options)
             .map_err(|error| io::Error::other(error.to_string()))
             .map_err(Into::into)
     }

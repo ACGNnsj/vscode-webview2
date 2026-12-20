@@ -119,7 +119,7 @@ enum AppEvent {
     Read(WindowId, LargeRead),
     OpenFiles(WindowId, String, serde_json::Value),
     SaveFile(WindowId, String, serde_json::Value),
-    OpenFolder(WindowId, String),
+    OpenFolder(WindowId, String, serde_json::Value),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
     CloseCancelled(WindowId),
@@ -587,8 +587,10 @@ impl App {
             },
             {
                 let events = self.events.clone();
-                move |request| {
-                    if let Err(error) = events.send_event(AppEvent::OpenFolder(id, request)) {
+                move |request, options| {
+                    if let Err(error) =
+                        events.send_event(AppEvent::OpenFolder(id, request, options))
+                    {
                         eprintln!("queue native folder dialog: {error}");
                     }
                 }
@@ -660,9 +662,9 @@ impl App {
 
     /// Switches the single backend to a new workspace folder, keeping the fixed
     /// origin so the Workbench retains its localStorage profiles.
-    fn open_folder(&self, id: WindowId, request: &str) {
+    fn open_folder(&self, id: WindowId, request: &str, options: &serde_json::Value) {
         let picked = match self.pages.get(&id) {
-            Some(page) => page.native_io.pick_folder(),
+            Some(page) => page.native_io.pick_folder(options),
             None => return,
         };
         let picked = match picked {
@@ -975,8 +977,8 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::OpenFolder(id, request) => {
-                self.open_folder(id, &request);
+            AppEvent::OpenFolder(id, request, options) => {
+                self.open_folder(id, &request, &options);
             }
             AppEvent::FolderSwitchTimeout(gen) => {
                 // ponytail: 60s covers a save dialog; the old backend keeps
@@ -1120,7 +1122,9 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::CloseCancelled(id) => {
                 if let Some(page) = self.pages.get_mut(&id) {
+                    // The vetoed navigation is gone; a confirmed close starts over.
                     page.closing = false;
+                    page.close_requested = None;
                 }
             }
             AppEvent::ClosedPage(id) => {

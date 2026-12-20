@@ -248,9 +248,13 @@ impl Snapshot {
         // The Workbench excludes these from watching too; indexing them would
         // exhaust the recovery budget. The live index update goes through here
         // as well, so the filter must live here, not only in the initial scan.
-        if key
-            .split('/')
-            .any(|segment| IGNORED_DIRECTORIES.contains(&segment))
+        // Only an ancestor directory is certainly ignored; the final segment
+        // is checked against the metadata below, since a file may share a name.
+        let segments: Vec<&str> = key.split('/').collect();
+        let (leaf, ancestors) = segments.split_last().expect("a key has one segment");
+        if ancestors
+            .iter()
+            .any(|segment| IGNORED_DIRECTORIES.contains(segment))
         {
             return Ok(());
         }
@@ -268,6 +272,9 @@ impl Snapshot {
             Err(error) => return Err(error),
         };
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(());
+        }
+        if metadata.is_dir() && IGNORED_DIRECTORIES.contains(leaf) {
             return Ok(());
         }
         if metadata.is_dir() {
