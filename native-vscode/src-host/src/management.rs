@@ -120,7 +120,82 @@ pub struct Event {
     pub channel: String,
     pub name: String,
     pub destination: Option<u32>,
+    /// The Workbench window session this event belongs to, when it has one.
+    pub session: Option<String>,
     pub body: Value,
+}
+
+/// Whether one event belongs to one subscription: the channel and name match,
+/// an explicit destination must be this subscription, and a session-tagged
+/// event only reaches subscriptions registered with that session.
+fn delivers(
+    event: &Event,
+    id: u32,
+    channel: &str,
+    name: &str,
+    destination: Option<u32>,
+    session: Option<&str>,
+) -> bool {
+    channel == event.channel
+        && name == event.name
+        && destination.is_none_or(|only| only == id)
+        && event
+            .session
+            .as_deref()
+            .is_none_or(|only| session == Some(only))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_event_reaches_only_its_own_subscription() {
+        let event = Event {
+            channel: "remoteFilesystem".into(),
+            name: "fileChange".into(),
+            destination: None,
+            session: Some("window-a".into()),
+            body: serde_json::json!([]).into(),
+        };
+        assert!(delivers(
+            &event,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            Some("window-a")
+        ));
+        assert!(!delivers(
+            &event,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            Some("window-b")
+        ));
+        assert!(!delivers(
+            &event,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            None
+        ));
+        // Untagged events keep the old broadcast behaviour.
+        let untagged = Event {
+            session: None,
+            ..event
+        };
+        assert!(delivers(
+            &untagged,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            None
+        ));
+    }
 }
 
 enum Incoming {
@@ -401,8 +476,10 @@ where
     let mut pending = Vec::new();
     let route = std::sync::Arc::new(route);
     let mut calls: tokio::task::JoinSet<(u32, Result<Option<Value>>)> = tokio::task::JoinSet::new();
-    let mut subscriptions: std::collections::HashMap<u32, (String, String, Option<u32>)> =
-        std::collections::HashMap::new();
+    let mut subscriptions: std::collections::HashMap<
+        u32,
+        (String, String, Option<u32>, Option<String>),
+    > = std::collections::HashMap::new();
     let mut forwarded_calls = std::collections::HashSet::new();
     let mut forwarded_events = std::collections::HashSet::new();
     let mut events_open = true;
@@ -442,11 +519,8 @@ where
             event = events.recv(), if events_open => {
                 match event {
                     Ok(event) => {
-                        for (&id, (channel, name, destination)) in &subscriptions {
-                            if *channel == event.channel
-                                && *name == event.name
-                                && destination.is_none_or(|d| d == id)
-                            {
+                        for (&id, (channel, name, destination, session)) in &subscriptions {
+                            if delivers(&event, id, channel, name, *destination, session.as_deref()) {
                                 let payload = reply(id, 204, Some(&event.body))
                                     .or_else(|error| error_response(id, error))?;
                                 socket.send(Message::Binary(enqueue(&mut outbox, &mut next_id, ack, &payload)?.into())).await?;
@@ -514,16 +588,26 @@ where
                                     Incoming::Call(id, Ok(_)) => Some((id, Error::other("management RPC concurrency limit exceeded"))),
                                     Incoming::Call(id, Err(error)) | Incoming::Listen(id, Err(error)) => Some((id, error)),
                                     Incoming::Listen(id, Ok((channel, name, params))) => {
+                                        // The Workbench tags its fileChange subscription with
+                                        // the window session; remember it so file events stay
+                                        // inside the window that watched them.
+                                        let session = if channel == "remoteFilesystem" && name == "fileChange" {
+                                            params.json().ok().and_then(|value| {
+                                                value.get(0).and_then(serde_json::Value::as_str).map(str::to_owned)
+                                            })
+                                        } else {
+                                            None
+                                        };
                                         if subscriptions.len() >= 256 && !subscriptions.contains_key(&id) {
                                             Some((id, Error::other("management subscription limit exceeded")))
                                         } else {
                                             match listen(&channel, &name, &params, id) {
                                                 Ok(Some(_)) => {
-                                                    subscriptions.insert(id, (channel, name, Some(id)));
+                                                    subscriptions.insert(id, (channel, name, Some(id), session));
                                                     None
                                                 }
                                                 Ok(None) => {
-                                                    subscriptions.insert(id, (channel, name, None));
+                                                    subscriptions.insert(id, (channel, name, None, session));
                                                     None
                                                 }
                                                 Err(error) => Some((id, error)),

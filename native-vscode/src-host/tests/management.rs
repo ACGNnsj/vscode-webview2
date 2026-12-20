@@ -241,6 +241,7 @@ async fn events_and_independent_calls_do_not_block_transport() {
                 channel: "test".into(),
                 name: "changed".into(),
                 destination: None,
+                session: None,
                 body: serde_json::json!({"v":1}).into(),
             })
             .unwrap();
@@ -277,6 +278,7 @@ async fn events_and_independent_calls_do_not_block_transport() {
                 channel: "test".into(),
                 name: "changed".into(),
                 destination: None,
+                session: None,
                 body: serde_json::json!({"v":2}).into(),
             })
             .unwrap();
@@ -286,6 +288,7 @@ async fn events_and_independent_calls_do_not_block_transport() {
                 channel: "test".into(),
                 name: "marker".into(),
                 destination: None,
+                session: None,
                 body: serde_json::json!({"v":3}).into(),
             })
             .unwrap();
