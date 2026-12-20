@@ -100,6 +100,8 @@ struct Page {
     webview: WebView,
     native_io: Registration,
     closing: bool,
+    // Survives a cancelled close: the confirmation can still complete later.
+    close_requested: Option<std::time::Instant>,
     maximized: bool,
     geometry: WindowGeometry,
 }
@@ -629,6 +631,7 @@ impl App {
                 webview,
                 native_io,
                 closing: false,
+                close_requested: None,
                 maximized: false,
                 geometry,
             },
@@ -647,8 +650,10 @@ impl App {
         // Let WebView2 run the Workbench beforeunload handlers and honor a veto.
         // A veto cancels the navigation, so a later close request retries here.
         page.closing = true;
+        page.close_requested = Some(std::time::Instant::now());
         if let Err(error) = page.webview.load_url("about:blank") {
             page.closing = false;
+            page.close_requested = None;
             eprintln!("close Workbench: {error}");
         }
     }
@@ -1119,7 +1124,13 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::ClosedPage(id) => {
-                if !self.pages.get(&id).is_some_and(|page| page.closing) {
+                // A cancelled close keeps its timestamp, so a confirmation that
+                // completes later still closes; a stale request expires.
+                let requested = self.pages.get(&id).is_some_and(|page| {
+                    page.close_requested
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+                });
+                if !requested {
                     return;
                 }
                 if let Some(page) = self.pages.get(&id) {

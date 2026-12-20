@@ -404,10 +404,13 @@ async fn proxy(
     };
     let body = Bytes::from(text);
     if bundle {
-        bundle_cache()
+        // A folder switch starts a new backend on a new upstream port; keep
+        // only the current bundle instead of accumulating one per switch.
+        let mut cache = bundle_cache()
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(upstream, body.clone());
+            .unwrap_or_else(|error| error.into_inner());
+        cache.clear();
+        cache.insert(upstream, body.clone());
     }
     Ok(Response::from_parts(parts, full(body)))
 }

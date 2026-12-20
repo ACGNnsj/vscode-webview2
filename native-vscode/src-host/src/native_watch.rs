@@ -236,13 +236,6 @@ impl Snapshot {
             let Some(name) = name.to_str().filter(|name| validate_name(name).is_ok()) else {
                 continue;
             };
-            // The Workbench excludes these from watching too; indexing them
-            // would exhaust the recovery budget on any real repository.
-            if item.file_type().is_ok_and(|kind| kind.is_dir())
-                && IGNORED_DIRECTORIES.contains(&name)
-            {
-                continue;
-            }
             self.scan_entry(&item.path(), format!("{prefix}{name}"), stop)?;
         }
         Ok(())
@@ -251,6 +244,15 @@ impl Snapshot {
     fn scan_entry(&mut self, path: &Path, key: String, stop: &AtomicBool) -> io::Result<()> {
         if stop.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
+        }
+        // The Workbench excludes these from watching too; indexing them would
+        // exhaust the recovery budget. The live index update goes through here
+        // as well, so the filter must live here, not only in the initial scan.
+        if key
+            .split('/')
+            .any(|segment| IGNORED_DIRECTORIES.contains(&segment))
+        {
+            return Ok(());
         }
         // ponytail: bound recovery to 16K paths and 128 directory levels. Larger trees retain live events.
         if (self.0.len() >= 16_384 && !self.0.contains_key(&key))

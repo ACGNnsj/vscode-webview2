@@ -118,8 +118,11 @@ pub async fn run(
     stop.send_replace(true);
     tasks.shutdown().await;
     // All upgraded sessions must drop their pipes and Job handles before returning.
-    let _drained =
-        tokio::time::timeout(Duration::from_secs(1), sessions.acquire_many_owned(16)).await??;
+    let _drained = tokio::time::timeout(
+        Duration::from_secs(1),
+        sessions.acquire_many_owned(MAX_SESSIONS as u32),
+    )
+    .await??;
     Ok(())
 }
 

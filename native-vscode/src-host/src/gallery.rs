@@ -99,8 +99,10 @@ impl Gallery {
             a.key()
                 .cmp(&b.key())
                 .then_with(|| version_cmp(&a.version, &b.version))
+                // Stable total order so equal semantic versions stay adjacent.
+                .then_with(|| a.version.cmp(&b.version))
         });
-        entries.dedup_by(|a, b| a.key() == b.key() && a.version == b.version);
+        entries.dedup_by(|a, b| a.key() == b.key() && version_cmp(&a.version, &b.version).is_eq());
         Self { entries }
     }
 
@@ -252,6 +254,9 @@ fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             Some((core, pre)) => (core, Some(pre)),
             None => (version, None),
         };
+        // Build metadata does not take part in precedence.
+        let core = core.split('+').next().unwrap_or(core);
+        let pre = pre.map(|pre| pre.split('+').next().unwrap_or(pre));
         let mut numbers: Vec<u64> = core
             .split('.')
             .map(|part| part.parse().unwrap_or(0))
@@ -365,6 +370,9 @@ mod tests {
         assert_eq!(version_cmp("1.2", "1.2.0"), Ordering::Equal);
         assert_eq!(version_cmp("2.0.0-beta.1", "2.0.0"), Ordering::Less);
         assert_eq!(version_cmp("2.0.0", "2.0.0-beta.1"), Ordering::Greater);
+        // Build metadata is ignored for precedence.
+        assert_eq!(version_cmp("1.2.3+build", "1.2.3"), Ordering::Equal);
+        assert_eq!(version_cmp("1.2.3+build", "1.2.2"), Ordering::Greater);
     }
 
     struct Temp(PathBuf);

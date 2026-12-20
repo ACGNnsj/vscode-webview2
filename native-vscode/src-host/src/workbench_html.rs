@@ -64,7 +64,7 @@ pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
             "unsupported native Workbench file-dialog seam",
         ));
     }
-    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder){let a=await globalThis.__nativeOpenFolder();return a?[L.revive(a)]:void 0}if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o.canSelectMany??!1);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
+    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder){let a=await globalThis.__nativeOpenFolder();return a?[L.revive(a)]:void 0}if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
 }
 
 /// File > Open Folder goes through `pickResource`, not `showOpenDialog`, so
