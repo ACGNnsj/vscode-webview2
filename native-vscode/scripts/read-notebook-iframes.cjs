@@ -16,8 +16,7 @@ const NESTED_BODY = `(() => {
 })()`;
 
 (async () => {
-  // NOSONAR: the endpoint is restricted to loopback http above.
-  const targets = (await (await fetch(endpoint.origin + '/json', { signal: AbortSignal.timeout(5000) })).json())
+  const targets = (await (await fetch(endpoint.origin + '/json', { signal: AbortSignal.timeout(5000) })).json()) // NOSONAR: endpoint restricted to loopback http above
     .filter(target => target.type === 'iframe' && target.webSocketDebuggerUrl);
   const bodies = [];
   for (const target of targets) {
