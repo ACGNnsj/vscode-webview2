@@ -9,17 +9,35 @@ const workspace = process.env.VSCODE_WORKSPACE;
 assert(workspace, 'Set VSCODE_WORKSPACE to a disposable test directory');
 const before = "function   hello(  name  )  {\nconsole.log(  'hi '+name  )\n}\nhello(  'world'  )\n";
 const expected = 'function hello(name) {\n  console.log("hi " + name);\n}\nhello("world");\n';
+const notebookMarker = 'native-notebook-ok';
+// The printed marker is assembled at runtime so a traceback that echoes the
+// source cannot satisfy the output assertions.
+const notebookFixture = (marker = notebookMarker) => {
+  const prefix = 'native-notebook-';
+  const rest = marker.startsWith(prefix) ? marker.slice(prefix.length) : marker;
+  return {
+    cells: [{ cell_type: 'code', execution_count: null, id: 'native-acceptance', metadata: {}, outputs: [], source: ['print("' + prefix + '" + "' + rest + '")'] }],
+    metadata: { kernelspec: { display_name: 'Python 3', language: 'python', name: 'python3' }, language_info: { name: 'python' } },
+    nbformat: 4, nbformat_minor: 5
+  };
+};
 const mode = process.argv[2] || 'smoke';
 // The openfolder mode alone can spend three minutes waiting for the window to switch.
-const RUN_BUDGET_MS = 300000;
+// The notebook mode also waits for a cold kernel start and a save/reopen cycle.
+const RUN_BUDGET_MS = mode === 'notebook' ? 600000 : 300000;
 if (mode === 'all') {
   runAll();
 } else if (mode === 'prepare') {
   fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
-  fs.writeFileSync(path.join(workspace, '.vscode/settings.json'), JSON.stringify({
+  const settings = {
     'editor.defaultFormatter': 'esbenp.prettier-vscode', 'editor.formatOnSave': false,
     'workbench.startupEditor': 'none', 'security.workspace.trust.enabled': false
-  }));
+  };
+  if (process.env.VSCODE_NOTEBOOK_PYTHON) {
+    settings['python.defaultInterpreterPath'] = process.env.VSCODE_NOTEBOOK_PYTHON.split(String.fromCharCode(92)).join('/');
+  }
+  fs.writeFileSync(path.join(workspace, '.vscode/settings.json'), JSON.stringify(settings));
+  fs.writeFileSync(path.join(workspace, 'notebook.ipynb'), JSON.stringify(notebookFixture(), null, 1));
   fs.writeFileSync(path.join(workspace, 'test.js'), before);
   const size = 50 * 1024 * 1024;
   const large = Buffer.alloc(size, 32);
@@ -61,9 +79,12 @@ function runAll() {
   }
   assert.match(process.env.VSCODE_HOST_PID, /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host (no native-vscode window found)');
   const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'window', 'openfolder'];
+  // The notebook mode needs an external kernel, so `all` only runs it when one
+  // was configured; otherwise its skip would be counted as a pass.
+  if (process.env.VSCODE_NOTEBOOK_PYTHON) modes.splice(modes.indexOf('openfolder'), 0, 'notebook');
   for (const m of modes) {
     console.log('== ' + m);
-    const r = spawnSync(process.execPath, [__filename, m], { stdio: 'inherit', timeout: 330000 });
+    const r = spawnSync(process.execPath, [__filename, m], { stdio: 'inherit', timeout: m === 'notebook' ? 640000 : 330000 });
     if (r.status !== 0) { console.error('all: mode ' + m + ' failed'); process.exit(1); }
   }
   console.log(JSON.stringify({ mode: 'all', passed: modes.length }));
@@ -103,6 +124,77 @@ async function main() {
       await page.locator('.editor-group-container.active .view-lines').first().click();
       await page.keyboard.press('Control+k');
       await page.keyboard.press('Enter'); // Keep the editor open so tab drag tests have two tabs.
+    };
+    // Notebook outputs render inside a separate out-of-process webview iframe,
+    // so the main DOM only sees an empty container. A helper process without
+    // this Playwright connection reads each iframe's nested content document.
+    const iframeBodiesOnce = () => {
+      const endpoint = process.env.VSCODE_CDP || 'http://127.0.0.1:9227';
+      const result = require('node:child_process').spawnSync(
+        process.execPath,
+        [path.join(__dirname, 'read-notebook-iframes.cjs'), endpoint],
+        { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+      const bodies = [];
+      if (result.status === 0) {
+        try { bodies.push(...JSON.parse(result.stdout.trim() || '[]')); }
+        catch { bodies.error = 'helper printed invalid JSON'; }
+      } else {
+        bodies.error = String(result.stderr || result.error?.message || 'helper failed').trim().split('\n').pop();
+      }
+      return bodies;
+    };
+    const waitForIframeText = async (text, timeout, exclude = new Set()) => {
+      const deadline = Date.now() + timeout;
+      let last = [];
+      while (Date.now() < deadline) {
+        last = iframeBodiesOnce();
+        const hit = last.find(body => !exclude.has(body.id) && body.body.includes(text));
+        if (hit) return hit;
+        await page.waitForTimeout(2000);
+      }
+      const seen = last.map(body => String(body.id).slice(0, 8) + '=' + JSON.stringify(body.body.slice(0, 60)));
+      throw Error('iframe text not found: ' + text + ' after ' + timeout + 'ms; seen ' + JSON.stringify(seen) + (last.error ? '; helper ' + last.error : ''));
+    };
+    const openNotebook = async file => {
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+p');
+      const input = page.locator('.quick-input-widget input:visible');
+      await input.fill(file);
+      const result = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: file }).first();
+      const listed = await result.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+      if (listed) {
+        await result.click();
+      } else {
+        await page.keyboard.press('Escape');
+        await page.locator('.explorer-viewlet .monaco-list-row').filter({ hasText: file }).first().dblclick();
+      }
+      await page.locator('.notebookOverlay').last().waitFor();
+      await page.waitForTimeout(1500);
+    };
+    const selectKernel = async () => {
+      const label = page.locator('.notebookOverlay .kernel-label:visible, .notebookOverlay [aria-label*="Select Kernel"]:visible').last();
+      const shown = await label.waitFor({ state: 'visible', timeout: 30000 }).then(() => true, () => false);
+      assert(shown, 'the notebook kernel picker is missing (install ms-python.python and ms-toolsai.jupyter)');
+      await label.click();
+      const pick = page.locator('.quick-input-widget .monaco-list-row');
+      const step = async (pattern, wait = 800) => {
+        const row = pick.filter({ hasText: pattern }).first();
+        const listed = await row.waitFor({ state: 'visible', timeout: 15000 }).then(() => true, () => false);
+        if (!listed) return false;
+        await row.click();
+        await page.waitForTimeout(wait);
+        return true;
+      };
+      await step(/Select Another Kernel/i);
+      await step(/Python Environments/i, 1200);
+      // The environment row carries the interpreter path; the venv folder name
+      // is not derivable from it (conda base, global installs, short layouts).
+      const python = path.resolve(process.env.VSCODE_NOTEBOOK_PYTHON);
+      const kernel = pick.filter({ hasText: python }).first();
+      const offered = await kernel.waitFor({ state: 'visible', timeout: 30000 }).then(() => true, () => false);
+      assert(offered, 'the kernel picker did not offer ' + python);
+      await kernel.click();
+      await page.waitForTimeout(5000);
     };
     const editor = page.locator('.editor-group-container.active .editor-instance');
     if (mode === 'watch') {
@@ -296,6 +388,61 @@ async function main() {
       }
       assert.match(fs.readFileSync(marker, 'utf8'), /ok/);
       console.log(JSON.stringify({ mode, terminals: count, marker: 'ok', errors }));
+      return;
+    }
+    if (mode === 'notebook') {
+      if (!process.env.VSCODE_NOTEBOOK_PYTHON) {
+        console.log(JSON.stringify({ mode, skipped: 'VSCODE_NOTEBOOK_PYTHON not set' }));
+        return;
+      }
+      // Each run gets a unique marker, so an output restored from an earlier
+      // run can never satisfy this run's assertions.
+      const marker = notebookMarker + '-' + process.pid;
+      fs.writeFileSync(path.join(workspace, 'notebook.ipynb'), JSON.stringify(notebookFixture(marker), null, 1));
+      // A restored dirty notebook from an aborted run keeps the startup close
+      // blocked behind a save dialog; answer it before opening the fixture.
+      await page.keyboard.press('Control+k');
+      await page.keyboard.press('w');
+      const discard = page.getByRole('button', { name: /Don't Save/ }).first();
+      try { await discard.waitFor({ timeout: 5000 }); await discard.click(); } catch { /* nothing to discard */ }
+      await openNotebook('notebook.ipynb');
+      await selectKernel();
+      // Drop any restored output before executing.
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+Shift+p');
+      await page.locator('.quick-input-widget input:visible').fill('>Notebook: Clear');
+      const clear = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /Clear.*Outputs/ }).first();
+      const clearListed = await clear.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+      if (clearListed) await clear.click(); else await page.keyboard.press('Escape');
+      await page.waitForTimeout(1000);
+      await page.locator('.notebookOverlay .view-lines').first().click();
+      await page.keyboard.press('Control+Shift+p');
+      await page.locator('.quick-input-widget input:visible').fill('>Notebook: Execute Cell');
+      await page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: 'Notebook: Execute Cell' }).first().click();
+      const rendered = await waitForIframeText(marker, 240000);
+      await page.keyboard.press('Control+s');
+      // The dirty flag can arrive after Ctrl+S, and the write can be observed
+      // mid-flight, so poll the file and ignore partial JSON.
+      const streamText = list => list
+        .filter(output => output.output_type === 'stream')
+        .map(output => Array.isArray(output.text) ? output.text.join('') : output.text || '')
+        .join('');
+      const saveDeadline = Date.now() + 20000;
+      let outputs = [];
+      for (;;) {
+        try {
+          outputs = JSON.parse(fs.readFileSync(path.join(workspace, 'notebook.ipynb'), 'utf8'))
+            .cells.flatMap(cell => cell.outputs || []);
+        } catch { /* the file is being rewritten */ }
+        if (streamText(outputs).trim() === marker || Date.now() > saveDeadline) break;
+        await page.waitForTimeout(500);
+      }
+      assert.equal(streamText(outputs).trim(), marker, 'the notebook output was not saved into the .ipynb');
+      await page.keyboard.press('Control+w');
+      await page.waitForTimeout(1000);
+      await openNotebook('notebook.ipynb');
+      await waitForIframeText(marker, 60000, new Set([rendered.id]));
+      console.log(JSON.stringify({ mode, executed: true, saved: true, reopened: true, errors }));
       return;
     }
     if (mode === 'openfolder') {
