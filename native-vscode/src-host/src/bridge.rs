@@ -8,6 +8,13 @@ use tokio::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Window cap shared with the desktop shell (`main.rs`).
+pub const MAX_WINDOWS: usize = 16;
+/// HTTP/1.1 keep-alive sockets: several per window plus asset requests.
+const MAX_CONNECTIONS: usize = 128;
+/// Two long-lived WebSockets per window.
+const MAX_SESSIONS: usize = MAX_WINDOWS * 2;
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     listener: TcpListener,
@@ -42,14 +49,16 @@ pub async fn run(
     )?)?;
     let product = Arc::new(product);
     let mut tasks = JoinSet::new();
-    let sessions = Arc::new(Semaphore::new(16));
+    // Each window keeps two long-lived WebSockets (management and the
+    // extension host) plus its HTTP connections, so the two limits differ.
+    let sessions = Arc::new(Semaphore::new(MAX_SESSIONS));
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error))=result { eprintln!("bridge task: {error}"); }
             }
-            accepted=listener.accept(), if tasks.len()<16 => {
+            accepted=listener.accept(), if tasks.len()<MAX_CONNECTIONS => {
                 let (io,_)=accepted?;
                 let vendor=vendor.clone();let script=signer_script.clone();let data=data.clone();let authority=authority.clone();
                 let stopped = stopped.clone(); let sessions = sessions.clone();
@@ -66,7 +75,7 @@ pub async fn run(
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
                             if *stopped.borrow() { return; }
-                            let Ok(_permit) = sessions.try_acquire_owned() else { return; };
+                            let Ok(_permit) = sessions.try_acquire_owned() else { eprintln!("bridge: WebSocket session limit reached"); return; };
                             let addon=vendor.join("vscode-server/node_modules/vsda");
                             let helper=addon.is_dir().then(|| {
                                 let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
@@ -109,8 +118,11 @@ pub async fn run(
     stop.send_replace(true);
     tasks.shutdown().await;
     // All upgraded sessions must drop their pipes and Job handles before returning.
-    let _drained =
-        tokio::time::timeout(Duration::from_secs(1), sessions.acquire_many_owned(16)).await??;
+    let _drained = tokio::time::timeout(
+        Duration::from_secs(1),
+        sessions.acquire_many_owned(MAX_SESSIONS as u32),
+    )
+    .await??;
     Ok(())
 }
 

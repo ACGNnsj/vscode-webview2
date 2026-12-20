@@ -33,7 +33,7 @@ async function main() {
   const bytes = new Uint8Array([0, 255, 128, 65]);
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
   const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [];
-  const pickerResults = [];
+  const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
   let released = 0, chunkedId, nextTimer = 1;
@@ -55,6 +55,10 @@ async function main() {
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
+        return;
+      }
+      if (data.kind === 'native-io-open-folder') {
+        webviewListeners.message({ data: { kind: 'native-io-open-folder-result', channel, id: data.id, path: folderResults.shift() } });
         return;
       }
       if (data.kind === 'native-io-read-next') {
@@ -122,6 +126,11 @@ async function main() {
   assert.deepEqual(await sandbox.__nativeOpenFiles(true), [root]);
   assert.equal(await sandbox.__nativeOpenFiles(false), undefined);
   assert.deepEqual(pickerCalls.map(call => call.multiple), [true, false]);
+  folderResults.push('D:\\work app\\project', undefined);
+  // The sandbox object has a different realm's prototype, so compare plain fields.
+  assert.deepEqual({ ...await sandbox.__nativeOpenFolder() },
+    { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/work app/project' });
+  assert.equal(await sandbox.__nativeOpenFolder(), undefined);
   const remoteListeners = new Set();
   let originalDisposals = 0;
   const original = {

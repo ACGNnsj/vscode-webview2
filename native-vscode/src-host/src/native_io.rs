@@ -21,10 +21,11 @@ use std::{
     time::UNIX_EPOCH,
 };
 use webview2_com::{
-    take_pwstr, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler,
+    take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::{
-    core::{w, Interface, HSTRING, PCWSTR, PWSTR},
+    core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR},
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
@@ -701,8 +702,8 @@ impl NativeIo {
         &self,
         webview: &WebView,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
-        open_files: impl Fn(String, bool) + Send + 'static,
-        open_folder: impl Fn(String) + Send + 'static,
+        open_files: impl Fn(String, Value) + Send + 'static,
+        open_folder: impl Fn(String, Value) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
         update_request: impl Fn(String) + Send + 'static,
@@ -748,7 +749,7 @@ impl NativeIo {
                 };
                 // A modal shell dialog must not run inside WebMessageReceived:
                 // WebView2 waits for this callback before continuing its UI work.
-                open_files(id.to_owned(), data["multiple"].as_bool().unwrap_or(false));
+                open_files(id.to_owned(), data.clone());
             } else if kind == "native-io-save-file" {
                 let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
                     return Ok(());
@@ -760,7 +761,7 @@ impl NativeIo {
                     return Ok(());
                 };
                 // A modal shell dialog must not run inside WebMessageReceived.
-                open_folder(id.to_owned());
+                open_folder(id.to_owned(), data.clone());
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
@@ -931,18 +932,56 @@ impl NativeIo {
     fn select_files(
         &self,
         controller: &ICoreWebView2Controller,
-        multiple: bool,
+        options: &Value,
     ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        let multiple = options["multiple"].as_bool().unwrap_or(false);
         // SAFETY: App::user_event calls this on the WebView's UI apartment.
         let dialog: IFileOpenDialog =
             unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
-        let mut options = FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
+        let mut mask = FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
         if multiple {
-            options |= FOS_ALLOWMULTISELECT;
+            mask |= FOS_ALLOWMULTISELECT;
+        }
+        unsafe {
+            dialog.SetOptions(mask)?;
+        }
+        if let Some(title) = options["title"].as_str() {
+            unsafe { dialog.SetTitle(&HSTRING::from(title))? };
+        }
+        let filters = dialog_filters(options);
+        if !filters.is_empty() {
+            let specs: Vec<COMDLG_FILTERSPEC> = filters
+                .iter()
+                .map(|(name, pattern)| COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(name.as_ptr()),
+                    pszSpec: PCWSTR(pattern.as_ptr()),
+                })
+                .collect();
+            // SAFETY: every name and pattern outlives the call in `filters`.
+            unsafe { dialog.SetFileTypes(&specs)? };
+        }
+        if let Some(default) = options["defaultUri"]["path"]
+            .as_str()
+            .and_then(Self::local_path)
+        {
+            // An open dialog's defaultUri may name the directory itself.
+            let folder = if default.is_dir() {
+                Some(default.as_path())
+            } else {
+                default.parent()
+            };
+            if let Some(parent) = folder.filter(|dir| dir.is_dir()) {
+                let folder = HSTRING::from(parent.to_string_lossy().as_ref());
+                // SAFETY: the parsed shell item is owned by this UI apartment.
+                if let Ok(item) =
+                    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&folder, None) }
+                {
+                    unsafe { dialog.SetFolder(&item)? };
+                }
+            }
         }
         let mut owner = Default::default();
         unsafe {
-            dialog.SetOptions(options)?;
             controller.ParentWindow(&mut owner)?;
             let shown = dialog.Show(Some(owner));
             if let Err(error) = shown {
@@ -977,12 +1016,37 @@ impl NativeIo {
     fn select_folder(
         &self,
         controller: &ICoreWebView2Controller,
+        options: &Value,
     ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
         // SAFETY: App::user_event calls this on the WebView's UI apartment.
         let dialog: IFileOpenDialog =
             unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
         unsafe {
             dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+        }
+        if let Some(title) = options["title"].as_str() {
+            unsafe { dialog.SetTitle(&HSTRING::from(title))? };
+        }
+        if let Some(default) = options["defaultUri"]["path"]
+            .as_str()
+            .and_then(Self::local_path)
+        {
+            let folder = if default.is_dir() {
+                default
+            } else {
+                default.parent().unwrap_or(&default).to_path_buf()
+            };
+            if folder.is_dir() {
+                let path = HSTRING::from(folder.to_string_lossy().as_ref());
+                // SAFETY: the parsed shell item is owned by this UI apartment.
+                if let Ok(item) =
+                    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None) }
+                {
+                    unsafe { dialog.SetFolder(&item)? };
+                }
+            }
+        }
+        unsafe {
             let mut owner = Default::default();
             controller.ParentWindow(&mut owner)?;
             let shown = dialog.Show(Some(owner));
@@ -1132,8 +1196,12 @@ impl NativeIo {
         if !path.starts_with(self.root.as_path()) && !granted {
             return Err(denied("reveal outside the selected workspace"));
         }
-        let mut argument: Vec<u16> = "/select,".encode_utf16().collect();
-        argument.extend(path.as_os_str().encode_wide());
+        // Explorer rejects the extended-length prefix, and an unquoted path
+        // with a space or comma loses its tail before /select sees it.
+        let shown = explorer_path(&path);
+        let mut argument: Vec<u16> = "/select,\"".encode_utf16().collect();
+        argument.extend(shown.as_os_str().encode_wide());
+        argument.push('"' as u16);
         argument.push(0);
         // SAFETY: the argument buffer is NUL-terminated and outlives the call.
         let code = unsafe {
@@ -1436,6 +1504,19 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
     }
 }
 
+/// Explorer does not accept the extended-length prefix that
+/// `GetFinalPathNameByHandleW` returns for local and UNC paths.
+fn explorer_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => path.to_path_buf(),
+    }
+}
+
 fn win_error(e: windows::core::Error) -> io::Error {
     let hr = e.code().0 as u32;
     if hr >> 16 == 0x8007 {
@@ -1585,6 +1666,50 @@ fn status(e: &io::Error) -> StatusCode {
     }
 }
 
+/// Reports a cancelled navigation (for example a beforeunload veto), so the
+/// caller can undo the closing state it set before navigating to about:blank.
+pub fn watch_navigation_completed(
+    webview: &WebView,
+    cancelled: impl Fn() + 'static,
+) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment; the handler runs
+    // on the same apartment and only owns the callback.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    // A close aborts whatever navigation was in flight, and that older
+    // navigation completes as cancelled after the about:blank one started.
+    // Only the latest started navigation can be the close itself.
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let latest = started.clone();
+    let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let mut id = 0u64;
+        if let Some(args) = args {
+            // SAFETY: WebView2 hands a live arguments object to its callback.
+            unsafe { args.NavigationId(&mut id)? };
+        }
+        latest.store(id, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: WebView2 keeps its own reference to the handler for the life of the webview.
+    unsafe { core.add_NavigationStarting(&starting, &mut token)? };
+    let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+        let mut success = BOOL(0);
+        let mut id = 0u64;
+        if let Some(args) = args {
+            // SAFETY: WebView2 hands a live arguments object to its callback.
+            unsafe { args.IsSuccess(&mut success)? };
+            unsafe { args.NavigationId(&mut id)? };
+        }
+        if !success.as_bool() && id == started.load(std::sync::atomic::Ordering::Relaxed) {
+            cancelled();
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: WebView2 keeps its own reference to the handler for the life of the webview.
+    unsafe { core.add_NavigationCompleted(&handler, &mut token) }
+}
+
 fn post(core: &ICoreWebView2, value: &Value) -> windows::core::Result<()> {
     // SAFETY: serialized JSON and live apartment-bound WebView2 instance.
     unsafe { core.PostWebMessageAsJson(&HSTRING::from(value.to_string())) }
@@ -1620,14 +1745,14 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub fn open_files(&self, id: &str, multiple: bool) -> windows::core::Result<()> {
+    pub fn open_files(&self, id: &str, options: Value) -> windows::core::Result<()> {
         let allowed = self.allowed_source()?;
         if !allowed {
             return Ok(());
         }
         let result = self
             .state
-            .select_files(&self.controller, multiple)
+            .select_files(&self.controller, &options)
             .and_then(|paths| {
                 let authority = self.state.origin.trim_start_matches("http://");
                 paths
@@ -1676,12 +1801,12 @@ impl Registration {
     }
 
     /// Shows the native folder picker on the UI thread (called from App::user_event).
-    pub fn pick_folder(&self) -> windows::core::Result<Option<PathBuf>> {
+    pub fn pick_folder(&self, options: &Value) -> windows::core::Result<Option<PathBuf>> {
         if !self.allowed_source()? {
             return Ok(None);
         }
         self.state
-            .select_folder(&self.controller)
+            .select_folder(&self.controller, options)
             .map_err(|error| io::Error::other(error.to_string()))
             .map_err(Into::into)
     }
@@ -1882,6 +2007,22 @@ mod tests {
                 dir
             }
         }
+    }
+
+    #[test]
+    fn strips_the_extended_length_prefix_for_explorer() {
+        assert_eq!(
+            explorer_path(Path::new(r"\\?\D:\work app\a.txt")),
+            PathBuf::from(r"D:\work app\a.txt")
+        );
+        assert_eq!(
+            explorer_path(Path::new(r"\\?\UNC\server\share\a.txt")),
+            PathBuf::from(r"\\server\share\a.txt")
+        );
+        assert_eq!(
+            explorer_path(Path::new(r"D:\plain.txt")),
+            PathBuf::from(r"D:\plain.txt")
+        );
     }
 
     #[test]

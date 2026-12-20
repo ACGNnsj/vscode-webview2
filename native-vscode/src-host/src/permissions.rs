@@ -9,6 +9,7 @@
 //! the whole policy.
 
 use webview2_com::{
+    take_pwstr,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
         COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
@@ -23,6 +24,7 @@ use webview2_com::{
     },
     PermissionRequestedEventHandler,
 };
+use windows::core::PWSTR;
 use wry::{WebView, WebViewExtWindows};
 
 pub const ENV: &str = "VSCODE_WEBVIEW2_PERMISSIONS";
@@ -150,9 +152,26 @@ fn configured() -> Policy {
     }
 }
 
+/// Only the Workbench's own origin is trusted. Webview content runs on
+/// subdomains of it, and a third-party frame must not inherit high-risk
+/// permissions just because it lives in the same WebView2.
+fn same_origin(uri: &str, origin: &str) -> bool {
+    fn parts(value: &str) -> Option<(&str, &str)> {
+        let (scheme, rest) = value.split_once("://")?;
+        Some((scheme, rest.split(['/', '?', '#']).next()?))
+    }
+    match (parts(uri), parts(origin)) {
+        (Some((scheme, host)), Some((origin_scheme, origin_host))) => {
+            scheme.eq_ignore_ascii_case(origin_scheme) && host.eq_ignore_ascii_case(origin_host)
+        }
+        _ => false,
+    }
+}
+
 /// Answers every permission request this webview raises, for its whole lifetime.
-pub fn install(webview: &WebView) -> windows::core::Result<()> {
+pub fn install(webview: &WebView, origin: &str) -> windows::core::Result<()> {
     let policy = configured();
+    let origin = origin.to_owned();
     // SAFETY: Wry created the controller on this UI apartment; the callback runs
     // on the same apartment and only reads its own owned policy.
     let core = unsafe { webview.controller().CoreWebView2()? };
@@ -163,7 +182,11 @@ pub fn install(webview: &WebView) -> windows::core::Result<()> {
         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
         // SAFETY: WebView2 hands a live arguments object to its own callback.
         unsafe { args.PermissionKind(&mut kind)? };
-        let state = if policy.allows(kind) {
+        let mut uri = PWSTR::null();
+        // SAFETY: same live object; the returned string is owned by us.
+        unsafe { args.Uri(&mut uri)? };
+        let requested = take_pwstr(uri);
+        let state = if same_origin(&requested, &origin) && policy.allows(kind) {
             COREWEBVIEW2_PERMISSION_STATE_ALLOW
         } else {
             COREWEBVIEW2_PERMISSION_STATE_DENY
@@ -180,6 +203,17 @@ pub fn install(webview: &WebView) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusts_only_the_workbench_origin() {
+        let origin = "http://localhost:51789";
+        assert!(same_origin("http://localhost:51789/", origin));
+        assert!(same_origin("http://LOCALHOST:51789/path?q=1", origin));
+        assert!(!same_origin("http://webview.localhost:51789/", origin));
+        assert!(!same_origin("http://localhost:51790/", origin));
+        assert!(!same_origin("https://localhost:51789/", origin));
+        assert!(!same_origin("", origin));
+    }
 
     #[test]
     fn denies_sensitive_kinds_without_configuration() {

@@ -209,7 +209,13 @@ pub fn url_encode(value: &str) -> String {
 /// Parse `file:line[:col]` the way upstream `parseLineAndColumnAware` does.
 pub fn parse_line_col(spec: &str) -> Option<(String, Option<u32>, Option<u32>)> {
     let trimmed = spec.trim_end_matches(char::from(58));
-    let i = trimmed.rfind(char::from(58))?;
+    if trimmed.is_empty() {
+        return None;
+    }
+    // A bare relative path has no line suffix and no drive colon.
+    let Some(i) = trimmed.rfind(char::from(58)) else {
+        return Some((trimmed.to_owned(), None, None));
+    };
     let (head, tail) = (&trimmed[..i], &trimmed[i + 1..]);
     if let Ok(line) = tail.parse::<u32>() {
         if let Some(j) = head.rfind(char::from(58)) {
@@ -263,7 +269,8 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
     };
     let (raw_path, line, col) = parse_line_col(raw)?;
     let mut decoded = percent_decode(&raw_path)?;
-    if decoded.is_empty() {
+    // A bare separator is a hostless link, not a file.
+    if decoded.is_empty() || decoded.trim_matches(|c| c == '/' || c == '\\').is_empty() {
         return None;
     }
     // `/D:/x` is a rooted drive path, not a drive-relative one.
@@ -557,6 +564,12 @@ mod tests {
             parse_line_col("C:/a/b.rs:42:"),
             Some(("C:/a/b.rs".into(), Some(42), None))
         );
+        // A relative path has no line suffix and no drive colon.
+        assert_eq!(
+            parse_line_col("foo.txt"),
+            Some(("foo.txt".into(), None, None))
+        );
+        assert_eq!(parse_line_col(""), None);
     }
     #[test]
     fn goto_payload_shape() {

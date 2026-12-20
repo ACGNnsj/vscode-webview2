@@ -100,6 +100,8 @@ struct Page {
     webview: WebView,
     native_io: Registration,
     closing: bool,
+    // Survives a cancelled close: the confirmation can still complete later.
+    close_requested: Option<std::time::Instant>,
     maximized: bool,
     geometry: WindowGeometry,
 }
@@ -115,11 +117,12 @@ enum Chrome {
 
 enum AppEvent {
     Read(WindowId, LargeRead),
-    OpenFiles(WindowId, String, bool),
+    OpenFiles(WindowId, String, serde_json::Value),
     SaveFile(WindowId, String, serde_json::Value),
-    OpenFolder(WindowId, String),
+    OpenFolder(WindowId, String, serde_json::Value),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
+    CloseCancelled(WindowId),
     FolderSwitchTimeout(u64),
     CliHandoff(
         cli::HandoffMode,
@@ -273,14 +276,16 @@ impl App {
         let scripts = self.update_scripts.clone();
         std::thread::spawn(move || {
             match native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION")) {
-                Some(update) => {
+                Ok(Some(update)) => {
                     let _ = proxy.send_event(AppEvent::Update(update));
                 }
-                None => {
-                    let _ = proxy.send_event(AppEvent::UpdateRequest(
-                        "check-failed:could not reach the release server or the manifest is invalid"
-                            .to_owned(),
-                    ));
+                // An empty update reaches the up-to-date branch of the handler.
+                Ok(None) => {
+                    let _ = proxy.send_event(AppEvent::Update(Update::default()));
+                }
+                Err(message) => {
+                    let _ = proxy
+                        .send_event(AppEvent::UpdateRequest(format!("check-failed:{message}")));
                 }
             }
         });
@@ -378,7 +383,7 @@ impl App {
             return false;
         }
         // ponytail: flat window cap; the Workbench itself only opens a handful.
-        if self.pages.len() >= 16 {
+        if self.pages.len() >= native_vscode_host::bridge::MAX_WINDOWS {
             eprintln!("ignore new window request: window limit reached");
             return false;
         }
@@ -466,7 +471,9 @@ impl App {
                         }
                         return false;
                     }
-                    return true;
+                    // Closing a page navigates it to about:blank. Every other
+                    // foreign target (file:, data:, ...) must stay out.
+                    return target == "about:blank";
                 }
                 match Self::open_intent(&target, &nav_authority, &nav_workspace) {
                     OpenIntent::Switch(_) => {
@@ -546,8 +553,20 @@ impl App {
         perf_mark("P4 build-done");
         // Chromium would otherwise show its own permission prompt for APIs
         // such as the Local Font Access API and leave the page pending.
-        if let Err(error) = native_vscode_host::permissions::install(&webview) {
+        if let Err(error) = native_vscode_host::permissions::install(&webview, origin) {
             eprintln!("answer WebView2 permission requests: {error}");
+        }
+        {
+            // A beforeunload veto cancels the about:blank navigation; without
+            // this the page would stay marked as closing forever.
+            let events = self.events.clone();
+            if let Err(error) =
+                native_vscode_host::native_io::watch_navigation_completed(&webview, move || {
+                    let _ = events.send_event(AppEvent::CloseCancelled(id));
+                })
+            {
+                eprintln!("watch Workbench navigation: {error}");
+            }
         }
         let native_io = match self.backend.native_io.attach(
             &webview,
@@ -559,9 +578,8 @@ impl App {
             },
             {
                 let events = self.events.clone();
-                move |request, multiple| {
-                    if let Err(error) =
-                        events.send_event(AppEvent::OpenFiles(id, request, multiple))
+                move |request, options| {
+                    if let Err(error) = events.send_event(AppEvent::OpenFiles(id, request, options))
                     {
                         eprintln!("queue native file dialog: {error}");
                     }
@@ -569,8 +587,10 @@ impl App {
             },
             {
                 let events = self.events.clone();
-                move |request| {
-                    if let Err(error) = events.send_event(AppEvent::OpenFolder(id, request)) {
+                move |request, options| {
+                    if let Err(error) =
+                        events.send_event(AppEvent::OpenFolder(id, request, options))
+                    {
                         eprintln!("queue native folder dialog: {error}");
                     }
                 }
@@ -613,6 +633,7 @@ impl App {
                 webview,
                 native_io,
                 closing: false,
+                close_requested: None,
                 maximized: false,
                 geometry,
             },
@@ -631,17 +652,19 @@ impl App {
         // Let WebView2 run the Workbench beforeunload handlers and honor a veto.
         // A veto cancels the navigation, so a later close request retries here.
         page.closing = true;
+        page.close_requested = Some(std::time::Instant::now());
         if let Err(error) = page.webview.load_url("about:blank") {
             page.closing = false;
+            page.close_requested = None;
             eprintln!("close Workbench: {error}");
         }
     }
 
     /// Switches the single backend to a new workspace folder, keeping the fixed
     /// origin so the Workbench retains its localStorage profiles.
-    fn open_folder(&self, id: WindowId, request: &str) {
+    fn open_folder(&self, id: WindowId, request: &str, options: &serde_json::Value) {
         let picked = match self.pages.get(&id) {
-            Some(page) => page.native_io.pick_folder(),
+            Some(page) => page.native_io.pick_folder(options),
             None => return,
         };
         let picked = match picked {
@@ -940,9 +963,9 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::OpenFiles(id, request, multiple) => {
+            AppEvent::OpenFiles(id, request, options) => {
                 if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.open_files(&request, multiple) {
+                    if let Err(error) = page.native_io.open_files(&request, options) {
                         eprintln!("native file dialog: {error}");
                     }
                 }
@@ -954,8 +977,8 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::OpenFolder(id, request) => {
-                self.open_folder(id, &request);
+            AppEvent::OpenFolder(id, request, options) => {
+                self.open_folder(id, &request, &options);
             }
             AppEvent::FolderSwitchTimeout(gen) => {
                 // ponytail: 60s covers a save dialog; the old backend keeps
@@ -1097,8 +1120,21 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 let _ = ack.send(());
             }
+            AppEvent::CloseCancelled(id) => {
+                if let Some(page) = self.pages.get_mut(&id) {
+                    // The vetoed navigation is gone; a confirmed close starts over.
+                    page.closing = false;
+                    page.close_requested = None;
+                }
+            }
             AppEvent::ClosedPage(id) => {
-                if !self.pages.get(&id).is_some_and(|page| page.closing) {
+                // The timestamp clears when the close is vetoed; it must not
+                // expire while the user still has the confirmation open.
+                let requested = self
+                    .pages
+                    .get(&id)
+                    .is_some_and(|page| page.close_requested.is_some());
+                if !requested {
                     return;
                 }
                 if let Some(page) = self.pages.get(&id) {
@@ -1359,7 +1395,8 @@ fn quote_arg(value: &str) -> String {
 /// Failures are silent on purpose — a broken registry must not block launch.
 fn register_vscode_protocol(data_root: &Path) {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
     };
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -1388,6 +1425,42 @@ fn register_vscode_protocol(data_root: &Path) {
         }
     };
     unsafe {
+        // Never take over an existing vscode:// registration (for example an
+        // installed official VS Code, whose OAuth callbacks would break).
+        let command_key: Vec<u16> = "Software\\Classes\\vscode\\shell\\open\\command"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut size = 0u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            command_key.as_ptr(),
+            std::ptr::null(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        ) == 0
+            && size > 2
+        {
+            let mut data = vec![0u16; (size as usize).div_ceil(2)];
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                command_key.as_ptr(),
+                std::ptr::null(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut size,
+            ) == 0
+            {
+                let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+                let existing = String::from_utf16_lossy(&data[..len]);
+                if !existing.is_empty() && existing != command {
+                    return;
+                }
+            }
+        }
         let subkey_w: Vec<u16> = "Software\\Classes\\vscode"
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -1570,7 +1643,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let check_vendor = update_vendor.clone();
         let check_scripts = update_scripts.clone();
         std::thread::spawn(move || {
-            if let Some(update) = native_vscode_host::update::check(
+            // Startup stays silent: no update and a failed check are the same here.
+            if let Ok(Some(update)) = native_vscode_host::update::check(
                 &check_vendor,
                 &check_scripts,
                 env!("CARGO_PKG_VERSION"),

@@ -21,6 +21,18 @@ use tokio::{net::TcpStream, time::timeout};
 type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
+/// The vendor tree is read-only for the process lifetime, so the rewritten
+/// Workbench bundle is computed once per upstream and shared by every reload
+/// and window. The upstream key keeps separate servers in one process apart.
+static BUNDLE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, Bytes>>,
+> = std::sync::OnceLock::new();
+
+fn bundle_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, Bytes>> {
+    BUNDLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// The upstream is a loopback VS Code server, but on a cold start it is busy
 /// loading the workbench and its extensions, so a large asset (the 25 MB
 /// workbench bundle, the 6 MB TypeScript worker script) can need more than a
@@ -276,6 +288,29 @@ async fn proxy(
         && public_host == authority;
     let rewrite =
         bundle || manifest || !head && req.uri().path() == "/" && public_host == authority;
+    if bundle {
+        let cached = bundle_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&upstream)
+            .cloned();
+        if let Some(cached) = cached {
+            let mut response = Response::new(if head {
+                full(Bytes::new())
+            } else {
+                full(cached)
+            });
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("text/javascript; charset=utf-8"),
+            );
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            return Ok(response);
+        }
+    }
     if fs_nls {
         let mut response = Response::new(if head {
             full(Bytes::new())
@@ -367,7 +402,19 @@ async fn proxy(
             workspace,
         )?
     };
-    Ok(Response::from_parts(parts, full(text)))
+    let body = Bytes::from(text);
+    if bundle {
+        // A folder switch starts a new backend on a new upstream port; bound
+        // the map instead of accumulating one bundle per switch.
+        let mut cache = bundle_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !cache.contains_key(&upstream) && cache.len() >= 4 {
+            cache.clear();
+        }
+        cache.insert(upstream, body.clone());
+    }
+    Ok(Response::from_parts(parts, full(body)))
 }
 
 fn rewrite_fs_manifest(text: &str) -> Result<String, ErrorBox> {

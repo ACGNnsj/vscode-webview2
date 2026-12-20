@@ -22,7 +22,8 @@ use windows_sys::Win32::{
         FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
         FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     },
     System::{
         Threading::CreateEventW,
@@ -35,6 +36,8 @@ pub(crate) type Changes = Vec<(String, u8)>;
 pub(crate) struct Watch {
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
+    // Kept open so Drop can cancel the pending directory read by handle.
+    cancel: Arc<File>,
 }
 
 impl Watch {
@@ -45,11 +48,15 @@ impl Watch {
     ) -> io::Result<Self> {
         let directory = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            // Deletion is how editors and build tools replace files; without
+            // FILE_SHARE_DELETE the handle blocks their deletes and renames.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
             )
             .open(root)?;
+        let directory = Arc::new(directory);
+        let cancel = directory.clone();
         // SAFETY: a successful call returns a uniquely owned event handle.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
@@ -70,6 +77,7 @@ impl Watch {
         Ok(Self {
             stop,
             task: Some(task),
+            cancel,
         })
     }
 }
@@ -77,13 +85,17 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Wake the pending ReadDirectoryChangesW now instead of waiting for
+        // its 100 ms poll timeout; the handle outlives the join below.
+        // SAFETY: `cancel` keeps the directory handle open until the thread ends.
+        unsafe { CancelIoEx(self.cancel.as_raw_handle(), std::ptr::null_mut()) };
         let _ = self.task.take().unwrap().join();
     }
 }
 
 fn watch(
     root: &Path,
-    file: File,
+    file: Arc<File>,
     event: OwnedHandle,
     recursive: bool,
     stop: &AtomicBool,
@@ -196,6 +208,16 @@ enum Entry {
     File(u64, u64, u64),
 }
 
+/// Heavy directories the Workbench watcher excludes by default.
+const IGNORED_DIRECTORIES: [&str; 6] = [
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
 #[derive(Default)]
 struct Snapshot(BTreeMap<String, Entry>);
 
@@ -223,13 +245,18 @@ impl Snapshot {
         if stop.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        // ponytail: bound recovery to 16K paths and 128 directory levels. Larger trees retain live events.
-        if (self.0.len() >= 16_384 && !self.0.contains_key(&key))
-            || key.bytes().filter(|&c| c == b'/').count() >= 128
+        // The Workbench excludes these from watching too; indexing them would
+        // exhaust the recovery budget. The live index update goes through here
+        // as well, so the filter must live here, not only in the initial scan.
+        // Only an ancestor directory is certainly ignored; the final segment
+        // is checked against the metadata below, since a file may share a name.
+        let segments: Vec<&str> = key.split('/').collect();
+        let (leaf, ancestors) = segments.split_last().expect("a key has one segment");
+        if ancestors
+            .iter()
+            .any(|segment| IGNORED_DIRECTORIES.contains(segment))
         {
-            return Err(io::Error::other(
-                "workspace watch recovery index limit reached",
-            ));
+            return Ok(());
         }
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -238,6 +265,19 @@ impl Snapshot {
         };
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(());
+        }
+        // Exclusions come before the budget: an ignored directory must not
+        // consume the last slot and disable recovery.
+        if metadata.is_dir() && IGNORED_DIRECTORIES.contains(leaf) {
+            return Ok(());
+        }
+        // ponytail: bound recovery to 16K paths and 128 directory levels. Larger trees retain live events.
+        if (self.0.len() >= 16_384 && !self.0.contains_key(&key))
+            || key.bytes().filter(|&c| c == b'/').count() >= 128
+        {
+            return Err(io::Error::other(
+                "workspace watch recovery index limit reached",
+            ));
         }
         if metadata.is_dir() {
             if self.0.get(&key) != Some(&Entry::Directory) {

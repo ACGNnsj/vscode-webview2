@@ -98,6 +98,8 @@ impl Gallery {
         entries.sort_by(|a, b| {
             a.key()
                 .cmp(&b.key())
+                .then_with(|| version_cmp(&a.version, &b.version))
+                // Stable total order so equal semantic versions stay adjacent.
                 .then_with(|| a.version.cmp(&b.version))
         });
         entries.dedup_by(|a, b| a.key() == b.key() && a.version == b.version);
@@ -148,9 +150,9 @@ impl Gallery {
             let latest = members
                 .iter()
                 .copied()
-                .max_by(|a, b| a.version.cmp(&b.version))
+                .max_by(|a, b| version_cmp(&a.version, &b.version))
                 .expect("group is non-empty");
-            if exclude_unpublished && latest.version.contains('-') {
+            if exclude_unpublished && is_prerelease(&latest.version) {
                 continue;
             }
             if !id_filter.is_empty() && !key.eq_ignore_ascii_case(&id_filter) {
@@ -234,7 +236,8 @@ impl Gallery {
             if version.is_some_and(|want| entry.version != want) {
                 continue;
             }
-            if best.is_none_or(|current| entry.version > current.version) {
+            // Match max_by's tie policy: the last equal maximum wins.
+            if best.is_none_or(|current| version_cmp(&entry.version, &current.version).is_ge()) {
                 best = Some(entry);
             }
         }
@@ -243,14 +246,52 @@ impl Gallery {
     }
 }
 
+/// True when the version has a prerelease part; build metadata is ignored.
+fn is_prerelease(version: &str) -> bool {
+    version.split('+').next().unwrap_or(version).contains('-')
+}
+
+/// Marketplace versions are dotted numbers with an optional prerelease. A
+/// plain string compare ranks "9.9.0" above "12.4.0", so compare numerically
+/// and rank a prerelease below its release.
+fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(version: &str) -> (Vec<u64>, Option<&str>) {
+        // Build metadata does not take part in precedence, and it may itself
+        // contain a hyphen, so strip it before looking for a prerelease.
+        let version = version.split('+').next().unwrap_or(version);
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
+        let mut numbers: Vec<u64> = core
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect();
+        while numbers.len() > 1 && numbers.last() == Some(&0) {
+            numbers.pop();
+        }
+        (numbers, pre)
+    }
+    let (a_numbers, a_pre) = split(a);
+    let (b_numbers, b_pre) = split(b);
+    a_numbers
+        .cmp(&b_numbers)
+        .then_with(|| match (a_pre, b_pre) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(a), Some(b)) => a.cmp(b),
+        })
+}
+
 fn raw_extension(members: &[&Entry], authority: &str, include_versions: bool) -> Value {
     let latest = members
         .iter()
         .copied()
-        .max_by(|a, b| a.version.cmp(&b.version))
+        .max_by(|a, b| version_cmp(&a.version, &b.version))
         .expect("group is non-empty");
     let mut versions: Vec<&Entry> = members.to_vec();
-    versions.sort_by(|a, b| b.version.cmp(&a.version));
+    versions.sort_by(|a, b| version_cmp(&b.version, &a.version));
     let chosen: Vec<&Entry> = if include_versions {
         versions
     } else {
@@ -326,6 +367,19 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    fn orders_versions_numerically() {
+        use std::cmp::Ordering;
+        assert_eq!(version_cmp("12.4.0", "9.9.0"), Ordering::Greater);
+        assert_eq!(version_cmp("1.10.0", "1.9.0"), Ordering::Greater);
+        assert_eq!(version_cmp("1.2", "1.2.0"), Ordering::Equal);
+        assert_eq!(version_cmp("2.0.0-beta.1", "2.0.0"), Ordering::Less);
+        assert_eq!(version_cmp("2.0.0", "2.0.0-beta.1"), Ordering::Greater);
+        // Build metadata is ignored for precedence.
+        assert_eq!(version_cmp("1.2.3+build", "1.2.3"), Ordering::Equal);
+        assert_eq!(version_cmp("1.2.3+build", "1.2.2"), Ordering::Greater);
+    }
 
     struct Temp(PathBuf);
 
