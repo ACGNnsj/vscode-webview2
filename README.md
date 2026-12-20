@@ -1,1 +1,76 @@
 # vscode-webview2
+
+在 Windows 上用 WebView2 承载官方 VS Code Web Workbench 的原生桌面外壳。Rust 宿主(`native-vscode`)负责窗口、文件系统、终端与扩展宿主,WebView2 只负责渲染 Workbench。
+
+## 特性
+
+- 原生窗口:无边框、可拖动、最大化/还原、四边缩放,并记住窗口大小与位置。
+- 原生文件通道:工作区读写直接走 Rust;超过 64 KiB 的读取使用只读 SharedBuffer,单文件上限 64 MiB。
+- 官方扩展宿主:运行官方 Node Extension Host,支持扩展安装/卸载/版本切换、profile 和本地扩展市场。
+- 集成终端:官方 pty 宿主,经原生通道转发。
+- 工作区监听:磁盘改动实时同步;`fileChange` 事件按窗口 session 隔离。
+- 多窗口:单实例交接,最多 16 个窗口;`vscode://` 链接交给已运行实例,已有其他 `vscode://` 注册时不覆盖。
+- 权限默认收紧:摄像头、麦克风、定位、MIDI、其他传感器默认拒绝,且只信任 Workbench 主 Origin。
+- 窗口/工作区状态原子保存;更新检查区分「已是最新」与失败。
+
+## 架构
+
+```
+WebView2 (官方 Web Workbench)
+        │  HTTP / WebSocket
+        ▼
+Rust 宿主 (src-host) ── bridge ── 官方 Node Extension Host
+        │
+        └── 原生文件 / 终端 / 窗口
+```
+
+`native-vscode/scripts/serve-web.cjs` 通过 vscode-test-web 提供静态 Workbench;Rust 在 HTTP 响应中重写固定版本的 Workbench 接缝(找不到唯一匹配就拒绝加载),并代理上游请求。
+
+## 上游版本
+
+VS Code 1.151.1(commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`),Node 24.22.3。版本固定在 `native-vscode/runtime-manifest.json` 与 `native-vscode/scripts/build-native.cjs`。
+
+## 环境要求
+
+Windows 10/11 x64、WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell,以及 Windows 自带的 `tar.exe`。
+
+## 快速开始
+
+构建并启动便携目录:
+
+```powershell
+node native-vscode/scripts/build-native.cjs
+& native-vscode/dist/native-vscode.exe D:\work\my-project
+```
+
+首次运行用启动器安装并校验 Prettier 扩展:
+
+```powershell
+& native-vscode/dist/launch.cmd D:\work\my-project
+```
+
+源码开发与环境变量覆盖(`VSCODE_VENDOR`、`VSCODE_REFERENCE`、`VSCODE_WORKSPACE`)见 [native-vscode/README.md](native-vscode/README.md)。
+
+## 数据目录
+
+可写状态集中在数据根(默认 EXE 同级的 `.srv-data`),可用 `VSCODE_DATA` 指定,runtime 保持只读;目录布局见 native README。
+
+## 测试
+
+```powershell
+cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml
+cargo clippy --locked --manifest-path native-vscode/src-host/Cargo.toml --all-targets -- -D warnings
+```
+
+JS 协议测试与真机 UI 验收(需要调试端口与一次性工作区)见 [native-vscode/README.md](native-vscode/README.md) 的「验收」一节。
+
+## 文档
+
+- [native-vscode/README.md](native-vscode/README.md):构建、运行、数据目录、权限、验收
+- [docs/](docs/):设计文档与计划
+- [CHANGELOG.md](CHANGELOG.md):版本变更
+- [AGENTS.md](AGENTS.md):agent 约定
+
+## 许可证
+
+本仓库代码为 MIT(见 [LICENSE](LICENSE))。内嵌的 VS Code Web/Server 产物为 MIT,但官方预编译 Server 的再分发条款另有限制,见 [docs/vscode-payload-license.md](docs/vscode-payload-license.md)。

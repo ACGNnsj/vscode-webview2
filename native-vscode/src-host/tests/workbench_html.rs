@@ -38,6 +38,19 @@ fn rewrites_only_workbench_configuration() {
         settings["productConfiguration"]["extensionEnabledApiProposals"]["ms-toolsai.jupyter"],
         serde_json::json!(["notebookKernelSource"])
     );
+    // The About dialog names this product, not the embedded OSS build.
+    assert_eq!(
+        settings["productConfiguration"]["nameLong"],
+        "Native VS Code"
+    );
+    assert_eq!(
+        settings["productConfiguration"]["nameShort"],
+        "Native VS Code"
+    );
+    assert_eq!(
+        settings["productConfiguration"]["reportIssueUrl"],
+        "https://github.com/ACGNnsj/vscode-webview2/issues"
+    );
     let configured = workbench_html::rewrite_native(
         html,
         "localhost:8012",
