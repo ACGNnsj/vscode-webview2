@@ -79,7 +79,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
     expected_port.store(port, std::sync::atomic::Ordering::SeqCst);
     let authority = format!("localhost:{port}");
     let proxy = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (io, _) = bridge.accept().await.unwrap();
             workbench_http::serve_with_upgrade(
                 io,
@@ -98,6 +98,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let bundle = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
+        let mut bundle_etag = String::new();
         for (method, path, expected) in [
             ("GET", "/", "/d:/Native Workspace"),
             ("GET", "/asset.js?x=1", "asset bytes"),
@@ -127,14 +128,39 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                     assert!(body.contains("globalThis.__nativeConnectionToken"), "{response}");
                 }
                 let headers = headers.to_ascii_lowercase();
-                assert!(headers.contains("cache-control: no-store"), "{response}");
-                assert!(!headers.contains("etag:"), "{response}");
+                assert!(headers.contains("cache-control: no-cache"), "{response}");
+                assert!(headers.contains("etag:"), "{response}");
+                if method == "GET" {
+                    bundle_etag = headers
+                        .split("\r\n")
+                        .find(|line| line.starts_with("etag:"))
+                        .unwrap()
+                        .split_once(':')
+                        .unwrap()
+                        .1
+                        .trim()
+                        .to_owned();
+                }
                 if method == "HEAD" {
-                    assert!(!headers.contains("content-length:"), "{response}");
+                    assert!(headers.contains("content-length:"), "{response}");
                     assert!(body.is_empty(), "{response}");
                 }
             }
         }
+        // A revalidation with the cached tag answers 304 without an upstream hop.
+        let mut io = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        io.write_all(
+            format!(
+                "GET {bundle} HTTP/1.1\r\nHost: localhost:{port}\r\nIf-None-Match: {bundle_etag}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut response = String::new();
+        io.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 304"), "{response}");
+        assert!(response.split_once("\r\n\r\n").unwrap().1.is_empty(), "{response}");
         proxy.await.unwrap();
         task.await.unwrap();
     })

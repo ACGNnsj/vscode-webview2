@@ -124,6 +124,28 @@ pub fn download(vendor: &Path, scripts: &Path, directory: &Path, current: &str) 
     })
 }
 
+/// Whether `file` is strictly inside `directory`. Windows paths compare
+/// case-insensitively, and the helper may spell the drive differently.
+fn path_within(file: &Path, directory: &Path) -> bool {
+    let mut rest = file.components();
+    for expected in directory.components() {
+        let Some(actual) = rest.next() else {
+            return false;
+        };
+        let same = if cfg!(windows) {
+            actual
+                .as_os_str()
+                .eq_ignore_ascii_case(expected.as_os_str())
+        } else {
+            actual == expected
+        };
+        if !same {
+            return false;
+        }
+    }
+    rest.next().is_some()
+}
+
 /// Reads the helper's download answer. Only a verified artifact inside the
 /// download directory counts.
 fn parse_download(text: &str, directory: &Path) -> Option<Updated> {
@@ -131,7 +153,7 @@ fn parse_download(text: &str, directory: &Path) -> Option<Updated> {
     // The helper names the artifact; never trust it outside the download dir.
     let directory = std::path::absolute(directory).ok()?;
     let file = std::path::absolute(value.get("file")?.as_str()?).ok()?;
-    if file == directory || !file.starts_with(&directory) {
+    if !path_within(&file, &directory) {
         return None;
     }
     let sha256 = value.get("sha256")?.as_str()?.to_owned();
@@ -303,6 +325,17 @@ mod tests {
             Path::new(r"C:\dl")
         )
         .is_none());
+    }
+
+    #[test]
+    fn download_paths_compare_like_windows() {
+        #[cfg(windows)]
+        assert!(path_within(Path::new(r"C:\DL\x.zip"), Path::new(r"c:\dl")));
+        assert!(!path_within(Path::new(r"C:\dl"), Path::new(r"C:\dl")));
+        assert!(!path_within(
+            Path::new(r"C:\dl2\x.zip"),
+            Path::new(r"C:\dl")
+        ));
     }
 
     #[test]

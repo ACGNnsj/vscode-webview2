@@ -7,6 +7,7 @@ use hyper::{
     Method, Request, Response, StatusCode, Uri,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
+use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
     error::Error,
@@ -21,15 +22,21 @@ use tokio::{net::TcpStream, time::timeout};
 type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
+#[derive(Clone)]
+struct CachedBundle {
+    body: Bytes,
+    etag: String,
+}
+
 /// The vendor tree is read-only for the process lifetime, so the rewritten
 /// Workbench bundle is computed once per upstream and shared by every reload
 /// and window. The upstream key keeps separate servers in one process apart.
 static BUNDLE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, Bytes>>,
+    std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, CachedBundle>>,
 > = std::sync::OnceLock::new();
 
 fn bundle_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, Bytes>> {
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, CachedBundle>> {
     BUNDLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -207,7 +214,8 @@ async fn proxy(
                         name,
                         version,
                         *req.method() == Method::HEAD,
-                    ));
+                    )
+                    .await);
                 }
             }
         }
@@ -222,7 +230,7 @@ async fn proxy(
         (public_host == authority || public_host == resource_host)
             && is_remote_resource_path(req.uri().path())
     }) {
-        return Ok(serve_remote_resource(&req, root));
+        return Ok(serve_remote_resource(&req, root).await);
     }
     if let Some(script) = extension.filter(|_| {
         public_host == authority
@@ -295,18 +303,44 @@ async fn proxy(
             .get(&upstream)
             .cloned();
         if let Some(cached) = cached {
-            let mut response = Response::new(if head {
+            // The browser may revalidate instead of refetching the whole bundle.
+            let not_modified = req
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    value
+                        .split(',')
+                        .any(|candidate| candidate.trim() == cached.etag)
+                });
+            let mut response = Response::new(if not_modified || head {
                 full(Bytes::new())
             } else {
-                full(cached)
+                full(cached.body.clone())
             });
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/javascript; charset=utf-8"),
-            );
-            response.headers_mut().insert(
+            if not_modified {
+                *response.status_mut() = StatusCode::NOT_MODIFIED;
+            }
+            let headers = response.headers_mut();
+            if !not_modified {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("text/javascript; charset=utf-8"),
+                );
+                if head {
+                    headers.insert(
+                        header::CONTENT_LENGTH,
+                        header::HeaderValue::from_str(&cached.body.len().to_string())
+                            .unwrap_or_else(|_| header::HeaderValue::from_static("0")),
+                    );
+                }
+            }
+            if let Ok(etag) = header::HeaderValue::from_str(&cached.etag) {
+                headers.insert(header::ETAG, etag);
+            }
+            headers.insert(
                 header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
+                header::HeaderValue::from_static("no-cache"),
             );
             return Ok(response);
         }
@@ -404,6 +438,7 @@ async fn proxy(
     };
     let body = Bytes::from(text);
     if bundle {
+        let etag = format!("\"{:x}\"", Sha256::digest(&body));
         // A folder switch starts a new backend on a new upstream port; bound
         // the map instead of accumulating one bundle per switch.
         let mut cache = bundle_cache()
@@ -412,7 +447,20 @@ async fn proxy(
         if !cache.contains_key(&upstream) && cache.len() >= 4 {
             cache.clear();
         }
-        cache.insert(upstream, body.clone());
+        cache.insert(
+            upstream,
+            CachedBundle {
+                body: body.clone(),
+                etag: etag.clone(),
+            },
+        );
+        if let Ok(value) = header::HeaderValue::from_str(&etag) {
+            parts.headers.insert(header::ETAG, value);
+        }
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache"),
+        );
     }
     Ok(Response::from_parts(parts, full(body)))
 }
@@ -484,7 +532,7 @@ fn resource_relative_path(root: &Path, requested: &str) -> Option<PathBuf> {
         .then(|| relative.to_owned())
 }
 
-fn serve_gallery_vsix(
+async fn serve_gallery_vsix(
     gallery: &crate::gallery::Gallery,
     publisher: &str,
     name: &str,
@@ -495,7 +543,11 @@ fn serve_gallery_vsix(
         return reply(StatusCode::NOT_FOUND, "Gallery VSIX not found");
     };
     const MAX_VSIX_BYTES: u64 = 64 * 1024 * 1024;
-    let Ok(metadata) = fs::metadata(&path) else {
+    let metadata = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || fs::metadata(path)).await
+    };
+    let Ok(Ok(metadata)) = metadata else {
         return reply(StatusCode::NOT_FOUND, "Gallery VSIX not found");
     };
     if !metadata.is_file() || metadata.len() > MAX_VSIX_BYTES {
@@ -504,8 +556,8 @@ fn serve_gallery_vsix(
     if head {
         return Response::new(full(Bytes::new()));
     }
-    match fs::read(&path) {
-        Ok(bytes) => {
+    match tokio::task::spawn_blocking(move || fs::read(path)).await {
+        Ok(Ok(bytes)) => {
             let mut response = Response::new(full(Bytes::from(bytes)));
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -513,11 +565,11 @@ fn serve_gallery_vsix(
             );
             response
         }
-        Err(_) => reply(StatusCode::NOT_FOUND, "Gallery VSIX not found"),
+        _ => reply(StatusCode::NOT_FOUND, "Gallery VSIX not found"),
     }
 }
 
-fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body> {
+async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body> {
     let Some(path) = req.uri().query().and_then(query_path) else {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -548,18 +600,24 @@ fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response<Body>
     let bytes = if req.method() == Method::HEAD {
         Bytes::new()
     } else {
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        if file
-            .take(MAX_RESOURCE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
+        let capacity = metadata.len() as usize;
+        let limit = MAX_RESOURCE_BYTES + 1;
+        // A resource can be tens of megabytes; keep it off the async runtime.
+        match tokio::task::spawn_blocking(move || {
+            let mut bytes = Vec::with_capacity(capacity);
+            let read = file.take(limit).read_to_end(&mut bytes);
+            (read, bytes)
+        })
+        .await
         {
-            return reply(StatusCode::NOT_FOUND, "Remote resource not found");
+            Ok((Ok(_), bytes)) => {
+                if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+                    return reply(StatusCode::PAYLOAD_TOO_LARGE, "Remote resource too large");
+                }
+                Bytes::from(bytes)
+            }
+            _ => return reply(StatusCode::NOT_FOUND, "Remote resource not found"),
         }
-        if bytes.len() as u64 > MAX_RESOURCE_BYTES {
-            return reply(StatusCode::PAYLOAD_TOO_LARGE, "Remote resource too large");
-        }
-        Bytes::from(bytes)
     };
     let length = if req.method() == Method::HEAD {
         metadata.len()

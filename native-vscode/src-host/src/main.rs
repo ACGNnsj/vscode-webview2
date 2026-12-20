@@ -100,8 +100,6 @@ struct Page {
     webview: WebView,
     native_io: Registration,
     closing: bool,
-    // Survives a cancelled close: the confirmation can still complete later.
-    close_requested: Option<std::time::Instant>,
     maximized: bool,
     geometry: WindowGeometry,
 }
@@ -633,7 +631,6 @@ impl App {
                 webview,
                 native_io,
                 closing: false,
-                close_requested: None,
                 maximized: false,
                 geometry,
             },
@@ -652,10 +649,8 @@ impl App {
         // Let WebView2 run the Workbench beforeunload handlers and honor a veto.
         // A veto cancels the navigation, so a later close request retries here.
         page.closing = true;
-        page.close_requested = Some(std::time::Instant::now());
         if let Err(error) = page.webview.load_url("about:blank") {
             page.closing = false;
-            page.close_requested = None;
             eprintln!("close Workbench: {error}");
         }
     }
@@ -1124,17 +1119,12 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(page) = self.pages.get_mut(&id) {
                     // The vetoed navigation is gone; a confirmed close starts over.
                     page.closing = false;
-                    page.close_requested = None;
                 }
             }
             AppEvent::ClosedPage(id) => {
-                // The timestamp clears when the close is vetoed; it must not
-                // expire while the user still has the confirmation open.
-                let requested = self
-                    .pages
-                    .get(&id)
-                    .is_some_and(|page| page.close_requested.is_some());
-                if !requested {
+                // A veto clears this flag through CloseCancelled, so a later
+                // confirmed close sets it again.
+                if !self.pages.get(&id).is_some_and(|page| page.closing) {
                     return;
                 }
                 if let Some(page) = self.pages.get(&id) {
@@ -1395,8 +1385,8 @@ fn quote_arg(value: &str) -> String {
 /// Failures are silent on purpose — a broken registry must not block launch.
 fn register_vscode_protocol(data_root: &Path) {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
+        HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
     };
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -1427,13 +1417,15 @@ fn register_vscode_protocol(data_root: &Path) {
     unsafe {
         // Never take over an existing vscode:// registration (for example an
         // installed official VS Code, whose OAuth callbacks would break).
-        let command_key: Vec<u16> = "Software\\Classes\\vscode\\shell\\open\\command"
+        // HKCR is the merged view: a machine-wide HKLM registration is just as
+        // real as a per-user one, and HKCU would shadow it.
+        let command_key: Vec<u16> = "vscode\\shell\\open\\command"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         let mut size = 0u32;
         if RegGetValueW(
-            HKEY_CURRENT_USER,
+            HKEY_CLASSES_ROOT,
             command_key.as_ptr(),
             std::ptr::null(),
             RRF_RT_REG_SZ,
@@ -1445,7 +1437,7 @@ fn register_vscode_protocol(data_root: &Path) {
         {
             let mut data = vec![0u16; (size as usize).div_ceil(2)];
             if RegGetValueW(
-                HKEY_CURRENT_USER,
+                HKEY_CLASSES_ROOT,
                 command_key.as_ptr(),
                 std::ptr::null(),
                 RRF_RT_REG_SZ,
@@ -1456,7 +1448,10 @@ fn register_vscode_protocol(data_root: &Path) {
             {
                 let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
                 let existing = String::from_utf16_lossy(&data[..len]);
-                if !existing.is_empty() && existing != command {
+                // Our own registration may name another data root; keep it
+                // current. Anything else (official VS Code) is left alone.
+                let ours = format!("\"{}\"", exe.display()).to_lowercase();
+                if !existing.is_empty() && !existing.to_lowercase().starts_with(&ours) {
                     return;
                 }
             }
@@ -1625,9 +1620,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             None
         }
     };
-    if listener.is_some() {
-        let _ = cli::write_rendezvous(&data_root, &control_token, &backend.url);
-    }
+    // Kept until the process exits: the guard removes the endpoint it
+    // published, so a stale file never outlives this instance.
+    let _rendezvous = listener.as_ref().and_then(|listener| {
+        let port = listener.local_addr().ok()?.port();
+        cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
+    });
     let payload = if let Some(spec) = &req.goto {
         cli::goto_payload(authority, spec)
     } else {

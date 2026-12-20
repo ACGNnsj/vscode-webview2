@@ -218,6 +218,12 @@ const IGNORED_DIRECTORIES: [&str; 6] = [
     "__pycache__",
 ];
 
+fn ignored_directory(name: &str) -> bool {
+    IGNORED_DIRECTORIES
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
 #[derive(Default)]
 struct Snapshot(BTreeMap<String, Entry>);
 
@@ -252,10 +258,7 @@ impl Snapshot {
         // is checked against the metadata below, since a file may share a name.
         let segments: Vec<&str> = key.split('/').collect();
         let (leaf, ancestors) = segments.split_last().expect("a key has one segment");
-        if ancestors
-            .iter()
-            .any(|segment| IGNORED_DIRECTORIES.contains(segment))
-        {
+        if ancestors.iter().any(|segment| ignored_directory(segment)) {
             return Ok(());
         }
         let metadata = match fs::symlink_metadata(path) {
@@ -268,7 +271,7 @@ impl Snapshot {
         }
         // Exclusions come before the budget: an ignored directory must not
         // consume the last slot and disable recovery.
-        if metadata.is_dir() && IGNORED_DIRECTORIES.contains(leaf) {
+        if metadata.is_dir() && ignored_directory(leaf) {
             return Ok(());
         }
         // ponytail: bound recovery to 16K paths and 128 directory levels. Larger trees retain live events.
