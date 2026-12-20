@@ -238,6 +238,15 @@ pub fn rewrite_native(
     if let Some(product) = product {
         let product_config = &mut config["productConfiguration"];
         product_config["extensionsGallery"] = gallery_config(product, authority);
+        // The About dialog and window titles should name this product, not the
+        // upstream OSS build it embeds. Version stays the upstream VS Code one,
+        // which extensions use for compatibility.
+        product_config["nameShort"] = serde_json::json!("Native VS Code");
+        product_config["nameLong"] = serde_json::json!("Native VS Code");
+        product_config["reportIssueUrl"] =
+            serde_json::json!("https://github.com/ACGNnsj/vscode-webview2/issues");
+        product_config["licenseUrl"] =
+            serde_json::json!("https://github.com/ACGNnsj/vscode-webview2/blob/master/LICENSE");
         // The upstream server hands the web client a minimal product configuration
         // without extensionEnabledApiProposals, so extensions that rely on proposed
         // APIs (Jupyter, Python) get their proposals nulled and fail to activate.
