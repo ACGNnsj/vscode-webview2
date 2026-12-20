@@ -189,7 +189,7 @@ async function download(options) {
         // with the socket error in cause.
         const code = error.code || error.cause?.code;
         if (['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)
-          || error.name === 'AbortError' || /terminated/i.test(error.message)) {
+          || error.name === 'AbortError' || /^terminated$/i.test(error.message)) {
           error.transient = true;
         }
         throw error;

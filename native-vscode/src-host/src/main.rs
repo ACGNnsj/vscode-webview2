@@ -1128,12 +1128,12 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::ClosedPage(id) => {
-                // A cancelled close keeps its timestamp, so a confirmation that
-                // completes later still closes; a stale request expires.
-                let requested = self.pages.get(&id).is_some_and(|page| {
-                    page.close_requested
-                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
-                });
+                // The timestamp clears when the close is vetoed; it must not
+                // expire while the user still has the confirmation open.
+                let requested = self
+                    .pages
+                    .get(&id)
+                    .is_some_and(|page| page.close_requested.is_some());
                 if !requested {
                     return;
                 }

@@ -152,7 +152,7 @@ impl Gallery {
                 .copied()
                 .max_by(|a, b| version_cmp(&a.version, &b.version))
                 .expect("group is non-empty");
-            if exclude_unpublished && latest.version.contains('-') {
+            if exclude_unpublished && is_prerelease(&latest.version) {
                 continue;
             }
             if !id_filter.is_empty() && !key.eq_ignore_ascii_case(&id_filter) {
@@ -246,18 +246,23 @@ impl Gallery {
     }
 }
 
+/// True when the version has a prerelease part; build metadata is ignored.
+fn is_prerelease(version: &str) -> bool {
+    version.split('+').next().unwrap_or(version).contains('-')
+}
+
 /// Marketplace versions are dotted numbers with an optional prerelease. A
 /// plain string compare ranks "9.9.0" above "12.4.0", so compare numerically
 /// and rank a prerelease below its release.
 fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     fn split(version: &str) -> (Vec<u64>, Option<&str>) {
+        // Build metadata does not take part in precedence, and it may itself
+        // contain a hyphen, so strip it before looking for a prerelease.
+        let version = version.split('+').next().unwrap_or(version);
         let (core, pre) = match version.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
             None => (version, None),
         };
-        // Build metadata does not take part in precedence.
-        let core = core.split('+').next().unwrap_or(core);
-        let pre = pre.map(|pre| pre.split('+').next().unwrap_or(pre));
         let mut numbers: Vec<u64> = core
             .split('.')
             .map(|part| part.parse().unwrap_or(0))

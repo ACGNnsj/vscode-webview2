@@ -258,14 +258,6 @@ impl Snapshot {
         {
             return Ok(());
         }
-        // ponytail: bound recovery to 16K paths and 128 directory levels. Larger trees retain live events.
-        if (self.0.len() >= 16_384 && !self.0.contains_key(&key))
-            || key.bytes().filter(|&c| c == b'/').count() >= 128
-        {
-            return Err(io::Error::other(
-                "workspace watch recovery index limit reached",
-            ));
-        }
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -274,8 +266,18 @@ impl Snapshot {
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(());
         }
+        // Exclusions come before the budget: an ignored directory must not
+        // consume the last slot and disable recovery.
         if metadata.is_dir() && IGNORED_DIRECTORIES.contains(leaf) {
             return Ok(());
+        }
+        // ponytail: bound recovery to 16K paths and 128 directory levels. Larger trees retain live events.
+        if (self.0.len() >= 16_384 && !self.0.contains_key(&key))
+            || key.bytes().filter(|&c| c == b'/').count() >= 128
+        {
+            return Err(io::Error::other(
+                "workspace watch recovery index limit reached",
+            ));
         }
         if metadata.is_dir() {
             if self.0.get(&key) != Some(&Entry::Directory) {
