@@ -47,7 +47,7 @@ async fn serves_rewritten_root_and_proxies_asset_bytes() {
                     "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
                 ),
             ),
-            ("head", ""),
+            // The bundle HEAD after a GET is answered from the in-memory cache.
         ] {
             let (mut io, _) = upstream.accept().await.unwrap();
             let mut data = [0; 1024];
