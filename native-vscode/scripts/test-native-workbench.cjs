@@ -78,7 +78,10 @@ function runAll() {
     process.env.VSCODE_HOST_PID = String(found.stdout || '').trim();
   }
   assert.match(process.env.VSCODE_HOST_PID, /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host (no native-vscode window found)');
-  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'window', 'notebook', 'openfolder'];
+  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'window', 'openfolder'];
+  // The notebook mode needs an external kernel, so `all` only runs it when one
+  // was configured; otherwise its skip would be counted as a pass.
+  if (process.env.VSCODE_NOTEBOOK_PYTHON) modes.splice(modes.indexOf('openfolder'), 0, 'notebook');
   for (const m of modes) {
     console.log('== ' + m);
     const r = spawnSync(process.execPath, [__filename, m], { stdio: 'inherit', timeout: m === 'notebook' ? 640000 : 330000 });
@@ -131,8 +134,13 @@ async function main() {
         process.execPath,
         [path.join(__dirname, 'read-notebook-iframes.cjs'), endpoint],
         { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-      const bodies = result.status === 0 ? JSON.parse(result.stdout.trim() || '[]') : [];
-      if (result.status !== 0) bodies.error = String(result.stderr || result.error?.message || 'helper failed').trim().split('\n').pop();
+      const bodies = [];
+      if (result.status === 0) {
+        try { bodies.push(...JSON.parse(result.stdout.trim() || '[]')); }
+        catch { bodies.error = 'helper printed invalid JSON'; }
+      } else {
+        bodies.error = String(result.stderr || result.error?.message || 'helper failed').trim().split('\n').pop();
+      }
       return bodies;
     };
     const waitForIframeText = async (text, timeout, exclude = new Set()) => {
@@ -404,7 +412,8 @@ async function main() {
       await page.keyboard.press('Control+Shift+p');
       await page.locator('.quick-input-widget input:visible').fill('>Notebook: Clear');
       const clear = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /Clear.*Outputs/ }).first();
-      if (await clear.count()) await clear.click(); else await page.keyboard.press('Escape');
+      const clearListed = await clear.waitFor({ state: 'visible', timeout: 5000 }).then(() => true, () => false);
+      if (clearListed) await clear.click(); else await page.keyboard.press('Escape');
       await page.waitForTimeout(1000);
       await page.locator('.notebookOverlay .view-lines').first().click();
       await page.keyboard.press('Control+Shift+p');

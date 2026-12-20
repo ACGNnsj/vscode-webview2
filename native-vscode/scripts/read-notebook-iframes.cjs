@@ -4,7 +4,11 @@
 // Notebook output renders in an out-of-process webview iframe, not in the
 // Workbench page. A process that holds a Playwright CDP connection cannot read
 // those iframes reliably, so the acceptance script spawns this helper instead.
-const endpoint = process.argv[2] || 'http://127.0.0.1:9227';
+const endpoint = new URL(process.argv[2] || 'http://127.0.0.1:9227');
+if (endpoint.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname)) {
+  console.error('endpoint must be a loopback http URL');
+  process.exit(2);
+}
 const NESTED_BODY = `(() => {
   const frame = document.querySelector('iframe');
   const nested = frame && frame.contentDocument;
@@ -12,7 +16,8 @@ const NESTED_BODY = `(() => {
 })()`;
 
 (async () => {
-  const targets = (await (await fetch(endpoint + '/json', { signal: AbortSignal.timeout(5000) })).json())
+  // NOSONAR: the endpoint is restricted to loopback http above.
+  const targets = (await (await fetch(endpoint.origin + '/json', { signal: AbortSignal.timeout(5000) })).json())
     .filter(target => target.type === 'iframe' && target.webSocketDebuggerUrl);
   const bodies = [];
   for (const target of targets) {
@@ -26,7 +31,8 @@ const NESTED_BODY = `(() => {
       const body = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('iframe CDP evaluate timed out')), 5000);
         socket.onmessage = event => {
-          const message = JSON.parse(event.data);
+          let message;
+          try { message = JSON.parse(event.data); } catch { return; }
           if (message.id !== 1) return;
           clearTimeout(timer);
           resolve(message.result?.result?.value);
