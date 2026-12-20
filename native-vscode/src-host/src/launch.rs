@@ -347,18 +347,32 @@ pub fn write_rendezvous(data_root: &Path, port: u16, token: &str, url: &str) -> 
 }
 
 /// Owns the published endpoint and removes it when this instance exits.
-pub struct Rendezvous(PathBuf);
+pub struct Rendezvous {
+    path: PathBuf,
+    token: String,
+}
 
 impl Rendezvous {
     pub fn publish(data_root: &Path, port: u16, token: &str, url: &str) -> io::Result<Self> {
         write_rendezvous(data_root, port, token, url)?;
-        Ok(Self(rendezvous_path(data_root)))
+        Ok(Self {
+            path: rendezvous_path(data_root),
+            token: token.to_owned(),
+        })
     }
 }
 
 impl Drop for Rendezvous {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Another instance may have published since; only remove our own.
+        let ours = fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value["token"].as_str().map(|token| token == self.token))
+            .unwrap_or(false);
+        if ours {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

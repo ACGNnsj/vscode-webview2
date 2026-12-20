@@ -40,6 +40,19 @@ fn bundle_cache(
     BUNDLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// `If-None-Match` uses weak comparison: `*` matches any representation, and
+/// a `W/` prefix does not matter for GET/HEAD revalidation.
+fn etag_matches(value: Option<&header::HeaderValue>, etag: &str) -> bool {
+    value
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.split(',').any(|candidate| {
+                let candidate = candidate.trim();
+                candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+            })
+        })
+}
+
 /// The upstream is a loopback VS Code server, but on a cold start it is busy
 /// loading the workbench and its extensions, so a large asset (the 25 MB
 /// workbench bundle, the 6 MB TypeScript worker script) can need more than a
@@ -296,6 +309,8 @@ async fn proxy(
         && public_host == authority;
     let rewrite =
         bundle || manifest || !head && req.uri().path() == "/" && public_host == authority;
+    // The request body is forwarded below, so keep the validator here.
+    let if_none_match = req.headers().get(header::IF_NONE_MATCH).cloned();
     if bundle {
         let cached = bundle_cache()
             .lock()
@@ -304,15 +319,7 @@ async fn proxy(
             .cloned();
         if let Some(cached) = cached {
             // The browser may revalidate instead of refetching the whole bundle.
-            let not_modified = req
-                .headers()
-                .get(header::IF_NONE_MATCH)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| {
-                    value
-                        .split(',')
-                        .any(|candidate| candidate.trim() == cached.etag)
-                });
+            let not_modified = etag_matches(if_none_match.as_ref(), &cached.etag);
             let mut response = Response::new(if not_modified || head {
                 full(Bytes::new())
             } else {
@@ -439,6 +446,9 @@ async fn proxy(
     let body = Bytes::from(text);
     if bundle {
         let etag = format!("\"{:x}\"", Sha256::digest(&body));
+        // A revalidation can also arrive on a cold cache (for example after a
+        // folder switch); answer it with the freshly computed tag.
+        let not_modified = etag_matches(if_none_match.as_ref(), &etag);
         // A folder switch starts a new backend on a new upstream port; bound
         // the map instead of accumulating one bundle per switch.
         let mut cache = bundle_cache()
@@ -461,6 +471,10 @@ async fn proxy(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-cache"),
         );
+        if not_modified {
+            parts.status = StatusCode::NOT_MODIFIED;
+            return Ok(Response::from_parts(parts, full(Bytes::new())));
+        }
     }
     Ok(Response::from_parts(parts, full(body)))
 }
@@ -639,8 +653,22 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::{is_remote_resource_path, resource_relative_path, rewrite_fs_manifest};
+    use super::{
+        etag_matches, is_remote_resource_path, resource_relative_path, rewrite_fs_manifest,
+    };
+    use hyper::header;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn etag_revalidation_accepts_wildcard_and_weak_tags() {
+        let value = |text: &'static str| header::HeaderValue::from_static(text);
+        assert!(etag_matches(Some(&value("\"abc\"")), "\"abc\""));
+        assert!(etag_matches(Some(&value("W/\"abc\"")), "\"abc\""));
+        assert!(etag_matches(Some(&value("*")), "\"abc\""));
+        assert!(etag_matches(Some(&value("\"x\", \"abc\"")), "\"abc\""));
+        assert!(!etag_matches(Some(&value("\"other\"")), "\"abc\""));
+        assert!(!etag_matches(None, "\"abc\""));
+    }
 
     #[test]
     fn fs_manifest_activates_native_drop_relay() {
