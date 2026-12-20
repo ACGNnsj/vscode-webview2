@@ -145,59 +145,6 @@ fn delivers(
             .is_none_or(|only| session == Some(only))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_session_event_reaches_only_its_own_subscription() {
-        let event = Event {
-            channel: "remoteFilesystem".into(),
-            name: "fileChange".into(),
-            destination: None,
-            session: Some("window-a".into()),
-            body: serde_json::json!([]).into(),
-        };
-        assert!(delivers(
-            &event,
-            7,
-            "remoteFilesystem",
-            "fileChange",
-            None,
-            Some("window-a")
-        ));
-        assert!(!delivers(
-            &event,
-            7,
-            "remoteFilesystem",
-            "fileChange",
-            None,
-            Some("window-b")
-        ));
-        assert!(!delivers(
-            &event,
-            7,
-            "remoteFilesystem",
-            "fileChange",
-            None,
-            None
-        ));
-        // Untagged events keep the old broadcast behaviour.
-        let untagged = Event {
-            session: None,
-            ..event
-        };
-        assert!(delivers(
-            &untagged,
-            7,
-            "remoteFilesystem",
-            "fileChange",
-            None,
-            None
-        ));
-    }
-}
-
 enum Incoming {
     Call(u32, Result<(String, String, Value)>),
     Listen(u32, Result<(String, String, Value)>),
@@ -641,5 +588,58 @@ where
                 pending.drain(..consumed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_event_reaches_only_its_own_subscription() {
+        let event = Event {
+            channel: "remoteFilesystem".into(),
+            name: "fileChange".into(),
+            destination: None,
+            session: Some("window-a".into()),
+            body: serde_json::json!([]).into(),
+        };
+        assert!(delivers(
+            &event,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            Some("window-a")
+        ));
+        assert!(!delivers(
+            &event,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            Some("window-b")
+        ));
+        assert!(!delivers(
+            &event,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            None
+        ));
+        // Untagged events keep the old broadcast behaviour.
+        let untagged = Event {
+            session: None,
+            ..event
+        };
+        assert!(delivers(
+            &untagged,
+            7,
+            "remoteFilesystem",
+            "fileChange",
+            None,
+            None
+        ));
     }
 }
