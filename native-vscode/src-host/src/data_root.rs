@@ -31,7 +31,14 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stage = parent.join(format!(".{name}.tmp"));
+    // A fixed staging name collides when two instances write the same root at
+    // once; the pid and a per-process counter keep each write separate.
+    static STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stage = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::write(&stage, contents)?;
     std::fs::rename(&stage, path)
 }

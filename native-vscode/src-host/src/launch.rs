@@ -12,8 +12,6 @@ use std::{
 
 pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  -h, --help                print this help";
 
-/// Control port the first instance listens on for handoff requests.
-const CONTROL_PORT: u16 = 51790;
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
 /// Total time budget for one control frame.
@@ -335,13 +333,47 @@ pub fn rendezvous_path(data_root: &Path) -> PathBuf {
 }
 
 /// First instance publishes its control port, token and Workbench URL under the data root.
-pub fn write_rendezvous(data_root: &Path, token: &str, url: &str) -> io::Result<()> {
+///
+/// The file is written through a staging name and a rename, so a concurrent
+/// reader never sees half an endpoint.
+pub fn write_rendezvous(data_root: &Path, port: u16, token: &str, url: &str) -> io::Result<()> {
     fs::create_dir_all(data_root)?;
-    let value = serde_json::json!({"port": CONTROL_PORT, "token": token, "pid": std::process::id(), "url": url});
-    fs::write(
-        rendezvous_path(data_root),
-        serde_json::to_string(&value).unwrap_or_default(),
+    let value =
+        serde_json::json!({"port": port, "token": token, "pid": std::process::id(), "url": url});
+    crate::data_root::write_atomic(
+        &rendezvous_path(data_root),
+        &serde_json::to_string(&value).unwrap_or_default(),
     )
+}
+
+/// Owns the published endpoint and removes it when this instance exits.
+pub struct Rendezvous {
+    path: PathBuf,
+    token: String,
+}
+
+impl Rendezvous {
+    pub fn publish(data_root: &Path, port: u16, token: &str, url: &str) -> io::Result<Self> {
+        write_rendezvous(data_root, port, token, url)?;
+        Ok(Self {
+            path: rendezvous_path(data_root),
+            token: token.to_owned(),
+        })
+    }
+}
+
+impl Drop for Rendezvous {
+    fn drop(&mut self) {
+        // Another instance may have published since; only remove our own.
+        let ours = fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value["token"].as_str().map(|token| token == self.token))
+            .unwrap_or(false);
+        if ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 pub fn read_rendezvous(data_root: &Path) -> Option<(u16, String, String)> {
@@ -437,7 +469,8 @@ pub fn parse_control_frame(frame: &str, token: &str) -> Option<(HandoffMode, Str
 /// Bind the control listener up front so the endpoint can be published only
 /// after binding actually succeeded.
 pub fn bind_control() -> io::Result<TcpListener> {
-    TcpListener::bind(("127.0.0.1", CONTROL_PORT))
+    // Port 0 keeps instances with different data roots independent.
+    TcpListener::bind(("127.0.0.1", 0))
 }
 
 /// The callback reports whether the running instance accepted the request.
@@ -492,10 +525,6 @@ fn read_control_frame(stream: &mut TcpStream) -> Option<String> {
             return None;
         }
     }
-}
-
-pub fn control_port() -> u16 {
-    CONTROL_PORT
 }
 
 /// Encode/decode an `OpenRequest` for the control channel without a `serde` derive.
