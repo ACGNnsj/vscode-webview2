@@ -40,7 +40,13 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
         STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::write(&stage, contents)?;
-    std::fs::rename(&stage, path)
+    if let Err(error) = std::fs::rename(&stage, path) {
+        // A target briefly held open by a scanner must not leave the staging
+        // file in the data root forever.
+        let _ = std::fs::remove_file(&stage);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The bridge and terminal state directory.
@@ -69,6 +75,23 @@ mod tests {
             default_root(vendor),
             PathBuf::from(r"C:\portable\.srv-data")
         );
+    }
+
+    #[test]
+    fn a_failed_publish_leaves_no_staging_file() {
+        let dir = std::env::temp_dir().join(format!("native-write-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        // Renaming a file over a directory fails, which is the error path.
+        assert!(write_atomic(&dir.join("target"), "value").is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
