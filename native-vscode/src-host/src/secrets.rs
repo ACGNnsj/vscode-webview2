@@ -343,7 +343,9 @@ mod tests {
 
     #[test]
     fn stores_encrypted_values_on_disk() {
-        let root = std::env::temp_dir().join(format!("native-secrets-{}", std::process::id()));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let secrets = Secrets::load(&root);
@@ -366,8 +368,9 @@ mod tests {
 
     #[test]
     fn corrupt_storage_is_backed_up_instead_of_overwritten() {
-        let root =
-            std::env::temp_dir().join(format!("native-secrets-corrupt-{}", std::process::id()));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-secrets-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // A non-string entry is malformed storage, not an entry to drop.
@@ -387,7 +390,9 @@ mod tests {
 
     #[test]
     fn concurrent_instances_do_not_lose_entries() {
-        let root = std::env::temp_dir().join(format!("native-secrets-race-{}", std::process::id()));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-secrets-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let first = std::sync::Arc::new(Secrets::load(&root));

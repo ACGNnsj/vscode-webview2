@@ -129,7 +129,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
     // The system temp directory can be unwritable under a sandbox; fall back to
     // a scratch directory inside the build tree.
     let scratch = {
-        let candidate = std::env::temp_dir();
+        let candidate = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
         if std::fs::write(candidate.join(".native-vscode-probe"), b"").is_ok() {
             let _ = std::fs::remove_file(candidate.join(".native-vscode-probe"));
             candidate
@@ -328,7 +328,9 @@ async fn serves_only_files_inside_the_extension_resource_root() {
     std::fs::remove_dir_all(base).unwrap();
 }
 fn gallery() -> gallery::Gallery {
-    let dir = std::env::temp_dir().join(format!("gallery-http-{}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("gallery-http-{}", std::process::id()));
     std::fs::create_dir_all(dir.join(".prepare")).unwrap();
     std::fs::write(
         dir.join("runtime-manifest.json"),
@@ -428,7 +430,9 @@ async fn serves_local_gallery() {
 #[tokio::test]
 async fn serves_pages_and_workbench_files_from_the_build_tree() {
     const BUNDLE: &str = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
-    let root = std::env::temp_dir().join(format!("static-assets-{}", std::process::id()));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("static-assets-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("web/out/vs/workbench")).unwrap();
     std::fs::write(root.join("web/hello.txt"), "hello").unwrap();
