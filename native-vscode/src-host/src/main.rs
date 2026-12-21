@@ -1231,6 +1231,16 @@ impl ApplicationHandler<AppEvent> for App {
                 // launcher start its own backend on this data root, whose
                 // WebView2 profile this instance already holds, so the
                 // second window would never appear.
+                // A cold start rejects a missing workspace file with status 2;
+                // the handoff must not acknowledge it and switch anyway.
+                if request
+                    .workspace_file
+                    .as_ref()
+                    .is_some_and(|file| !file.is_file())
+                {
+                    let _ = reply.send(cli::ControlReply::Reject);
+                    return;
+                }
                 if request.folders.len() > 1 {
                     eprintln!(
                         "multiple folders handed off; only the first opens: {}",
@@ -1251,14 +1261,14 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = reply.send(cli::ControlReply::Reject);
                     return;
                 }
-                // A workspace file switches the backend to its directory.
-                let named = request.folders.first().cloned().or_else(|| {
-                    request
-                        .workspace_file
-                        .as_ref()
-                        .and_then(|file| file.parent())
-                        .map(Path::to_path_buf)
-                });
+                // A workspace file switches the backend to its directory;
+                // this is the same precedence a cold start uses.
+                let named = request
+                    .workspace_file
+                    .as_ref()
+                    .and_then(|file| file.parent())
+                    .map(Path::to_path_buf)
+                    .or_else(|| request.folders.first().cloned());
                 let switch_folder = named
                     .as_ref()
                     .filter(|folder| !Self::same_workspace(folder, &self.workspace))
@@ -1332,6 +1342,18 @@ impl ApplicationHandler<AppEvent> for App {
                     // A switch is already closing the old windows: queue the
                     // files for the replacement instead of opening them on
                     // the backend that is about to stop.
+                    if request.workspace_file.is_some()
+                        && self.pending_switch.as_ref().is_some_and(|pending| {
+                            pending
+                                .handoff
+                                .as_ref()
+                                .is_some_and(|handoff| handoff.workspace_file.is_some())
+                        })
+                    {
+                        // The replacement window opens one workspace only.
+                        let _ = reply.send(cli::ControlReply::Reject);
+                        return;
+                    }
                     let wait_id = Self::wait_marker(&request);
                     let mut queued_wait = None;
                     if let Some(pending) = &mut self.pending_switch {
