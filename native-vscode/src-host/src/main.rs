@@ -119,6 +119,13 @@ enum AppEvent {
     SaveFile(WindowId, String, serde_json::Value),
     OpenFolder(WindowId, String, serde_json::Value),
     Secret(WindowId, String, serde_json::Value),
+    SecretDone(
+        WindowId,
+        String,
+        Option<String>,
+        Option<Vec<String>>,
+        Option<String>,
+    ),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
     CloseCancelled(WindowId),
@@ -988,40 +995,50 @@ impl ApplicationHandler<AppEvent> for App {
                 self.open_folder(id, &request, &options);
             }
             AppEvent::Secret(id, request, data) => {
-                let Some(page) = self.pages.get(&id) else {
-                    return;
-                };
-                let secrets = native_vscode_host::secrets::shared(
-                    &native_vscode_host::data_root::state_of(&self.backend.data_root),
-                );
-                let key = data["key"].as_str();
-                let (value, keys, error) = match data["kind"].as_str().unwrap_or("") {
-                    "native-io-secret-get" => match key {
-                        Some(key) => (secrets.get(key), None, None),
-                        None => (None, None, Some("missing secret key".to_owned())),
-                    },
-                    "native-io-secret-set" => match (key, data["value"].as_str()) {
-                        (Some(key), Some(value)) => match secrets.set(key, value) {
-                            Ok(()) => (None, None, None),
-                            Err(error) => (None, None, Some(error.to_string())),
+                let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
+                let events = self.events.clone();
+                // A write can wait on another instance's lock; never sleep on
+                // the UI thread. The result comes back as SecretDone.
+                std::thread::spawn(move || {
+                    let secrets = native_vscode_host::secrets::shared(&root);
+                    let key = data["key"].as_str();
+                    let (value, keys, error) = match data["kind"].as_str().unwrap_or("") {
+                        "native-io-secret-get" => match key {
+                            Some(key) => (secrets.get(key), None, None),
+                            None => (None, None, Some("missing secret key".to_owned())),
                         },
-                        _ => (None, None, Some("missing secret key or value".to_owned())),
-                    },
-                    "native-io-secret-delete" => match key.map(|key| secrets.delete(key)) {
-                        Some(Ok(())) => (None, None, None),
-                        Some(Err(error)) => (None, None, Some(error.to_string())),
-                        None => (None, None, Some("missing secret key".to_owned())),
-                    },
-                    "native-io-secret-keys" => (None, Some(secrets.keys()), None),
-                    _ => (None, None, Some("unknown secret request".to_owned())),
-                };
-                if let Err(error) = page.native_io.answer_secret(
-                    &request,
-                    value.as_deref(),
-                    keys.as_deref(),
-                    error.as_deref(),
-                ) {
-                    eprintln!("answer secret request: {error}");
+                        "native-io-secret-set" => match (key, data["value"].as_str()) {
+                            (Some(key), Some(value)) => match secrets.set(key, value) {
+                                Ok(()) => (None, None, None),
+                                Err(error) => (None, None, Some(error.to_string())),
+                            },
+                            _ => (None, None, Some("missing secret key or value".to_owned())),
+                        },
+                        "native-io-secret-delete" => match key.map(|key| secrets.delete(key)) {
+                            Some(Ok(())) => (None, None, None),
+                            Some(Err(error)) => (None, None, Some(error.to_string())),
+                            None => (None, None, Some("missing secret key".to_owned())),
+                        },
+                        "native-io-secret-keys" => (None, Some(secrets.keys()), None),
+                        _ => (None, None, Some("unknown secret request".to_owned())),
+                    };
+                    if let Err(error) =
+                        events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
+                    {
+                        eprintln!("queue secret result: {error}");
+                    }
+                });
+            }
+            AppEvent::SecretDone(id, request, value, keys, error) => {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.native_io.answer_secret(
+                        &request,
+                        value.as_deref(),
+                        keys.as_deref(),
+                        error.as_deref(),
+                    ) {
+                        eprintln!("answer secret request: {error}");
+                    }
                 }
             }
             AppEvent::FolderSwitchTimeout(gen) => {

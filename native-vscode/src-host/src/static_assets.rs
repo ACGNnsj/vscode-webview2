@@ -159,15 +159,21 @@ pub fn mime(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{mime, web_file, workbench_page};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    fn vendor() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/vscode-web")
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
     fn static_paths_stay_inside_the_build() {
-        let root = vendor();
+        let root = scratch("native-static-root");
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("out/data.json"), "{}").unwrap();
         // A real file resolves, so the assertions below reach the
         // confinement checks instead of failing at canonicalize.
         assert_eq!(
@@ -183,12 +189,24 @@ mod tests {
         ] {
             assert!(web_file(&root, path).is_none(), "{path}");
         }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn workspace_path_placeholders_stay_literal() {
-        let reference =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode-test-web");
+        let reference = scratch("native-static-reference");
+        std::fs::create_dir_all(reference.join("views")).unwrap();
+        std::fs::create_dir_all(reference.join("out/browser/esm")).unwrap();
+        std::fs::write(
+            reference.join("views/workbench-esm.html"),
+            "<meta id=\"vscode-workbench-web-configuration\" data-settings=\"{{WORKBENCH_WEB_CONFIGURATION}}\">\n<script src=\"{{WORKBENCH_WEB_BASE_URL}}/x.js\"></script>\n{{WORKBENCH_MAIN}}",
+        )
+        .unwrap();
+        std::fs::write(
+            reference.join("out/browser/esm/main.js"),
+            "import './workbench.api';\ncreate(window.document.body, {});",
+        )
+        .unwrap();
         let page = workbench_page(
             &reference,
             "localhost:1234",
@@ -201,6 +219,10 @@ mod tests {
             "the path must stay literal"
         );
         assert_eq!(page.matches("<script type=\"module\">").count(), 1);
+        assert!(page.contains(
+            "http://localhost:1234/static/build/out/vs/workbench/workbench.web.main.internal.js"
+        ));
+        std::fs::remove_dir_all(reference).unwrap();
     }
 
     #[test]

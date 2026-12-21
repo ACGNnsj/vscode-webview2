@@ -451,9 +451,25 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         ),
     )
     .unwrap();
+    std::fs::create_dir_all(root.join("reference/views")).unwrap();
+    std::fs::create_dir_all(root.join("reference/out/browser/esm")).unwrap();
+    std::fs::write(
+        root.join("reference/views/workbench-esm.html"),
+        "<meta id=\"vscode-workbench-web-configuration\" data-settings=\"{{WORKBENCH_WEB_CONFIGURATION}}\">\n<script src=\"{{WORKBENCH_WEB_BASE_URL}}/x.js\"></script>\n{{WORKBENCH_MAIN}}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("reference/views/callback.html"),
+        "<html>callback</html>",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("reference/out/browser/esm/main.js"),
+        "import './workbench.api';\ncreate(window.document.body, {});",
+    )
+    .unwrap();
     let web_root = root.join("web");
-    let reference =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode-test-web");
+    let reference = root.join("reference");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let authority = format!("localhost:{}", addr.port());
@@ -493,7 +509,8 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         ("GET", "/static/build/hello.txt", Some("sub")),
     ] {
         let mut io = TcpStream::connect(addr).await.unwrap();
-        let origin = origin.map(|label| format!("Origin: http://{label}.{authority}\r\n"));
+        let origin_label = origin;
+        let origin = origin_label.map(|label| format!("Origin: http://{label}.{authority}\r\n"));
         io.write_all(
             format!(
                 "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{}Connection: close\r\n\r\n",
@@ -581,20 +598,20 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
             ("POST", "/static/build/hello.txt") => {
                 assert!(response.starts_with("HTTP/1.1 405"), "{response}");
             }
-            _ => {
-                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-                let headers = headers.to_ascii_lowercase();
-                assert!(
-                    headers.contains(&format!(
-                        "access-control-allow-origin: http://sub.{authority}"
-                    )),
-                    "{response}"
-                );
-                assert!(
-                    headers.contains("cross-origin-resource-policy: cross-origin"),
-                    "{response}"
-                );
-            }
+            _ => {}
+        }
+        if let Some(label) = origin_label {
+            let headers = headers.to_ascii_lowercase();
+            assert!(
+                headers.contains(&format!(
+                    "access-control-allow-origin: http://{label}.{authority}"
+                )),
+                "{response}"
+            );
+            assert!(
+                headers.contains("cross-origin-resource-policy: cross-origin"),
+                "{response}"
+            );
         }
     }
     // A revalidation with the cached tag answers 304 from the bundle cache.

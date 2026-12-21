@@ -128,10 +128,15 @@ fn parse_entries(text: &str) -> io::Result<BTreeMap<String, String>> {
     let entries = value["entries"].as_object().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "secret storage has no entries")
     })?;
-    Ok(entries
+    entries
         .iter()
-        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
-        .collect())
+        .map(|(key, value)| {
+            let value = value.as_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "secret entry is not a string")
+            })?;
+            Ok((key.clone(), value.to_owned()))
+        })
+        .collect()
 }
 
 fn read_entries(path: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -142,50 +147,114 @@ fn read_entries(path: &Path) -> io::Result<BTreeMap<String, String>> {
     }
 }
 
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Serializes read-modify-write with other instances sharing the data root:
+/// a second instance is supported, and both would otherwise save their own
+/// stale map over the other's entries.
+fn lock_file(path: &Path) -> io::Result<std::fs::File> {
+    let path = path.with_extension("json.lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // An exclusive share mode makes the open itself the lock.
+            .share_mode(0)
+            .open(&path)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+struct Snapshot {
+    entries: BTreeMap<String, String>,
+    modified: Option<std::time::SystemTime>,
+}
+
 /// The on-disk store: a map of key to DPAPI ciphertext.
 pub struct Secrets {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, String>>,
+    snapshot: Mutex<Snapshot>,
 }
 
 impl Secrets {
     pub fn load(data_root: &Path) -> Self {
         let path = data_root.join(FILE);
+        // Hold the write lock while deciding whether the file is readable, so
+        // another instance cannot save between the read and the backup.
+        let guard = lock_file(&path).ok();
         let entries = read_entries(&path).unwrap_or_else(|error| {
-            // Never let the next save overwrite data that could not be read:
-            // keep the file as a backup instead of silently starting empty.
-            let backup = path.with_extension("json.corrupt");
-            eprintln!(
-                "secret storage unreadable ({error}); moving it to {}",
-                backup.display()
-            );
-            if let Err(error) = std::fs::rename(&path, &backup) {
-                eprintln!("secret storage backup failed: {error}");
+            if guard.is_some() {
+                // Never let the next save overwrite data that could not be
+                // read: keep the file as a backup instead of starting empty.
+                let backup = path.with_extension("json.corrupt");
+                eprintln!(
+                    "secret storage unreadable ({error}); moving it to {}",
+                    backup.display()
+                );
+                if let Err(error) = std::fs::rename(&path, &backup) {
+                    eprintln!("secret storage backup failed: {error}");
+                }
+            } else {
+                eprintln!("secret storage unreadable ({error}); leaving it in place");
             }
             BTreeMap::new()
         });
+        drop(guard);
         Self {
+            snapshot: Mutex::new(Snapshot {
+                entries,
+                modified: modified(&path),
+            }),
             path,
-            entries: Mutex::new(entries),
         }
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
-        self.entries
+    fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {
+        self.snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Picks up entries another instance wrote since the last read. The
+    /// atomic replace makes a concurrent read consistent, so no lock is
+    /// needed here.
+    fn refresh(&self) {
+        let mut snapshot = self.snapshot();
+        let disk = modified(&self.path);
+        if disk != snapshot.modified {
+            if let Ok(entries) = read_entries(&self.path) {
+                snapshot.entries = entries;
+                snapshot.modified = disk;
+            }
+        }
     }
 
     /// Decrypts one value. A blob from another user or machine is treated as
     /// absent instead of an error, so the user can simply re-enter it.
     pub fn get(&self, key: &str) -> Option<String> {
-        let hex = self.entries().get(key)?.clone();
+        self.refresh();
+        let hex = self.snapshot().entries.get(key)?.clone();
         let plain = unprotect(&hex_decode(&hex)?).ok()?;
         String::from_utf8(plain).ok()
     }
 
     pub fn keys(&self) -> Vec<String> {
-        self.entries().keys().cloned().collect()
+        self.refresh();
+        self.snapshot().entries.keys().cloned().collect()
     }
 
     pub fn set(&self, key: &str, value: &str) -> io::Result<()> {
@@ -209,34 +278,6 @@ impl Secrets {
         })
     }
 
-    /// Serializes read-modify-write with other instances sharing the data
-    /// root: a second instance is supported, and both would otherwise save
-    /// their own stale map over the other's entries.
-    fn lock(&self) -> io::Result<std::fs::File> {
-        let path = self.path.with_extension("json.lock");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                // An exclusive share mode makes the open itself the lock.
-                .share_mode(0)
-                .open(&path)
-            {
-                Ok(file) => return Ok(file),
-                Err(error) if Instant::now() < deadline => {
-                    let _ = error;
-                    std::thread::sleep(LOCK_POLL);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
     /// Applies `change` to the current on-disk map under the cross-process
     /// lock, saves it, and only then updates the in-memory view. A failed
     /// save leaves both the caller's view and the file untouched.
@@ -244,11 +285,13 @@ impl Secrets {
         &self,
         change: impl FnOnce(&mut BTreeMap<String, String>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let _guard = self.lock()?;
+        let _guard = lock_file(&self.path)?;
         let mut entries = read_entries(&self.path)?;
         change(&mut entries)?;
         self.save(&entries)?;
-        *self.entries() = entries;
+        let mut snapshot = self.snapshot();
+        snapshot.entries = entries;
+        snapshot.modified = modified(&self.path);
         Ok(())
     }
 
@@ -316,7 +359,12 @@ mod tests {
             std::env::temp_dir().join(format!("native-secrets-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(FILE), "not json").unwrap();
+        // A non-string entry is malformed storage, not an entry to drop.
+        std::fs::write(
+            root.join(FILE),
+            r#"{"version":1,"entries":{"account":null}}"#,
+        )
+        .unwrap();
         let secrets = Secrets::load(&root);
         assert!(secrets.keys().is_empty());
         assert!(!root.join(FILE).exists());
@@ -345,6 +393,9 @@ mod tests {
         left.join().unwrap();
         right.join().unwrap();
         assert_eq!(Secrets::load(&root).keys().len(), 40);
+        // A reader that loaded earlier picks up the other instance's writes.
+        assert_eq!(first.get("b0").as_deref(), Some("value"));
+        assert_eq!(first.keys().len(), 40);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
