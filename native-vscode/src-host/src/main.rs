@@ -1054,7 +1054,18 @@ impl ApplicationHandler<AppEvent> for App {
                 // result comes back as SecretDone.
                 if let Err(error) = secret_queue(root, events).send(SecretJob { id, request, data })
                 {
-                    eprintln!("queue secret request: {error}");
+                    // The worker is gone; still answer the request so the
+                    // page is not left waiting forever.
+                    let job = error.0;
+                    if let Err(error) = self.events.send_event(AppEvent::SecretDone(
+                        job.id,
+                        job.request,
+                        None,
+                        None,
+                        Some("secret worker unavailable".to_owned()),
+                    )) {
+                        eprintln!("queue secret result: {error}");
+                    }
                 }
             }
             AppEvent::SecretDone(id, request, value, keys, error) => {
