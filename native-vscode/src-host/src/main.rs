@@ -128,7 +128,7 @@ enum AppEvent {
     ),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     /// The page reports that the editor a `--wait` launch opened is closed.
-    WaitDone(String),
+    WaitDone(WindowId, String),
     ClosedPage(WindowId),
     CloseCancelled(WindowId),
     FolderSwitchTimeout(u64),
@@ -723,8 +723,8 @@ impl App {
             },
             {
                 let events = self.events.clone();
-                move |id| {
-                    let _ = events.send_event(AppEvent::WaitDone(id));
+                move |wait_id| {
+                    let _ = events.send_event(AppEvent::WaitDone(id, wait_id));
                 }
             },
             {
@@ -1171,7 +1171,13 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::WaitDone(id) => self.finish_wait(&id),
+            AppEvent::WaitDone(window, id) => {
+                // BroadcastChannel spans every window of this origin: only
+                // the window the wait belongs to may release it.
+                if self.wait_windows.get(&id) == Some(&window) {
+                    self.finish_wait(&id);
+                }
+            }
             AppEvent::FolderSwitchTimeout(gen) => {
                 // ponytail: 60s covers a save dialog; the old backend keeps
                 // running, so answering here leaves a consistent state.
