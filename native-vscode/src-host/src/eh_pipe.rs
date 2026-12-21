@@ -44,7 +44,12 @@ impl ExtensionHost {
             .into_std()
             .await;
         let errors = output.try_clone()?;
+        // Node's on-disk compile cache makes the second extension-host start
+        // cheaper; it lives with the rest of the writable state.
+        let compile_cache = crate::data_root::root(vendor).join("node-compile-cache");
+        std::fs::create_dir_all(&compile_cache)?;
         let mut command = Command::new(server.join("node.exe"));
+        command.env("NODE_COMPILE_CACHE", &compile_cache);
         for name in [
             "NODE_OPTIONS",
             "NODE_CHANNEL_FD",
