@@ -92,6 +92,14 @@ pub fn workbench_page(
     // configuration; they point subresource origins (webviews, extension host
     // worker) back at this server instead of the VS Code CDN.
     let mut config = serde_json::json!({
+        // The same native-io script runs in the extension host as this
+        // built-in extension, where it registers the native commands and
+        // listens for update/drop broadcasts.
+        "additionalBuiltinExtensions": [{
+            "scheme": "http",
+            "authority": authority,
+            "path": "/static/extensions/fs",
+        }],
         "productConfiguration": {
             "enableTelemetry": false,
             "webEndpointUrlTemplate": format!("http://{{{{uuid}}}}.{authority}{}", Assets::BASE),

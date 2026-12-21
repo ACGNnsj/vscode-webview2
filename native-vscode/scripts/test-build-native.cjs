@@ -16,6 +16,7 @@ async function main() {
     await build.verifyArchive(archive, actual);
     await assert.rejects(build.verifyArchive(archive, '0'.repeat(64)), /SHA-256 mismatch/);
     await fs.access(build.TAR);
+    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/package.json'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/workbench-esm.html'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/callback.html'));
     assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/out/browser/esm/main.js'));

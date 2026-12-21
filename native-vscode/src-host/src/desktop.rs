@@ -120,6 +120,7 @@ impl Desktop {
                 let authority = format!("localhost:{}", listener.local_addr()?.port());
                 let url = format!("http://{authority}/");
                 let native_io = crate::native_io::NativeIo::new(&workspace, &url)?;
+                let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
                 perf_mark("P3 bridge-ready");
                 ready
@@ -132,6 +133,7 @@ impl Desktop {
                     vendor,
                     reference,
                     scripts.join("vsda-stdio.cjs"),
+                    Some(extension),
                     Some(workspace),
                     external,
                     stopped,

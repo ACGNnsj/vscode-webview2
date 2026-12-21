@@ -65,6 +65,7 @@ const REQUIRED_FILES = [
   'reference/vscode-test-web/out/browser/esm/main.js',
   'reference/vscode-test-web/views/workbench-esm.html',
   'reference/vscode-test-web/views/callback.html',
+  'reference/vscode-test-web/fs-provider/package.json',
   ...NATIVE_MODULES.map(({ name, binary }) => `vendor/vscode-server/node_modules/${name}/${binary}`),
   'vendor/vscode-server/node_modules/@vscode/windows-process-tree/build/Release/windows_process_tree.node',
   // node-pty loads conpty.node on Windows; pty.node is the Unix build.
@@ -311,7 +312,7 @@ async function main() {
     await copy(path.join(source, 'ThirdPartyNotices.txt'), path.join(next, folder, 'ThirdPartyNotices.txt'));
   }
   await copy(path.join(repo, 'LICENSE'), path.join(next, 'LICENSE'));
-  for (const item of ['out', 'node_modules', 'resources', 'views', 'package.json', 'package-lock.json']) {
+  for (const item of ['out', 'node_modules', 'resources', 'views', 'package.json', 'package-lock.json', 'fs-provider/package.json']) {
     const from = path.join(reference, item);
     if (await fs.stat(from).catch(() => false)) await copy(from, path.join(next, 'reference/vscode-test-web', item));
   }

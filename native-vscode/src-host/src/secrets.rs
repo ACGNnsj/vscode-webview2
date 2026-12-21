@@ -64,11 +64,17 @@ pub fn protect(plaintext: &[u8]) -> io::Result<Vec<u8>> {
         )
     }
     .map_err(io::Error::other)?;
-    // SAFETY: DPAPI filled the blob with `cbData` readable bytes.
-    let bytes =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
-    // SAFETY: the buffer was allocated by DPAPI with LocalAlloc.
-    unsafe { LocalFree(Some(HLOCAL(output.pbData.cast()))) };
+    // SAFETY: DPAPI filled the blob with `cbData` readable bytes. A zero
+    // length blob may carry a null pointer, which from_raw_parts forbids.
+    let bytes = if output.pbData.is_null() || output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec()
+    };
+    if !output.pbData.is_null() {
+        // SAFETY: the buffer was allocated by DPAPI with LocalAlloc.
+        unsafe { LocalFree(Some(HLOCAL(output.pbData.cast()))) };
+    }
     Ok(bytes)
 }
 
@@ -91,12 +97,18 @@ pub fn unprotect(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
         )
     }
     .map_err(io::Error::other)?;
-    // SAFETY: DPAPI filled the blob with `cbData` readable bytes.
-    let bytes =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: DPAPI filled the blob with `cbData` readable bytes. A zero
+    // length blob may carry a null pointer, which from_raw_parts forbids.
+    let bytes = if output.pbData.is_null() || output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec()
+    };
     // SAFETY: both buffers were allocated by DPAPI with LocalAlloc.
     unsafe {
-        LocalFree(Some(HLOCAL(output.pbData.cast())));
+        if !output.pbData.is_null() {
+            LocalFree(Some(HLOCAL(output.pbData.cast())));
+        }
         if !description.is_null() {
             LocalFree(Some(HLOCAL(description.0.cast())));
         }
@@ -336,6 +348,8 @@ mod tests {
     fn dpapi_round_trips_and_rejects_tampering() {
         let ciphertext = protect(b"top secret").expect("protect");
         assert_eq!(unprotect(&ciphertext).unwrap(), b"top secret");
+        let empty = protect(b"").expect("protect");
+        assert_eq!(unprotect(&empty).unwrap(), b"");
         let mut tampered = ciphertext;
         tampered[0] ^= 0xff;
         assert!(unprotect(&tampered).is_err());
