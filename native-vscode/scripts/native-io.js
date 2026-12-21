@@ -185,6 +185,7 @@
     if (matches(data, 'native-io-open-files-result')) takeLarge(data.id)?.(data.resources, data.error);
     if (matches(data, 'native-io-open-folder-result')) takeLarge(data.id)?.(data.path, data.error);
     if (matches(data, 'native-io-save-file-result')) takeLarge(data.id)?.(data.resource, data.error);
+    if (matches(data, 'native-io-secret-result')) takeLarge(data.id)?.(data, data.error);
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
@@ -335,6 +336,22 @@
     try { webview.postMessage(JSON.stringify(message('native-io-open-files', { id, multiple, ...fields }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
   });
+
+  const secretRequest = (kind, fields) => new Promise((resolve, reject) => {
+    const id = crypto.randomUUID();
+    large.set(id, { reply: (data, error) => error ? reject(new Error(error)) : resolve(data || {}), timer: 0 });
+    try { webview.postMessage(JSON.stringify(message(kind, { id, ...fields }))); }
+    catch (error) { takeLarge(id)?.(undefined, String(error)); }
+  });
+  // Injected into the Workbench bootstrap by the host; the values are
+  // DPAPI-encrypted by the native side before they touch the disk.
+  globalThis.__nativeSecretStorageProvider = {
+    type: 'persisted',
+    get: key => secretRequest('native-io-secret-get', { key }).then(data => data.value),
+    set: (key, value) => secretRequest('native-io-secret-set', { key, value }).then(() => undefined),
+    delete: key => secretRequest('native-io-secret-delete', { key }).then(() => undefined),
+    keys: () => secretRequest('native-io-secret-keys', {}).then(data => data.keys || [])
+  };
 
   // Pinned internal embedding seam: called before the stock remote provider is registered.
   globalThis.__nativeWorkspaceProvider = (original, parseGlob) => {

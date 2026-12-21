@@ -7,6 +7,8 @@ mod extensions;
 mod gallery;
 #[path = "../src/native_io.rs"]
 mod native_io;
+#[path = "../src/static_assets.rs"]
+mod static_assets;
 #[path = "../src/vsix.rs"]
 mod vsix;
 #[path = "../src/workbench_html.rs"]
@@ -16,157 +18,6 @@ mod workbench_http;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-
-#[tokio::test]
-async fn serves_rewritten_root_and_proxies_asset_bytes() {
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = upstream.local_addr().unwrap();
-    let expected_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
-    let observed_port = expected_port.clone();
-    let task = tokio::spawn(async move {
-        for (method, body) in [
-            (
-                "get",
-                r#"<div id="vscode-workbench-web-configuration" data-settings="{}"></div>"#,
-            ),
-            ("get", "asset bytes"),
-            (
-                "get",
-                concat!(
-                    "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
-                    "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-                    "async sign(o){try{return await this.signValue(o)}catch{}return o}",
-                    "async vsda(){let e=new yk,[t]=await Promise.all([",
-                    "if(!this._agentHostService.listPluginInstallations)throw new Error(d(17987,null));",
-                    "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();",
-                    "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);",
-                    "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);",
-                    "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}",
-                    "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);if(o.defaultUri||(o.defaultUri=await this.defaultFilePath(e)),this.shouldUseSimplified(e))return super.pickFileAndOpenSimplified(e,o,!1);let t=Ko();if(!af.supported(t))return this.showUnsupportedBrowserWarning(\"open\");",
-                    "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");",
-                    "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
-                ),
-            ),
-            // The bundle HEAD after a GET is answered from the in-memory cache.
-        ] {
-            let (mut io, _) = upstream.accept().await.unwrap();
-            let mut data = [0; 1024];
-            let size = io.read(&mut data).await.unwrap();
-            let request = std::str::from_utf8(&data[..size])
-                .unwrap()
-                .to_ascii_lowercase();
-            assert!(
-                request.contains(&format!(
-                    "host: localhost:{}",
-                    observed_port.load(std::sync::atomic::Ordering::SeqCst)
-                )),
-                "{request}"
-            );
-            assert!(request.starts_with(method), "{request}");
-            io.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"original\"\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n{body}",
-                    if method == "head" { 123 } else { body.len() }
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        }
-    });
-    let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = bridge.local_addr().unwrap().port();
-    expected_port.store(port, std::sync::atomic::Ordering::SeqCst);
-    let authority = format!("localhost:{port}");
-    let proxy = tokio::spawn(async move {
-        for _ in 0..5 {
-            let (io, _) = bridge.accept().await.unwrap();
-            workbench_http::serve_with_upgrade(
-                io,
-                addr,
-                &authority,
-                Some("native script"),
-                None,
-                Some(std::path::Path::new("D:/Native Workspace")),
-                None,
-                Some(&gallery()),
-                |_| async {},
-            )
-            .await
-            .unwrap();
-        }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let bundle = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
-        let mut bundle_etag = String::new();
-        for (method, path, expected) in [
-            ("GET", "/", "/d:/Native Workspace"),
-            ("GET", "/asset.js?x=1", "asset bytes"),
-            (
-                "GET",
-                bundle,
-                "globalThis.__nativeWorkspaceProvider(new s(a,i),vI)",
-            ),
-            ("HEAD", bundle, ""),
-        ] {
-            let mut io = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            io.write_all(
-                format!(
-                    "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            let mut response = String::new();
-            io.read_to_string(&mut response).await.unwrap();
-            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-            assert!(body.contains(expected), "{response}");
-            if path == bundle {
-                if method == "GET" {
-                    assert!(body.contains("globalThis.__nativeConnectionToken"), "{response}");
-                }
-                let headers = headers.to_ascii_lowercase();
-                assert!(headers.contains("cache-control: no-cache"), "{response}");
-                assert!(headers.contains("etag:"), "{response}");
-                if method == "GET" {
-                    bundle_etag = headers
-                        .split("\r\n")
-                        .find(|line| line.starts_with("etag:"))
-                        .unwrap()
-                        .split_once(':')
-                        .unwrap()
-                        .1
-                        .trim()
-                        .to_owned();
-                }
-                if method == "HEAD" {
-                    assert!(headers.contains("content-length:"), "{response}");
-                    assert!(body.is_empty(), "{response}");
-                }
-            }
-        }
-        // A revalidation with the cached tag answers 304 without an upstream hop.
-        let mut io = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        io.write_all(
-            format!(
-                "GET {bundle} HTTP/1.1\r\nHost: localhost:{port}\r\nIf-None-Match: {bundle_etag}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut response = String::new();
-        io.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 304"), "{response}");
-        assert!(response.split_once("\r\n\r\n").unwrap().1.is_empty(), "{response}");
-        proxy.await.unwrap();
-        task.await.unwrap();
-    })
-    .await
-    .unwrap();
-}
 
 #[tokio::test]
 async fn upgrades_only_the_workbench_origin() {
@@ -180,13 +31,12 @@ async fn upgrades_only_the_workbench_origin() {
             let (io, _) = listener.accept().await.unwrap();
             workbench_http::serve_with_upgrade(
                 io,
-                addr,
                 &server_authority,
                 None,
                 None,
                 None,
-                None,
                 Some(&gallery()),
+                None,
                 |_| async {},
             )
             .await
@@ -213,30 +63,32 @@ async fn upgrades_only_the_workbench_origin() {
 
 #[tokio::test]
 async fn accepts_only_local_worker_asset_hosts() {
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = upstream.local_addr().unwrap();
-    let origin = tokio::spawn(async move {
-        let (mut io, _) = upstream.accept().await.unwrap();
-        let mut request = [0; 2048];
-        let _ = io.read(&mut request).await.unwrap();
-        io.write_all(
-            b"HTTP/1.1 200 OK
-Content-Length: 6
-Connection: close
-
-worker",
-        )
-        .await
-        .unwrap();
-    });
+    let web_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/worker-assets");
+    std::fs::create_dir_all(&web_root).unwrap();
+    std::fs::write(web_root.join("worker.js"), "worker").unwrap();
     let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = bridge.local_addr().unwrap().port();
     let proxy = tokio::spawn(async move {
+        let reference = std::path::PathBuf::new();
+        let assets = static_assets::Assets {
+            web_root: &web_root,
+            reference: &reference,
+        };
         for _ in 0..4 {
             let (io, _) = bridge.accept().await.unwrap();
-            workbench_http::serve(io, addr, &format!("localhost:{port}"))
-                .await
-                .unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                &format!("localhost:{port}"),
+                None,
+                None,
+                None,
+                None,
+                Some(&assets),
+                |_| async {},
+            )
+            .await
+            .unwrap();
         }
     });
     for (host, status) in [
@@ -248,7 +100,7 @@ worker",
         let mut io = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         io.write_all(
             format!(
-                "GET /static/worker.js HTTP/1.1
+                "GET /static/build/worker.js HTTP/1.1
 Host: {host}
 Connection: close
 
@@ -266,7 +118,6 @@ Connection: close
         );
     }
     proxy.await.unwrap();
-    origin.await.unwrap();
 }
 
 #[tokio::test]
@@ -313,13 +164,12 @@ async fn serves_only_files_inside_the_extension_resource_root() {
             let (io, _) = bridge.accept().await.unwrap();
             workbench_http::serve_with_upgrade(
                 io,
-                "127.0.0.1:1".parse().unwrap(),
                 &server_authority,
-                None,
                 None,
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
+                None,
                 |_| async {},
             )
             .await
@@ -506,13 +356,12 @@ async fn serves_local_gallery() {
             let (io, _) = listener.accept().await.unwrap();
             workbench_http::serve_with_upgrade(
                 io,
-                addr,
                 &server_authority,
                 None,
                 None,
                 None,
-                None,
                 Some(shared.as_ref()),
+                None,
                 |_| async {},
             )
             .await
@@ -574,4 +423,197 @@ async fn serves_local_gallery() {
     );
     assert!(response.ends_with(b"fake-vsix"));
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn serves_pages_and_workbench_files_from_the_build_tree() {
+    const BUNDLE: &str = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
+    let root = std::env::temp_dir().join(format!("static-assets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("web/out/vs/workbench")).unwrap();
+    std::fs::write(root.join("web/hello.txt"), "hello").unwrap();
+    std::fs::write(root.join("web/out/data.json"), "{}").unwrap();
+    std::fs::write(
+        root.join("web/out/vs/workbench/workbench.web.main.internal.js"),
+        concat!(
+            "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
+            "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
+            "async sign(o){try{return await this.signValue(o)}catch{}return o}",
+            "async vsda(){let e=new yk,[t]=await Promise.all([",
+            "if(!this._agentHostService.listPluginInstallations)throw new Error(d(17987,null));",
+            "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();",
+            "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);",
+            "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);",
+            "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}",
+            "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);if(o.defaultUri||(o.defaultUri=await this.defaultFilePath(e)),this.shouldUseSimplified(e))return super.pickFileAndOpenSimplified(e,o,!1);let t=Ko();if(!af.supported(t))return this.showUnsupportedBrowserWarning(\"open\");",
+            "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");",
+            "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
+        ),
+    )
+    .unwrap();
+    let web_root = root.join("web");
+    let reference =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/vscode-test-web");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authority = format!("localhost:{}", addr.port());
+    let server_authority = authority.clone();
+    let server = tokio::spawn(async move {
+        let assets = static_assets::Assets {
+            web_root: &web_root,
+            reference: &reference,
+        };
+        for _ in 0..11 {
+            let (io, _) = listener.accept().await.unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                &server_authority,
+                None,
+                Some(std::path::Path::new("D:/Native Workspace")),
+                None,
+                None,
+                Some(&assets),
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        }
+    });
+    let mut bundle_etag = String::new();
+    for (method, path, origin) in [
+        ("GET", "/", None),
+        ("GET", "/callback", None),
+        ("GET", "/static/build/hello.txt", None),
+        ("HEAD", "/static/build/hello.txt", None),
+        ("GET", BUNDLE, None),
+        ("HEAD", BUNDLE, None),
+        ("GET", "/static/build/out/data.json", None),
+        ("GET", "/static/build/../views/workbench-esm.html", None),
+        ("POST", "/static/build/hello.txt", None),
+        ("GET", "/static/build/hello.txt", Some("sub")),
+    ] {
+        let mut io = TcpStream::connect(addr).await.unwrap();
+        let origin = origin.map(|label| format!("Origin: http://{label}.{authority}\r\n"));
+        io.write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {authority}\r\n{}Connection: close\r\n\r\n",
+                origin.unwrap_or_default()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut response = String::new();
+        io.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        match (method, path) {
+            ("GET", "/") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(body.contains(&authority), "{response}");
+                assert!(
+                    body.contains("/static/build/out/vs/workbench/workbench.web.main.internal.js"),
+                    "{response}"
+                );
+                assert!(body.contains("__nativeSecretStorageProvider"), "{response}");
+                assert!(body.contains("/d:/Native Workspace"), "{response}");
+            }
+            ("GET", BUNDLE) => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    body.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)"),
+                    "{response}"
+                );
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains("cache-control: no-cache"), "{response}");
+                bundle_etag = headers
+                    .split("\r\n")
+                    .find(|line| line.starts_with("etag:"))
+                    .unwrap()
+                    .split_once(':')
+                    .unwrap()
+                    .1
+                    .trim()
+                    .to_owned();
+            }
+            ("HEAD", BUNDLE) => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    headers.to_ascii_lowercase().contains("content-length:"),
+                    "{response}"
+                );
+                assert!(body.is_empty(), "{response}");
+            }
+            ("GET", "/callback") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(!body.is_empty(), "{response}");
+            }
+            ("GET", "/static/build/hello.txt") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("content-type: text/plain"),
+                    "{response}"
+                );
+                assert_eq!(body, "hello", "{response}");
+            }
+            ("HEAD", "/static/build/hello.txt") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    headers.to_ascii_lowercase().contains("content-length: 5"),
+                    "{response}"
+                );
+                assert!(body.is_empty(), "{response}");
+            }
+            ("GET", "/static/build/out/data.json") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("content-type: application/json"),
+                    "{response}"
+                );
+                assert_eq!(body, "{}", "{response}");
+            }
+            ("GET", "/static/build/../views/workbench-esm.html") => {
+                assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+            }
+            ("POST", "/static/build/hello.txt") => {
+                assert!(response.starts_with("HTTP/1.1 405"), "{response}");
+            }
+            _ => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                let headers = headers.to_ascii_lowercase();
+                assert!(
+                    headers.contains(&format!(
+                        "access-control-allow-origin: http://sub.{authority}"
+                    )),
+                    "{response}"
+                );
+                assert!(
+                    headers.contains("cross-origin-resource-policy: cross-origin"),
+                    "{response}"
+                );
+            }
+        }
+    }
+    // A revalidation with the cached tag answers 304 from the bundle cache.
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    io.write_all(
+        format!(
+            "GET {BUNDLE} HTTP/1.1\r\nHost: {authority}\r\nIf-None-Match: {bundle_etag}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = String::new();
+    io.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 304"), "{response}");
+    assert!(
+        response.split_once("\r\n\r\n").unwrap().1.is_empty(),
+        "{response}"
+    );
+    server.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

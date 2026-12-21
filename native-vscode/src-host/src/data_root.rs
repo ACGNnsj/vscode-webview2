@@ -51,7 +51,12 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 
 /// The bridge and terminal state directory.
 pub fn state(vendor: &Path) -> PathBuf {
-    root(vendor).join("rust-host")
+    state_of(&root(vendor))
+}
+
+/// The state directory for a data root already resolved.
+pub fn state_of(data_root: &Path) -> PathBuf {
+    data_root.join("rust-host")
 }
 
 /// The extension host log directory.

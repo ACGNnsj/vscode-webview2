@@ -231,10 +231,26 @@ pub fn rewrite_native(
         .replace("&amp;", "&");
     let mut config: serde_json::Value =
         serde_json::from_str(&decoded.replace(upstream, authority))?;
-    config
-        .as_object_mut()
-        .ok_or_else(invalid)?
-        .insert("remoteAuthority".into(), authority.into());
+    config.as_object_mut().ok_or_else(invalid)?;
+    configure(&mut config, authority, product, workspace);
+    let escaped = serde_json::to_string(&config)?
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let rebuilt = format!("{}{escaped}{}", &html[..start], &html[start + raw.len()..]);
+    Ok(inject_secret_provider(rebuilt))
+}
+
+/// Configuration overrides shared by the proxied Workbench page and the one
+/// the Rust host renders itself.
+pub fn configure(
+    config: &mut serde_json::Value,
+    authority: &str,
+    product: Option<&serde_json::Value>,
+    workspace: Option<&std::path::Path>,
+) {
+    config["remoteAuthority"] = authority.into();
     if let Some(product) = product {
         let product_config = &mut config["productConfiguration"];
         product_config["extensionsGallery"] = gallery_config(product, authority);
@@ -276,16 +292,33 @@ pub fn rewrite_native(
         config["configurationDefaults"]["chat.disableAIFeatures"] = true.into();
         config["configurationDefaults"]["workbench.editorLargeFileConfirmation"] = 64.into();
     }
-    let escaped = serde_json::to_string(&config)?
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    Ok(format!(
-        "{}{escaped}{}",
-        &html[..start],
-        &html[start + raw.len()..]
-    ))
+}
+
+/// The web client reads the provider after parsing the settings JSON. If a
+/// future bootstrap renames the call, secrets fall back to in-memory storage
+/// instead of blocking startup.
+fn inject_secret_provider(html: String) -> String {
+    let anchor = "create(window.document.body, {";
+    if html.matches(anchor).count() == 1 {
+        html.replacen(
+            anchor,
+            "globalThis.__nativeSecretStorageProvider&&(config.secretStorageProvider=globalThis.__nativeSecretStorageProvider);create(window.document.body, {",
+            1,
+        )
+    } else {
+        html
+    }
+}
+
+/// Rewrite the bootstrap module the Workbench page inlines: point it at the
+/// local Workbench bundle and inject the native providers.
+pub fn rewrite_native_main(main: &str, base_url: &str) -> String {
+    let main = main.replacen(
+        "./workbench.api",
+        &format!("{base_url}/out/vs/workbench/workbench.web.main.internal.js"),
+        1,
+    );
+    inject_secret_provider(main)
 }
 
 #[cfg(test)]

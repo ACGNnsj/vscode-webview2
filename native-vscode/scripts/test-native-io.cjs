@@ -32,7 +32,7 @@ async function main() {
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
-  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [];
+  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -59,6 +59,11 @@ async function main() {
       }
       if (data.kind === 'native-io-open-folder') {
         webviewListeners.message({ data: { kind: 'native-io-open-folder-result', channel, id: data.id, path: folderResults.shift() } });
+        return;
+      }
+      if (data.kind.startsWith('native-io-secret-')) {
+        secretCalls.push(data);
+        webviewListeners.message({ data: { kind: 'native-io-secret-result', channel, id: data.id, value: 'stored', keys: ['a'] } });
         return;
       }
       if (data.kind === 'native-io-read-next') {
@@ -131,6 +136,13 @@ async function main() {
   assert.deepEqual({ ...await sandbox.__nativeOpenFolder() },
     { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/work app/project' });
   assert.equal(await sandbox.__nativeOpenFolder(), undefined);
+  assert.equal(await sandbox.__nativeSecretStorageProvider.get('k'), 'stored');
+  assert.deepEqual(await sandbox.__nativeSecretStorageProvider.keys(), ['a']);
+  await sandbox.__nativeSecretStorageProvider.set('k', 'v');
+  await sandbox.__nativeSecretStorageProvider.delete('k');
+  assert.deepEqual(secretCalls.map(call => call.kind),
+    ['native-io-secret-get', 'native-io-secret-keys', 'native-io-secret-set', 'native-io-secret-delete']);
+  assert.equal(secretCalls[2].value, 'v');
   const remoteListeners = new Set();
   let originalDisposals = 0;
   const original = {

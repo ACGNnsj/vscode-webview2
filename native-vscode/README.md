@@ -30,7 +30,7 @@ node native-vscode/scripts/build-native.cjs
 
 - `VSCODE_VENDOR/vscode-web`：官方 Web 构建（含 VSDA WASM）。
 - `VSCODE_VENDOR/vscode-server`：官方 Server 解包目录（含 `node.exe` 和原生 VSDA）。
-- `VSCODE_REFERENCE`：已构建的 `reference/vscode-test-web`（含 `out/server/main.js` 和项目依赖）。
+- `VSCODE_REFERENCE`：已构建的 `reference/vscode-test-web`（含 `views/`、`out/browser/esm/main.js` 和项目依赖）。
 
 ```powershell
 # vendor 必须与 runtime-manifest.json 的上游版本/commit 一致（构建产物在 native-vscode/dist/vendor）。
@@ -178,7 +178,7 @@ Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm
 - 首次运行装配：`node native-vscode/scripts/test-prepare-runtime.cjs --vendor native-vscode/dist` 检查 VSIX 下载、SHA-256 校验、官方 CLI 安装、索引复核，以及错误哈希、中断、无网络、并发时 fail closed 且不污染既有 runtime。
 - runtime 搬迁：`node native-vscode/scripts/test-runtime-relocation.cjs` 把 `vendor/` 与 `scripts/` 接到别处后启动宿主，断言用户数据仍落在程序目录下的 `.srv-data`，既有设置与扩展标记不丢。
 - Rust：配置上述 vendor/reference 后运行 `cargo test --locked --manifest-path native-vscode/src-host/Cargo.toml -- --include-ignored`。
-- JS 协议和静态服务：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs` 与 `scripts/test-serve-web.cjs`（后者参数为 vendor、reference）。
+- JS 协议：用随 Server 附带的 `node.exe` 运行 `scripts/test-native-io.cjs`。
 - 插件真机：设置 `VSCODE_EXTENSION_INDEX` 为专用目录的 `extensions/extensions.json`，运行 `scripts/test-native-extensions.cjs smoke` 检查十个常用插件的商店查询（自建 OSS 产物无扩展市场，扩展视图没有搜索框，这些用例只能在带市场的产物上跑）；`install`、`uninstall` 加扩展 ID，`version` 另加版本号，验证官方索引与 UI 一致。激活验收另设 `VSCODE_WORKSPACE` 和 `VSCODE_NODE_EH_LOG`（专用目录下的 `logs/exthost/remoteexthost.log`），打开本地 Python、C++、Rust、Java 和 Notebook fixture 后运行 `scripts/test-native-activation.cjs`，逐项核对十个扩展的当前 Node 激活成功；加扩展 ID 可验子集。所有 UI 脚本共享一个窗口，必须串行运行。
 - VSIX 界面安装：以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主，设置 `VSCODE_CDP`、`VSCODE_EXTENSION_INDEX`（该宿主的 `extensions/extensions.json`）和 `VSCODE_VSIX_MARKER`（样本扩展激活时写出的文件），运行 `scripts/test-native-vsix.cjs <样本.vsix>`。脚本走真实命令面板与文件选择器，依次核对安装通知、索引里的 `source: vsix` 条目、重载后的激活标记和贡献的命令。
 - 窗口控件：启动带调试端口的原生宿主后运行 `scripts/test-window-chrome.cjs`，检查顶部文件菜单展开、按钮布局、最大化/还原、重载状态和八处缩放命中区；设置 `VSCODE_HOST_PID` 后加 `close`，检查未保存编辑下按钮/系统关闭可取消，并在还原测试编辑后真正关闭宿主。脚本只用于一次性测试窗口。

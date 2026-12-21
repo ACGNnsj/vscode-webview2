@@ -3,19 +3,15 @@ use hyper::{
     body::{Bytes, Incoming},
     header, server,
     service::service_fn,
-    Method, Request, Response, StatusCode, Uri,
+    Method, Request, Response, StatusCode,
 };
-use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
-    rt::{TokioExecutor, TokioIo, TokioTimer},
-};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
     error::Error,
     fs,
     io::Read,
-    net::SocketAddr,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -31,34 +27,14 @@ struct CachedBundle {
 }
 
 /// The vendor tree is read-only for the process lifetime, so the rewritten
-/// Workbench bundle is computed once per upstream and shared by every reload
-/// and window. The upstream key keeps separate servers in one process apart.
+/// Workbench bundle is computed once per build tree and shared by every
+/// reload and window.
 static BUNDLE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, CachedBundle>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedBundle>>,
 > = std::sync::OnceLock::new();
 
-fn bundle_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, CachedBundle>> {
+fn bundle_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedBundle>> {
     BUNDLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-type UpstreamClient = Client<HttpConnector, Incoming>;
-
-/// One pooled client for the read-only upstream: startup requests hundreds of
-/// assets, and a fresh TCP handshake per asset is the slow path.
-static UPSTREAM: std::sync::OnceLock<UpstreamClient> = std::sync::OnceLock::new();
-
-fn upstream_client() -> &'static UpstreamClient {
-    UPSTREAM.get_or_init(|| {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(16)
-            // Without a timer the pool never expires idle connections.
-            .timer(TokioTimer::new())
-            .build(connector)
-    })
 }
 
 /// `If-None-Match` uses weak comparison: `*` matches any representation, and
@@ -74,38 +50,19 @@ fn etag_matches(value: Option<&header::HeaderValue>, etag: &str) -> bool {
         })
 }
 
-/// The upstream is a loopback VS Code server, but on a cold start it is busy
-/// loading the workbench and its extensions, so a large asset (the 25 MB
-/// workbench bundle, the 6 MB TypeScript worker script) can need more than a
-/// few seconds to answer. The old five second deadline turned that into a
-/// hard failure, so give the upstream room.
-const UPSTREAM_BUDGET: Duration = Duration::from_secs(30);
-
-pub async fn serve(io: TcpStream, upstream: SocketAddr, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(
-        io,
-        upstream,
-        authority,
-        None,
-        None,
-        None,
-        None,
-        None,
-        |_| async {},
-    )
-    .await
+pub async fn serve(io: TcpStream, authority: &str) -> Result<(), ErrorBox> {
+    serve_with_upgrade(io, authority, None, None, None, None, None, |_| async {}).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_upgrade<F, Fut>(
     io: TcpStream,
-    upstream: SocketAddr,
     authority: &str,
-    extension: Option<&str>,
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
     gallery: Option<&crate::gallery::Gallery>,
+    assets: Option<&crate::static_assets::Assets<'_>>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -115,10 +72,7 @@ where
         + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    if !upstream.ip().is_loopback()
-        || !io.local_addr()?.ip().is_loopback()
-        || !io.peer_addr()?.ip().is_loopback()
-    {
+    if !io.local_addr()?.ip().is_loopback() || !io.peer_addr()?.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Workbench HTTP is loopback only",
@@ -138,20 +92,19 @@ where
                     }
                     let response = match proxy(
                         req,
-                        upstream,
                         authority,
-                        extension,
                         product,
                         workspace,
                         resource_root,
                         gallery,
+                        assets,
                     )
                     .await
                     {
                         Ok(response) => response,
                         Err(error) => {
-                            eprintln!("Workbench upstream/rewrite: {error}");
-                            reply(StatusCode::BAD_GATEWAY, "Workbench upstream unavailable")
+                            eprintln!("Workbench HTTP: {error}");
+                            reply(StatusCode::BAD_GATEWAY, "Workbench request failed")
                         }
                     };
                     Ok::<_, Infallible>(response)
@@ -165,14 +118,13 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn proxy(
-    mut req: Request<Incoming>,
-    upstream: SocketAddr,
+    req: Request<Incoming>,
     authority: &str,
-    extension: Option<&str>,
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
     gallery: Option<&crate::gallery::Gallery>,
+    assets: Option<&crate::static_assets::Assets<'_>>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -189,6 +141,79 @@ async fn proxy(
             StatusCode::FORBIDDEN,
             "Unexpected Workbench authority",
         ));
+    }
+    if let Some(assets) = assets {
+        let path = req.uri().path();
+        if matches!(*req.method(), Method::GET | Method::HEAD) {
+            let head = *req.method() == Method::HEAD;
+            match path {
+                "/" => {
+                    // Rendering reads the Workbench template and bootstrap;
+                    // keep those file reads off the async runtime.
+                    let reference = assets.reference.to_path_buf();
+                    let authority = authority.to_owned();
+                    let product = product.cloned();
+                    let workspace = workspace.map(Path::to_path_buf);
+                    let page = tokio::task::spawn_blocking(move || {
+                        crate::static_assets::workbench_page(
+                            &reference,
+                            &authority,
+                            product.as_ref(),
+                            workspace.as_deref(),
+                        )
+                    })
+                    .await;
+                    return match page {
+                        Ok(Ok(page)) => Ok(local_response(
+                            &req,
+                            &public_host,
+                            StatusCode::OK,
+                            "text/html; charset=utf-8",
+                            Bytes::from(page),
+                            head,
+                        )),
+                        Ok(Err(error)) => {
+                            eprintln!("Workbench page: {error}");
+                            Ok(reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Workbench page unavailable",
+                            ))
+                        }
+                        Err(error) => {
+                            eprintln!("Workbench page task: {error}");
+                            Ok(reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Workbench page unavailable",
+                            ))
+                        }
+                    };
+                }
+                "/callback" => {
+                    let reference = assets.reference.to_path_buf();
+                    let page = tokio::task::spawn_blocking(move || {
+                        crate::static_assets::callback_page(&reference)
+                    })
+                    .await;
+                    return match page {
+                        Ok(Ok(page)) => Ok(local_response(
+                            &req,
+                            &public_host,
+                            StatusCode::OK,
+                            "text/html; charset=utf-8",
+                            Bytes::from(page),
+                            head,
+                        )),
+                        _ => Ok(reply(StatusCode::NOT_FOUND, "Callback page not found")),
+                    };
+                }
+                _ => {}
+            }
+            if path.starts_with("/static/build/") {
+                return Ok(
+                    serve_built_asset(assets.web_root, path, &req, &public_host, head).await,
+                );
+            }
+        }
     }
     if let Some(gallery) = gallery.filter(|_| public_host == authority) {
         let path = req.uri().path().to_owned();
@@ -266,244 +291,210 @@ async fn proxy(
     }) {
         return Ok(serve_remote_resource(&req, root).await);
     }
-    if let Some(script) = extension.filter(|_| {
-        public_host == authority
-            && req.uri().path() == "/static/extensions/fs/dist/fsExtensionMain.js"
-    }) {
-        if req.headers().get(header::ORIGIN).is_some_and(|origin| {
-            !origin
-                .to_str()
-                .ok()
-                .and_then(|v| v.strip_prefix("http://"))
-                .is_some_and(|host| valid_public_host(host, authority))
-        }) {
-            return Ok(reply(
-                StatusCode::FORBIDDEN,
-                "Unexpected extension script origin",
-            ));
-        }
-        let mut response = Response::new(if req.method() == Method::HEAD {
-            full(Bytes::new())
-        } else {
-            full(script.to_owned())
-        });
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/javascript; charset=utf-8"),
-        );
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-store"),
-        );
-        response.headers_mut().insert(
-            "cross-origin-resource-policy",
-            header::HeaderValue::from_static("cross-origin"),
-        );
-        if let Some(origin) = req.headers().get(header::ORIGIN).filter(|origin| {
-            origin
-                .to_str()
-                .ok()
-                .and_then(|v| v.strip_prefix("http://"))
-                .is_some_and(|host| valid_public_host(host, authority))
-        }) {
-            response
-                .headers_mut()
-                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
-            response
-                .headers_mut()
-                .insert(header::VARY, header::HeaderValue::from_static("Origin"));
-        }
-        return Ok(response);
+    Ok(reply(StatusCode::NOT_FOUND, "Workbench route not found"))
+}
+
+/// A response the Rust host generated itself, carrying the headers the
+/// reference server's middleware would have added.
+fn local_response(
+    req: &Request<Incoming>,
+    public_host: &str,
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+    head: bool,
+) -> Response<Body> {
+    let length = body.len();
+    let mut response = Response::new(if head { full(Bytes::new()) } else { full(body) });
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&length.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
     }
-    let target = req.uri().path_and_query().map_or("/", |v| v.as_str());
-    let head = req.method() == Method::HEAD;
-    let bundle = extension.is_some()
-        && req.uri().path() == "/static/build/out/vs/workbench/workbench.web.main.internal.js"
-        && public_host == authority;
-    let manifest = extension.is_some()
-        && req.uri().path() == "/static/extensions/fs/package.json"
-        && public_host == authority;
-    // The built-in fs extension has no localized strings, so the browser asks for an
-    // empty nls bundle; serve it instead of letting the upstream server answer 404.
-    let fs_nls = extension.is_some()
-        && req.uri().path() == "/static/extensions/fs/package.nls.json"
-        && public_host == authority;
-    let rewrite =
-        bundle || manifest || !head && req.uri().path() == "/" && public_host == authority;
-    // The request body is forwarded below, so keep the validator here.
-    let if_none_match = req.headers().get(header::IF_NONE_MATCH).cloned();
-    if bundle {
+    apply_cors(headers, req, public_host);
+    response
+}
+
+/// Mirror the reference server's CORS rule: echo the origin only for a
+/// single-label subdomain of the requested host, or a VS Code CDN/webview
+/// origin (the webview content is loaded cross-origin from those).
+fn apply_cors(headers: &mut header::HeaderMap, req: &Request<Incoming>, public_host: &str) {
+    headers.insert(
+        "cross-origin-resource-policy",
+        header::HeaderValue::from_static("cross-origin"),
+    );
+    let Some(origin) = req.headers().get(header::ORIGIN).filter(|origin| {
+        origin
+            .to_str()
+            .is_ok_and(|origin| origin_allowed(origin, public_host))
+    }) else {
+        return;
+    };
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::HeaderValue::from_static("true"),
+    );
+    headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+}
+
+fn origin_allowed(origin: &str, public_host: &str) -> bool {
+    if let Some(host) = origin.strip_prefix("http://") {
+        return host
+            .split_once('.')
+            .is_some_and(|(label, parent)| !label.is_empty() && parent == public_host);
+    }
+    let Some(host) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    host.split_once('.').is_some_and(|(label, parent)| {
+        !label.is_empty() && matches!(parent, "vscode-cdn.net" | "vscode-webview.net")
+    })
+}
+
+async fn serve_built_asset(
+    web_root: &Path,
+    path: &str,
+    req: &Request<Incoming>,
+    public_host: &str,
+    head: bool,
+) -> Response<Body> {
+    const BUNDLE: &str = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
+    let key_root = web_root.to_path_buf();
+    // Canonicalizing and statting the target is blocking filesystem work.
+    let root = web_root.to_path_buf();
+    let requested = path.to_owned();
+    let resolved =
+        tokio::task::spawn_blocking(move || crate::static_assets::web_file(&root, &requested))
+            .await;
+    let Some(file) = resolved.ok().flatten() else {
+        return reply(StatusCode::NOT_FOUND, "Asset not found");
+    };
+    if path == BUNDLE {
+        let key = key_root;
         let cached = bundle_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&upstream)
+            .get(&key)
             .cloned();
-        if let Some(cached) = cached {
-            // The browser may revalidate instead of refetching the whole bundle.
-            let not_modified = etag_matches(if_none_match.as_ref(), &cached.etag);
-            let mut response = Response::new(if not_modified || head {
-                full(Bytes::new())
-            } else {
-                full(cached.body.clone())
-            });
-            if not_modified {
-                *response.status_mut() = StatusCode::NOT_MODIFIED;
-            }
-            let headers = response.headers_mut();
-            if !not_modified {
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    header::HeaderValue::from_static("text/javascript; charset=utf-8"),
-                );
-                if head {
-                    headers.insert(
-                        header::CONTENT_LENGTH,
-                        header::HeaderValue::from_str(&cached.body.len().to_string())
-                            .unwrap_or_else(|_| header::HeaderValue::from_static("0")),
-                    );
+        let cached = match cached {
+            Some(cached) => cached,
+            None => {
+                // The rewrite reads and scans a 25 MB bundle; keep it off the
+                // async runtime and do it once per process.
+                let rewritten = tokio::task::spawn_blocking(move || -> Result<Bytes, ErrorBox> {
+                    let source = fs::read(&file)?;
+                    let script = crate::workbench_html::rewrite_native_bundle(
+                        std::str::from_utf8(&source)?,
+                    )?;
+                    let script = crate::workbench_html::rewrite_native_profile_copy(&script)?;
+                    let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
+                    let script = crate::workbench_html::rewrite_native_folder_pick(&script)?;
+                    let script = crate::workbench_html::rewrite_native_open_file(&script)?;
+                    let script = crate::workbench_html::rewrite_native_save_dialog(&script)?;
+                    let script = crate::workbench_html::rewrite_native_save_pick(&script)?;
+                    let script = crate::workbench_html::rewrite_native_sign(&script)?;
+                    let script = crate::workbench_html::rewrite_native_vsda(&script)?;
+                    Ok(Bytes::from(
+                        crate::workbench_html::rewrite_native_copilot_plugins(&script)?,
+                    ))
+                })
+                .await;
+                let body = match rewritten {
+                    Ok(Ok(body)) => body,
+                    _ => {
+                        return reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Workbench bundle unavailable",
+                        )
+                    }
+                };
+                let etag = format!("\"{:x}\"", Sha256::digest(&body));
+                let mut cache = bundle_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !cache.contains_key(&key) && cache.len() >= 4 {
+                    cache.clear();
                 }
+                cache.insert(
+                    key,
+                    CachedBundle {
+                        body: body.clone(),
+                        etag: etag.clone(),
+                    },
+                );
+                CachedBundle { body, etag }
             }
-            if let Ok(etag) = header::HeaderValue::from_str(&cached.etag) {
-                headers.insert(header::ETAG, etag);
-            }
-            headers.insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-cache"),
-            );
-            return Ok(response);
-        }
-    }
-    if fs_nls {
-        let mut response = Response::new(if head {
+        };
+        let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
+        let mut response = Response::new(if not_modified || head {
             full(Bytes::new())
         } else {
-            full(Bytes::from_static(b"{}"))
+            full(cached.body.clone())
         });
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/json; charset=utf-8"),
-        );
-        return Ok(response);
-    }
-    // The pooled client routes by URI authority; the original Host header is
-    // kept so the upstream still sees the Workbench authority.
-    *req.uri_mut() = format!("http://{upstream}{target}").parse::<Uri>()?;
-    scrub(req.headers_mut());
-    req.headers_mut().insert(header::HOST, public_host.parse()?);
-    if rewrite {
-        for name in [
-            header::ACCEPT_ENCODING,
-            header::IF_NONE_MATCH,
-            header::IF_MODIFIED_SINCE,
-            header::RANGE,
-        ] {
-            req.headers_mut().remove(name);
+        if not_modified {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
         }
-    }
-    let response = timeout(UPSTREAM_BUDGET, upstream_client().request(req)).await??;
-    let (mut parts, body) = response.into_parts();
-    scrub(&mut parts.headers);
-    if !rewrite || parts.status != StatusCode::OK {
-        return Ok(Response::from_parts(
-            parts,
-            body.map_err(Into::into).boxed_unsync(),
-        ));
-    }
-    for name in [
-        header::CONTENT_LENGTH,
-        header::CONTENT_ENCODING,
-        header::ETAG,
-        header::LAST_MODIFIED,
-    ] {
-        parts.headers.remove(name);
-    }
-    parts.headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    if head {
-        return Ok(Response::from_parts(parts, full(Bytes::new())));
-    }
-    let html = timeout(
-        UPSTREAM_BUDGET,
-        Limited::new(
-            body,
-            if bundle {
-                32 * 1024 * 1024
-            } else {
-                8 * 1024 * 1024
-            },
-        )
-        .collect(),
-    )
-    .await??
-    .to_bytes();
-    let text = if bundle {
-        let script = crate::workbench_html::rewrite_native_bundle(std::str::from_utf8(&html)?)?;
-        let script = crate::workbench_html::rewrite_native_profile_copy(&script)?;
-        let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
-        let script = crate::workbench_html::rewrite_native_folder_pick(&script)?;
-        let script = crate::workbench_html::rewrite_native_open_file(&script)?;
-        let script = crate::workbench_html::rewrite_native_save_dialog(&script)?;
-        let script = crate::workbench_html::rewrite_native_save_pick(&script)?;
-        let script = crate::workbench_html::rewrite_native_sign(&script)?;
-        let script = crate::workbench_html::rewrite_native_vsda(&script)?;
-        crate::workbench_html::rewrite_native_copilot_plugins(&script)?
-    } else if manifest {
-        rewrite_fs_manifest(std::str::from_utf8(&html)?)?
-    } else {
-        crate::workbench_html::rewrite_native(
-            std::str::from_utf8(&html)?,
-            &format!("localhost:{}", upstream.port()),
-            authority,
-            product,
-            workspace,
-        )?
-    };
-    let body = Bytes::from(text);
-    if bundle {
-        let etag = format!("\"{:x}\"", Sha256::digest(&body));
-        // A revalidation can also arrive on a cold cache (for example after a
-        // folder switch); answer it with the freshly computed tag.
-        let not_modified = etag_matches(if_none_match.as_ref(), &etag);
-        // A folder switch starts a new backend on a new upstream port; bound
-        // the map instead of accumulating one bundle per switch.
-        let mut cache = bundle_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !cache.contains_key(&upstream) && cache.len() >= 4 {
-            cache.clear();
+        let headers = response.headers_mut();
+        if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
+            headers.insert(header::ETAG, value);
         }
-        cache.insert(
-            upstream,
-            CachedBundle {
-                body: body.clone(),
-                etag: etag.clone(),
-            },
-        );
-        if let Ok(value) = header::HeaderValue::from_str(&etag) {
-            parts.headers.insert(header::ETAG, value);
-        }
-        parts.headers.insert(
+        headers.insert(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-cache"),
         );
-        if not_modified {
-            parts.status = StatusCode::NOT_MODIFIED;
-            return Ok(Response::from_parts(parts, full(Bytes::new())));
+        if !not_modified {
+            headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("text/javascript; charset=utf-8"),
+            );
+            if head {
+                if let Ok(value) = header::HeaderValue::from_str(&cached.body.len().to_string()) {
+                    headers.insert(header::CONTENT_LENGTH, value);
+                }
+            }
+        }
+        apply_cors(headers, req, public_host);
+        return response;
+    }
+    let Ok(metadata) = tokio::fs::metadata(&file).await else {
+        return reply(StatusCode::NOT_FOUND, "Asset not found");
+    };
+    if !metadata.is_file() {
+        return reply(StatusCode::NOT_FOUND, "Asset not found");
+    }
+    let body = if head {
+        Bytes::new()
+    } else {
+        match tokio::fs::read(&file).await {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(_) => return reply(StatusCode::NOT_FOUND, "Asset not found"),
+        }
+    };
+    let mut response = local_response(
+        req,
+        public_host,
+        StatusCode::OK,
+        crate::static_assets::mime(&file),
+        body,
+        head,
+    );
+    let headers = response.headers_mut();
+    if head {
+        // A HEAD response has no body, but its length is the file's.
+        if let Ok(value) = header::HeaderValue::from_str(&metadata.len().to_string()) {
+            headers.insert(header::CONTENT_LENGTH, value);
         }
     }
-    Ok(Response::from_parts(parts, full(body)))
-}
-
-fn rewrite_fs_manifest(text: &str) -> Result<String, ErrorBox> {
-    let mut manifest: serde_json::Value = serde_json::from_str(text)?;
-    let events = manifest["activationEvents"]
-        .as_array_mut()
-        .ok_or_else(|| std::io::Error::other("invalid fs extension activationEvents"))?;
-    crate::extensions::native_drop_activation(events);
-    crate::extensions::native_reveal_contribution(&mut manifest);
-    Ok(serde_json::to_string(&manifest)?)
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("max-age=0"),
+    );
+    response
 }
 
 fn is_remote_resource_path(path: &str) -> bool {
@@ -670,9 +661,7 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::{
-        etag_matches, is_remote_resource_path, resource_relative_path, rewrite_fs_manifest,
-    };
+    use super::{etag_matches, is_remote_resource_path, resource_relative_path};
     use hyper::header;
     use std::path::{Path, PathBuf};
 
@@ -685,32 +674,6 @@ mod tests {
         assert!(etag_matches(Some(&value("\"x\", \"abc\"")), "\"abc\""));
         assert!(!etag_matches(Some(&value("\"other\"")), "\"abc\""));
         assert!(!etag_matches(None, "\"abc\""));
-    }
-
-    #[test]
-    fn fs_manifest_activates_native_drop_relay() {
-        let source = r#"{"activationEvents":["onFileSystem:vscode-test-web"],"browser":"./dist/fsExtensionMain.js"}"#;
-        let rewritten = rewrite_fs_manifest(source).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
-        assert_eq!(
-            value["activationEvents"],
-            serde_json::json!(["onFileSystem:vscode-test-web", "*"])
-        );
-        assert_eq!(value["browser"], "./dist/fsExtensionMain.js");
-        assert_eq!(rewrite_fs_manifest(&rewritten).unwrap(), rewritten);
-        let manifest: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
-        assert_eq!(
-            manifest["contributes"]["commands"][0]["command"],
-            "native-vscode.revealFileInOS"
-        );
-        assert_eq!(
-            manifest["contributes"]["commands"][1]["command"],
-            "native-vscode.checkForUpdate"
-        );
-        assert_eq!(
-            manifest["contributes"]["menus"]["explorer/context"][0]["command"],
-            "native-vscode.revealFileInOS"
-        );
     }
 
     #[test]
@@ -775,7 +738,7 @@ fn query_path(query: &str) -> Option<String> {
     path
 }
 
-fn percent_decode(value: &str) -> Option<String> {
+pub(crate) fn percent_decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -828,32 +791,6 @@ fn valid_public_host(host: &str, authority: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !prefix.starts_with('-')
         && !prefix.ends_with('-')
-}
-
-fn scrub(headers: &mut header::HeaderMap) {
-    let nominated: Vec<_> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|v| header::HeaderName::from_bytes(v.trim().as_bytes()).ok())
-        .collect();
-    for name in nominated {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
 }
 
 fn full(text: impl Into<Bytes>) -> Body {

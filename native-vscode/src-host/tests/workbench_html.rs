@@ -296,3 +296,18 @@ fn rewrites_real_v1_151_native_bundle() {
         "if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1)"
     ));
 }
+
+#[test]
+fn injects_the_secret_storage_provider_before_create() {
+    let html = r#"<div id="vscode-workbench-web-configuration" data-settings="{&quot;productConfiguration&quot;:{}}"></div><script>create(window.document.body, { ...config });</script>"#;
+    let out = workbench_html::rewrite_native(html, "localhost:8012", "localhost:8015", None, None)
+        .unwrap();
+    assert!(out.contains(
+        "globalThis.__nativeSecretStorageProvider&&(config.secretStorageProvider=globalThis.__nativeSecretStorageProvider);create(window.document.body, {"
+    ));
+    // A renamed bootstrap leaves the page usable, just without native secrets.
+    let plain = r#"<div id="vscode-workbench-web-configuration" data-settings="{&quot;productConfiguration&quot;:{}}"></div>"#;
+    let out = workbench_html::rewrite_native(plain, "localhost:8012", "localhost:8015", None, None)
+        .unwrap();
+    assert!(!out.contains("secretStorageProvider"));
+}
