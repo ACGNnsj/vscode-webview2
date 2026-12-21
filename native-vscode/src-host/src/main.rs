@@ -1054,7 +1054,8 @@ impl App {
                     if host != authority {
                         continue;
                     }
-                    path.to_owned()
+                    // The URI path is percent-encoded a second time.
+                    Self::percent_decode(path)?
                 }
                 None if !decoded.is_empty() => decoded,
                 _ => continue,
@@ -1066,7 +1067,8 @@ impl App {
                 // A workspace URL names a file: the backend roots at its
                 // directory and the Workbench reads the file itself.
                 return Some(if key == "workspace" {
-                    folder.parent().map(Path::to_path_buf).unwrap_or(folder)
+                    let parent = folder.parent().map(Path::to_path_buf);
+                    parent.unwrap_or(folder)
                 } else {
                     folder
                 });
@@ -1249,7 +1251,14 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = reply.send(cli::ControlReply::Reject);
                     return;
                 }
-                let named = request.folders.first().cloned();
+                // A workspace file switches the backend to its directory.
+                let named = request.folders.first().cloned().or_else(|| {
+                    request
+                        .workspace_file
+                        .as_ref()
+                        .and_then(|file| file.parent())
+                        .map(Path::to_path_buf)
+                });
                 let switch_folder = named
                     .as_ref()
                     .filter(|folder| !Self::same_workspace(folder, &self.workspace))
@@ -1346,6 +1355,9 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         if slot.profile.is_none() {
                             slot.profile.clone_from(&request.profile);
+                        }
+                        if slot.workspace_file.is_none() {
+                            slot.workspace_file.clone_from(&request.workspace_file);
                         }
                         if pending.wait_id.is_none() {
                             pending.wait_id = wait_id;
@@ -1815,13 +1827,15 @@ fn register_vscode_protocol(data_root: &Path) {
         let _ = RegCloseKey(hkey);
     }
 }
+const DATA_ROOT_ENV: &str = "VSCODE_DATA";
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     perf_init();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Registry activation starts us without an environment, so the protocol
     // command passes the data root as an argument instead of a `cmd /c set`.
     if let Some(root) = cli::take_data_root(&mut args) {
-        std::env::set_var("VSCODE_DATA", root);
+        std::env::set_var(DATA_ROOT_ENV, root);
     }
     // Explorer integration is an explicit one-shot action: a portable copy
     // must never modify the registry just by starting.
@@ -1835,18 +1849,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             eprintln!("--register-shell takes no other arguments\n{}", cli::USAGE);
             std::process::exit(2);
         }
-        let runtime = runtime_root()?;
-        let install = install_root()?;
-        if std::env::var_os("VSCODE_DATA").is_none() {
-            std::env::set_var("VSCODE_DATA", install.join(".srv-data"));
-        }
-        let vendor = std::env::var_os("VSCODE_VENDOR")
-            .map_or_else(|| runtime.join("vendor"), PathBuf::from)
-            .canonicalize()?;
-        let data_root = native_vscode_host::data_root::root(&vendor);
         let result = if register {
+            let runtime = runtime_root()?;
+            let install = install_root()?;
+            if std::env::var_os(DATA_ROOT_ENV).is_none() {
+                std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
+            }
+            let vendor = std::env::var_os("VSCODE_VENDOR")
+                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+                .canonicalize()?;
+            let data_root = native_vscode_host::data_root::root(&vendor);
             native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
         } else {
+            // Unregistration must work even when the runtime payload is gone.
             native_vscode_host::shell_integration::unregister()
         };
         if let Err(error) = result {
@@ -1878,8 +1893,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let runtime = runtime_root()?;
     let install = install_root()?;
-    if std::env::var_os("VSCODE_DATA").is_none() {
-        std::env::set_var("VSCODE_DATA", install.join(".srv-data"));
+    if std::env::var_os(DATA_ROOT_ENV).is_none() {
+        std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
@@ -2241,6 +2256,12 @@ mod tests {
         assert_eq!(
             App::folder_from_open_url(workspace, backend),
             Some(PathBuf::from("d:/"))
+        );
+        // The URI path is encoded a second time inside the query value.
+        let spaced = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fmy%2520folder%2Fapp.code-workspace";
+        assert_eq!(
+            App::folder_from_open_url(spaced, backend),
+            Some(PathBuf::from("d:/my folder"))
         );
         assert_eq!(App::folder_from_open_url(backend, backend), None);
         assert_eq!(
