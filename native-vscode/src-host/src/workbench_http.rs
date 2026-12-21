@@ -1,12 +1,14 @@
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
 use hyper::{
     body::{Bytes, Incoming},
-    client::conn,
     header, server,
     service::service_fn,
     Method, Request, Response, StatusCode, Uri,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::{
+    client::legacy::{connect::HttpConnector, Client},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
 use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
@@ -38,6 +40,23 @@ static BUNDLE: std::sync::OnceLock<
 fn bundle_cache(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<std::net::SocketAddr, CachedBundle>> {
     BUNDLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+type UpstreamClient = Client<HttpConnector, Incoming>;
+
+/// One pooled client for the read-only upstream: startup requests hundreds of
+/// assets, and a fresh TCP handshake per asset is the slow path.
+static UPSTREAM: std::sync::OnceLock<UpstreamClient> = std::sync::OnceLock::new();
+
+fn upstream_client() -> &'static UpstreamClient {
+    UPSTREAM.get_or_init(|| {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(16)
+            .build(connector)
+    })
 }
 
 /// `If-None-Match` uses weak comparison: `*` matches any representation, and
@@ -364,7 +383,9 @@ async fn proxy(
         );
         return Ok(response);
     }
-    *req.uri_mut() = target.parse::<Uri>()?;
+    // The pooled client routes by URI authority; the original Host header is
+    // kept so the upstream still sees the Workbench authority.
+    *req.uri_mut() = format!("http://{upstream}{target}").parse::<Uri>()?;
     scrub(req.headers_mut());
     req.headers_mut().insert(header::HOST, public_host.parse()?);
     if rewrite {
@@ -377,13 +398,7 @@ async fn proxy(
             req.headers_mut().remove(name);
         }
     }
-    let response = timeout(UPSTREAM_BUDGET, async {
-        let io = TcpStream::connect(upstream).await?;
-        let (mut tx, connection) = conn::http1::handshake(TokioIo::new(io)).await?;
-        tokio::spawn(connection);
-        Ok::<_, ErrorBox>(tx.send_request(req).await?)
-    })
-    .await??;
+    let response = timeout(UPSTREAM_BUDGET, upstream_client().request(req)).await??;
     let (mut parts, body) = response.into_parts();
     scrub(&mut parts.headers);
     if !rewrite || parts.status != StatusCode::OK {
