@@ -1666,6 +1666,16 @@ fn status(e: &io::Error) -> StatusCode {
     }
 }
 
+/// Let the Workbench own Ctrl+P, Ctrl+N, F5 and the other browser shortcuts
+/// instead of Edge's built-in behavior.
+pub fn disable_browser_accelerators(webview: &WebView) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let settings: ICoreWebView2Settings3 = unsafe { core.Settings()? }.cast()?;
+    // SAFETY: the settings object is owned by the live core webview.
+    unsafe { settings.SetAreBrowserAcceleratorKeysEnabled(false) }
+}
+
 /// Reports a cancelled navigation (for example a beforeunload veto), so the
 /// caller can undo the closing state it set before navigating to about:blank.
 pub fn watch_navigation_completed(

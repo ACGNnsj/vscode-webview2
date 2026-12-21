@@ -44,7 +44,15 @@ impl ExtensionHost {
             .into_std()
             .await;
         let errors = output.try_clone()?;
+        // Node's on-disk compile cache makes the second extension-host start
+        // cheaper; it lives with the rest of the writable state.
+        // The child runs in the server dir, so a relative data root must be
+        // resolved here. A cache failure must never block the extension host.
+        let compile_cache = crate::data_root::root(vendor).join("node-compile-cache");
+        let compile_cache = std::path::absolute(&compile_cache).unwrap_or(compile_cache);
+        let _ = tokio::fs::create_dir_all(&compile_cache).await;
         let mut command = Command::new(server.join("node.exe"));
+        command.env("NODE_COMPILE_CACHE", &compile_cache);
         for name in [
             "NODE_OPTIONS",
             "NODE_CHANNEL_FD",
