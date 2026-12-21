@@ -31,7 +31,8 @@ async function main() {
     }, ...extra
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
-  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
+  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [];
+  const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
   const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
@@ -289,7 +290,7 @@ async function main() {
   await new Promise(queueMicrotask);
   assert.deepEqual(opened, []);
   const module = { exports: {} };
-  const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [], waitDone = [], closedListeners = [];
+  const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [];
   let updateChoice = 'Download';
   const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }), parse(value) { parsed.push(value); return value; } },
     commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); },
@@ -298,9 +299,9 @@ async function main() {
     StatusBarAlignment: { Right: 2 },
     window: { showWarningMessage(text) { warnings.push(text); },
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
-      createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; } },
-    workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); },
-      onDidCloseTextDocument(listener) { closedListeners.push(listener); return { dispose() {} }; } } };
+      createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
+      tabGroups },
+    workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
   const context = { subscriptions: [] };
   module.exports.activate(context);
@@ -391,14 +392,30 @@ async function main() {
   assert.deepEqual(revealed, [external.path, activeEditor.path]);
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
-  assert(closedListeners.length >= 1, 'the extension must observe document closes');
-  const closed = closedListeners.at(-1);
-  closed({ uri: { path: '/d:/workspace/a.txt' } });
+  assert(tabListeners.length >= 1, 'the extension must observe tab changes');
+  const tabsChanged = tabListeners.at(-1);
+  const tabs = (...paths) => [{ tabs: paths.map(path => ({ input: { uri: { path } } })) }];
+  tabGroups.all = tabs('/d:/workspace/a.txt', '/d:/workspace/b.txt');
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, [], 'open tabs must not release the launcher');
+  tabGroups.all = tabs('/d:/workspace/b.txt');
+  tabsChanged();
   await new Promise(queueMicrotask);
   assert.deepEqual(waitDone, [], 'one half of a diff must not release the launcher');
-  closed({ uri: { path: '/d:/workspace/b.txt' } });
+  tabGroups.all = [];
+  tabsChanged();
   await new Promise(queueMicrotask);
-  assert.deepEqual(waitDone, ['wait-1'], 'closing every waited document must release the launcher');
-  console.log('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait and drop checks passed');
+  assert.deepEqual(waitDone, ['wait-1'], 'closing every waited tab must release the launcher');
+  for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-2', paths: ['/d:/workspace/c.txt', '/d:/workspace/d.txt'] } });
+  tabGroups.all = [{ tabs: [{ input: { original: { path: '/d:/workspace/c.txt' }, modified: { path: '/d:/workspace/d.txt' } } }] }];
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, ['wait-1'], 'a diff tab keeps both sides open');
+  tabGroups.all = [];
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, ['wait-1', 'wait-2'], 'closing the diff tab releases its wait');
+  process.stdout.write('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait and drop checks passed' + String.fromCharCode(10));
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

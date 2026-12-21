@@ -950,11 +950,10 @@ impl App {
         // The marker goes on whichever URL actually opens, with or without a
         // handed-off file.
         let url = match &pending.wait_id {
-            Some(id) if Self::same_workspace(&workspace, &requested) => cli::with_wait(
-                url,
-                pending.handoff.as_ref().unwrap_or(&Default::default()),
-                id,
-            ),
+            Some(id) if Self::same_workspace(&workspace, &requested) => {
+                let request = pending.handoff.clone().unwrap_or_default();
+                cli::with_wait(url, &request, id)
+            }
             _ => url,
         };
         if !self.open(event_loop, &url) {
@@ -1224,6 +1223,16 @@ impl ApplicationHandler<AppEvent> for App {
                             .join(", ")
                     );
                 }
+                // A blocked --wait launcher owns this switch: merging another
+                // request would change the documents it waits for.
+                if self
+                    .pending_switch
+                    .as_ref()
+                    .is_some_and(|pending| pending.wait_id.is_some())
+                {
+                    let _ = reply.send(cli::ControlReply::Reject);
+                    return;
+                }
                 let named = request.folders.first().cloned();
                 let switch_folder = named
                     .as_ref()
@@ -1277,7 +1286,7 @@ impl ApplicationHandler<AppEvent> for App {
                                 pending.wait_id = carried_wait;
                             }
                             if pending.wait_id.is_none() {
-                                pending.wait_id = wait_id.clone();
+                                pending.wait_id.clone_from(&wait_id);
                                 queued_wait = wait_id;
                             }
                         }
@@ -1313,14 +1322,14 @@ impl ApplicationHandler<AppEvent> for App {
                             slot.goto = request.goto.clone();
                         }
                         if slot.diff.is_none() {
-                            slot.diff = request.diff.clone();
+                            slot.diff.clone_from(&request.diff);
                         }
                         if slot.profile.is_none() {
-                            slot.profile = request.profile.clone();
+                            slot.profile.clone_from(&request.profile);
                         }
                         if pending.wait_id.is_none() {
                             pending.wait_id = wait_id;
-                            queued_wait = pending.wait_id.clone();
+                            queued_wait.clone_from(&pending.wait_id);
                         }
                     }
                     let answer = match &queued_wait {
@@ -1336,7 +1345,7 @@ impl ApplicationHandler<AppEvent> for App {
                     let authority = base
                         .trim_start_matches("http://")
                         .trim_end_matches(char::from(47));
-                    grant_request_files(&self.backend.native_io, &request, authority);
+                    let granted = grant_request_files(&self.backend.native_io, &request, authority);
                     let payload = cli::launch_payload(authority, &request);
                     let url = cli::with_payload(&base, payload.as_deref());
                     let wait_id = Self::wait_marker(&request);
@@ -1349,7 +1358,7 @@ impl ApplicationHandler<AppEvent> for App {
                     } else {
                         self.open(event_loop, &url)
                     };
-                    let answer = if !opened {
+                    let answer = if !opened || (wait_id.is_some() && !granted) {
                         if let Some(id) = &wait_id {
                             self.abandon_wait(id);
                         }
@@ -1626,19 +1635,26 @@ fn parse_command(args: &[OsString]) -> Result<LaunchArgs, String> {
 /// Grant the file service access to the files a request names. Files outside
 /// the workspace are only served when they carry such a grant, so the grant
 /// covers exactly the requested files and nothing else.
-fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authority: &str) {
-    for file in &request.files {
-        let _ = native_io.register_external_file(file, authority);
-    }
+/// Grants the request's files to the native file service and reports whether
+/// every one of them was accepted.
+fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authority: &str) -> bool {
+    let mut paths = request.files.clone();
     if let Some(spec) = &request.goto {
         if let Some((path, _, _)) = cli::parse_line_col(spec) {
-            let _ = native_io.register_external_file(std::path::Path::new(&path), authority);
+            paths.push(std::path::PathBuf::from(path));
         }
     }
     if let Some((left, right)) = &request.diff {
-        let _ = native_io.register_external_file(left, authority);
-        let _ = native_io.register_external_file(right, authority);
+        paths.push(left.clone());
+        paths.push(right.clone());
     }
+    let mut granted = true;
+    for path in &paths {
+        if native_io.register_external_file(path, authority).is_err() {
+            granted = false;
+        }
+    }
+    granted
 }
 
 /// Quote one Windows command-line argument. Backslashes are literal except

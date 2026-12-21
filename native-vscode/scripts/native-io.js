@@ -34,16 +34,29 @@
       const channel = new BroadcastChannel(channelName);
       // `--wait` markers: the host blocks the launcher until these documents close.
       const waits = new Map();
-      context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(document => {
-        const path = String(document.uri.path).toLowerCase();
-        for (const [id, remaining] of waits) {
-          // A diff opens two documents: the wait ends only after all targets
-          // close. An empty target set waits for the window to go away.
-          if (!remaining.delete(path) || remaining.size) continue;
+      // A diff tab carries original/modified instead of one uri.
+      const tabPaths = tab => [tab.input?.uri, tab.input?.original, tab.input?.modified]
+        .filter(Boolean)
+        .map(uri => String(uri.path).toLowerCase());
+      const openPaths = () => new Set(vscode.window.tabGroups.all
+        .flatMap(group => group.tabs)
+        .flatMap(tabPaths)
+        .filter(Boolean));
+      function checkWaits() {
+        const open = openPaths();
+        for (const [id, wait] of waits) {
+          for (const path of wait.remaining) {
+            if (open.has(path)) wait.seen.add(path);
+            else if (wait.seen.has(path)) wait.remaining.delete(path);
+          }
+          // A diff opens two tabs: the wait ends only after all targets close.
+          // An empty target set waits for the window to go away instead.
+          if (!wait.expected || wait.remaining.size) continue;
           waits.delete(id);
           channel.postMessage(message('wait-done', { id }));
         }
-      }));
+      }
+      context.subscriptions.push(vscode.window.tabGroups.onDidChangeTabs(checkWaits));
       let updateItem;
       let announced = '';
       function showUpdate(data) {
@@ -105,7 +118,13 @@
       channel.onmessage = ({ data }) => {
         if (matches(data, 'wait')) {
           if (typeof data.id === 'string' && data.id.length < 128) {
-            waits.set(data.id, new Set(Array.isArray(data.paths) ? data.paths.map(String) : []));
+            const paths = Array.isArray(data.paths) ? data.paths.map(String) : [];
+            waits.set(data.id, {
+              remaining: new Set(paths),
+              seen: new Set(),
+              expected: paths.length > 0
+            });
+            checkWaits();
           }
           return;
         }
@@ -123,7 +142,8 @@
       };
       channel.postMessage(message('ready'));
       context.subscriptions.push({ dispose() {
-        for (const id of waits.keys()) channel.postMessage(message('wait-done', { id }));
+        // A restart disposes the extension without closing its editors, so
+        // waits are not released here; the host releases them on window close.
         waits.clear();
         channel.postMessage(message('dispose'));
         channel.close();

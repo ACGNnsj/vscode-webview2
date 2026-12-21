@@ -142,6 +142,11 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     if req.diff.is_some() && req.goto.is_some() {
         return Err(format!("--diff and --goto are exclusive\n{USAGE}"));
     }
+    if req.diff.is_some() && !req.files.is_empty() {
+        return Err(format!(
+            "--diff cannot be combined with file arguments\n{USAGE}"
+        ));
+    }
     if req.new_window && req.reuse_window {
         return Err(format!(
             "--new-window and --reuse-window are exclusive\n{USAGE}"
@@ -1202,6 +1207,7 @@ mod tests {
             vec!["--diff", "a.rs"],
             vec!["--diff", "a.rs", "--new-window"],
             vec!["--diff", "a.rs", "b.rs", "--goto", "a.rs:1"],
+            vec!["--diff", "a.rs", "b.rs", "c.txt"],
             vec!["--profile"],
             vec!["--profile", "--new-window"],
         ] {
