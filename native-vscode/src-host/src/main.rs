@@ -1342,17 +1342,27 @@ impl ApplicationHandler<AppEvent> for App {
                     // A switch is already closing the old windows: queue the
                     // files for the replacement instead of opening them on
                     // the backend that is about to stop.
-                    if request.workspace_file.is_some()
-                        && self.pending_switch.as_ref().is_some_and(|pending| {
-                            pending
+                    if let Some(file) = &request.workspace_file {
+                        let conflict = self.pending_switch.as_ref().is_some_and(|pending| {
+                            match pending
                                 .handoff
                                 .as_ref()
-                                .is_some_and(|handoff| handoff.workspace_file.is_some())
-                        })
-                    {
-                        // The replacement window opens one workspace only.
-                        let _ = reply.send(cli::ControlReply::Reject);
-                        return;
+                                .and_then(|handoff| handoff.workspace_file.as_ref())
+                            {
+                                Some(queued) => {
+                                    queued.canonicalize().ok() != file.canonicalize().ok()
+                                }
+                                // The replacement opens the pending folder, so a
+                                // workspace from another directory cannot ride along.
+                                None => file.parent().is_none_or(|parent| {
+                                    !Self::same_workspace(parent, &pending.folder)
+                                }),
+                            }
+                        });
+                        if conflict {
+                            let _ = reply.send(cli::ControlReply::Reject);
+                            return;
+                        }
                     }
                     let wait_id = Self::wait_marker(&request);
                     let mut queued_wait = None;
