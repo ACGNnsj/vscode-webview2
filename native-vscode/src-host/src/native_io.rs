@@ -342,10 +342,6 @@ impl NativeIo {
         Ok(uri(&path, authority))
     }
 
-    pub fn extension_script(&self) -> &str {
-        &self.script
-    }
-
     pub fn register<'a>(&self, builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         let state = self.clone();
         // ponytail: fixed pool of 8 protocol workers instead of a thread per
@@ -704,6 +700,7 @@ impl NativeIo {
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
         open_files: impl Fn(String, Value) + Send + 'static,
         open_folder: impl Fn(String, Value) + Send + 'static,
+        secret: impl Fn(String, Value) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
         update_request: impl Fn(String) + Send + 'static,
@@ -762,6 +759,12 @@ impl NativeIo {
                 };
                 // A modal shell dialog must not run inside WebMessageReceived.
                 open_folder(id.to_owned(), data.clone());
+            } else if kind.starts_with("native-io-secret-") {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                // DPAPI and the secrets file run on the app thread, not here.
+                secret(id.to_owned(), data.clone());
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
@@ -1840,6 +1843,31 @@ impl Registration {
             value["error"] = error.into();
         }
         post(&self.core, &value)
+    }
+
+    /// Answers a `native-io-secret-*` request with a value, a key list or an error.
+    pub fn answer_secret(
+        &self,
+        id: &str,
+        value: Option<&str>,
+        keys: Option<&[String]>,
+        error: Option<&str>,
+    ) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        let mut reply =
+            json!({"kind":"native-io-secret-result","channel":self.state.channel,"id":id});
+        if let Some(value) = value {
+            reply["value"] = value.into();
+        }
+        if let Some(keys) = keys {
+            reply["keys"] = json!(keys);
+        }
+        if let Some(error) = error {
+            reply["error"] = error.into();
+        }
+        post(&self.core, &reply)
     }
 
     pub fn deliver_changes(&self, changes: Vec<(String, u8)>) -> windows::core::Result<()> {

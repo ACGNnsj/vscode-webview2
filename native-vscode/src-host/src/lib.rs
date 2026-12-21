@@ -25,8 +25,10 @@ pub mod native_io;
 pub mod permissions;
 pub mod process_tree;
 pub mod relay;
+pub mod secrets;
 #[cfg(windows)]
 pub mod service_data;
+pub mod static_assets;
 #[cfg(windows)]
 pub mod terminal;
 pub mod update;

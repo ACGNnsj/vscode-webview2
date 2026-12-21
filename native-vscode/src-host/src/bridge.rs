@@ -1,5 +1,5 @@
 use crate::{bridge_ws, management, service_data::Data, workbench_http};
-use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -18,17 +18,16 @@ const MAX_SESSIONS: usize = MAX_WINDOWS * 2;
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     listener: TcpListener,
-    upstream: SocketAddr,
     authority: String,
     connection_token: Arc<str>,
     vendor: PathBuf,
+    reference: PathBuf,
     signer_script: PathBuf,
-    extension: Option<Arc<str>>,
     workspace: Option<PathBuf>,
     external: crate::native_io::ExternalFiles,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() || !upstream.ip().is_loopback() {
+    if !listener.local_addr()?.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "bridge is loopback only",
@@ -60,16 +59,19 @@ pub async fn run(
             }
             accepted=listener.accept(), if tasks.len()<MAX_CONNECTIONS => {
                 let (io,_)=accepted?;
-                let vendor=vendor.clone();let script=signer_script.clone();let data=data.clone();let authority=authority.clone();
+                let vendor=vendor.clone();let reference=reference.clone();let script=signer_script.clone();let data=data.clone();let authority=authority.clone();
                 let stopped = stopped.clone(); let sessions = sessions.clone();
-                let extension = extension.clone();
                 let product = product.clone();
                 let gallery = gallery.clone();
                 let workspace = workspace.clone();
                 let resource_root = resource_root.clone();
                 let connection_token = connection_token.clone();
                 tasks.spawn(async move {
-                    let result=workbench_http::serve_with_upgrade(io,upstream,&authority,extension.as_deref(),Some(&product),workspace.as_deref(),Some(&resource_root),Some(&gallery),move |mut socket| {
+                    // The Workbench tree and its page shell are read-only for
+                    // the process lifetime.
+                    let web_root = vendor.join("vscode-web");
+                    let assets = crate::static_assets::Assets { web_root: &web_root, reference: &reference };
+                    let result=workbench_http::serve_with_upgrade(io,&authority,Some(&product),workspace.as_deref(),Some(&resource_root),Some(&gallery),Some(&assets),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let connection_token = connection_token.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();

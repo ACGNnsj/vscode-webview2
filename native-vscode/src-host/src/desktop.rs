@@ -1,17 +1,11 @@
 use std::{
     io,
     path::{Component, Path, PathBuf, Prefix},
-    process::Stdio,
     sync::mpsc,
     thread,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    net::TcpListener,
-    process::Command,
-    sync::oneshot,
-};
+use tokio::{net::TcpListener, sync::oneshot};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -19,7 +13,7 @@ pub fn runtime_root_from(executable: &Path) -> io::Result<PathBuf> {
     let portable = executable
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-    if portable.join("scripts/serve-web.cjs").is_file() && portable.join("vendor").is_dir() {
+    if portable.join("vendor/vscode-web/package.json").is_file() {
         return Ok(portable.to_path_buf());
     }
     Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
@@ -112,49 +106,6 @@ impl Desktop {
                 .enable_all()
                 .build()?;
             let result = runtime.block_on(async {
-                let mut command = Command::new(vendor.join("vscode-server/node.exe"));
-                command
-                    .env_remove("NODE_OPTIONS")
-                    .arg(scripts.join("serve-web.cjs"))
-                    .arg(&vendor)
-                    .arg(&workspace)
-                    .arg(reference)
-                    .arg("0")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit());
-                let mut server = crate::process_tree::spawn(&mut command)?;
-                let stdout = server
-                    .stdout
-                    .take()
-                    .ok_or_else(|| io::Error::other("static server stdout missing"))?;
-                let mut lines = BufReader::new(stdout).lines();
-                let upstream = tokio::time::timeout(Duration::from_secs(10), async {
-                    while let Some(line) = lines.next_line().await? {
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if let Some(port) = value["port"]
-                                .as_u64()
-                                .filter(|p| *p > 0 && *p <= u16::MAX.into())
-                            {
-                                return Ok::<_, io::Error>(std::net::SocketAddr::from((
-                                    [127, 0, 0, 1],
-                                    port as u16,
-                                )));
-                            }
-                        }
-                        eprintln!("static server: {line}");
-                    }
-                    Err(io::Error::other("static server exited before ready"))
-                })
-                .await??;
-                // Keep draining the pipe: a dropped reader would turn the
-                // server's next stdout write into EPIPE.
-                tokio::spawn(async move {
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        eprintln!("static server: {line}");
-                    }
-                });
-                perf_mark("P3 node-ready");
                 // The Workbench keeps profiles, layout and every other UI setting in
                 // localStorage, which is keyed by origin. A random port would give each
                 // run a fresh origin and throw all of it away, so the bridge prefers a
@@ -169,7 +120,6 @@ impl Desktop {
                 let authority = format!("localhost:{}", listener.local_addr()?.port());
                 let url = format!("http://{authority}/");
                 let native_io = crate::native_io::NativeIo::new(&workspace, &url)?;
-                let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
                 perf_mark("P3 bridge-ready");
                 ready
@@ -177,18 +127,16 @@ impl Desktop {
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
                 let result = crate::bridge::run(
                     listener,
-                    upstream,
                     authority,
                     bridge_token,
                     vendor,
+                    reference,
                     scripts.join("vsda-stdio.cjs"),
-                    Some(extension),
                     Some(workspace),
                     external,
                     stopped,
                 )
                 .await;
-                drop(server);
                 result
             });
             runtime.shutdown_background();
@@ -285,9 +233,8 @@ mod tests {
     #[test]
     fn portable_runtime_root_wins_with_sibling_payload() {
         let root = test_root("portable-root");
-        fs::create_dir(root.join("scripts")).unwrap();
-        fs::create_dir(root.join("vendor")).unwrap();
-        fs::write(root.join("scripts/serve-web.cjs"), "").unwrap();
+        fs::create_dir_all(root.join("vendor/vscode-web")).unwrap();
+        fs::write(root.join("vendor/vscode-web/package.json"), "{}").unwrap();
         assert_eq!(
             runtime_root_from(&root.join("native-vscode.exe")).unwrap(),
             root

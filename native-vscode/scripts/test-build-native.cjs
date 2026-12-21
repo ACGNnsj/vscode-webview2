@@ -16,9 +16,9 @@ async function main() {
     await build.verifyArchive(archive, actual);
     await assert.rejects(build.verifyArchive(archive, '0'.repeat(64)), /SHA-256 mismatch/);
     await fs.access(build.TAR);
-    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/package.json'));
-    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/fs-provider/dist/fsExtensionMain.js'));
-    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/workbench.html'));
+    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/workbench-esm.html'));
+    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/views/callback.html'));
+    assert.ok(build.REQUIRED_FILES.includes('reference/vscode-test-web/out/browser/esm/main.js'));
     // node-pty's Windows native module is conpty.node; pty.node is the Unix build.
     assert.ok(build.REQUIRED_FILES.includes('vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty.node'));
     assert.ok(build.REQUIRED_FILES.includes('runtime-manifest.json'));

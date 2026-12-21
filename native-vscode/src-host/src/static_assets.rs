@@ -1,0 +1,237 @@
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+/// Read-only trees the Rust host serves without the Node helper server.
+pub struct Assets<'a> {
+    /// The built web Workbench (`vendor/vscode-web`).
+    pub web_root: &'a Path,
+    /// The pinned vscode-test-web checkout whose views drive the page shell.
+    pub reference: &'a Path,
+}
+
+impl Assets<'_> {
+    /// The URL prefix every Workbench asset lives under.
+    pub const BASE: &'static str = "/static/build";
+}
+
+/// Resolve `/static/build/...` to a file inside the Workbench build.
+/// Rejects traversal, encoded separators and symlinks leaving the tree.
+pub fn web_file(web_root: &Path, path: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix(Assets::BASE)?.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let decoded = crate::workbench_http::percent_decode(rest)?;
+    let relative = Path::new(&decoded);
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let root = web_root.canonicalize().ok()?;
+    let target = web_root.join(relative).canonicalize().ok()?;
+    (target.starts_with(&root) && target.is_file()).then_some(target)
+}
+
+/// Substitute `{{NAME}}` placeholders in one pass: inserted values are never
+/// scanned again, so a workspace path containing a placeholder stays literal.
+fn substitute(template: &str, values: &[(&str, &str)]) -> String {
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let Some(length) = rest[start..].find("}}") else {
+            break;
+        };
+        let key = &rest[start + 2..start + length];
+        output.push_str(&rest[..start]);
+        match values.iter().find(|(name, _)| *name == key) {
+            Some((_, value)) => output.push_str(value),
+            None => output.push_str(&rest[start..start + length + 2]),
+        }
+        rest = &rest[start + length + 2..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Encode a value for a quoted HTML attribute, matching the reference server.
+fn html_attribute_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '<' => encoded.push_str("&lt;"),
+            '>' => encoded.push_str("&gt;"),
+            '"' => encoded.push_str("&quot;"),
+            '\'' => encoded.push_str("&apos;"),
+            '&' => encoded.push_str("&amp;"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+fn invalid(error: serde_json::Error) -> io::Error {
+    io::Error::other(error)
+}
+
+/// Render the Workbench page the same way vscode-test-web's static build does,
+/// with this host's authority and product overrides.
+pub fn workbench_page(
+    reference: &Path,
+    authority: &str,
+    product: Option<&serde_json::Value>,
+    workspace: Option<&Path>,
+) -> io::Result<String> {
+    let template = fs::read_to_string(reference.join("views/workbench-esm.html"))?;
+    let main = fs::read_to_string(reference.join("out/browser/esm/main.js"))?;
+    let base_url = format!("http://{authority}{}", Assets::BASE);
+    // The Workbench reads both endpoint templates from the product
+    // configuration; they point subresource origins (webviews, extension host
+    // worker) back at this server instead of the VS Code CDN.
+    let mut config = serde_json::json!({
+        "productConfiguration": {
+            "enableTelemetry": false,
+            "webEndpointUrlTemplate": format!("http://{{{{uuid}}}}.{authority}{}", Assets::BASE),
+            "webviewContentExternalBaseUrlTemplate": format!(
+                "http://{{{{uuid}}}}.{authority}{}/out/vs/workbench/contrib/webview/browser/pre/",
+                Assets::BASE
+            ),
+        },
+    });
+    crate::workbench_html::configure(&mut config, authority, product, workspace);
+    let config = html_attribute_encode(&serde_json::to_string(&config).map_err(invalid)?);
+    let base_url = html_attribute_encode(&base_url);
+    let main = crate::workbench_html::rewrite_native_main(&main, &base_url);
+    // The order of the script tags is part of the startup contract.
+    let main = format!(
+        "<script src=\"{base_url}/out/nls.messages.js\"></script>\n<script type=\"module\">{main}</script>"
+    );
+    Ok(substitute(
+        &template,
+        &[
+            ("WORKBENCH_WEB_CONFIGURATION", &config),
+            ("WORKBENCH_WEB_BASE_URL", &base_url),
+            ("WORKBENCH_BUILTIN_EXTENSIONS", "[]"),
+            ("WORKBENCH_MAIN", &main),
+        ],
+    ))
+}
+
+/// The OAuth callback page is a static view of the reference server.
+pub fn callback_page(reference: &Path) -> io::Result<String> {
+    fs::read_to_string(reference.join("views/callback.html"))
+}
+
+/// Content type for a served asset, by extension.
+pub fn mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") | Some("map") => "application/json; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("xml") => "application/xml",
+        Some("mp4") => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mime, web_file, workbench_page};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn static_paths_stay_inside_the_build() {
+        let root = scratch("native-static-root");
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("out/data.json"), "{}").unwrap();
+        // A real file resolves, so the assertions below reach the
+        // confinement checks instead of failing at canonicalize.
+        assert_eq!(
+            web_file(&root, "/static/build/package.json"),
+            Some(root.join("package.json").canonicalize().unwrap())
+        );
+        for path in [
+            "/static/build/../secret",
+            "/static/build/%2e%2e/secret",
+            "/static/build/out/..%5csecret",
+            "/static/build/",
+            "/static/other/file.js",
+        ] {
+            assert!(web_file(&root, path).is_none(), "{path}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_path_placeholders_stay_literal() {
+        let reference = scratch("native-static-reference");
+        std::fs::create_dir_all(reference.join("views")).unwrap();
+        std::fs::create_dir_all(reference.join("out/browser/esm")).unwrap();
+        std::fs::write(
+            reference.join("views/workbench-esm.html"),
+            "<meta id=\"vscode-workbench-web-configuration\" data-settings=\"{{WORKBENCH_WEB_CONFIGURATION}}\">\n<script src=\"{{WORKBENCH_WEB_BASE_URL}}/x.js\"></script>\n{{WORKBENCH_MAIN}}",
+        )
+        .unwrap();
+        std::fs::write(
+            reference.join("out/browser/esm/main.js"),
+            "import './workbench.api';\ncreate(window.document.body, {});",
+        )
+        .unwrap();
+        let page = workbench_page(
+            &reference,
+            "localhost:1234",
+            None,
+            Some(Path::new("D:/{{WORKBENCH_MAIN}}")),
+        )
+        .unwrap();
+        assert!(
+            page.contains("{{WORKBENCH_MAIN}}"),
+            "the path must stay literal"
+        );
+        assert_eq!(page.matches("<script type=\"module\">").count(), 1);
+        assert!(page.contains(
+            "http://localhost:1234/static/build/out/vs/workbench/workbench.web.main.internal.js"
+        ));
+        std::fs::remove_dir_all(reference).unwrap();
+    }
+
+    #[test]
+    fn asset_content_types_cover_the_workbench() {
+        assert_eq!(mime(Path::new("a.js")), "text/javascript; charset=utf-8");
+        assert_eq!(mime(Path::new("a.css")), "text/css; charset=utf-8");
+        assert_eq!(mime(Path::new("a.woff2")), "font/woff2");
+        assert_eq!(mime(Path::new("a.bin")), "application/octet-stream");
+    }
+}

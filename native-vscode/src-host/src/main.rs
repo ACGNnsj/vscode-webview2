@@ -118,6 +118,14 @@ enum AppEvent {
     OpenFiles(WindowId, String, serde_json::Value),
     SaveFile(WindowId, String, serde_json::Value),
     OpenFolder(WindowId, String, serde_json::Value),
+    Secret(WindowId, String, serde_json::Value),
+    SecretDone(
+        WindowId,
+        String,
+        Option<String>,
+        Option<Vec<String>>,
+        Option<String>,
+    ),
     FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
     ClosedPage(WindowId),
     CloseCancelled(WindowId),
@@ -135,6 +143,58 @@ enum AppEvent {
     /// The page asked for an update action: "download" or "check".
     UpdateRequest(String),
     PageReady(WindowId),
+}
+
+/// One in-flight secret request. They run in order on one worker thread:
+/// the Workbench relies on set-then-get ordering, which a thread per
+/// request would break.
+struct SecretJob {
+    id: WindowId,
+    request: String,
+    data: serde_json::Value,
+}
+
+fn secret_queue(
+    root: PathBuf,
+    events: EventLoopProxy<AppEvent>,
+) -> &'static std::sync::mpsc::Sender<SecretJob> {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<SecretJob>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<SecretJob>();
+        std::thread::spawn(move || {
+            let secrets = native_vscode_host::secrets::shared(&root);
+            for SecretJob { id, request, data } in receiver {
+                let key = data["key"].as_str();
+                let (value, keys, error) = match data["kind"].as_str().unwrap_or("") {
+                    "native-io-secret-get" => match key {
+                        Some(key) => (secrets.get(key), None, None),
+                        None => (None, None, Some("missing secret key".to_owned())),
+                    },
+                    "native-io-secret-set" => match (key, data["value"].as_str()) {
+                        (Some(key), Some(value)) => match secrets.set(key, value) {
+                            Ok(()) => (None, None, None),
+                            Err(error) => (None, None, Some(error.to_string())),
+                        },
+                        _ => (None, None, Some("missing secret key or value".to_owned())),
+                    },
+                    "native-io-secret-delete" => match key.map(|key| secrets.delete(key)) {
+                        Some(Ok(())) => (None, None, None),
+                        Some(Err(error)) => (None, None, Some(error.to_string())),
+                        None => (None, None, Some("missing secret key".to_owned())),
+                    },
+                    "native-io-secret-keys" => (None, Some(secrets.keys()), None),
+                    _ => (None, None, Some("unknown secret request".to_owned())),
+                };
+                if let Err(error) =
+                    events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
+                {
+                    eprintln!("queue secret result: {error}");
+                }
+            }
+        });
+        sender
+    })
 }
 
 fn window_message(message: &str) -> Option<Chrome> {
@@ -599,6 +659,14 @@ impl App {
             {
                 let events = self.events.clone();
                 move |request, options| {
+                    if let Err(error) = events.send_event(AppEvent::Secret(id, request, options)) {
+                        eprintln!("queue secret request: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |request, options| {
                     if let Err(error) = events.send_event(AppEvent::SaveFile(id, request, options))
                     {
                         eprintln!("queue native save dialog: {error}");
@@ -977,6 +1045,40 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::OpenFolder(id, request, options) => {
                 self.open_folder(id, &request, &options);
+            }
+            AppEvent::Secret(id, request, data) => {
+                let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
+                let events = self.events.clone();
+                // A write can wait on another instance's lock; never sleep on
+                // the UI thread. The worker keeps requests in order and the
+                // result comes back as SecretDone.
+                if let Err(error) = secret_queue(root, events).send(SecretJob { id, request, data })
+                {
+                    // The worker is gone; still answer the request so the
+                    // page is not left waiting forever.
+                    let job = error.0;
+                    if let Err(error) = self.events.send_event(AppEvent::SecretDone(
+                        job.id,
+                        job.request,
+                        None,
+                        None,
+                        Some("secret worker unavailable".to_owned()),
+                    )) {
+                        eprintln!("queue secret result: {error}");
+                    }
+                }
+            }
+            AppEvent::SecretDone(id, request, value, keys, error) => {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.native_io.answer_secret(
+                        &request,
+                        value.as_deref(),
+                        keys.as_deref(),
+                        error.as_deref(),
+                    ) {
+                        eprintln!("answer secret request: {error}");
+                    }
+                }
             }
             AppEvent::FolderSwitchTimeout(gen) => {
                 // ponytail: 60s covers a save dialog; the old backend keeps
