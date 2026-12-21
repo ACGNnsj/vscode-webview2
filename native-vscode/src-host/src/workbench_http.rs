@@ -233,6 +233,7 @@ async fn proxy(
     let head = req.method() == Method::HEAD;
     if let Some(script) = extension.filter(|_| {
         public_host == authority
+            && matches!(*req.method(), Method::GET | Method::HEAD)
             && req.uri().path() == "/static/extensions/fs/dist/fsExtensionMain.js"
     }) {
         if req.headers().get(header::ORIGIN).is_some_and(|origin| {
@@ -287,16 +288,14 @@ async fn proxy(
         let path = req.uri().path();
         // The built-in fs extension has no localized strings.
         if path == "/static/extensions/fs/package.nls.json" {
-            let mut response = Response::new(if head {
-                full(Bytes::new())
-            } else {
-                full(Bytes::from_static(b"{}"))
-            });
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            return Ok(response);
+            return Ok(local_response(
+                &req,
+                &public_host,
+                StatusCode::OK,
+                "application/json; charset=utf-8",
+                Bytes::from_static(b"{}"),
+                head,
+            ));
         }
         if path == "/static/extensions/fs/package.json" {
             if let Some(assets) = assets {
@@ -539,66 +538,65 @@ async fn serve_built_asset(
                 CachedBundle { body, etag }
             }
         };
-        let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
-        let mut response = Response::new(if not_modified || head {
-            full(Bytes::new())
-        } else {
-            full(cached.body.clone())
-        });
-        if not_modified {
-            *response.status_mut() = StatusCode::NOT_MODIFIED;
-        }
-        let headers = response.headers_mut();
-        if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
-            headers.insert(header::ETAG, value);
-        }
+        return bundle_response(&cached, req, public_host, head);
+    }
+    serve_plain_asset(file, req, public_host, head).await
+}
+
+fn bundle_response(
+    cached: &CachedBundle,
+    req: &Request<Incoming>,
+    public_host: &str,
+    head: bool,
+) -> Response<Body> {
+    let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
+    let mut response = Response::new(if not_modified || head {
+        full(Bytes::new())
+    } else {
+        full(cached.body.clone())
+    });
+    if not_modified {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+    }
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
+        headers.insert(header::ETAG, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    if !not_modified {
         headers.insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-cache"),
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/javascript; charset=utf-8"),
         );
-        if !not_modified {
-            headers.insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/javascript; charset=utf-8"),
-            );
-            if head {
-                if let Ok(value) = header::HeaderValue::from_str(&cached.body.len().to_string()) {
-                    headers.insert(header::CONTENT_LENGTH, value);
-                }
+        if head {
+            if let Ok(value) = header::HeaderValue::from_str(&cached.body.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, value);
             }
         }
-        apply_cors(headers, req, public_host);
-        return response;
     }
+    apply_cors(headers, req, public_host);
+    response
+}
+
+async fn serve_plain_asset(
+    file: PathBuf,
+    req: &Request<Incoming>,
+    public_host: &str,
+    head: bool,
+) -> Response<Body> {
     let Ok(metadata) = tokio::fs::metadata(&file).await else {
         return reply(StatusCode::NOT_FOUND, "Asset not found");
     };
     if !metadata.is_file() {
         return reply(StatusCode::NOT_FOUND, "Asset not found");
     }
-    // A weak validator from size and modification time lets a reload
-    // revalidate hundreds of assets without reading them again.
-    let etag = metadata.modified().ok().map(|modified| {
-        let nanos = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        format!("W/\"{:x}-{:x}\"", metadata.len(), nanos)
-    });
+    let etag = asset_etag(&metadata);
     if let Some(etag) = &etag {
         if etag_matches(req.headers().get(header::IF_NONE_MATCH), etag) {
-            let mut response = Response::new(full(Bytes::new()));
-            *response.status_mut() = StatusCode::NOT_MODIFIED;
-            let headers = response.headers_mut();
-            if let Ok(value) = header::HeaderValue::from_str(etag) {
-                headers.insert(header::ETAG, value);
-            }
-            headers.insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("max-age=0"),
-            );
-            apply_cors(headers, req, public_host);
-            return response;
+            return not_modified_response(etag, req, public_host);
         }
     }
     let body = if head {
@@ -633,6 +631,33 @@ async fn serve_built_asset(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("max-age=0"),
     );
+    response
+}
+
+/// A weak validator from size and modification time lets a reload revalidate
+/// hundreds of assets without reading them again. The signed timestamp keeps
+/// pre-epoch times distinct.
+fn asset_etag(metadata: &std::fs::Metadata) -> Option<String> {
+    let modified = metadata.modified().ok()?;
+    let nanos: i128 = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    Some(format!("W/\"{:x}-{nanos}\"", metadata.len()))
+}
+
+fn not_modified_response(etag: &str, req: &Request<Incoming>, public_host: &str) -> Response<Body> {
+    let mut response = Response::new(full(Bytes::new()));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("max-age=0"),
+    );
+    apply_cors(headers, req, public_host);
     response
 }
 

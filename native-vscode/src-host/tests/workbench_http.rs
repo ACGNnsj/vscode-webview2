@@ -517,7 +517,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         }
     });
     let mut bundle_etag = String::new();
-    let mut asset_etag = String::new();
+    let mut asset_etag = String::default();
     for (method, path, origin) in [
         ("GET", "/", None),
         ("GET", "/callback", None),
@@ -601,7 +601,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 assert_eq!(body, "hello", "{response}");
                 // Keep the value's case: the weak prefix is `W/`, not `w/`.
                 asset_etag = headers
-                    .split("\r\n")
+                    .lines()
                     .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
                     .unwrap()
                     .split_once(':')
@@ -689,7 +689,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
     )
     .await
     .unwrap();
-    let mut response = String::new();
+    let mut response = String::default();
     io.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 304"), "{response}");
     server.await.unwrap();
