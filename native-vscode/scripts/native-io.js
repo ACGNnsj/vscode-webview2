@@ -32,6 +32,18 @@
       // The extension host worker is created per window, so its blob URL scopes
       // this channel to one window and drops never leak into another window.
       const channel = new BroadcastChannel(channelName);
+      // `--wait` markers: the host blocks the launcher until these documents close.
+      const waits = new Map();
+      context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(document => {
+        const path = String(document.uri.path).toLowerCase();
+        for (const [id, remaining] of waits) {
+          // A diff opens two documents: the wait ends only after all targets
+          // close. An empty target set waits for the window to go away.
+          if (!remaining.delete(path) || remaining.size) continue;
+          waits.delete(id);
+          channel.postMessage(message('wait-done', { id }));
+        }
+      }));
       let updateItem;
       let announced = '';
       function showUpdate(data) {
@@ -91,6 +103,12 @@
       }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.revealFileInOS', reveal));
       channel.onmessage = ({ data }) => {
+        if (matches(data, 'wait')) {
+          if (typeof data.id === 'string' && data.id.length < 128) {
+            waits.set(data.id, new Set(Array.isArray(data.paths) ? data.paths.map(String) : []));
+          }
+          return;
+        }
         if (matches(data, 'update')) { showUpdate(data); return; }
         if (matches(data, 'update-progress')) { showUpdateProgress(data); return; }
         if (!matches(data, 'drop')) return;
@@ -104,7 +122,12 @@
         for (const resource of resources) void vscode.commands.executeCommand('vscode.open', vscode.Uri.from(resource), { preview: false });
       };
       channel.postMessage(message('ready'));
-      context.subscriptions.push({ dispose() { channel.postMessage(message('dispose')); channel.close(); } });
+      context.subscriptions.push({ dispose() {
+        for (const id of waits.keys()) channel.postMessage(message('wait-done', { id }));
+        waits.clear();
+        channel.postMessage(message('dispose'));
+        channel.close();
+      } });
     };
     return;
   }
@@ -126,7 +149,7 @@
         channel.onmessage = ({ data }) => {
           if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose') ||
               matches(data, 'reveal') || matches(data, 'update-download') ||
-              matches(data, 'update-check')) parent.postMessage(data, origin);
+              matches(data, 'update-check') || matches(data, 'wait-done')) parent.postMessage(data, origin);
         };
       }
     };
@@ -135,7 +158,8 @@
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
-            matches(event.data, 'update') || matches(event.data, 'update-progress'))) return;
+            matches(event.data, 'update') || matches(event.data, 'update-progress') ||
+            matches(event.data, 'wait'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
@@ -145,6 +169,10 @@
   }
   if (location.origin !== origin || !window.chrome?.webview) return;
   const webview = window.chrome.webview;
+  // `--wait` markers carried by the URL the host opened.
+  const waitParams = new URL(location.href).searchParams;
+  const waitIds = waitParams.getAll('nativeWait');
+  const waitPaths = waitParams.getAll('nativeWaitPath');
   const large = new Map();
   const pendingDrops = [];
   let dropRelay;
@@ -481,6 +509,7 @@
       if (!frames().some(frame => frame.source === source && frame.target === target)) return;
       event.stopImmediatePropagation();
       dropRelay = { source, target };
+      for (const id of waitIds) source.postMessage(message('wait', { id, paths: waitPaths }), target);
       for (const drop of pendingDrops.splice(0)) source.postMessage(drop, target);
       return;
     }
@@ -488,6 +517,14 @@
       if (!frames().some(frame => frame.source === source && frame.target === target)) return;
       event.stopImmediatePropagation();
       globalThis.__nativeReveal(data.path);
+      return;
+    }
+    if (matches(data, 'wait-done')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      if (typeof data.id === 'string' && data.id.length < 128) {
+        webview.postMessage(JSON.stringify(message('native-io-wait-done', { id: data.id })));
+      }
       return;
     }
     if (!matches(data, 'request') || typeof data.id !== 'string' || data.id.length >= 128 ||

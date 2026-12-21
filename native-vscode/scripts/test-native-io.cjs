@@ -51,6 +51,7 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
+      if (data.kind === 'native-io-wait-done') { waitDone.push(data.id); return; }
       if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check') { updateRequests.push(data.kind); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
@@ -288,7 +289,7 @@ async function main() {
   await new Promise(queueMicrotask);
   assert.deepEqual(opened, []);
   const module = { exports: {} };
-  const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [];
+  const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [], waitDone = [], closedListeners = [];
   let updateChoice = 'Download';
   const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }), parse(value) { parsed.push(value); return value; } },
     commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); },
@@ -298,7 +299,8 @@ async function main() {
     window: { showWarningMessage(text) { warnings.push(text); },
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
       createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; } },
-    workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
+    workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); },
+      onDidCloseTextDocument(listener) { closedListeners.push(listener); return { dispose() {} }; } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
   const context = { subscriptions: [] };
   module.exports.activate(context);
@@ -387,6 +389,16 @@ async function main() {
   registered.at(-1)[1]();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(revealed, [external.path, activeEditor.path]);
-  console.log('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal and drop checks passed');
+  // `--wait`: the host blocks the launcher until the opened document closes.
+  for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
+  assert(closedListeners.length >= 1, 'the extension must observe document closes');
+  const closed = closedListeners.at(-1);
+  closed({ uri: { path: '/d:/workspace/a.txt' } });
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, [], 'one half of a diff must not release the launcher');
+  closed({ uri: { path: '/d:/workspace/b.txt' } });
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, ['wait-1'], 'closing every waited document must release the launcher');
+  console.log('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait and drop checks passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

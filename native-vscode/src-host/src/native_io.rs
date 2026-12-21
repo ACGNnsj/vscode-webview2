@@ -707,6 +707,7 @@ impl NativeIo {
         open_files: impl Fn(String, Value) + Send + 'static,
         open_folder: impl Fn(String, Value) + Send + 'static,
         secret: impl Fn(String, Value) + Send + 'static,
+        wait: impl Fn(String) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
         update_request: impl Fn(String) + Send + 'static,
@@ -771,6 +772,11 @@ impl NativeIo {
                 };
                 // DPAPI and the secrets file run on the app thread, not here.
                 secret(id.to_owned(), data.clone());
+            } else if kind == "native-io-wait-done" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
+                wait(id.to_owned());
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
