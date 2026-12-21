@@ -31,7 +31,8 @@ async function main() {
     }, ...extra
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
-  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [];
+  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [];
+  const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
   const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
@@ -51,6 +52,7 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
+      if (data.kind === 'native-io-wait-done') { waitDone.push(data.id); return; }
       if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check') { updateRequests.push(data.kind); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
@@ -297,7 +299,8 @@ async function main() {
     StatusBarAlignment: { Right: 2 },
     window: { showWarningMessage(text) { warnings.push(text); },
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
-      createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; } },
+      createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
+      tabGroups },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
   const context = { subscriptions: [] };
@@ -387,6 +390,32 @@ async function main() {
   registered.at(-1)[1]();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(revealed, [external.path, activeEditor.path]);
-  console.log('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal and drop checks passed');
+  // `--wait`: the host blocks the launcher until the opened document closes.
+  for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
+  assert(tabListeners.length >= 1, 'the extension must observe tab changes');
+  const tabsChanged = tabListeners.at(-1);
+  const tabs = (...paths) => [{ tabs: paths.map(path => ({ input: { uri: { path } } })) }];
+  tabGroups.all = tabs('/d:/workspace/a.txt', '/d:/workspace/b.txt');
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, [], 'open tabs must not release the launcher');
+  tabGroups.all = tabs('/d:/workspace/b.txt');
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, [], 'one half of a diff must not release the launcher');
+  tabGroups.all = [];
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, ['wait-1'], 'closing every waited tab must release the launcher');
+  for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-2', paths: ['/d:/workspace/c.txt', '/d:/workspace/d.txt'] } });
+  tabGroups.all = [{ tabs: [{ input: { original: { path: '/d:/workspace/c.txt' }, modified: { path: '/d:/workspace/d.txt' } } }] }];
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, ['wait-1'], 'a diff tab keeps both sides open');
+  tabGroups.all = [];
+  tabsChanged();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(waitDone, ['wait-1', 'wait-2'], 'closing the diff tab releases its wait');
+  process.stdout.write('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait and drop checks passed' + String.fromCharCode(10));
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -10,18 +10,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
 /// Total time budget for one control frame.
 const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenRequest {
     pub folders: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub goto: Option<String>,
+    pub diff: Option<(PathBuf, PathBuf)>,
+    pub profile: Option<String>,
+    pub wait: bool,
     pub new_window: bool,
     pub reuse_window: bool,
 }
@@ -39,6 +42,9 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         folders: vec![],
         files: vec![],
         goto: None,
+        diff: None,
+        profile: None,
+        wait: false,
         new_window: false,
         reuse_window: false,
     };
@@ -66,6 +72,37 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 req.goto = Some(value.unwrap().into_owned());
                 i += 1;
             }
+            "-d" | "--diff" => {
+                let operand = |index: usize| -> Option<PathBuf> {
+                    let value = args.get(index)?.to_string_lossy();
+                    (!value.is_empty() && !value.starts_with(char::from(45)))
+                        .then(|| PathBuf::from(value.as_ref()))
+                };
+                match (operand(i + 1), operand(i + 2)) {
+                    (Some(left), Some(right)) => {
+                        if req.diff.is_some() {
+                            return Err(format!("--diff specified more than once\n{USAGE}"));
+                        }
+                        req.diff = Some((left, right));
+                        i += 2;
+                    }
+                    _ => return Err(format!("--diff needs two files\n{USAGE}")),
+                }
+            }
+            "--profile" => {
+                let value = args.get(i + 1).map(|value| value.to_string_lossy());
+                match value {
+                    Some(value) if !value.is_empty() && !value.starts_with(char::from(45)) => {
+                        if req.profile.is_some() {
+                            return Err(format!("--profile specified more than once\n{USAGE}"));
+                        }
+                        req.profile = Some(value.into_owned());
+                        i += 1;
+                    }
+                    _ => return Err(format!("--profile needs a value\n{USAGE}")),
+                }
+            }
+            "--wait" | "-w" => req.wait = true,
             "--new-window" | "-n" => req.new_window = true,
             "--reuse-window" | "-r" => req.reuse_window = true,
             // OS `vscode://` links arrive as one positional argument; map
@@ -101,6 +138,14 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             }
         }
         i += 1;
+    }
+    if req.diff.is_some() && req.goto.is_some() {
+        return Err(format!("--diff and --goto are exclusive\n{USAGE}"));
+    }
+    if req.diff.is_some() && !req.files.is_empty() {
+        return Err(format!(
+            "--diff cannot be combined with file arguments\n{USAGE}"
+        ));
     }
     if req.new_window && req.reuse_window {
         return Err(format!(
@@ -144,6 +189,9 @@ pub fn resolve_request_paths(request: &mut OpenRequest) -> Result<(), String> {
         .iter()
         .map(|p| resolve_cli_path(p))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some((left, right)) = &request.diff {
+        request.diff = Some((resolve_cli_path(left)?, resolve_cli_path(right)?));
+    }
     if let Some(spec) = request.goto.clone() {
         if let Some((path, line, col)) = parse_line_col(&spec) {
             let absolute = resolve_cli_path(Path::new(&path))?;
@@ -286,33 +334,45 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
     Some((PathBuf::from(decoded), goto))
 }
 
-/// Build the official Web `?payload=` JSON for `--goto`.
-pub fn goto_payload(authority: &str, spec: &str) -> Option<String> {
-    let (path, line, col) = parse_line_col(spec)?;
-    let uri = remote_uri(authority, Path::new(&path));
-    let with_pos = match line {
-        Some(line) => format!(
-            "{uri}:{line}{}",
-            col.map(|c| format!(":{c}")).unwrap_or_default()
-        ),
-        None => uri,
-    };
-    serde_json::to_string(&serde_json::json!([
-        ["openFile", with_pos],
-        ["gotoLineMode", "true"]
-    ]))
-    .ok()
-}
-
-/// Build a payload that opens plain files (no gotoLineMode).
-pub fn files_payload(authority: &str, paths: &[PathBuf]) -> Option<String> {
-    if paths.is_empty() {
+/// Build the official Web `?payload=` JSON for an open request: a list of
+/// name/value pairs the Workbench bootstrap reads (`openFile`,
+/// `gotoLineMode`, the diff pair and `profile`).
+pub fn launch_payload(authority: &str, request: &OpenRequest) -> Option<String> {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    if let Some((left, right)) = &request.diff {
+        // The Workbench shows `diffFileSecondary` as the original side and
+        // `diffFilePrimary` as the modified one.
+        items.push(serde_json::json!([
+            "diffFileSecondary",
+            remote_uri(authority, left)
+        ]));
+        items.push(serde_json::json!([
+            "diffFilePrimary",
+            remote_uri(authority, right)
+        ]));
+    } else if let Some(spec) = &request.goto {
+        let (path, line, col) = parse_line_col(spec)?;
+        let uri = remote_uri(authority, Path::new(&path));
+        let with_pos = match line {
+            Some(line) => format!(
+                "{uri}:{line}{}",
+                col.map(|c| format!(":{c}")).unwrap_or_default()
+            ),
+            None => uri,
+        };
+        items.push(serde_json::json!(["openFile", with_pos]));
+        items.push(serde_json::json!(["gotoLineMode", "true"]));
+    } else {
+        for path in &request.files {
+            items.push(serde_json::json!(["openFile", remote_uri(authority, path)]));
+        }
+    }
+    if let Some(profile) = &request.profile {
+        items.push(serde_json::json!(["profile", profile]));
+    }
+    if items.is_empty() {
         return None;
     }
-    let items: Vec<serde_json::Value> = paths
-        .iter()
-        .map(|p| serde_json::json!(["openFile", remote_uri(authority, p)]))
-        .collect();
     serde_json::to_string(&items).ok()
 }
 
@@ -326,6 +386,54 @@ pub fn with_payload(base: &str, payload: Option<&str>) -> String {
         ),
         None => base.to_owned(),
     }
+}
+
+/// The path form the Workbench uses for a remote document (`/d:/work/a.rs`),
+/// lowercased so the page-side wait relay can compare it with `doc.uri.path`.
+pub fn wait_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace(char::from(92), "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let key = if raw.as_bytes().get(1) == Some(&58) {
+        format!("/{}{}", raw[..1].to_lowercase(), &raw[1..])
+    } else if raw.starts_with(char::from(47)) {
+        raw.to_owned()
+    } else {
+        format!("/{raw}")
+    };
+    key.to_lowercase()
+}
+
+/// The documents whose close ends a wait: exactly the ones the payload
+/// actually opens. The Workbench reads a single `openFile` entry, so only the
+/// last plain file opens; a diff opens both sides and a goto opens its file.
+pub fn wait_paths(request: &OpenRequest) -> Vec<PathBuf> {
+    if let Some((left, right)) = &request.diff {
+        return vec![left.clone(), right.clone()];
+    }
+    if let Some(spec) = &request.goto {
+        return parse_line_col(spec)
+            .map(|(path, _, _)| vec![PathBuf::from(path)])
+            .unwrap_or_default();
+    }
+    request.files.last().cloned().into_iter().collect()
+}
+
+/// Attach the wait marker and the documents whose close ends it.
+pub fn with_wait(mut url: String, request: &OpenRequest, id: &str) -> String {
+    let mut query = vec![format!("nativeWait={}", url_encode(id))];
+    for path in wait_paths(request) {
+        query.push(format!(
+            "nativeWaitPath={}",
+            url_encode(&wait_path_key(&path))
+        ));
+    }
+    url.push(if url.contains(char::from(63)) {
+        char::from(38)
+    } else {
+        char::from(63)
+    });
+    url.push_str(&query.join("&"));
+    url
 }
 
 pub fn rendezvous_path(data_root: &Path) -> PathBuf {
@@ -400,8 +508,24 @@ pub enum HandoffOutcome {
     Unavailable,
 }
 
-/// Hand a serialized `OpenRequest` to the running instance.
-pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> HandoffOutcome {
+/// How the receiver answers a control frame. `Wait` keeps the connection open
+/// until the editor is closed, for `--wait`: the receiver gets a success flag
+/// and an acknowledgement channel so the host can confirm the answer was sent
+/// before it exits.
+pub enum ControlReply {
+    Reject,
+    Accept,
+    Wait(std::sync::mpsc::Receiver<(bool, std::sync::mpsc::Sender<()>)>),
+}
+
+/// Hand a serialized `OpenRequest` to the running instance. With `wait`, the
+/// call returns only after the receiver reports the editor closed (or exits).
+pub fn try_handoff(
+    data_root: &Path,
+    request_json: &str,
+    mode: HandoffMode,
+    wait: bool,
+) -> HandoffOutcome {
     let Some((port, token, _)) = read_rendezvous(data_root) else {
         return HandoffOutcome::Unavailable;
     };
@@ -419,7 +543,44 @@ pub fn try_handoff(data_root: &Path, request_json: &str, mode: HandoffMode) -> H
     {
         return HandoffOutcome::Unavailable;
     }
-    read_ack(&mut stream)
+    let outcome = read_ack(&mut stream);
+    if !wait || outcome != HandoffOutcome::Accepted {
+        return outcome;
+    }
+    match wait_for_done(&mut stream) {
+        Some(true) => HandoffOutcome::Accepted,
+        Some(false) => HandoffOutcome::Rejected,
+        None => HandoffOutcome::Unavailable,
+    }
+}
+
+/// Block until the receiver reports the editor closed. EOF without an answer
+/// means the host exited or the open failed, so it must not count as success.
+fn wait_for_done(stream: &mut TcpStream) -> Option<bool> {
+    let _ = stream.set_read_timeout(None);
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => return Some(false),
+            Ok(_) if byte[0] == b'\n' => {
+                return if line.starts_with(b"done") {
+                    Some(true)
+                } else if line.starts_with(b"no") {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
+            Ok(_) => {
+                line.push(byte[0]);
+                if line.len() > 16 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Read either two-byte answer within a single total deadline.
@@ -477,7 +638,7 @@ pub fn bind_control() -> io::Result<TcpListener> {
 /// Both answers are written explicitly: a live instance that says no must not
 /// look unavailable to the launcher, or it would fall back to a doomed second
 /// startup against the same profile.
-pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
+pub fn serve_control<F: FnMut(HandoffMode, String) -> ControlReply>(
     listener: TcpListener,
     token: &str,
     mut on_request: F,
@@ -488,9 +649,33 @@ pub fn serve_control<F: FnMut(HandoffMode, String) -> bool>(
         };
         let accepted =
             read_control_frame(&mut stream).and_then(|line| parse_control_frame(&line, token));
-        if let Some((mode, url)) = accepted {
-            let answer: &[u8] = if on_request(mode, url) { b"ok" } else { b"no" };
-            let _ = stream.write_all(answer);
+        let Some((mode, url)) = accepted else {
+            continue;
+        };
+        match on_request(mode, url) {
+            ControlReply::Reject => {
+                let _ = stream.write_all(b"no");
+            }
+            ControlReply::Accept => {
+                let _ = stream.write_all(b"ok");
+            }
+            ControlReply::Wait(done) => {
+                let _ = stream.write_all(b"ok");
+                let _ = stream.flush();
+                // Keep accepting other handoffs while this one waits. The
+                // host acknowledges the answer so it can wait for this write
+                // before exiting; a dropped sender means the open failed.
+                std::thread::spawn(move || match done.recv() {
+                    Ok((success, ack)) => {
+                        let answer: &[u8] = if success { b"done\n" } else { b"no\n" };
+                        let _ = stream.write_all(answer);
+                        let _ = ack.send(());
+                    }
+                    Err(_) => {
+                        let _ = stream.write_all(b"no\n");
+                    }
+                });
+            }
         }
     }
 }
@@ -533,6 +718,12 @@ pub fn encode_request(req: &OpenRequest) -> String {
         "folders": req.folders.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "files": req.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "goto": req.goto,
+        "diff": req.diff.as_ref().map(|(left, right)| vec![
+            left.to_string_lossy(),
+            right.to_string_lossy(),
+        ]),
+        "profile": req.profile,
+        "wait": req.wait,
         "new_window": req.new_window,
         "reuse_window": req.reuse_window,
     })
@@ -556,6 +747,14 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
         folders: strings("folders"),
         files: strings("files"),
         goto: v["goto"].as_str().map(|s| s.to_owned()),
+        diff: v["diff"].as_array().and_then(|pair| {
+            Some((
+                PathBuf::from(pair.first()?.as_str()?),
+                PathBuf::from(pair.get(1)?.as_str()?),
+            ))
+        }),
+        profile: v["profile"].as_str().map(|s| s.to_owned()),
+        wait: v["wait"].as_bool().unwrap_or(false),
         new_window: v["new_window"].as_bool().unwrap_or(false),
         reuse_window: v["reuse_window"].as_bool().unwrap_or(false),
     })
@@ -602,7 +801,11 @@ mod tests {
     }
     #[test]
     fn goto_payload_shape() {
-        let p = goto_payload("localhost:51789", "C:/a/b.rs:42:7").unwrap();
+        let request = OpenRequest {
+            goto: Some("C:/a/b.rs:42:7".into()),
+            ..empty_request()
+        };
+        let p = launch_payload("localhost:51789", &request).unwrap();
         let v: serde_json::Value = serde_json::from_str(&p).unwrap();
         assert_eq!(v[0][0], "openFile");
         assert_eq!(v[0][1], "vscode-remote://localhost:51789/c:/a/b.rs:42:7");
@@ -722,6 +925,9 @@ mod tests {
             folders: vec![],
             files: vec![],
             goto: None,
+            diff: None,
+            profile: None,
+            wait: false,
             new_window: false,
             reuse_window: false,
         }
@@ -740,7 +946,12 @@ mod tests {
             let _ = stream.read(&mut buf);
         });
         assert_eq!(
-            try_handoff(&dir, &encode_request(&empty_request()), HandoffMode::New),
+            try_handoff(
+                &dir,
+                &encode_request(&empty_request()),
+                HandoffMode::New,
+                false
+            ),
             HandoffOutcome::Unavailable
         );
         server.join().unwrap();
@@ -763,7 +974,12 @@ mod tests {
             stream.flush().unwrap();
         });
         assert_eq!(
-            try_handoff(&dir, &encode_request(&empty_request()), HandoffMode::New),
+            try_handoff(
+                &dir,
+                &encode_request(&empty_request()),
+                HandoffMode::New,
+                false
+            ),
             HandoffOutcome::Rejected
         );
         server.join().unwrap();
@@ -786,7 +1002,12 @@ mod tests {
             stream.flush().unwrap();
         });
         assert_eq!(
-            try_handoff(&dir, &encode_request(&empty_request()), HandoffMode::New),
+            try_handoff(
+                &dir,
+                &encode_request(&empty_request()),
+                HandoffMode::New,
+                false
+            ),
             HandoffOutcome::Accepted
         );
         server.join().unwrap();
@@ -801,7 +1022,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             serve_control(listener, "tok", move |_mode, _url| {
                 let _ = tx.send(());
-                true
+                ControlReply::Accept
             });
         });
         // An unterminated frame is rejected: no callback and no acknowledgement.
@@ -835,7 +1056,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            serve_control(listener, "tok", move |_mode, _url| false);
+            serve_control(listener, "tok", move |_mode, _url| ControlReply::Reject);
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client
@@ -848,6 +1069,38 @@ mod tests {
         assert_eq!(client.read(&mut buf).unwrap(), 2);
         assert_eq!(&buf, b"no");
         drop(server);
+    }
+
+    #[test]
+    fn wait_keeps_the_handoff_open_until_the_receiver_is_done() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = temp_rendezvous("launch-wait", port);
+        let (done, waiting) = std::sync::mpsc::channel();
+        let mut waiting = Some(waiting);
+        let server = std::thread::spawn(move || {
+            serve_control(listener, "tok", move |_mode, _url| {
+                ControlReply::Wait(waiting.take().unwrap())
+            });
+        });
+        let client_dir = dir.clone();
+        let client = std::thread::spawn(move || {
+            try_handoff(
+                &client_dir,
+                &encode_request(&empty_request()),
+                HandoffMode::New,
+                true,
+            )
+        });
+        // Still blocked: the receiver has not reported the editor closed.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!client.is_finished());
+        let (ack, acked) = std::sync::mpsc::channel();
+        done.send((true, ack)).unwrap();
+        acked.recv().unwrap();
+        assert_eq!(client.join().unwrap(), HandoffOutcome::Accepted);
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -894,12 +1147,71 @@ mod tests {
     }
     #[test]
     fn files_payload_keeps_every_requested_file() {
-        let payload = files_payload(
-            "localhost:51789",
-            &[PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs")],
-        )
-        .unwrap();
+        let request = OpenRequest {
+            files: vec![PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs")],
+            ..empty_request()
+        };
+        let payload = launch_payload("localhost:51789", &request).unwrap();
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn diff_and_profile_fill_the_official_payload() {
+        let request = OpenRequest {
+            diff: Some((PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs"))),
+            profile: Some("work".into()),
+            ..empty_request()
+        };
+        let payload = launch_payload("localhost:51789", &request).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v[0][0], "diffFileSecondary");
+        assert_eq!(v[0][1], "vscode-remote://localhost:51789/c:/a.rs");
+        assert_eq!(v[1][0], "diffFilePrimary");
+        assert_eq!(v[1][1], "vscode-remote://localhost:51789/c:/b.rs");
+        assert_eq!(v[2][0], "profile");
+        assert_eq!(v[2][1], "work");
+    }
+
+    #[test]
+    fn diff_and_profile_survive_the_handoff_encoding() {
+        let request = OpenRequest {
+            diff: Some((PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs"))),
+            profile: Some("work".into()),
+            ..empty_request()
+        };
+        assert_eq!(decode_request(&encode_request(&request)), Some(request));
+    }
+
+    #[test]
+    fn diff_and_profile_arguments_are_validated() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        match parse(&["--diff", "a.rs", "b.rs", "--profile", "work"]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(
+                    req.diff,
+                    Some((PathBuf::from("a.rs"), PathBuf::from("b.rs")))
+                );
+                assert_eq!(req.profile.as_deref(), Some("work"));
+            }
+            _ => panic!("expected a diff request"),
+        }
+        for bad in [
+            vec!["--diff", "a.rs"],
+            vec!["--diff", "a.rs", "--new-window"],
+            vec!["--diff", "a.rs", "b.rs", "--goto", "a.rs:1"],
+            vec!["--diff", "a.rs", "b.rs", "c.txt"],
+            vec!["--profile"],
+            vec!["--profile", "--new-window"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
     }
 }
