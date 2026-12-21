@@ -34,7 +34,7 @@ fn open(parent: HKEY, path: &str) -> io::Result<HKEY> {
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: path is a live NUL-terminated string; on success the returned
     // handle is owned by the caller and closed with RegCloseKey.
-    if unsafe {
+    let status = unsafe {
         RegCreateKeyExW(
             parent,
             path.as_ptr(),
@@ -46,9 +46,9 @@ fn open(parent: HKEY, path: &str) -> io::Result<HKEY> {
             &mut key,
             std::ptr::null_mut(),
         )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
     }
     Ok(key)
 }
@@ -62,7 +62,7 @@ fn set(key: HKEY, name: &str, value: &str) -> io::Result<()> {
     let name = wide(name);
     let data = wide(value);
     // SAFETY: both buffers live for the call; REG_SZ takes a byte length.
-    if unsafe {
+    let status = unsafe {
         RegSetValueExW(
             key,
             name.as_ptr(),
@@ -71,9 +71,9 @@ fn set(key: HKEY, name: &str, value: &str) -> io::Result<()> {
             data.as_ptr().cast(),
             (data.len() * 2) as u32,
         )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
     }
     Ok(())
 }
@@ -93,9 +93,19 @@ fn menu(path: &str, label: &str, command_line: &str) -> io::Result<()> {
 }
 
 fn progid(name: &str, label: &str, command_line: &str) -> io::Result<()> {
-    let key = open(HKEY_CURRENT_USER, &format!("Software\\Classes\\{name}"))?;
-    let result = set(key, "", label).and_then(|()| command(key, command_line));
-    close(key);
+    // A ProgID's handler lives at shell\open\command.
+    let root = open(HKEY_CURRENT_USER, &format!("Software\\Classes\\{name}"))?;
+    let result = (|| {
+        set(root, "", label)?;
+        let shell = open(root, "shell")?;
+        let open_key = open(shell, "open");
+        close(shell);
+        let open_key = open_key?;
+        let result = command(open_key, command_line);
+        close(open_key);
+        result
+    })();
+    close(root);
     result
 }
 
@@ -149,7 +159,9 @@ fn notify() {
 
 pub fn register(executable: &Path, data_root: &Path) -> io::Result<()> {
     let file = command_line(executable, data_root, "\"%1\"");
-    let folder = command_line(executable, data_root, "\"%V\"");
+    // A doubled trailing backslash survives the CRT parsing of a drive root
+    // (`"D:\"` would parse as `D:"`); a normal directory just gains one.
+    let folder = command_line(executable, data_root, "\"%V\\\\\"");
     menu(
         &format!("Software\\Classes\\*\\shell\\{MENU}"),
         "Open with Native VS Code",
@@ -166,7 +178,7 @@ pub fn register(executable: &Path, data_root: &Path) -> io::Result<()> {
         &folder,
     )?;
     progid(FILE_PROGID, "Native VS Code", &file)?;
-    progid(WORKSPACE_PROGID, "Native VS Code Workspace", &folder)?;
+    progid(WORKSPACE_PROGID, "Native VS Code Workspace", &file)?;
     for extension in EXTENSIONS {
         open_with(extension, FILE_PROGID)?;
     }
@@ -184,9 +196,12 @@ pub fn unregister() -> io::Result<()> {
         format!("Software\\Classes\\{WORKSPACE_PROGID}"),
     ] {
         let path = wide(&path);
-        // SAFETY: path is a live NUL-terminated string; a missing tree is
-        // reported as an error and deliberately ignored.
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
+        // SAFETY: path is a live NUL-terminated string.
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
+        // Already gone is fine; anything else is a real failure.
+        if status != 0 && status != 2 && status != 3 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
     }
     for (extension, progid) in EXTENSIONS
         .iter()
@@ -195,14 +210,22 @@ pub fn unregister() -> io::Result<()> {
     {
         let path = wide(&format!("Software\\Classes\\{extension}\\OpenWithProgids"));
         let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: path is live; a missing key is simply skipped.
-        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_WRITE, &mut key) } != 0 {
+        // SAFETY: path is live.
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_WRITE, &mut key) };
+        if status == 2 || status == 3 {
             continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
         }
         let name = wide(progid);
         // SAFETY: key is open and name is live; only our own value is removed.
-        unsafe { RegDeleteValueW(key, name.as_ptr()) };
+        let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
         close(key);
+        if status != 0 && status != 2 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
     }
     notify();
     Ok(())
@@ -225,8 +248,8 @@ mod tests {
         );
         // A root ending in a backslash keeps it inside the quotes.
         assert!(
-            command_line(Path::new("a.exe"), Path::new(r"D:\"), "\"%V\"")
-                .contains(r#"--data-root "D:\\" "%V""#)
+            command_line(Path::new("a.exe"), Path::new(r"D:\"), "\"%V\\\\\"")
+                .contains(r#"--data-root "D:\\" "%V\\""#)
         );
     }
 
