@@ -55,6 +55,8 @@ fn upstream_client() -> &'static UpstreamClient {
         Client::builder(TokioExecutor::new())
             .pool_idle_timeout(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(16)
+            // Without a timer the pool never expires idle connections.
+            .timer(TokioTimer::new())
             .build(connector)
     })
 }

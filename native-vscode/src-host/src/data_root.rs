@@ -83,7 +83,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("target")).unwrap();
         // Renaming a file over a directory fails, which is the error path.
-        assert!(write_atomic(&dir.join("target"), "value").is_err());
+        // Assert the failure comes from the rename, not from creating the
+        // staging file, or the cleanup would not be exercised at all.
+        let error = write_atomic(&dir.join("target"), "value").unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
