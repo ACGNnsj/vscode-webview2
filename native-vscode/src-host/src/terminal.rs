@@ -26,7 +26,9 @@ pub fn connect(vendor: &Path, script: PathBuf) -> Forward {
             };
             let state = crate::data_root::state(&vendor);
             let root = vendor.join("vscode-server");
+            // The child runs in the server dir; resolve a relative data root.
             let compile_cache = crate::data_root::root(&vendor).join("node-compile-cache");
+            let compile_cache = std::path::absolute(&compile_cache).unwrap_or(compile_cache);
             let _ = tokio::fs::create_dir_all(&compile_cache).await;
             let mut command = Command::new(root.join("node.exe"));
             command
