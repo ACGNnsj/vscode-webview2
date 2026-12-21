@@ -145,6 +145,58 @@ enum AppEvent {
     PageReady(WindowId),
 }
 
+/// One in-flight secret request. They run in order on one worker thread:
+/// the Workbench relies on set-then-get ordering, which a thread per
+/// request would break.
+struct SecretJob {
+    id: WindowId,
+    request: String,
+    data: serde_json::Value,
+}
+
+fn secret_queue(
+    root: PathBuf,
+    events: EventLoopProxy<AppEvent>,
+) -> &'static std::sync::mpsc::Sender<SecretJob> {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<SecretJob>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<SecretJob>();
+        std::thread::spawn(move || {
+            let secrets = native_vscode_host::secrets::shared(&root);
+            for SecretJob { id, request, data } in receiver {
+                let key = data["key"].as_str();
+                let (value, keys, error) = match data["kind"].as_str().unwrap_or("") {
+                    "native-io-secret-get" => match key {
+                        Some(key) => (secrets.get(key), None, None),
+                        None => (None, None, Some("missing secret key".to_owned())),
+                    },
+                    "native-io-secret-set" => match (key, data["value"].as_str()) {
+                        (Some(key), Some(value)) => match secrets.set(key, value) {
+                            Ok(()) => (None, None, None),
+                            Err(error) => (None, None, Some(error.to_string())),
+                        },
+                        _ => (None, None, Some("missing secret key or value".to_owned())),
+                    },
+                    "native-io-secret-delete" => match key.map(|key| secrets.delete(key)) {
+                        Some(Ok(())) => (None, None, None),
+                        Some(Err(error)) => (None, None, Some(error.to_string())),
+                        None => (None, None, Some("missing secret key".to_owned())),
+                    },
+                    "native-io-secret-keys" => (None, Some(secrets.keys()), None),
+                    _ => (None, None, Some("unknown secret request".to_owned())),
+                };
+                if let Err(error) =
+                    events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
+                {
+                    eprintln!("queue secret result: {error}");
+                }
+            }
+        });
+        sender
+    })
+}
+
 fn window_message(message: &str) -> Option<Chrome> {
     Some(match message {
         "window:ready" => {
@@ -998,36 +1050,12 @@ impl ApplicationHandler<AppEvent> for App {
                 let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
                 let events = self.events.clone();
                 // A write can wait on another instance's lock; never sleep on
-                // the UI thread. The result comes back as SecretDone.
-                std::thread::spawn(move || {
-                    let secrets = native_vscode_host::secrets::shared(&root);
-                    let key = data["key"].as_str();
-                    let (value, keys, error) = match data["kind"].as_str().unwrap_or("") {
-                        "native-io-secret-get" => match key {
-                            Some(key) => (secrets.get(key), None, None),
-                            None => (None, None, Some("missing secret key".to_owned())),
-                        },
-                        "native-io-secret-set" => match (key, data["value"].as_str()) {
-                            (Some(key), Some(value)) => match secrets.set(key, value) {
-                                Ok(()) => (None, None, None),
-                                Err(error) => (None, None, Some(error.to_string())),
-                            },
-                            _ => (None, None, Some("missing secret key or value".to_owned())),
-                        },
-                        "native-io-secret-delete" => match key.map(|key| secrets.delete(key)) {
-                            Some(Ok(())) => (None, None, None),
-                            Some(Err(error)) => (None, None, Some(error.to_string())),
-                            None => (None, None, Some("missing secret key".to_owned())),
-                        },
-                        "native-io-secret-keys" => (None, Some(secrets.keys()), None),
-                        _ => (None, None, Some("unknown secret request".to_owned())),
-                    };
-                    if let Err(error) =
-                        events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
-                    {
-                        eprintln!("queue secret result: {error}");
-                    }
-                });
+                // the UI thread. The worker keeps requests in order and the
+                // result comes back as SecretDone.
+                if let Err(error) = secret_queue(root, events).send(SecretJob { id, request, data })
+                {
+                    eprintln!("queue secret request: {error}");
+                }
             }
             AppEvent::SecretDone(id, request, value, keys, error) => {
                 if let Some(page) = self.pages.get(&id) {

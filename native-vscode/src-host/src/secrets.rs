@@ -196,28 +196,39 @@ impl Secrets {
         // Hold the write lock while deciding whether the file is readable, so
         // another instance cannot save between the read and the backup.
         let guard = lock_file(&path).ok();
-        let entries = read_entries(&path).unwrap_or_else(|error| {
-            if guard.is_some() {
-                // Never let the next save overwrite data that could not be
-                // read: keep the file as a backup instead of starting empty.
-                let backup = path.with_extension("json.corrupt");
-                eprintln!(
-                    "secret storage unreadable ({error}); moving it to {}",
-                    backup.display()
-                );
-                if let Err(error) = std::fs::rename(&path, &backup) {
-                    eprintln!("secret storage backup failed: {error}");
+        let (entries, stamp) = match read_entries(&path) {
+            Ok(entries) => (entries, modified(&path)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                if guard.is_some() {
+                    // Malformed storage would be overwritten by the next
+                    // save: keep it as a backup instead of starting empty.
+                    let backup = path.with_extension("json.corrupt");
+                    eprintln!(
+                        "secret storage unreadable ({error}); moving it to {}",
+                        backup.display()
+                    );
+                    if let Err(error) = std::fs::rename(&path, &backup) {
+                        eprintln!("secret storage backup failed: {error}");
+                    }
+                } else {
+                    eprintln!("secret storage unreadable ({error}); leaving it in place");
                 }
-            } else {
-                eprintln!("secret storage unreadable ({error}); leaving it in place");
+                (BTreeMap::new(), None)
             }
-            BTreeMap::new()
-        });
+            Err(error) => {
+                // A transient error (sharing violation, access denied) must
+                // not hide a valid file; leave it and retry on the next read.
+                eprintln!("secret storage unreadable ({error}); leaving it in place");
+                (BTreeMap::new(), None)
+            }
+        };
+        // The stamp was taken while the lock was still held: a save between
+        // the drop and a later metadata call would otherwise look applied.
         drop(guard);
         Self {
             snapshot: Mutex::new(Snapshot {
                 entries,
-                modified: modified(&path),
+                modified: stamp,
             }),
             path,
         }
