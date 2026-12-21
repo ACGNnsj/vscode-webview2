@@ -37,6 +37,7 @@ async fn upgrades_only_the_workbench_origin() {
                 None,
                 Some(&gallery()),
                 None,
+                None,
                 |_| async {},
             )
             .await
@@ -85,6 +86,7 @@ async fn accepts_only_local_worker_asset_hosts() {
                 None,
                 None,
                 Some(&assets),
+                None,
                 |_| async {},
             )
             .await
@@ -169,6 +171,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
+                None,
                 None,
                 |_| async {},
             )
@@ -328,9 +331,15 @@ async fn serves_only_files_inside_the_extension_resource_root() {
     std::fs::remove_dir_all(base).unwrap();
 }
 fn gallery() -> gallery::Gallery {
+    // Each call gets its own directory: tests run in parallel and share a pid.
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target/tmp")
-        .join(format!("gallery-http-{}", std::process::id()));
+        .join(format!(
+            "gallery-http-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
     std::fs::create_dir_all(dir.join(".prepare")).unwrap();
     std::fs::write(
         dir.join("runtime-manifest.json"),
@@ -363,6 +372,7 @@ async fn serves_local_gallery() {
                 None,
                 None,
                 Some(shared.as_ref()),
+                None,
                 None,
                 |_| async {},
             )
@@ -472,6 +482,12 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         "import './workbench.api';\ncreate(window.document.body, {});",
     )
     .unwrap();
+    std::fs::create_dir_all(root.join("reference/fs-provider")).unwrap();
+    std::fs::write(
+        root.join("reference/fs-provider/package.json"),
+        r#"{"activationEvents":["onFileSystem:vscode-test-web"],"browser":"./dist/fsExtensionMain.js"}"#,
+    )
+    .unwrap();
     let web_root = root.join("web");
     let reference = root.join("reference");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -483,7 +499,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
             web_root: &web_root,
             reference: &reference,
         };
-        for _ in 0..11 {
+        for _ in 0..15 {
             let (io, _) = listener.accept().await.unwrap();
             workbench_http::serve_with_upgrade(
                 io,
@@ -493,6 +509,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 None,
                 None,
                 Some(&assets),
+                Some("native script"),
                 |_| async {},
             )
             .await
@@ -500,11 +517,15 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         }
     });
     let mut bundle_etag = String::new();
+    let mut asset_etag = String::default();
     for (method, path, origin) in [
         ("GET", "/", None),
         ("GET", "/callback", None),
         ("GET", "/static/build/hello.txt", None),
         ("HEAD", "/static/build/hello.txt", None),
+        ("GET", "/static/extensions/fs/dist/fsExtensionMain.js", None),
+        ("GET", "/static/extensions/fs/package.nls.json", None),
+        ("GET", "/static/extensions/fs/package.json", None),
         ("GET", BUNDLE, None),
         ("HEAD", BUNDLE, None),
         ("GET", "/static/build/out/data.json", None),
@@ -537,6 +558,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 );
                 assert!(body.contains("__nativeSecretStorageProvider"), "{response}");
                 assert!(body.contains("/d:/Native Workspace"), "{response}");
+                assert!(body.contains("/static/extensions/fs"), "{response}");
             }
             ("GET", BUNDLE) => {
                 assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -577,6 +599,28 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                     "{response}"
                 );
                 assert_eq!(body, "hello", "{response}");
+                // Keep the value's case: the weak prefix is `W/`, not `w/`.
+                asset_etag = headers
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
+                    .unwrap()
+                    .split_once(':')
+                    .unwrap()
+                    .1
+                    .trim()
+                    .to_owned();
+            }
+            ("GET", "/static/extensions/fs/dist/fsExtensionMain.js") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert_eq!(body, "native script", "{response}");
+            }
+            ("GET", "/static/extensions/fs/package.nls.json") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert_eq!(body, "{}", "{response}");
+            }
+            ("GET", "/static/extensions/fs/package.json") => {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(body.contains("native-vscode.revealFileInOS"), "{response}");
             }
             ("HEAD", "/static/build/hello.txt") => {
                 assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -635,6 +679,19 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         response.split_once("\r\n\r\n").unwrap().1.is_empty(),
         "{response}"
     );
+    // A plain asset revalidates with its weak tag too.
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    io.write_all(
+        format!(
+            "GET /static/build/hello.txt HTTP/1.1\r\nHost: {authority}\r\nIf-None-Match: {asset_etag}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut response = String::default();
+    io.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 304"), "{response}");
     server.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

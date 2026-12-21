@@ -40,6 +40,7 @@ fn bundle_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf
 /// `If-None-Match` uses weak comparison: `*` matches any representation, and
 /// a `W/` prefix does not matter for GET/HEAD revalidation.
 fn etag_matches(value: Option<&header::HeaderValue>, etag: &str) -> bool {
+    let etag = etag.strip_prefix("W/").unwrap_or(etag);
     value
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
@@ -51,7 +52,18 @@ fn etag_matches(value: Option<&header::HeaderValue>, etag: &str) -> bool {
 }
 
 pub async fn serve(io: TcpStream, authority: &str) -> Result<(), ErrorBox> {
-    serve_with_upgrade(io, authority, None, None, None, None, None, |_| async {}).await
+    serve_with_upgrade(
+        io,
+        authority,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        |_| async {},
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -63,6 +75,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     resource_root: Option<&Path>,
     gallery: Option<&crate::gallery::Gallery>,
     assets: Option<&crate::static_assets::Assets<'_>>,
+    extension: Option<&str>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -98,6 +111,7 @@ where
                         resource_root,
                         gallery,
                         assets,
+                        extension,
                     )
                     .await
                     {
@@ -125,6 +139,7 @@ async fn proxy(
     resource_root: Option<&Path>,
     gallery: Option<&crate::gallery::Gallery>,
     assets: Option<&crate::static_assets::Assets<'_>>,
+    extension: Option<&str>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -212,6 +227,94 @@ async fn proxy(
                 return Ok(
                     serve_built_asset(assets.web_root, path, &req, &public_host, head).await,
                 );
+            }
+        }
+    }
+    let head = req.method() == Method::HEAD;
+    if let Some(script) = extension.filter(|_| {
+        public_host == authority
+            && matches!(*req.method(), Method::GET | Method::HEAD)
+            && req.uri().path() == "/static/extensions/fs/dist/fsExtensionMain.js"
+    }) {
+        if req.headers().get(header::ORIGIN).is_some_and(|origin| {
+            !origin
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("http://"))
+                .is_some_and(|host| valid_public_host(host, authority))
+        }) {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                "Unexpected extension script origin",
+            ));
+        }
+        let mut response = Response::new(if head {
+            full(Bytes::new())
+        } else {
+            full(Bytes::from(script.to_owned()))
+        });
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/javascript; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        response.headers_mut().insert(
+            "cross-origin-resource-policy",
+            header::HeaderValue::from_static("cross-origin"),
+        );
+        if let Some(origin) = req.headers().get(header::ORIGIN).filter(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("http://"))
+                .is_some_and(|host| valid_public_host(host, authority))
+        }) {
+            response
+                .headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            response
+                .headers_mut()
+                .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+        }
+        return Ok(response);
+    }
+    if extension.is_some()
+        && public_host == authority
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+    {
+        let path = req.uri().path();
+        // The built-in fs extension has no localized strings.
+        if path == "/static/extensions/fs/package.nls.json" {
+            return Ok(local_response(
+                &req,
+                &public_host,
+                StatusCode::OK,
+                "application/json; charset=utf-8",
+                Bytes::from_static(b"{}"),
+                head,
+            ));
+        }
+        if path == "/static/extensions/fs/package.json" {
+            if let Some(assets) = assets {
+                let manifest = assets.reference.join("fs-provider/package.json");
+                let rewritten = tokio::task::spawn_blocking(move || -> Result<String, ErrorBox> {
+                    rewrite_fs_manifest(&fs::read_to_string(manifest)?)
+                })
+                .await;
+                return Ok(match rewritten {
+                    Ok(Ok(text)) => local_response(
+                        &req,
+                        &public_host,
+                        StatusCode::OK,
+                        "application/json; charset=utf-8",
+                        Bytes::from(text),
+                        head,
+                    ),
+                    _ => reply(StatusCode::NOT_FOUND, "fs extension manifest not found"),
+                });
             }
         }
     }
@@ -343,17 +446,22 @@ fn apply_cors(headers: &mut header::HeaderMap, req: &Request<Incoming>, public_h
 }
 
 fn origin_allowed(origin: &str, public_host: &str) -> bool {
-    if let Some(host) = origin.strip_prefix("http://") {
-        return host
-            .split_once('.')
-            .is_some_and(|(label, parent)| !label.is_empty() && parent == public_host);
-    }
-    let Some(host) = origin.strip_prefix("https://") else {
+    // Every webview and worker URL now points at this server, so only a
+    // single-label subdomain of the requested host is trusted.
+    let Some(host) = origin.strip_prefix("http://") else {
         return false;
     };
-    host.split_once('.').is_some_and(|(label, parent)| {
-        !label.is_empty() && matches!(parent, "vscode-cdn.net" | "vscode-webview.net")
-    })
+    let Some((label, parent)) = host.split_once('.') else {
+        return false;
+    };
+    parent == public_host
+        && !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
 }
 
 async fn serve_built_asset(
@@ -430,42 +538,66 @@ async fn serve_built_asset(
                 CachedBundle { body, etag }
             }
         };
-        let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
-        let mut response = Response::new(if not_modified || head {
-            full(Bytes::new())
-        } else {
-            full(cached.body.clone())
-        });
-        if not_modified {
-            *response.status_mut() = StatusCode::NOT_MODIFIED;
-        }
-        let headers = response.headers_mut();
-        if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
-            headers.insert(header::ETAG, value);
-        }
+        return bundle_response(&cached, req, public_host, head);
+    }
+    serve_plain_asset(file, req, public_host, head).await
+}
+
+fn bundle_response(
+    cached: &CachedBundle,
+    req: &Request<Incoming>,
+    public_host: &str,
+    head: bool,
+) -> Response<Body> {
+    let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
+    let mut response = Response::new(if not_modified || head {
+        full(Bytes::new())
+    } else {
+        full(cached.body.clone())
+    });
+    if not_modified {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+    }
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
+        headers.insert(header::ETAG, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    if !not_modified {
         headers.insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-cache"),
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/javascript; charset=utf-8"),
         );
-        if !not_modified {
-            headers.insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/javascript; charset=utf-8"),
-            );
-            if head {
-                if let Ok(value) = header::HeaderValue::from_str(&cached.body.len().to_string()) {
-                    headers.insert(header::CONTENT_LENGTH, value);
-                }
+        if head {
+            if let Ok(value) = header::HeaderValue::from_str(&cached.body.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, value);
             }
         }
-        apply_cors(headers, req, public_host);
-        return response;
     }
+    apply_cors(headers, req, public_host);
+    response
+}
+
+async fn serve_plain_asset(
+    file: PathBuf,
+    req: &Request<Incoming>,
+    public_host: &str,
+    head: bool,
+) -> Response<Body> {
     let Ok(metadata) = tokio::fs::metadata(&file).await else {
         return reply(StatusCode::NOT_FOUND, "Asset not found");
     };
     if !metadata.is_file() {
         return reply(StatusCode::NOT_FOUND, "Asset not found");
+    }
+    let etag = asset_etag(&metadata);
+    if let Some(etag) = &etag {
+        if etag_matches(req.headers().get(header::IF_NONE_MATCH), etag) {
+            return not_modified_response(etag, req, public_host);
+        }
     }
     let body = if head {
         Bytes::new()
@@ -484,6 +616,11 @@ async fn serve_built_asset(
         head,
     );
     let headers = response.headers_mut();
+    if let Some(etag) = &etag {
+        if let Ok(value) = header::HeaderValue::from_str(etag) {
+            headers.insert(header::ETAG, value);
+        }
+    }
     if head {
         // A HEAD response has no body, but its length is the file's.
         if let Ok(value) = header::HeaderValue::from_str(&metadata.len().to_string()) {
@@ -495,6 +632,43 @@ async fn serve_built_asset(
         header::HeaderValue::from_static("max-age=0"),
     );
     response
+}
+
+/// A weak validator from size and modification time lets a reload revalidate
+/// hundreds of assets without reading them again. The signed timestamp keeps
+/// pre-epoch times distinct.
+fn asset_etag(metadata: &std::fs::Metadata) -> Option<String> {
+    let modified = metadata.modified().ok()?;
+    let nanos: i128 = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    Some(format!("W/\"{:x}-{nanos}\"", metadata.len()))
+}
+
+fn not_modified_response(etag: &str, req: &Request<Incoming>, public_host: &str) -> Response<Body> {
+    let mut response = Response::new(full(Bytes::new()));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("max-age=0"),
+    );
+    apply_cors(headers, req, public_host);
+    response
+}
+
+fn rewrite_fs_manifest(text: &str) -> Result<String, ErrorBox> {
+    let mut manifest: serde_json::Value = serde_json::from_str(text)?;
+    let events = manifest["activationEvents"]
+        .as_array_mut()
+        .ok_or_else(|| std::io::Error::other("invalid fs extension activationEvents"))?;
+    crate::extensions::native_drop_activation(events);
+    crate::extensions::native_reveal_contribution(&mut manifest);
+    Ok(serde_json::to_string(&manifest)?)
 }
 
 fn is_remote_resource_path(path: &str) -> bool {
@@ -661,7 +835,9 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::{etag_matches, is_remote_resource_path, resource_relative_path};
+    use super::{
+        etag_matches, is_remote_resource_path, resource_relative_path, rewrite_fs_manifest,
+    };
     use hyper::header;
     use std::path::{Path, PathBuf};
 
@@ -670,10 +846,38 @@ mod tests {
         let value = |text: &'static str| header::HeaderValue::from_static(text);
         assert!(etag_matches(Some(&value("\"abc\"")), "\"abc\""));
         assert!(etag_matches(Some(&value("W/\"abc\"")), "\"abc\""));
+        assert!(etag_matches(Some(&value("W/\"abc\"")), "W/\"abc\""));
+        assert!(etag_matches(Some(&value("\"abc\"")), "W/\"abc\""));
         assert!(etag_matches(Some(&value("*")), "\"abc\""));
         assert!(etag_matches(Some(&value("\"x\", \"abc\"")), "\"abc\""));
         assert!(!etag_matches(Some(&value("\"other\"")), "\"abc\""));
         assert!(!etag_matches(None, "\"abc\""));
+    }
+
+    #[test]
+    fn fs_manifest_activates_native_drop_relay() {
+        let source = r#"{"activationEvents":["onFileSystem:vscode-test-web"],"browser":"./dist/fsExtensionMain.js"}"#;
+        let rewritten = rewrite_fs_manifest(source).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            value["activationEvents"],
+            serde_json::json!(["onFileSystem:vscode-test-web", "*"])
+        );
+        assert_eq!(value["browser"], "./dist/fsExtensionMain.js");
+        assert_eq!(rewrite_fs_manifest(&rewritten).unwrap(), rewritten);
+        let manifest: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            manifest["contributes"]["commands"][0]["command"],
+            "native-vscode.revealFileInOS"
+        );
+        assert_eq!(
+            manifest["contributes"]["commands"][1]["command"],
+            "native-vscode.checkForUpdate"
+        );
+        assert_eq!(
+            manifest["contributes"]["menus"]["explorer/context"][0]["command"],
+            "native-vscode.revealFileInOS"
+        );
     }
 
     #[test]

@@ -342,6 +342,12 @@ impl NativeIo {
         Ok(uri(&path, authority))
     }
 
+    /// The same script is also loaded as a built-in web extension, where it
+    /// registers the native commands and listens for update/drop broadcasts.
+    pub fn extension_script(&self) -> &str {
+        &self.script
+    }
+
     pub fn register<'a>(&self, builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         let state = self.clone();
         // ponytail: fixed pool of 8 protocol workers instead of a thread per
