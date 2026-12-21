@@ -27,7 +27,7 @@ pub fn connect(vendor: &Path, script: PathBuf) -> Forward {
             let state = crate::data_root::state(&vendor);
             let root = vendor.join("vscode-server");
             let compile_cache = crate::data_root::root(&vendor).join("node-compile-cache");
-            let _ = std::fs::create_dir_all(&compile_cache);
+            let _ = tokio::fs::create_dir_all(&compile_cache).await;
             let mut command = Command::new(root.join("node.exe"));
             command
                 .env("NODE_COMPILE_CACHE", &compile_cache)
