@@ -554,6 +554,9 @@ impl App {
         if let Err(error) = native_vscode_host::permissions::install(&webview, origin) {
             eprintln!("answer WebView2 permission requests: {error}");
         }
+        if let Err(error) = native_vscode_host::native_io::disable_browser_accelerators(&webview) {
+            eprintln!("configure WebView2 accelerators: {error}");
+        }
         {
             // A beforeunload veto cancels the about:blank navigation; without
             // this the page would stay marked as closing forever.
