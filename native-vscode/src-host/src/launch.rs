@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -20,6 +20,9 @@ const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenRequest {
     pub folders: Vec<PathBuf>,
+    /// A `.code-workspace` file: the backend roots at its directory and the
+    /// Workbench opens every folder named inside it.
+    pub workspace_file: Option<PathBuf>,
     pub files: Vec<PathBuf>,
     pub goto: Option<String>,
     pub diff: Option<(PathBuf, PathBuf)>,
@@ -40,6 +43,7 @@ pub enum LaunchArgs {
 pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     let mut req = OpenRequest {
         folders: vec![],
+        workspace_file: None,
         files: vec![],
         goto: None,
         diff: None,
@@ -132,6 +136,14 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 let path = PathBuf::from(&args[i]);
                 if path.is_dir() {
                     req.folders.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("code-workspace"))
+                {
+                    if req.workspace_file.is_some() {
+                        return Err(format!("only one workspace file can open\n{USAGE}"));
+                    }
+                    req.workspace_file = Some(path);
                 } else {
                     req.files.push(path);
                 }
@@ -189,6 +201,9 @@ pub fn resolve_request_paths(request: &mut OpenRequest) -> Result<(), String> {
         .iter()
         .map(|p| resolve_cli_path(p))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(file) = &request.workspace_file {
+        request.workspace_file = Some(resolve_cli_path(file)?);
+    }
     if let Some((left, right)) = &request.diff {
         request.diff = Some((resolve_cli_path(left)?, resolve_cli_path(right)?));
     }
@@ -380,12 +395,33 @@ pub fn launch_payload(authority: &str, request: &OpenRequest) -> Option<String> 
 pub fn with_payload(base: &str, payload: Option<&str>) -> String {
     match payload {
         Some(p) => format!(
-            "{}?payload={}",
+            "{}{}payload={}",
             base.trim_end_matches(char::from(63)),
+            if base.contains(char::from(63)) {
+                char::from(38)
+            } else {
+                char::from(63)
+            },
             url_encode(p)
         ),
         None => base.to_owned(),
     }
+}
+
+/// A Workbench URL that opens a `.code-workspace` file, which in turn names
+/// every folder of the multi-root workspace.
+pub fn workspace_url(base: &str, authority: &str, file: &Path) -> String {
+    let uri = remote_uri(authority, file);
+    format!(
+        "{}{}workspace={}",
+        base.trim_end_matches(char::from(63)),
+        if base.contains(char::from(63)) {
+            char::from(38)
+        } else {
+            char::from(63)
+        },
+        url_encode(&uri)
+    )
 }
 
 /// The path form the Workbench uses for a remote document (`/d:/work/a.rs`),
@@ -716,6 +752,7 @@ fn read_control_frame(stream: &mut TcpStream) -> Option<String> {
 pub fn encode_request(req: &OpenRequest) -> String {
     serde_json::json!({
         "folders": req.folders.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "workspace_file": req.workspace_file.as_ref().map(|p| p.to_string_lossy()),
         "files": req.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "goto": req.goto,
         "diff": req.diff.as_ref().map(|(left, right)| vec![
@@ -745,6 +782,7 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
     };
     Some(OpenRequest {
         folders: strings("folders"),
+        workspace_file: v["workspace_file"].as_str().map(PathBuf::from),
         files: strings("files"),
         goto: v["goto"].as_str().map(|s| s.to_owned()),
         diff: v["diff"].as_array().and_then(|pair| {
@@ -923,6 +961,7 @@ mod tests {
     fn empty_request() -> OpenRequest {
         OpenRequest {
             folders: vec![],
+            workspace_file: None,
             files: vec![],
             goto: None,
             diff: None,
@@ -1046,7 +1085,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut buf = [0u8; 2];
-        assert_eq!(client.read(&mut buf).unwrap(), 2);
+        client.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ok");
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(server);
@@ -1066,7 +1105,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut buf = [0u8; 2];
-        assert_eq!(client.read(&mut buf).unwrap(), 2);
+        client.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"no");
         drop(server);
     }
@@ -1171,6 +1210,26 @@ mod tests {
         assert_eq!(v[1][1], "vscode-remote://localhost:51789/c:/b.rs");
         assert_eq!(v[2][0], "profile");
         assert_eq!(v[2][1], "work");
+    }
+
+    #[test]
+    fn workspace_files_are_classified_and_url_encoded() {
+        let args = [std::ffi::OsString::from("D:/work/app.code-workspace")];
+        match parse_args(&args) {
+            Ok(LaunchArgs::Open(req)) => assert_eq!(
+                req.workspace_file,
+                Some(PathBuf::from("D:/work/app.code-workspace"))
+            ),
+            _ => panic!("expected a workspace request"),
+        }
+        assert_eq!(
+            workspace_url(
+                "http://localhost:51789/",
+                "localhost:51789",
+                Path::new("D:/app.code-workspace")
+            ),
+            "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp.code-workspace"
+        );
     }
 
     #[test]

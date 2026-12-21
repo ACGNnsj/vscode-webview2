@@ -28,6 +28,7 @@ pub mod relay;
 pub mod secrets;
 #[cfg(windows)]
 pub mod service_data;
+pub mod shell_integration;
 pub mod static_assets;
 #[cfg(windows)]
 pub mod terminal;

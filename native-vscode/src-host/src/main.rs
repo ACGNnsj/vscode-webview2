@@ -929,7 +929,11 @@ impl App {
                     .trim_end_matches(char::from(47));
                 grant_request_files(&self.backend.native_io, handoff, authority);
                 let payload = cli::launch_payload(authority, handoff);
-                cli::with_payload(&self.backend.url, payload.as_deref())
+                let base = match &handoff.workspace_file {
+                    Some(file) => cli::workspace_url(&self.backend.url, authority, file),
+                    None => self.backend.url.clone(),
+                };
+                cli::with_payload(&base, payload.as_deref())
             } else {
                 pending
                     .open_url
@@ -1059,7 +1063,13 @@ impl App {
             // which Windows does not treat as absolute on its own.
             let folder = PathBuf::from(path.strip_prefix('/').unwrap_or(path.as_str()));
             if folder.is_absolute() {
-                return Some(folder);
+                // A workspace URL names a file: the backend roots at its
+                // directory and the Workbench reads the file itself.
+                return Some(if key == "workspace" {
+                    folder.parent().map(Path::to_path_buf).unwrap_or(folder)
+                } else {
+                    folder
+                });
             }
         }
         None
@@ -1284,6 +1294,9 @@ impl ApplicationHandler<AppEvent> for App {
                                 if merged.profile.is_none() {
                                     merged.profile = carried.profile.take();
                                 }
+                                if merged.workspace_file.is_none() {
+                                    merged.workspace_file = carried.workspace_file.take();
+                                }
                             }
                             pending.handoff = Some(merged);
                             // A wait already blocked on the older switch
@@ -1315,6 +1328,7 @@ impl ApplicationHandler<AppEvent> for App {
                     if let Some(pending) = &mut self.pending_switch {
                         let slot = pending.handoff.get_or_insert_with(|| cli::OpenRequest {
                             folders: vec![],
+                            workspace_file: None,
                             files: vec![],
                             goto: None,
                             diff: None,
@@ -1353,6 +1367,10 @@ impl ApplicationHandler<AppEvent> for App {
                         .trim_end_matches(char::from(47));
                     let granted = grant_request_files(&self.backend.native_io, &request, authority);
                     let payload = cli::launch_payload(authority, &request);
+                    let base = match &request.workspace_file {
+                        Some(file) => cli::workspace_url(&base, authority, file),
+                        None => base,
+                    };
                     let url = cli::with_payload(&base, payload.as_deref());
                     let wait_id = Self::wait_marker(&request);
                     let url = match &wait_id {
@@ -1805,6 +1823,38 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(root) = cli::take_data_root(&mut args) {
         std::env::set_var("VSCODE_DATA", root);
     }
+    // Explorer integration is an explicit one-shot action: a portable copy
+    // must never modify the registry just by starting.
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--register-shell" || arg == "--unregister-shell")
+    {
+        let register = args[index] == "--register-shell";
+        args.remove(index);
+        if !args.is_empty() {
+            eprintln!("--register-shell takes no other arguments\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+        let runtime = runtime_root()?;
+        let install = install_root()?;
+        if std::env::var_os("VSCODE_DATA").is_none() {
+            std::env::set_var("VSCODE_DATA", install.join(".srv-data"));
+        }
+        let vendor = std::env::var_os("VSCODE_VENDOR")
+            .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+            .canonicalize()?;
+        let data_root = native_vscode_host::data_root::root(&vendor);
+        let result = if register {
+            native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
+        } else {
+            native_vscode_host::shell_integration::unregister()
+        };
+        if let Err(error) = result {
+            eprintln!("shell integration: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let command = match parse_command(&args) {
         Ok(command) => command,
         Err(message) => {
@@ -1870,7 +1920,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     register_vscode_protocol(&data_root);
-    let workspace = if let Some(folder) = req.folders.first() {
+    let workspace = if let Some(file) = &req.workspace_file {
+        if !file.is_file() {
+            eprintln!("workspace file does not exist: {}", file.display());
+            std::process::exit(2);
+        }
+        // The backend roots at the file's directory; the Workbench opens the
+        // folders the file names through the remote file service.
+        file.parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else if let Some(folder) = req.folders.first() {
         if !folder.is_dir() {
             let reason = if folder.exists() {
                 "is not a folder"
@@ -1924,7 +1985,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
     let payload = cli::launch_payload(authority, &req);
-    let initial_url = cli::with_payload(&backend.url, payload.as_deref());
+    let base = match &req.workspace_file {
+        Some(file) => cli::workspace_url(&backend.url, authority, file),
+        None => backend.url.clone(),
+    };
+    let initial_url = cli::with_payload(&base, payload.as_deref());
     eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -2125,6 +2190,7 @@ mod tests {
         let native_io = NativeIo::new(&dir, "http://localhost:51789").unwrap();
         let request = cli::OpenRequest {
             folders: vec![],
+            workspace_file: None,
             files: vec![file],
             goto: Some(format!("{}:3:1", neighbor.display())),
             diff: None,
@@ -2171,9 +2237,10 @@ mod tests {
             Some(PathBuf::from("d:/work/app"))
         );
         let workspace = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp.code-workspace";
+        // The backend roots at the workspace file's directory.
         assert_eq!(
             App::folder_from_open_url(workspace, backend),
-            Some(PathBuf::from("d:/app.code-workspace"))
+            Some(PathBuf::from("d:/"))
         );
         assert_eq!(App::folder_from_open_url(backend, backend), None);
         assert_eq!(
