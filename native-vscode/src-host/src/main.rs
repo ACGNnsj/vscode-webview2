@@ -2408,7 +2408,8 @@ fn apply_update_request(
     let Some(plan) = args.get(index + 1) else {
         return Err("--apply-update needs a plan path".into());
     };
-    native_vscode_host::update::apply_update(Path::new(plan))?;
+    let plan = PathBuf::from(plan);
+    native_vscode_host::update::apply_update(&plan)?;
     Ok(true)
 }
 

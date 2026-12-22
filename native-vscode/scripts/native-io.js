@@ -123,14 +123,14 @@
         else if (state === 'up-to-date') void vscode.window.showInformationMessage('native-vscode is up to date.');
         else if (state === 'downloaded') {
           if (data.canApply) {
-            void vscode.window.showInformationMessage(
-              'native-vscode ' + version + ' is ready to install.',
+            vscode.window.showInformationMessage(
+              `native-vscode ${version} is ready to install.`,
               'Restart to Update', 'Later').then(choice => {
                 if (choice === 'Restart to Update') channel.postMessage(message('update-apply'));
                 return undefined;
-              });
+              }, () => undefined);
           } else {
-            vscode.window.showInformationMessage('native-vscode ' + version + ' downloaded to ' + file + '. Close native-vscode and run the downloaded installer to upgrade.')
+            vscode.window.showInformationMessage(`native-vscode ${version} downloaded to ${file}. Close native-vscode and run the downloaded installer to upgrade.`)
               .then(() => undefined, () => undefined);
           }
         }
