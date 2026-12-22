@@ -155,12 +155,22 @@ async function fetchSource(url, commit, directory) {
 
 // The Workbench is patched at the TypeScript source level. Runtime string
 // rewrites of the minified bundle would break whenever the minifier reshapes it.
-const PATCH_DIRECTORY = path.join(__dirname, '..', 'patches', 'vscode');
+// The order is explicit; applyPatches asserts the directory holds exactly these.
+const PATCHES = [
+  '0001-native-large-file-limit.patch',
+  '0002-native-file-dialogs.patch',
+  '0003-native-profiles.patch',
+  '0004-native-sign.patch',
+  '0005-copilot-plugin-probe.patch',
+  '0006-native-vsda.patch',
+];
 
 async function applyPatches(source) {
-  const patches = (await fs.readdir(PATCH_DIRECTORY)).filter(file => file.endsWith('.patch')).sort();
-  for (const patch of patches) {
-    const file = path.join(PATCH_DIRECTORY, patch);
+  const directory = path.join(__dirname, '..', 'patches', 'vscode');
+  const found = (await fs.readdir(directory)).filter(file => file.endsWith('.patch')).sort();
+  assert.deepEqual(found, [...PATCHES].sort(), 'patches/vscode does not match PATCHES');
+  for (const patch of PATCHES) {
+    const file = path.join(directory, patch);
     try {
       await run('git', ['apply', '--check', file], source);
       await run('git', ['apply', file], source);

@@ -1,8 +1,10 @@
 # VS Code source patches
 
-Applied in filename order by `scripts/build-native.cjs` (`applyPatches`) to the
-pinned checkout right after `fetchSource` resets it, before the web and server
-bundles are compiled. Each patch is a plain `git diff` from that checkout.
+Applied in the order listed by `PATCHES` in `scripts/build-native.cjs`
+(`applyPatches`) to the pinned checkout right after `fetchSource` resets it,
+before the web and server bundles are compiled; the build fails if the
+directory and that list differ. Each patch is a plain `git diff` from the
+checkout.
 
 Regenerate one: make the change in `.scratch/native-build/src-build`, then from
 the repository root run
