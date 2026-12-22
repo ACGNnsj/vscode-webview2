@@ -10,7 +10,9 @@ async function main() {
   const channel = 'native-io-test';
   const root = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/workspace' };
   const source = readFileSync(require.resolve('./native-io.js'), 'utf8')
-    .replace('__NATIVE_IO_ORIGIN__', origin).replace('__NATIVE_IO_CHANNEL__', channel);
+    .replaceAll('__NATIVE_IO_ORIGIN__', origin)
+    .replaceAll('__NATIVE_IO_CHANNEL__', channel)
+    .replaceAll('__NATIVE_IO_ROOTS__', JSON.stringify([{ index: 0, path: '/d:/workspace' }]));
   const frameUrl = workerOrigin + '/static/build/out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html?parentOrigin=' + encodeURIComponent(origin);
   const listeners = [{}, {}];
   const documentListeners = {};
@@ -31,7 +33,8 @@ async function main() {
     }, ...extra
   });
   const bytes = new Uint8Array([0, 255, 128, 65]);
-  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [];
+  const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [], rootUpdates = [], rootListeners = [];
+  const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
   const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [];
   const pickerResults = [], folderResults = [];
@@ -53,6 +56,12 @@ async function main() {
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
       if (data.kind === 'native-io-wait-done') { waitDone.push(data.id); return; }
+      if (data.kind === 'native-io-roots') {
+        rootUpdates.push(data.roots);
+        // The router switches only after this acknowledgement.
+        webviewListeners.message({ data: { kind: 'native-io-roots-result', channel, id: data.id, ok: true } });
+        return;
+      }
       if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check') { updateRequests.push(data.kind); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
@@ -231,7 +240,7 @@ async function main() {
   assert.equal(calls.at(-1).path, '');
   assert.deepEqual(await provider.readdir(uri('')), [['test.bin', 1]]);
   await provider.writeFile(uri('/test.bin'), bytes, { create: true, overwrite: false });
-  assert.deepEqual(calls.at(-1), { op: 'write', path: 'test.bin', create: true, overwrite: false });
+  assert.deepEqual(calls.at(-1), { op: 'write', path: 'test.bin', create: true, overwrite: false, rootIndex: 0 });
   assert.equal(events.at(-1).type, 1); // Internal ADDED, not extension API Created=2.
   assert.equal(events.at(-1).resource.path, uri('/test.bin').path);
   await assert.rejects(provider.readFile(uri('/../outside')), error => error.name === 'NoPermissions (FileSystemError)');
@@ -246,7 +255,7 @@ async function main() {
   await assert.rejects(provider.rename(uri('/test.bin'), uri('-sibling/test.bin'), {}), /boundary/);
   await assert.rejects(provider.rename(uri('-sibling/test.bin'), uri('/test.bin'), {}), /boundary/);
   await provider.rename(uri('/test.bin'), uri('/renamed.bin'), { overwrite: true });
-  assert.deepEqual(calls.at(-1), { op: 'rename', path: 'test.bin', to: 'renamed.bin', overwrite: true });
+  assert.deepEqual(calls.at(-1), { op: 'rename', path: 'test.bin', to: 'renamed.bin', overwrite: true, rootIndex: 0, toRootIndex: 0 });
   assert.deepEqual(events.slice(-2).map(x => x.type), [2, 1]);
   await provider.mkdir(uri('/new'));
   await provider.delete(uri('/new'), { recursive: true });
@@ -255,12 +264,12 @@ async function main() {
   const watch = provider.watch({ ...uri(''), with(change) { return { ...uri(''), ...change }; } }, { recursive: true });
   const deliverChanges = changes => webviewListeners.message({ data: { kind: 'native-io-changes', channel, changes } });
   const beforeChanges = events.length;
-  deliverChanges([['nested/new.txt', 1], ['nested/new.txt', 0], ['nested/new.txt', 2], ['../outside', 0]]);
+  deliverChanges([[0, 'nested/new.txt', 1], [0, 'nested/new.txt', 0], [0, 'nested/new.txt', 2], [0, '../outside', 0]]);
   assert.deepEqual(events.slice(beforeChanges).map(({ resource, type }) => [resource.path, type]), [
     [root.path + '/nested/new.txt', 1], [root.path + '/nested/new.txt', 0], [root.path + '/nested/new.txt', 2]
   ]);
   watch.dispose();
-  deliverChanges([['ignored.txt', 1]]);
+  deliverChanges([[0, 'ignored.txt', 1]]);
   assert.equal(events.length, beforeChanges + 3);
   const watchUri = { ...uri('/nested'), get fsPath() { return this.path.slice(1); }, with(change) { return Object.assign(Object.create(this), change); } };
   const global = provider.watch(watchUri, { recursive: false, excludes: ['*.log'] });
@@ -268,7 +277,7 @@ async function main() {
   const other = provider.watch(watchUri, { recursive: true, correlationId: 3, filter: 2 });
   const batches = [];
   const batchListener = provider.onDidChangeFile(batch => batches.push(Array.from(batch, ({ resource, type, cId }) => [resource.path, type, cId])));
-  deliverChanges([['nested/a.txt', 1], ['nested/b.log', 1], ['nested/a.txt', 0], ['nested/deep/c.txt', 0]]);
+  deliverChanges([[0, 'nested/a.txt', 1], [0, 'nested/b.log', 1], [0, 'nested/a.txt', 0], [0, 'nested/deep/c.txt', 0]]);
   assert.deepEqual(batches, [
     [[root.path + '/nested/a.txt', 1, undefined], [root.path + '/nested/a.txt', 0, undefined]],
     [[root.path + '/nested/a.txt', 1, 0]],
@@ -301,7 +310,9 @@ async function main() {
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
       createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
       tabGroups },
-    workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); } } };
+    workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); },
+      get workspaceFolders() { return workspaceFolders; },
+      onDidChangeWorkspaceFolders(listener) { rootListeners.push(listener); return { dispose() { /* mock */ } }; } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
   const context = { subscriptions: [] };
   module.exports.activate(context);
@@ -369,7 +380,7 @@ async function main() {
   emit(disposingId, [1], { size: 1 });
   provider.dispose();
   assert.equal(originalDisposals, 1, 'composite disposal must reach the original provider exactly once');
-  deliverChanges([['nested/disposed.txt', 0]]);
+  deliverChanges([[0, 'nested/disposed.txt', 0]]);
   assert.deepEqual(disposedEvents, [], 'disposal must disconnect native change delivery');
   // Save As: the page asks the host for one path and hands back the same URI.
   const saveTarget = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/saved.txt' };
@@ -416,6 +427,16 @@ async function main() {
   tabsChanged();
   await new Promise(queueMicrotask);
   assert.deepEqual(waitDone, ['wait-1', 'wait-2'], 'closing the diff tab releases its wait');
-  process.stdout.write('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait and drop checks passed' + String.fromCharCode(10));
+  await new Promise(queueMicrotask);
+  assert.deepEqual(rootUpdates.at(-1), [{ index: 0, path: '/d:/workspace' }], 'activation must publish the live roots');
+  workspaceFolders.push({ uri: { path: '/d:/second/' } });
+  rootListeners.at(-1)();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(rootUpdates.at(-1).map(entry => entry.path), ['/d:/workspace', '/d:/second']);
+  workspaceFolders.push({ uri: { path: '/d:/bad/../escape' } });
+  rootListeners.at(-1)();
+  await new Promise(queueMicrotask);
+  assert.deepEqual(rootUpdates.at(-1).map(entry => entry.path), ['/d:/workspace', '/d:/second'], 'invalid roots are rejected as a whole');
+  process.stdout.write(`Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait, roots and drop checks passed${String.fromCharCode(10)}`);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,9 +1,14 @@
 /* Injected in every frame; also served as the fs extension's CommonJS entry. */
+/* global __NATIVE_IO_ROOTS__ */
 (function () {
   'use strict';
   const channelName = '__NATIVE_IO_CHANNEL__';
   const origin = '__NATIVE_IO_ORIGIN__';
   const authority = new URL(origin).host;
+  // Workspace roots, in the order the host opened them. Each request names one
+  // by index so a multi-root window never widens into the whole disk.
+  const roots = (typeof __NATIVE_IO_ROOTS__ === 'undefined' ? [] : __NATIVE_IO_ROOTS__)
+    .map(root => ({ index: Number(root.index), path: String(root.path), folded: String(root.path).toLowerCase() }));
   const iframePath = '/static/build/out/vs/workbench/services/extensions/worker/webWorkerExtensionHostIframe.html';
   const maxWrite = 64 * 1024 * 1024;
   const maxRead = 1024 * 1024 * 1024;
@@ -33,6 +38,13 @@
       // this channel to one window and drops never leak into another window.
       const channel = new BroadcastChannel(channelName);
       // `--wait` markers: the host blocks the launcher until these documents close.
+      // The injected root table is a startup snapshot; the Workbench can add or
+      // remove folders later, so the extension host is the live source.
+      const workspaceRoots = () => (vscode.workspace.workspaceFolders || [])
+        .map((folder, index) => ({ index, path: String(folder.uri.path) }));
+      channel.postMessage(message('roots', { roots: workspaceRoots() }));
+      context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(
+        () => channel.postMessage(message('roots', { roots: workspaceRoots() }))));
       const waits = new Map();
       // A diff tab carries original/modified instead of one uri.
       const tabPaths = tab => [tab.input?.uri, tab.input?.original, tab.input?.modified]
@@ -169,7 +181,8 @@
         channel.onmessage = ({ data }) => {
           if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose') ||
               matches(data, 'reveal') || matches(data, 'update-download') ||
-              matches(data, 'update-check') || matches(data, 'wait-done')) parent.postMessage(data, origin);
+              matches(data, 'update-check') || matches(data, 'wait-done') ||
+              matches(data, 'roots')) parent.postMessage(data, origin);
         };
       }
     };
@@ -193,6 +206,34 @@
   const waitParams = new URL(location.href).searchParams;
   const waitIds = waitParams.getAll('nativeWait');
   const waitPaths = waitParams.getAll('nativeWaitPath');
+  // The extension host reports the live folder list; validate it before it
+  // reaches both the router and the host.
+  let pendingRoots = null;
+  const validateRoots = value => {
+    if (!Array.isArray(value) || value.length > 32) return null;
+    const next = [];
+    for (const entry of value) {
+      const raw = entry?.path;
+      // A drive root arrives as `/d:/`; matching and slicing use `/d:`.
+      const path = typeof raw === 'string' ? raw.replace(/\/+$/, '') : raw;
+      if (typeof path !== 'string' || !/^\/[a-zA-Z]:(\/|$)/.test(path) ||
+          path.indexOf(':', 3) !== -1 || path.includes('\\') ||
+          path.split('/').some(part => part === '..')) return null;
+      next.push({ index: next.length, path, folded: path.toLowerCase() });
+    }
+    return next.length ? next : null;
+  };
+  const applyRoots = value => {
+    const next = validateRoots(value);
+    if (!next) return;
+    // The router switches only after the host confirms this exact list, so a
+    // rejected update cannot leave the two sides disagreeing.
+    pendingRoots = { id: crypto.randomUUID(), roots: next };
+    webview.postMessage(JSON.stringify(message('native-io-roots', {
+      id: pendingRoots.id,
+      roots: next.map(({ index, path }) => ({ index, path }))
+    })));
+  };
   const large = new Map();
   const pendingDrops = [];
   let dropRelay;
@@ -234,6 +275,15 @@
     if (matches(data, 'native-io-open-folder-result')) takeLarge(data.id)?.(data.path, data.error);
     if (matches(data, 'native-io-save-file-result')) takeLarge(data.id)?.(data.resource, data.error);
     if (matches(data, 'native-io-secret-result')) takeLarge(data.id)?.(data, data.error);
+    if (matches(data, 'native-io-roots-result')) {
+      // Only the answer to the latest request may change the router.
+      if (!pendingRoots || data.id !== pendingRoots.id) return;
+      if (data.ok) {
+        roots.length = 0;
+        roots.push(...pendingRoots.roots);
+      }
+      pendingRoots = null;
+    }
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
@@ -292,9 +342,9 @@
   function workspaceRoot() {
     return JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri;
   }
-  async function request(op, path, { bytes, to, create, overwrite, recursive } = {}) {
+  async function request(op, path, { bytes, to, create, overwrite, recursive, rootIndex, toRootIndex } = {}) {
     try {
-      const metadata = JSON.stringify({ op, path, to, create, overwrite, recursive });
+      const metadata = JSON.stringify({ op, path, to, create, overwrite, recursive, rootIndex, toRootIndex });
       let body = metadata;
       let contentType = 'application/json';
       if (op === 'write') {
@@ -317,7 +367,7 @@
           const item = { reply, timer: 0, read: { buffer: undefined, offset: 0, size: undefined } };
           large.set(id, item);
           armLarge(id, item);
-          try { webview.postMessage(JSON.stringify(message('native-io-read', { id, path }))); }
+          try { webview.postMessage(JSON.stringify(message('native-io-read', { id, path, rootIndex }))); }
           catch (error) { failLarge(id, String(error)); }
         });
       }
@@ -403,16 +453,27 @@
 
   // Pinned internal embedding seam: called before the stock remote provider is registered.
   globalThis.__nativeWorkspaceProvider = (original, parseGlob) => {
-    const root = workspaceRoot();
-    if (root?.scheme !== 'vscode-remote' || root.authority !== authority || !root.path.startsWith('/')) {
-      throw new Error('Invalid native workspace URI');
-    }
-    const rootPath = root.path.replace(/\/+$/, '');
-    const folded = rootPath.toLowerCase();
-    const relative = uri => {
-      if (uri.scheme !== root.scheme || uri.authority !== root.authority) return undefined;
+    // With no folder there is nothing to serve natively; the stock remote
+    // provider stays in charge.
+    if (!roots.length) return original;
+    // Longest matching root wins, so a nested folder root is not shadowed by
+    // its parent.
+    const resolve = uri => {
+      if (uri?.scheme !== 'vscode-remote' || uri.authority !== authority ||
+          typeof uri.path !== 'string') return undefined;
       const path = uri.path.toLowerCase();
-      return path === folded ? '' : path.startsWith(folded + '/') ? uri.path.slice(rootPath.length + 1) : undefined;
+      let best = null;
+      for (const root of roots) {
+        const prefix = `${root.folded}/`;
+        if (path !== root.folded && !path.startsWith(prefix)) continue;
+        if (!best || root.folded.length > best.folded.length) best = root;
+      }
+      if (!best) return undefined;
+      return {
+        root: best,
+        rootIndex: best.index,
+        relative: uri.path.length === best.path.length ? '' : uri.path.slice(best.path.length + 1)
+      };
     };
     const listeners = new Set();
     const watches = new Set();
@@ -426,18 +487,22 @@
       const batches = new Map();
       for (const entry of entries) {
         if (!Array.isArray(entry)) continue;
-        const [path, type] = entry;
-        if (![0, 1, 2].includes(type) || typeof path !== 'string' ||
+        const [rootIndex, path, type] = entry;
+        const root = roots.find(candidate => candidate.index === rootIndex);
+        if (!root || ![0, 1, 2].includes(type) || typeof path !== 'string' ||
             path.split('/').some(part => !part || part === '.' || part === '..' || /[\x00\\:]/.test(part))) continue;
         const candidate = path.toLowerCase();
         const matched = new Set();
         for (const watch of watches) {
-          const prefix = watch.path ? watch.path + '/' : '';
+          // The root table can be reordered; the watch follows the folder,
+          // not its position.
+          if (watch.rootPath !== root.folded) continue;
+          const prefix = watch.path ? `${watch.path}/` : '';
           if (candidate !== watch.path && (!candidate.startsWith(prefix) ||
               (!watch.recursive && candidate.slice(prefix.length).includes('/')))) continue;
           const { cId, filter, excludes, includes } = watch;
           if (matched.has(cId) || (filter !== undefined && !(filter & (2 << type)))) continue;
-          const resource = watch.uri.with({ path: rootPath + '/' + path, query: '', fragment: '' });
+          const resource = watch.uri.with({ path: `${root.path}/${path}`, query: '', fragment: '' });
           if (excludes?.some(match => match(resource.fsPath)) ||
               (includes && !includes.some(match => match(resource.fsPath)))) continue;
           matched.add(cId);
@@ -448,7 +513,9 @@
       for (const batch of batches.values()) emit(batch);
     };
     const mutate = async (op, uri, options, type) => {
-      const result = await request(op, relative(uri), options);
+      const target = resolve(uri);
+      if (!target) throw providerError('Cannot mutate outside the native workspace', 403);
+      const result = await request(op, target.relative, { ...options, rootIndex: target.rootIndex });
       emit([{ resource: uri, type: typeof type === 'function' ? type(result) : type }]);
     };
     return {
@@ -472,32 +539,35 @@
         return subscription;
       },
       watch(uri, options) {
-        const path = relative(uri);
-        if (path === undefined) return original.watch(uri, options);
-        const watch = { uri, path: path.toLowerCase(), recursive: options.recursive,
+        const target = resolve(uri);
+        if (!target) return original.watch(uri, options);
+        const watch = { uri, rootPath: target.root.folded, path: target.relative.toLowerCase(), recursive: options.recursive,
           cId: options.correlationId, filter: options.filter,
           excludes: compile(uri.fsPath, options.excludes), includes: compile(uri.fsPath, options.includes) };
         watches.add(watch);
         return { dispose() { watches.delete(watch); } };
       },
-      stat(uri) { return relative(uri) === undefined ? original.stat(uri) : request('stat', relative(uri)); },
-      readdir(uri) { return relative(uri) === undefined ? original.readdir(uri) : request('readdir', relative(uri)); },
+      stat(uri) { const target = resolve(uri); return target ? request('stat', target.relative, target) : original.stat(uri); },
+      readdir(uri) { const target = resolve(uri); return target ? request('readdir', target.relative, target) : original.readdir(uri); },
       async readFile(uri, options) {
-        return relative(uri) === undefined ? original.readFile(uri, options) : new Uint8Array(await request('read', relative(uri)));
+        const target = resolve(uri);
+        return target ? new Uint8Array(await request('read', target.relative, target)) : original.readFile(uri, options);
       },
       writeFile(uri, bytes, options) {
-        return relative(uri) === undefined ? original.writeFile(uri, bytes, options)
-          : mutate('write', uri, { bytes, create: options.create, overwrite: options.overwrite }, created => created ? 1 : 0);
+        const target = resolve(uri);
+        return target ? mutate('write', uri, { bytes, create: options.create, overwrite: options.overwrite }, created => created ? 1 : 0)
+          : original.writeFile(uri, bytes, options);
       },
-      mkdir(uri) { return relative(uri) === undefined ? original.mkdir(uri) : mutate('mkdir', uri, {}, 1); },
+      mkdir(uri) { const target = resolve(uri); return target ? mutate('mkdir', uri, {}, 1) : original.mkdir(uri); },
       delete(uri, options) {
-        return relative(uri) === undefined ? original.delete(uri, options) : mutate('delete', uri, { recursive: options.recursive }, 2);
+        const target = resolve(uri);
+        return target ? mutate('delete', uri, { recursive: options.recursive }, 2) : original.delete(uri, options);
       },
       async rename(from, to, options) {
-        const source = relative(from), target = relative(to);
-        if (source === undefined && target === undefined) return original.rename(from, to, options);
-        if (source === undefined || target === undefined) throw providerError('Cannot rename across the native workspace boundary', 403);
-        if (await request('rename', source, { to: target, overwrite: options.overwrite })) {
+        const source = resolve(from), target = resolve(to);
+        if (!source && !target) return original.rename(from, to, options);
+        if (!source || !target) throw providerError('Cannot rename across the native workspace boundary', 403);
+        if (await request('rename', source.relative, { to: target.relative, overwrite: options.overwrite, rootIndex: source.rootIndex, toRootIndex: target.rootIndex })) {
           emit([{ resource: from, type: 2 }, { resource: to, type: 1 }]);
         }
       }
@@ -531,6 +601,12 @@
       dropRelay = { source, target };
       for (const id of waitIds) source.postMessage(message('wait', { id, paths: waitPaths }), target);
       for (const drop of pendingDrops.splice(0)) source.postMessage(drop, target);
+      return;
+    }
+    if (matches(data, 'roots')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      applyRoots(data.roots);
       return;
     }
     if (matches(data, 'reveal')) {

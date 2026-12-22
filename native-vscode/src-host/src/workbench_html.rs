@@ -232,7 +232,7 @@ pub fn rewrite_native(
     let mut config: serde_json::Value =
         serde_json::from_str(&decoded.replace(upstream, authority))?;
     config.as_object_mut().ok_or_else(invalid)?;
-    configure(&mut config, authority, product, workspace);
+    configure(&mut config, authority, product, workspace, None);
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -249,6 +249,7 @@ pub fn configure(
     authority: &str,
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
+    workspace_uri: Option<&str>,
 ) {
     config["remoteAuthority"] = authority.into();
     if let Some(product) = product {
@@ -278,7 +279,15 @@ pub fn configure(
             }
         }
     }
-    if let Some(workspace) = workspace {
+    if let Some(workspace_uri) = workspace_uri {
+        // A multi-root window opens the workspace file itself; the folders
+        // come from the file, not from a single folder URI.
+        config["workspaceUri"] = serde_json::json!({
+            "scheme": "vscode-remote",
+            "authority": authority,
+            "path": workspace_uri,
+        });
+    } else if let Some(workspace) = workspace {
         let path = workspace.to_string_lossy().replace(char::from(92), "/");
         let path = path.strip_prefix("//?/").unwrap_or(&path);
         let path = if path.as_bytes().get(1) == Some(&b':') {
@@ -288,6 +297,8 @@ pub fn configure(
         };
         config["folderUri"] =
             serde_json::json!({"scheme":"vscode-remote","authority":authority,"path":path});
+    }
+    if workspace.is_some() {
         config["configurationDefaults"]["window.menuBarVisibility"] = "visible".into();
         config["configurationDefaults"]["chat.disableAIFeatures"] = true.into();
         config["configurationDefaults"]["workbench.editorLargeFileConfirmation"] = 64.into();

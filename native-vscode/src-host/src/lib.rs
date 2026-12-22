@@ -38,6 +38,7 @@ pub mod vsix;
 pub mod window_state;
 pub mod workbench_html;
 pub mod workbench_http;
+pub mod workspace;
 pub mod workspace_state;
 
 #[cfg(test)]

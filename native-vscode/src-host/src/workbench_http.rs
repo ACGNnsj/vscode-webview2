@@ -169,12 +169,17 @@ async fn proxy(
                     let authority = authority.to_owned();
                     let product = product.cloned();
                     let workspace = workspace.map(Path::to_path_buf);
+                    let workspace_uri = req
+                        .uri()
+                        .query()
+                        .and_then(|query| workspace_query_path(query, &authority));
                     let page = tokio::task::spawn_blocking(move || {
                         crate::static_assets::workbench_page(
                             &reference,
                             &authority,
                             product.as_ref(),
                             workspace.as_deref(),
+                            workspace_uri.as_deref(),
                         )
                     })
                     .await;
@@ -940,6 +945,33 @@ fn query_path(query: &str) -> Option<String> {
         }
     }
     path
+}
+
+/// The `?workspace=` URI path a page URL carries, decoded twice (the query
+/// value and then the URI path) and restricted to this authority.
+fn workspace_query_path(query: &str, authority: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "workspace" {
+            continue;
+        }
+        let Some(decoded) = percent_decode(value) else {
+            continue;
+        };
+        let Some(rest) = decoded.strip_prefix("vscode-remote://") else {
+            continue;
+        };
+        let Some((host, path)) = rest.split_once('/') else {
+            continue;
+        };
+        if host != authority {
+            continue;
+        }
+        return percent_decode(path);
+    }
+    None
 }
 
 pub(crate) fn percent_decode(value: &str) -> Option<String> {
