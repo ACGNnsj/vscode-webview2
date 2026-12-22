@@ -1075,7 +1075,11 @@ impl App {
             };
             // The Workbench sends a bare folder as a rooted path (`/d:/work/app`),
             // which Windows does not treat as absolute on its own.
-            let path = PathBuf::from(path.strip_prefix('/').unwrap_or(path.as_str()));
+            let rooted = match path.strip_prefix('/') {
+                Some(rooted) => rooted,
+                None => path.as_str(),
+            };
+            let path = PathBuf::from(rooted);
             if path.is_absolute() {
                 return Some((key == "workspace", path));
             }
@@ -1131,6 +1135,15 @@ impl App {
                 drive.to_ascii_lowercase().to_string() + ":" + chars.as_str()
             }
             _ => text.to_owned(),
+        }
+    }
+
+    /// Compares two files by canonical form; when either cannot be resolved,
+    /// the normalized spelling decides so two failures never look equal.
+    fn same_path(left: &Path, right: &Path) -> bool {
+        match (left.canonicalize(), right.canonicalize()) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => Self::normalize_path(left) == Self::normalize_path(right),
         }
     }
 
@@ -1288,13 +1301,14 @@ impl ApplicationHandler<AppEvent> for App {
                 // one must not replace it after the earlier launcher was
                 // told the request was accepted.
                 if let Some(incoming) = &request.workspace_file {
-                    let queued = self
-                        .pending_switch
-                        .as_ref()
-                        .and_then(|pending| pending.handoff.as_ref()?.workspace_file.as_ref());
-                    if queued.is_some_and(|queued| {
-                        queued.canonicalize().ok() != incoming.canonicalize().ok()
-                    }) {
+                    let queued = self.pending_switch.as_ref().and_then(|pending| {
+                        pending
+                            .handoff
+                            .as_ref()
+                            .and_then(|handoff| handoff.workspace_file.as_ref())
+                            .or(pending.workspace_file.as_ref())
+                    });
+                    if queued.is_some_and(|queued| !Self::same_path(queued, incoming)) {
                         let _ = reply.send(cli::ControlReply::Reject);
                         return;
                     }
@@ -1334,6 +1348,9 @@ impl ApplicationHandler<AppEvent> for App {
                         let carried = self.pending_switch.take();
                         let carried_wait =
                             carried.as_ref().and_then(|pending| pending.wait_id.clone());
+                        let carried_workspace = carried
+                            .as_ref()
+                            .and_then(|pending| pending.workspace_file.clone());
                         let carried = carried.and_then(|pending| pending.handoff);
                         self.start_folder_switch(folder, None);
                         let mut queued_wait = None;
@@ -1356,6 +1373,9 @@ impl ApplicationHandler<AppEvent> for App {
                                 }
                             }
                             pending.handoff = Some(merged);
+                            if pending.workspace_file.is_none() {
+                                pending.workspace_file = carried_workspace;
+                            }
                             // A wait already blocked on the older switch
                             // keeps its own registered sender.
                             if pending.wait_id.is_none() {
@@ -1387,9 +1407,7 @@ impl ApplicationHandler<AppEvent> for App {
                                 .as_ref()
                                 .and_then(|handoff| handoff.workspace_file.as_ref())
                             {
-                                Some(queued) => {
-                                    queued.canonicalize().ok() != file.canonicalize().ok()
-                                }
+                                Some(queued) => !Self::same_path(queued, file),
                                 // The replacement opens the pending folder, so a
                                 // workspace from another directory cannot ride along.
                                 None => file.parent().is_none_or(|parent| {
