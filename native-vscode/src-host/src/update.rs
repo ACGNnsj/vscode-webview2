@@ -250,7 +250,6 @@ pub fn load_pending(state: &Path) -> std::io::Result<Option<Pending>> {
 /// detached updater copy of this executable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApplyPlan {
-    pub parent_pid: u32,
     pub install_root: PathBuf,
     pub staging_dir: PathBuf,
     pub backup_dir: PathBuf,
@@ -370,7 +369,6 @@ pub fn stage_update(
         return Err("the extracted update is missing required runtime files".to_owned());
     }
     let plan = ApplyPlan {
-        parent_pid: std::process::id(),
         install_root: install_root.to_owned(),
         staging_dir,
         backup_dir,
@@ -387,15 +385,15 @@ pub fn stage_update(
 
 /// Starts the detached updater copy. It must not run from the install tree:
 /// the copy's running image would otherwise keep the old executable locked.
-pub fn spawn_updater(plan_path: &Path, state: &Path) -> Result<(), String> {
+pub fn spawn_updater(plan_path: &Path, state: &Path, install_root: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
 
-    let current = std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
+    let host = install_root.join("native-vscode.exe");
     let directory = state.join(UPDATER_DIR);
     fs::create_dir_all(&directory).map_err(|error| format!("create updater dir: {error}"))?;
     let helper = directory.join(format!("updater-{}.exe", std::process::id()));
-    fs::copy(&current, &helper).map_err(|error| format!("copy updater: {error}"))?;
+    fs::copy(&host, &helper).map_err(|error| format!("copy updater: {error}"))?;
     Command::new(&helper)
         .arg("--apply-update")
         .arg(plan_path)
@@ -412,26 +410,24 @@ pub fn apply_update(plan_path: &Path) -> Result<(), String> {
     let body = fs::read_to_string(plan_path).map_err(|error| format!("read plan: {error}"))?;
     let plan: ApplyPlan =
         serde_json::from_str(&body).map_err(|error| format!("parse plan: {error}"))?;
-    // WebView2 and helper children release their locks a moment after the
-    // host exits, so retry instead of racing them.
-    let result = wait_for_pid(plan.parent_pid, Duration::from_secs(30))
-        .and_then(|()| {
-            wait_until_unlocked(
-                &plan.install_root.join("native-vscode.exe"),
-                Duration::from_secs(10),
-            )
-        })
-        .and_then(|()| {
-            wait_until_unlocked(
-                &plan
-                    .install_root
-                    .join("vendor")
-                    .join("vscode-server")
-                    .join("node.exe"),
-                Duration::from_secs(10),
-            )
-        })
-        .and_then(|()| swap_entries(&plan));
+    // The running host keeps its own image locked, so a writable executable
+    // also proves it exited; WebView2 and helper children release their locks
+    // a moment later, so retry instead of racing them.
+    let result = wait_until_unlocked(
+        &plan.install_root.join("native-vscode.exe"),
+        Duration::from_secs(30),
+    )
+    .and_then(|()| {
+        wait_until_unlocked(
+            &plan
+                .install_root
+                .join("vendor")
+                .join("vscode-server")
+                .join("node.exe"),
+            Duration::from_secs(10),
+        )
+    })
+    .and_then(|()| swap_entries(&plan));
     // A failed attempt keeps the plan and the pending record so the user can
     // retry after the relaunched build reports the error.
     if result.is_ok() {
@@ -505,29 +501,6 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
-    }
-}
-
-fn wait_for_pid(pid: u32, timeout: Duration) -> Result<(), String> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
-    };
-    // SAFETY: the handle is closed on every path; waiting on an exited process
-    // is a no-op.
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            return Ok(());
-        }
-        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        let waited = WaitForSingleObject(handle, millis);
-        let _ = CloseHandle(handle);
-        if waited == WAIT_OBJECT_0 {
-            Ok(())
-        } else {
-            Err(format!("timed out waiting for process {pid} to exit"))
-        }
     }
 }
 
@@ -688,7 +661,6 @@ mod tests {
         let install_root = root.join("install");
         fs::create_dir_all(&install_root).expect("install");
         ApplyPlan {
-            parent_pid: 0,
             install_root,
             staging_dir: root.join("staging"),
             backup_dir: root.join("backup"),

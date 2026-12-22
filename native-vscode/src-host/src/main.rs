@@ -2575,7 +2575,9 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Every window is closed: start the detached updater now, so it waits on
     // this process exit instead of racing it.
     if let Some(plan) = app.pending_apply.take() {
-        if let Err(error) = native_vscode_host::update::spawn_updater(&plan, &app.update_state) {
+        if let Err(error) =
+            native_vscode_host::update::spawn_updater(&plan, &app.update_state, &app.install)
+        {
             App::show_message(
                 "native-vscode",
                 &format!("Could not start the updater:\n\n{error}"),
