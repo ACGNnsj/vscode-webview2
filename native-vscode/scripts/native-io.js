@@ -1,4 +1,5 @@
 /* Injected in every frame; also served as the fs extension's CommonJS entry. */
+/* global __NATIVE_IO_ROOTS__ */
 (function () {
   'use strict';
   const channelName = '__NATIVE_IO_CHANNEL__';
@@ -207,26 +208,29 @@
   const waitPaths = waitParams.getAll('nativeWaitPath');
   // The extension host reports the live folder list; validate it before it
   // reaches both the router and the host.
-  let pendingRoots;
+  let pendingRoots = null;
   const validateRoots = value => {
     if (!Array.isArray(value) || value.length > 32) return;
     const next = [];
-    for (const root of value) {
-      const path = root && root.path;
+    for (const entry of value) {
+      const raw = entry?.path;
+      // A drive root arrives as `/d:/`; matching and slicing use `/d:`.
+      const path = typeof raw === 'string' ? raw.replace(/\/+$/, '') : raw;
       if (typeof path !== 'string' || !/^\/[a-zA-Z]:(\/|$)/.test(path) ||
           path.indexOf(':', 3) !== -1 || path.includes('\\') ||
           path.split('/').some(part => part === '..')) return;
       next.push({ index: next.length, path, folded: path.toLowerCase() });
     }
-    return next.length ? next : undefined;
+    return next;
   };
   const applyRoots = value => {
     const next = validateRoots(value);
     if (!next) return;
-    // The router switches only after the host confirms the list, so a
+    // The router switches only after the host confirms this exact list, so a
     // rejected update cannot leave the two sides disagreeing.
-    pendingRoots = next;
+    pendingRoots = { id: crypto.randomUUID(), roots: next };
     webview.postMessage(JSON.stringify(message('native-io-roots', {
+      id: pendingRoots.id,
       roots: next.map(({ index, path }) => ({ index, path }))
     })));
   };
@@ -272,11 +276,13 @@
     if (matches(data, 'native-io-save-file-result')) takeLarge(data.id)?.(data.resource, data.error);
     if (matches(data, 'native-io-secret-result')) takeLarge(data.id)?.(data, data.error);
     if (matches(data, 'native-io-roots-result')) {
-      if (data.ok && pendingRoots) {
+      // Only the answer to the latest request may change the router.
+      if (!pendingRoots || data.id !== pendingRoots.id) return;
+      if (data.ok) {
         roots.length = 0;
-        roots.push(...pendingRoots);
+        roots.push(...pendingRoots.roots);
       }
-      pendingRoots = undefined;
+      pendingRoots = null;
     }
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
@@ -447,20 +453,24 @@
 
   // Pinned internal embedding seam: called before the stock remote provider is registered.
   globalThis.__nativeWorkspaceProvider = (original, parseGlob) => {
-    if (!roots.length) throw new Error('Invalid native workspace URI');
+    // With no folder there is nothing to serve natively; the stock remote
+    // provider stays in charge.
+    if (!roots.length) return original;
     // Longest matching root wins, so a nested folder root is not shadowed by
     // its parent.
     const resolve = uri => {
       if (uri?.scheme !== 'vscode-remote' || uri.authority !== authority ||
           typeof uri.path !== 'string') return undefined;
       const path = uri.path.toLowerCase();
-      let best;
+      let best = null;
       for (const root of roots) {
-        if (path !== root.folded && !path.startsWith(root.folded + '/')) continue;
+        const prefix = `${root.folded}/`;
+        if (path !== root.folded && !path.startsWith(prefix)) continue;
         if (!best || root.folded.length > best.folded.length) best = root;
       }
       if (!best) return undefined;
       return {
+        root: best,
         rootIndex: best.index,
         relative: uri.path.length === best.path.length ? '' : uri.path.slice(best.path.length + 1)
       };
@@ -484,13 +494,15 @@
         const candidate = path.toLowerCase();
         const matched = new Set();
         for (const watch of watches) {
-          if (watch.rootIndex !== rootIndex) continue;
-          const prefix = watch.path ? watch.path + '/' : '';
+          // The root table can be reordered; the watch follows the folder,
+          // not its position.
+          if (watch.rootPath !== root.folded) continue;
+          const prefix = watch.path ? `${watch.path}/` : '';
           if (candidate !== watch.path && (!candidate.startsWith(prefix) ||
               (!watch.recursive && candidate.slice(prefix.length).includes('/')))) continue;
           const { cId, filter, excludes, includes } = watch;
           if (matched.has(cId) || (filter !== undefined && !(filter & (2 << type)))) continue;
-          const resource = watch.uri.with({ path: root.path + '/' + path, query: '', fragment: '' });
+          const resource = watch.uri.with({ path: `${root.path}/${path}`, query: '', fragment: '' });
           if (excludes?.some(match => match(resource.fsPath)) ||
               (includes && !includes.some(match => match(resource.fsPath)))) continue;
           matched.add(cId);
@@ -529,7 +541,7 @@
       watch(uri, options) {
         const target = resolve(uri);
         if (!target) return original.watch(uri, options);
-        const watch = { uri, rootIndex: target.rootIndex, path: target.relative.toLowerCase(), recursive: options.recursive,
+        const watch = { uri, rootPath: target.root.folded, path: target.relative.toLowerCase(), recursive: options.recursive,
           cId: options.correlationId, filter: options.filter,
           excludes: compile(uri.fsPath, options.excludes), includes: compile(uri.fsPath, options.includes) };
         watches.add(watch);

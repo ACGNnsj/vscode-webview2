@@ -74,13 +74,15 @@ const SCRIPT: &str = include_str!("../../scripts/native-io.js");
 
 type ChangesCallback =
     dyn Fn(Vec<(u32, String, u8)>, std::sync::mpsc::Sender<()>) -> bool + Send + Sync;
+type WatchCallbacks = Arc<std::sync::Mutex<Vec<(u64, Arc<ChangesCallback>)>>>;
 
 #[derive(Clone)]
 pub struct NativeIo {
     roots: Arc<std::sync::RwLock<Vec<Arc<Root>>>>,
-    /// One watcher per root, restarted when the root list changes.
+    /// One watcher per window and root, restarted when either list changes.
     watches: Arc<std::sync::Mutex<Vec<native_watch::Watch>>>,
-    watch_changes: Arc<std::sync::Mutex<Option<Arc<ChangesCallback>>>>,
+    watch_changes: WatchCallbacks,
+    watch_seq: Arc<std::sync::atomic::AtomicU64>,
     origin: String,
     channel: String,
     script: String,
@@ -106,6 +108,36 @@ fn uri_path(path: &Path) -> String {
     } else {
         raw.to_owned()
     }
+}
+
+/// Opens every root in order. Indices are positional and must match the
+/// page's own root table, so duplicates are kept rather than folded.
+fn open_roots(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Vec<Arc<Root>>> {
+    let mut opened: Vec<Arc<Root>> = Vec::new();
+    for path in paths {
+        let handle = open_dir(&path)?;
+        let path = final_path(&handle)?;
+        let dirs = LockedPath::directory(&path, false)?;
+        opened.push(Arc::new(Root { path, handle, dirs }));
+    }
+    Ok(opened)
+}
+
+/// The page sends URI paths (`/d:/work`); the host needs an absolute Windows
+/// path. Anything else is refused instead of resolved against a drive CWD.
+fn host_root(path: &Path) -> io::Result<PathBuf> {
+    let text = path.to_string_lossy();
+    let converted = match text.strip_prefix('/') {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    };
+    if !converted.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace root is not absolute",
+        ));
+    }
+    Ok(converted)
 }
 
 /// The root table injected into the page script.
@@ -325,19 +357,7 @@ impl NativeIo {
             ));
         }
         let origin = format!("http://localhost:{}", uri.port_u16().unwrap());
-        let mut opened: Vec<Arc<Root>> = Vec::new();
-        for root in roots {
-            let handle = open_dir(&root)?;
-            let path = final_path(&handle)?;
-            if opened.iter().any(|existing| existing.path == path) {
-                continue;
-            }
-            let dirs = LockedPath::directory(&path, false)?;
-            opened.push(Arc::new(Root { path, handle, dirs }));
-        }
-        if opened.is_empty() {
-            return Err(io::Error::other("native I/O needs a workspace folder"));
-        }
+        let opened: Vec<Arc<Root>> = open_roots(roots)?;
         let channel = format!("native-io-{:032x}", rand::random::<u128>());
         let script = SCRIPT
             .replace("__NATIVE_IO_CHANNEL__", &channel)
@@ -346,7 +366,8 @@ impl NativeIo {
         Ok(Self {
             roots: Arc::new(std::sync::RwLock::new(opened)),
             watches: Arc::new(std::sync::Mutex::new(Vec::new())),
-            watch_changes: Arc::new(std::sync::Mutex::new(None)),
+            watch_changes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            watch_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             origin,
             channel,
             script,
@@ -373,28 +394,18 @@ impl NativeIo {
     /// Every root is opened and proven before the old list is swapped out, so
     /// a bad entry leaves the previous handles in place.
     pub fn set_roots(&self, paths: &[PathBuf]) -> io::Result<()> {
-        if paths.is_empty() || paths.len() > 32 {
+        if paths.len() > 32 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "native I/O root count out of bounds",
             ));
         }
-        let mut opened: Vec<Arc<Root>> = Vec::new();
-        for path in paths {
-            let handle = open_dir(path)?;
-            let path = final_path(&handle)?;
-            if opened.iter().any(|existing| existing.path == path) {
-                continue;
-            }
-            let dirs = LockedPath::directory(&path, false)?;
-            opened.push(Arc::new(Root { path, handle, dirs }));
-        }
-        if opened.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "native I/O needs a workspace folder",
-            ));
-        }
+        let opened = open_roots(
+            paths
+                .iter()
+                .map(|path| host_root(path))
+                .collect::<io::Result<Vec<_>>>()?,
+        )?;
         *self
             .roots
             .write()
@@ -405,42 +416,44 @@ impl NativeIo {
 
     /// (Re)starts one watcher per root with the registered change callback.
     fn start_watches(&self) {
-        let callback = self
+        let callbacks = self
             .watch_changes
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let Some(callback) = callback else {
-            return;
-        };
         let mut watches = self
             .watches
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         watches.clear();
+        if callbacks.is_empty() {
+            return;
+        }
         for (index, root) in self.roots().iter().enumerate() {
-            let callback = callback.clone();
-            match Watch::start(&root.path, true, move |batch, stop| {
-                let batch: Vec<(u32, String, u8)> = batch
-                    .into_iter()
-                    .map(|(path, kind)| (index as u32, path, kind))
-                    .collect();
-                let (ack, delivered) = std::sync::mpsc::channel();
-                if !callback(batch, ack) {
-                    return false;
-                }
-                // Wait for the UI to consume the batch before posting another one.
-                loop {
-                    match delivered.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(()) => return true,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                            if !stop.load(std::sync::atomic::Ordering::Relaxed) => {}
-                        Err(_) => return false,
+            for (_, callback) in &callbacks {
+                let callback = callback.clone();
+                match Watch::start(&root.path, true, move |batch, stop| {
+                    let batch: Vec<(u32, String, u8)> = batch
+                        .into_iter()
+                        .map(|(path, kind)| (index as u32, path, kind))
+                        .collect();
+                    let (ack, delivered) = std::sync::mpsc::channel();
+                    if !callback(batch, ack) {
+                        return false;
                     }
+                    // Wait for the UI to consume the batch before posting another one.
+                    loop {
+                        match delivered.recv_timeout(std::time::Duration::from_millis(100)) {
+                            Ok(()) => return true,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                if !stop.load(std::sync::atomic::Ordering::Relaxed) => {}
+                            Err(_) => return false,
+                        }
+                    }
+                }) {
+                    Ok(watch) => watches.push(watch),
+                    Err(error) => eprintln!("workspace watch unavailable: {error}"),
                 }
-            }) {
-                Ok(watch) => watches.push(watch),
-                Err(error) => eprintln!("workspace watch unavailable: {error}"),
             }
         }
     }
@@ -857,7 +870,7 @@ impl NativeIo {
                     &entry.path,
                     OpenOptions::new().access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0),
                 )?;
-                if path == to {
+                if root_index == dest_root && path == to {
                     return Ok(json!(false));
                 }
                 match leaf_metadata(&dest.path) {
@@ -959,6 +972,9 @@ impl NativeIo {
                 };
                 wait(id.to_owned());
             } else if kind == "native-io-roots" {
+                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+                    return Ok(());
+                };
                 let roots: Vec<PathBuf> = data["roots"]
                     .as_array()
                     .into_iter()
@@ -968,12 +984,13 @@ impl NativeIo {
                     .collect();
                 // The page only switches its router after this answer: a
                 // rejected root list must not leave the two sides disagreeing.
-                let ok = !roots.is_empty() && roots.len() <= 32 && roots_request(roots);
+                let ok = roots.len() <= 32 && roots_request(roots);
                 post(
                     &sender,
                     &json!({
                         "kind": "native-io-roots-result",
                         "channel": state.channel,
+                        "id": id,
                         "ok": ok,
                     }),
                 )?;
@@ -1117,12 +1134,16 @@ impl NativeIo {
         unsafe {
             core.add_WebMessageReceived(&handler, &mut token)?;
         }
-        *self
-            .watch_changes
+        let watch_id = self
+            .watch_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.watch_changes
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(changes));
+            .unwrap_or_else(|error| error.into_inner())
+            .push((watch_id, Arc::new(changes)));
         self.start_watches();
         Ok(Registration {
+            watch_id,
             core,
             controller,
             token,
@@ -1440,6 +1461,11 @@ impl NativeIo {
             let Ok(relative) = absolute.strip_prefix(&root.path) else {
                 continue;
             };
+            if index != 0 {
+                // The drop protocol joins relative paths with the first
+                // folder, so another root travels as a full resource URI.
+                return Ok((None, Some(self.register_external_file(path, authority)?)));
+            }
             let Some(relative) = relative.to_str().map(|p| p.replace(char::from(92), "/")) else {
                 return Ok((None, None));
             };
@@ -1951,6 +1977,7 @@ impl Drop for LargeRead {
 }
 
 pub struct Registration {
+    watch_id: u64,
     core: ICoreWebView2,
     controller: ICoreWebView2Controller,
     token: i64,
@@ -2220,6 +2247,13 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        // This window is gone; its watcher callbacks must not keep posting.
+        self.state
+            .watch_changes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(id, _)| *id != self.watch_id);
+        self.state.start_watches();
         for (_, control) in self
             .sessions
             .lock()
@@ -2259,7 +2293,6 @@ mod tests {
     fn set_roots_rejects_empty_and_out_of_bounds() {
         let root = scratch_root(&format!("native-roots-{}", rand::random::<u64>()));
         let io = NativeIo::new(&root, "http://localhost:12345/").unwrap();
-        assert!(io.set_roots(&[]).is_err());
         let many: Vec<PathBuf> = (0..33).map(|index| root.join(index.to_string())).collect();
         assert!(io.set_roots(&many).is_err());
         // A valid list swaps in and keeps serving the first root.
@@ -2268,6 +2301,9 @@ mod tests {
             io.read("missing.txt", 16).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
+        // Removing every folder clears the jail instead of keeping it stale.
+        io.set_roots(&[]).unwrap();
+        assert!(io.read("missing.txt", 16).is_err());
         drop(io);
         fs::remove_dir_all(root).unwrap();
     }

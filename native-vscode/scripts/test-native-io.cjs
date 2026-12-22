@@ -59,7 +59,7 @@ async function main() {
       if (data.kind === 'native-io-roots') {
         rootUpdates.push(data.roots);
         // The router switches only after this acknowledgement.
-        webviewListeners.message({ data: { kind: 'native-io-roots-result', channel, ok: true } });
+        webviewListeners.message({ data: { kind: 'native-io-roots-result', channel, id: data.id, ok: true } });
         return;
       }
       if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check') { updateRequests.push(data.kind); return; }
@@ -429,14 +429,14 @@ async function main() {
   assert.deepEqual(waitDone, ['wait-1', 'wait-2'], 'closing the diff tab releases its wait');
   await new Promise(queueMicrotask);
   assert.deepEqual(rootUpdates.at(-1), [{ index: 0, path: '/d:/workspace' }], 'activation must publish the live roots');
-  workspaceFolders.push({ uri: { path: '/d:/second' } });
+  workspaceFolders.push({ uri: { path: '/d:/second/' } });
   rootListeners.at(-1)();
   await new Promise(queueMicrotask);
-  assert.deepEqual(rootUpdates.at(-1).map(root => root.path), ['/d:/workspace', '/d:/second']);
+  assert.deepEqual(rootUpdates.at(-1).map(entry => entry.path), ['/d:/workspace', '/d:/second']);
   workspaceFolders.push({ uri: { path: '/d:/bad/../escape' } });
   rootListeners.at(-1)();
   await new Promise(queueMicrotask);
-  assert.deepEqual(rootUpdates.at(-1).map(root => root.path), ['/d:/workspace', '/d:/second'], 'invalid roots are rejected as a whole');
-  process.stdout.write('Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait, roots and drop checks passed' + String.fromCharCode(10));
+  assert.deepEqual(rootUpdates.at(-1).map(entry => entry.path), ['/d:/workspace', '/d:/second'], 'invalid roots are rejected as a whole');
+  process.stdout.write(`Native composite provider, SharedBuffer, boundary, delegation, events, save, reveal, wait, roots and drop checks passed${String.fromCharCode(10)}`);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

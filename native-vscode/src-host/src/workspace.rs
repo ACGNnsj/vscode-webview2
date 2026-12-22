@@ -29,17 +29,12 @@ impl WorkspaceTarget {
     }
 
     /// The directories the native file service may serve. A workspace file
-    /// that names no usable folder still serves its own directory.
+    /// that names no usable folder serves nothing natively; the workspace file
+    /// itself is granted separately.
     pub fn roots(&self) -> Vec<PathBuf> {
         match self {
             Self::Folder(folder) => vec![folder.clone()],
-            Self::File { file, folders } => {
-                if folders.is_empty() {
-                    vec![file.parent().unwrap_or(file).to_path_buf()]
-                } else {
-                    folders.clone()
-                }
-            }
+            Self::File { folders, .. } => folders.clone(),
         }
     }
 
@@ -75,6 +70,24 @@ fn is_unc(path: &Path) -> bool {
     )
 }
 
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The folders a workspace file names. Relative entries are resolved against
 /// the file's directory, UNC entries and missing directories are skipped with
 /// a warning, and duplicates (Windows paths are case-insensitive) are folded.
@@ -85,10 +98,28 @@ pub fn folders(file: &Path) -> io::Result<Vec<PathBuf>> {
     let base = file.parent().unwrap_or(file);
     let mut folders: Vec<PathBuf> = Vec::new();
     for entry in value["folders"].as_array().into_iter().flatten() {
-        let Some(path) = entry["path"].as_str().or_else(|| entry.as_str()) else {
+        let candidate = if let Some(path) = entry["path"].as_str().or_else(|| entry.as_str()) {
+            base.join(path)
+        } else if let Some(uri) = entry["uri"].as_str() {
+            let Some(rest) = uri.strip_prefix("file://") else {
+                eprintln!("skip unsupported workspace folder URI: {uri}");
+                continue;
+            };
+            // `file:///d:/work` carries a rooted URI path, not a Windows path.
+            let bytes = rest.as_bytes();
+            let path = if bytes.len() > 2
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                &rest[1..]
+            } else {
+                rest
+            };
+            PathBuf::from(percent_decode(path))
+        } else {
             continue;
         };
-        let candidate = base.join(path);
         if is_unc(&candidate) {
             eprintln!("skip UNC workspace folder: {}", candidate.display());
             continue;
@@ -229,10 +260,12 @@ mod tests {
         let root = scratch("native-workspace-target");
         std::fs::create_dir_all(root.join("one")).unwrap();
         std::fs::create_dir_all(root.join("two")).unwrap();
+        std::fs::create_dir_all(root.join("three")).unwrap();
+        let three = root.join("three").to_string_lossy().replace('\\', "/");
         let file = root.join("app.code-workspace");
         std::fs::write(
             &file,
-            "{\n // folders\n \"folders\": [\n  { \"path\": \"one\" },\n  { \"path\": \"one/../one\" },\n  { \"path\": \"two\" },\n  { \"path\": \"missing\" },\n ],\n}",
+            format!("{{\n // folders\n \"folders\": [\n  {{ \"path\": \"one\" }},\n  {{ \"path\": \"one/../one\" }},\n  {{ \"path\": \"two\" }},\n  {{ \"uri\": \"file:///{three}\" }},\n  {{ \"path\": \"missing\" }},\n ],\n}}"),
         )
         .unwrap();
         assert!(is_workspace_file(&file));
@@ -241,11 +274,21 @@ mod tests {
             .iter()
             .map(|folder| folder.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["one", "two"]);
+        assert_eq!(names, vec!["one", "two", "three"]);
         match resolve(&file).unwrap() {
-            WorkspaceTarget::File { folders, .. } => assert_eq!(folders.len(), 2),
+            WorkspaceTarget::File { folders, .. } => assert_eq!(folders.len(), 3),
             WorkspaceTarget::Folder(_) => panic!("expected a workspace file"),
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_with_no_usable_folder_serves_no_roots() {
+        let root = scratch("native-workspace-empty");
+        let file = root.join("empty.code-workspace");
+        std::fs::write(&file, "{ \"folders\": [] }").unwrap();
+        let target = resolve(&file).unwrap();
+        assert!(target.roots().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

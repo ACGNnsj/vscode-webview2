@@ -1789,11 +1789,6 @@ fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authori
     if let Some(file) = &request.workspace_file {
         paths.push(file.clone());
     }
-    if let Some(workspace) = &request.workspace_file {
-        // The workspace file itself is not a folder root; the Workbench reads
-        // it through the remote file service.
-        paths.push(workspace.clone());
-    }
     let mut granted = true;
     for path in &paths {
         if native_io.register_external_file(path, authority).is_err() {
@@ -2008,8 +2003,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
-    // A recent workspace file reopens as a workspace, not as its directory.
-    if req.workspace_file.is_none() {
+    // A recent workspace file reopens as a workspace, not as its directory,
+    // but only when the command line names no target of its own.
+    if req.workspace_file.is_none()
+        && req.folders.is_empty()
+        && std::env::var_os("VSCODE_WORKSPACE").is_none()
+    {
         if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
             if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
                 req.workspace_file = Some(saved);
@@ -2034,8 +2033,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             };
             match cli::try_handoff(&data_root, &cli::encode_request(&req), mode, req.wait) {
                 cli::HandoffOutcome::Accepted => {
-                    // A handed-off folder still becomes the next startup's workspace.
-                    if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
+                    // A handed-off target still becomes the next startup's workspace.
+                    if let Some(workspace) = &req.workspace_file {
+                        native_vscode_host::workspace_state::save(&vendor, workspace);
+                    } else if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
                         native_vscode_host::workspace_state::save(&vendor, folder);
                     }
                     return Ok(());
