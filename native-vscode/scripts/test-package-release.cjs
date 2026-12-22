@@ -89,7 +89,7 @@ async function main() {
     assert.ok(entries.some((entry) => entry.endsWith('/xterm/dist/a.js')), 'the zip lost runtime files');
     // The release notes point at these, so the archive itself must carry them.
     for (const name of ['LICENSE', 'LICENSE.txt', 'ThirdPartyNotices.txt']) {
-      assert.ok(entries.includes('./' + name), 'the zip lost ' + name);
+      assert.ok(entries.includes(`./${name}`), `the zip lost ${name}`);
     }
     console.log(JSON.stringify({ mode: 'package-release', zip: path.basename(result.zip), sha256: result.sha256, entries: entries.length }));
   } finally {
