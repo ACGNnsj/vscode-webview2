@@ -2,17 +2,13 @@ name: release
 
 # Portable Windows x64 package: build the pinned payload, pack native-vscode/dist
 # and attach the zip plus manifest to a GitHub Release.
-# Tag v0.3.27 to publish, or dispatch with an existing tag.
+# Push a tag like v0.3.27 to publish; a failed run can be re-run from the
+# Actions UI without moving the tag.
 
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Tag to build and publish (must exist)
-        required: true
 
 permissions:
   contents: write
@@ -32,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
@@ -43,7 +39,7 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           $manifest = Get-Content native-vscode/release/release-manifest.json | ConvertFrom-Json
           $zip = Join-Path native-vscode/release $manifest.artifact.file
@@ -61,6 +57,7 @@ jobs:
           '@ -f $manifest.version, $manifest.artifact.file, $manifest.artifact.bytes, $manifest.artifact.sha256, $manifest.gitCommit, $manifest.upstream.version, $manifest.upstream.commit
           if (gh release view $env:TAG 2>$null) {
             gh release upload $env:TAG $zip native-vscode/release/release-manifest.json --clobber
+            gh release edit $env:TAG --title "native-vscode $($manifest.version)" --notes $notes
           } else {
             gh release create $env:TAG --title "native-vscode $($manifest.version)" --notes $notes $zip native-vscode/release/release-manifest.json
           }
