@@ -986,187 +986,21 @@ impl NativeIo {
             if data["channel"].as_str() != Some(&state.channel) {
                 return Ok(());
             }
-            let kind = data["kind"].as_str().unwrap_or("");
-            if kind == "native-io-open-files" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                // A modal shell dialog must not run inside WebMessageReceived:
-                // WebView2 waits for this callback before continuing its UI work.
-                open_files(id.to_owned(), data.clone());
-            } else if kind == "native-io-save-file" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                // A modal shell dialog must not run inside WebMessageReceived.
-                save_request(id.to_owned(), data.clone());
-            } else if kind == "native-io-open-folder" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                // A modal shell dialog must not run inside WebMessageReceived.
-                open_folder(id.to_owned(), data.clone());
-            } else if kind.starts_with("native-io-secret-") {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                // DPAPI and the secrets file run on the app thread, not here.
-                secret(id.to_owned(), data.clone());
-            } else if kind == "native-io-wait-done" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                wait(id.to_owned());
-            } else if kind == "native-io-roots" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                let roots: Vec<PathBuf> = data["roots"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|root| root["path"].as_str())
-                    .map(PathBuf::from)
-                    .collect();
-                // Opening the roots and restarting their watchers is slow disk
-                // work; the roots worker answers with native-io-roots-result.
-                roots_request(id.to_owned(), roots);
-            } else if kind == "native-io-update-download" {
-                update_request("download".to_owned());
-            } else if kind == "native-io-update-check" {
-                update_request("check".to_owned());
-            } else if kind == "native-io-update-apply" {
-                update_request("apply".to_owned());
-            } else if kind == "native-io-reveal" {
-                let Some(path) = data["path"].as_str() else {
-                    return Ok(());
-                };
-                if let Err(error) = state.reveal(path) {
-                    eprintln!("reveal in explorer: {error}");
-                }
-            } else if kind == "native-io-drop" {
-                let result = state.drop_paths(&args).map(|(paths, resources)| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources}));
-                match result {
-                    Ok(value) => post(&sender, &value)?,
-                    Err(e) => eprintln!("native drop: {e}"),
-                }
-            } else if kind == "native-io-drop-uri" {
-                let value = match state.drop_uris(&data["uris"]) {
-                    Ok((paths, resources)) => {
-                        json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources})
-                    }
-                    Err(error) => {
-                        json!({"kind": "native-io-drop", "channel": state.channel, "paths": [], "resources": [], "error": error})
-                    }
-                };
-                post(&sender, &value)?;
-            } else if kind == "native-io-read-next" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                let Some(offset) = data["offset"].as_u64() else {
-                    return Ok(());
-                };
-                let control = session_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(id)
-                    .cloned();
-                if let Some(control) = control {
-                    control.acknowledge(offset);
-                }
-            } else if kind == "native-io-read-cancel" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                let control = session_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(id);
-                if let Some(control) = control {
-                    control.cancel();
-                }
-            } else if kind == "native-io-read" {
-                let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-                    return Ok(());
-                };
-                let Some(path) = data["path"].as_str() else {
-                    return Ok(());
-                };
-                let root_index = data["rootIndex"].as_u64().unwrap_or(0) as usize;
-                let (id, path) = (id.to_owned(), path.to_owned());
-                let control = Arc::new(ReadControl::default());
-                {
-                    let mut active = session_events.lock().unwrap_or_else(|e| e.into_inner());
-                    if active.contains_key(&id) {
-                        return Ok(());
-                    }
-                    active.insert(id.clone(), control.clone());
-                }
-                let sessions = session_events.clone();
-                let state = state.clone();
-                let deliver = deliver.clone();
-                thread::spawn(move || {
-                    let permit = Arc::new(state.transfers.acquire());
-                    if !control.is_cancelled() {
-                        match state.read_session_at(root_index, &path) {
-                            Ok(mut session) => loop {
-                                if control.is_cancelled() {
-                                    break;
-                                }
-                                match session.read_chunk() {
-                                    Ok(chunk) => {
-                                        if control.is_cancelled() {
-                                            break;
-                                        }
-                                        let done = chunk.done;
-                                        let next = (!done)
-                                            .then_some(chunk.offset + chunk.bytes.len() as u64);
-                                        control.delivered(next);
-                                        deliver(LargeRead {
-                                            id: id.clone(),
-                                            result: Ok(chunk.bytes),
-                                            offset: chunk.offset,
-                                            size: chunk.size,
-                                            done,
-                                            _permit: permit.clone(),
-                                            cancel_on_drop: Some(control.clone()),
-                                        });
-                                        if done || !control.wait_for_next() {
-                                            break;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        deliver(LargeRead {
-                                            id: id.clone(),
-                                            result: Err(error),
-                                            offset: session.offset,
-                                            size: session.size,
-                                            done: true,
-                                            _permit: permit.clone(),
-                                            cancel_on_drop: Some(control.clone()),
-                                        });
-                                        break;
-                                    }
-                                }
-                            },
-                            Err(error) => deliver(LargeRead {
-                                id: id.clone(),
-                                result: Err(error),
-                                offset: 0,
-                                size: 0,
-                                done: true,
-                                _permit: permit.clone(),
-                                cancel_on_drop: Some(control.clone()),
-                            }),
-                        }
-                    }
-                    sessions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
-                });
-            }
+            Self::dispatch_message(
+                &open_files,
+                data,
+                &save_request,
+                &open_folder,
+                &secret,
+                &wait,
+                &roots_request,
+                &update_request,
+                state.clone(),
+                sender,
+                args,
+                session_events.clone(),
+                deliver.clone(),
+            )?;
             Ok(())
         }));
         // SAFETY: callback ownership retained by WebView2 until removal in Drop.
@@ -1198,6 +1032,305 @@ impl NativeIo {
         })
     }
 
+    /// Routes one web message from the Workbench page to its handler.
+    #[allow(clippy::too_many_arguments)] // one parameter per host feature the message may use
+    fn dispatch_message(
+        open_files: &impl Fn(String, Value),
+        data: Value,
+        save_request: &impl Fn(String, Value),
+        open_folder: &impl Fn(String, Value),
+        secret: &impl Fn(String, Value),
+        wait: &impl Fn(String),
+        roots_request: &impl Fn(String, Vec<PathBuf>),
+        update_request: &impl Fn(String),
+        state: NativeIo,
+        sender: ICoreWebView2,
+        args: ICoreWebView2WebMessageReceivedEventArgs,
+        session_events: ReadSessions,
+        deliver: impl Fn(LargeRead) + Clone + Send + 'static,
+    ) -> windows::core::Result<()> {
+        let kind = data["kind"].as_str().unwrap_or("").to_owned();
+        match kind.as_str() {
+            "native-io-open-files" => Self::open_files_message(open_files, data),
+            "native-io-save-file" => Self::save_file_message(save_request, data),
+            "native-io-open-folder" => Self::open_folder_message(open_folder, data),
+            _ if kind.starts_with("native-io-secret-") => Self::secret_message(secret, data),
+            "native-io-wait-done" => Self::wait_done_message(wait, data),
+            "native-io-roots" => Self::roots_message(roots_request, data),
+            "native-io-update-download" | "native-io-update-check" | "native-io-update-apply" => {
+                Self::update_message(update_request, &kind)
+            }
+            "native-io-reveal" => Self::reveal_message(state, data),
+            "native-io-drop" => Self::drop_message(state, sender, args),
+            "native-io-drop-uri" => Self::drop_uri_message(state, sender, data),
+            "native-io-read-next" => Self::read_next_message(session_events, data),
+            "native-io-read-cancel" => Self::read_cancel_message(session_events, data),
+            "native-io-read" => Self::read_message(state, session_events, deliver.clone(), data),
+            _ => Ok(()),
+        }
+    }
+
+    fn open_files_message(
+        open_files: &impl Fn(String, Value),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        // A modal shell dialog must not run inside WebMessageReceived:
+        // WebView2 waits for this callback before continuing its UI work.
+        open_files(id.to_owned(), data.clone());
+
+        Ok(())
+    }
+
+    fn save_file_message(
+        save_request: &impl Fn(String, Value),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        // A modal shell dialog must not run inside WebMessageReceived.
+        save_request(id.to_owned(), data.clone());
+
+        Ok(())
+    }
+
+    fn open_folder_message(
+        open_folder: &impl Fn(String, Value),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        // A modal shell dialog must not run inside WebMessageReceived.
+        open_folder(id.to_owned(), data.clone());
+
+        Ok(())
+    }
+
+    fn secret_message(secret: &impl Fn(String, Value), data: Value) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        // DPAPI and the secrets file run on the app thread, not here.
+        secret(id.to_owned(), data.clone());
+
+        Ok(())
+    }
+
+    fn wait_done_message(wait: &impl Fn(String), data: Value) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        wait(id.to_owned());
+
+        Ok(())
+    }
+
+    fn roots_message(
+        roots_request: &impl Fn(String, Vec<PathBuf>),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        let roots: Vec<PathBuf> = data["roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|root| root["path"].as_str())
+            .map(PathBuf::from)
+            .collect();
+        // Opening the roots and restarting their watchers is slow disk
+        // work; the roots worker answers with native-io-roots-result.
+        roots_request(id.to_owned(), roots);
+
+        Ok(())
+    }
+
+    fn update_message(update_request: &impl Fn(String), kind: &str) -> windows::core::Result<()> {
+        match kind {
+            "native-io-update-download" => {
+                update_request("download".to_owned());
+            }
+            "native-io-update-check" => {
+                update_request("check".to_owned());
+            }
+            "native-io-update-apply" => {
+                update_request("apply".to_owned());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn reveal_message(state: NativeIo, data: Value) -> windows::core::Result<()> {
+        let Some(path) = data["path"].as_str() else {
+            return Ok(());
+        };
+        if let Err(error) = state.reveal(path) {
+            eprintln!("reveal in explorer: {error}");
+        }
+
+        Ok(())
+    }
+
+    fn drop_message(
+        state: NativeIo,
+        sender: ICoreWebView2,
+        args: ICoreWebView2WebMessageReceivedEventArgs,
+    ) -> windows::core::Result<()> {
+        let result = state.drop_paths(&args).map(|(paths, resources)| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources}));
+        match result {
+            Ok(value) => post(&sender, &value)?,
+            Err(e) => eprintln!("native drop: {e}"),
+        }
+
+        Ok(())
+    }
+
+    fn drop_uri_message(
+        state: NativeIo,
+        sender: ICoreWebView2,
+        data: Value,
+    ) -> windows::core::Result<()> {
+        let value = match state.drop_uris(&data["uris"]) {
+            Ok((paths, resources)) => {
+                json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources})
+            }
+            Err(error) => {
+                json!({"kind": "native-io-drop", "channel": state.channel, "paths": [], "resources": [], "error": error})
+            }
+        };
+        post(&sender, &value)?;
+
+        Ok(())
+    }
+
+    fn read_next_message(session_events: ReadSessions, data: Value) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        let Some(offset) = data["offset"].as_u64() else {
+            return Ok(());
+        };
+        let control = session_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        if let Some(control) = control {
+            control.acknowledge(offset);
+        }
+
+        Ok(())
+    }
+
+    fn read_cancel_message(session_events: ReadSessions, data: Value) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        let control = session_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        if let Some(control) = control {
+            control.cancel();
+        }
+
+        Ok(())
+    }
+
+    fn read_message(
+        state: NativeIo,
+        session_events: ReadSessions,
+        deliver: impl Fn(LargeRead) + Clone + Send + 'static,
+        data: Value,
+    ) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        let Some(path) = data["path"].as_str() else {
+            return Ok(());
+        };
+        let root_index = data["rootIndex"].as_u64().unwrap_or(0) as usize;
+        let (id, path) = (id.to_owned(), path.to_owned());
+        let control = Arc::new(ReadControl::default());
+        {
+            let mut active = session_events.lock().unwrap_or_else(|e| e.into_inner());
+            if active.contains_key(&id) {
+                return Ok(());
+            }
+            active.insert(id.clone(), control.clone());
+        }
+        let sessions = session_events.clone();
+        let state = state.clone();
+        let deliver = deliver.clone();
+        thread::spawn(move || {
+            let permit = Arc::new(state.transfers.acquire());
+            if !control.is_cancelled() {
+                match state.read_session_at(root_index, &path) {
+                    Ok(mut session) => loop {
+                        if control.is_cancelled() {
+                            break;
+                        }
+                        match session.read_chunk() {
+                            Ok(chunk) => {
+                                if control.is_cancelled() {
+                                    break;
+                                }
+                                let done = chunk.done;
+                                let next =
+                                    (!done).then_some(chunk.offset + chunk.bytes.len() as u64);
+                                control.delivered(next);
+                                deliver(LargeRead {
+                                    id: id.clone(),
+                                    result: Ok(chunk.bytes),
+                                    offset: chunk.offset,
+                                    size: chunk.size,
+                                    done,
+                                    _permit: permit.clone(),
+                                    cancel_on_drop: Some(control.clone()),
+                                });
+                                if done || !control.wait_for_next() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                deliver(LargeRead {
+                                    id: id.clone(),
+                                    result: Err(error),
+                                    offset: session.offset,
+                                    size: session.size,
+                                    done: true,
+                                    _permit: permit.clone(),
+                                    cancel_on_drop: Some(control.clone()),
+                                });
+                                break;
+                            }
+                        }
+                    },
+                    Err(error) => deliver(LargeRead {
+                        id: id.clone(),
+                        result: Err(error),
+                        offset: 0,
+                        size: 0,
+                        done: true,
+                        _permit: permit.clone(),
+                        cancel_on_drop: Some(control.clone()),
+                    }),
+                }
+            }
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        });
+
+        Ok(())
+    }
     fn select_files(
         &self,
         controller: &ICoreWebView2Controller,
