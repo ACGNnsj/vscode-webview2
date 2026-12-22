@@ -210,7 +210,7 @@
   // reaches both the router and the host.
   let pendingRoots = null;
   const validateRoots = value => {
-    if (!Array.isArray(value) || value.length > 32) return undefined;
+    if (!Array.isArray(value) || value.length > 32) return null;
     const next = [];
     for (const entry of value) {
       const raw = entry?.path;
@@ -218,10 +218,10 @@
       const path = typeof raw === 'string' ? raw.replace(/\/+$/, '') : raw;
       if (typeof path !== 'string' || !/^\/[a-zA-Z]:(\/|$)/.test(path) ||
           path.indexOf(':', 3) !== -1 || path.includes('\\') ||
-          path.split('/').some(part => part === '..')) return undefined;
+          path.split('/').some(part => part === '..')) return null;
       next.push({ index: next.length, path, folded: path.toLowerCase() });
     }
-    return next.length ? next : undefined;
+    return next.length ? next : null;
   };
   const applyRoots = value => {
     const next = validateRoots(value);
