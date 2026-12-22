@@ -844,7 +844,7 @@ impl App {
             });
             slot.files.extend(request.files.iter().cloned());
             if slot.goto.is_none() {
-                slot.goto = request.goto.clone();
+                slot.goto.clone_from(&request.goto);
             }
             if slot.diff.is_none() {
                 slot.diff.clone_from(&request.diff);
@@ -1038,7 +1038,7 @@ impl App {
             self.update = Some(update.clone());
             self.update_pending = same_pending;
             if !same_pending {
-                self.update_file = String::new();
+                self.update_file.clear();
             }
             for id in self.pages.keys().copied() {
                 self.hint_update(id, &update);
