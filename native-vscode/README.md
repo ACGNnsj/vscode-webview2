@@ -174,6 +174,8 @@ Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm
 
 ## 验收
 
+发版前的固定清单(自动 + 手工)见 [docs/acceptance-checklist.md](../docs/acceptance-checklist.md)。下面各脚本的详细参数:
+
 - 构建与回滚：`node native-vscode/scripts/test-build-native.cjs` 检查 SHA-256、必需布局（含 `runtime-manifest.json` 与上游提交一致）、Server 重新解包和替换失败回滚。
 - 首次运行装配：`node native-vscode/scripts/test-prepare-runtime.cjs --vendor native-vscode/dist` 检查 VSIX 下载、SHA-256 校验、官方 CLI 安装、索引复核，以及错误哈希、中断、无网络、并发时 fail closed 且不污染既有 runtime。
 - runtime 搬迁：`node native-vscode/scripts/test-runtime-relocation.cjs` 把 `vendor/` 与 `scripts/` 接到别处后启动宿主，断言用户数据仍落在程序目录下的 `.srv-data`，既有设置与扩展标记不丢。

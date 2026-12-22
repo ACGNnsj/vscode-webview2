@@ -70,6 +70,7 @@ JS 协议测试与真机 UI 验收(需要调试端口与一次性工作区)见 [
 ## 文档
 
 - [native-vscode/README.md](native-vscode/README.md):构建、运行、数据目录、权限、验收
+- [docs/acceptance-checklist.md](docs/acceptance-checklist.md):发版前固定验收清单
 - [docs/](docs/):设计文档与计划
 - [CHANGELOG.md](CHANGELOG.md):版本变更
 - [AGENTS.md](AGENTS.md):agent 约定
