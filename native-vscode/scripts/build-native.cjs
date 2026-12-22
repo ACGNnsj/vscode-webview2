@@ -165,21 +165,20 @@ const PATCHES = [
   '0006-native-vsda.patch',
 ];
 
+// Returns false instead of throwing so a failed patch stops the build with a
+// message rather than an unhandled rejection.
 async function applyPatches(source) {
-  let failure = null;
   for (const patch of PATCHES) {
     const file = path.join(__dirname, '..', 'patches', 'vscode', patch);
     try {
       await run('git', ['apply', '--check', file], source);
       await run('git', ['apply', file], source);
     } catch (error) {
-      failure = `cannot apply ${patch}: ${error.message}`;
-      break;
+      console.error(`cannot apply ${patch}: ${error.message}`);
+      return false;
     }
   }
-  if (failure) {
-    throw new Error(failure);
-  }
+  return true;
 }
 
 async function download(input, directory) {
@@ -294,7 +293,10 @@ async function main() {
     fetchSource('https://github.com/microsoft/vscode-test-web.git', REFERENCE_COMMIT, path.join(work, 'vscode-test-web-26b5cb18')),
     download(NODE, downloads),
   ]);
-  await applyPatches(source);
+  if (!await applyPatches(source)) {
+    process.exitCode = 1;
+    return;
+  }
   const nodeHome = await extractArchive(nodeArchive, path.join(work, 'node'), `node-v${NODE_VERSION}-win-x64`);
   const buildNode = path.join(nodeHome, 'node.exe');
   const npxCli = path.join(nodeHome, 'node_modules', 'npm', 'bin', 'npx-cli.js');
