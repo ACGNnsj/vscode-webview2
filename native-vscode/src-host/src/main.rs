@@ -1336,6 +1336,14 @@ impl App {
             Ok(webview) => webview,
             Err(error) => {
                 eprintln!("create WebView2: {error}");
+                // A double-clicked exe has no console; without this dialog a
+                // missing WebView2 runtime looks like nothing happened.
+                Self::show_message(
+                    "native-vscode",
+                    &format!(
+                        "The Workbench window could not be created:\n\n{error}\n\nIf the Microsoft Edge WebView2 Runtime is missing, install it from:\nhttps://developer.microsoft.com/microsoft-edge/webview2/"
+                    ),
+                );
                 return false;
             }
         };
@@ -2081,8 +2089,44 @@ fn register_vscode_protocol(data_root: &Path) {
 }
 const DATA_ROOT_ENV: &str = "VSCODE_DATA";
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() {
     perf_init();
+    if let Err(error) = run() {
+        report_startup_error(error.as_ref());
+        std::process::exit(1);
+    }
+}
+
+/// A GUI launch has no console: a startup failure must reach the user as a
+/// native dialog, not only as stderr.
+fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push('\n');
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    if text.to_lowercase().contains("webview2") {
+        text.push_str("\n\nInstall the Microsoft Edge WebView2 Runtime, then start native-vscode again:\nhttps://developer.microsoft.com/microsoft-edge/webview2/");
+    }
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "native-vscode"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Registry activation starts us without an environment, so the protocol
     // command passes the data root as an argument instead of a `cmd /c set`.

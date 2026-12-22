@@ -24,7 +24,7 @@ Rust 宿主 (src-host) ── bridge ── 官方 Node Extension Host
         └── 原生文件 / 终端 / 窗口
 ```
 
-`native-vscode/scripts/serve-web.cjs` 通过 vscode-test-web 提供静态 Workbench;Rust 在 HTTP 响应中重写固定版本的 Workbench 接缝(找不到唯一匹配就拒绝加载),并代理上游请求。
+Rust 宿主直接提供静态 Workbench 与扩展宿主,页面与扩展之间只走本地回环。固定的 Workbench 源码在构建期打补丁(`native-vscode/patches/vscode`),仅工作区提供器接缝在 HTTP 响应中重写(找不到唯一匹配就拒绝加载)。
 
 ## 上游版本
 
@@ -32,21 +32,24 @@ VS Code 1.151.1(commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`),Node 24.22.3�
 
 ## 环境要求
 
-Windows 10/11 x64、WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell,以及 Windows 自带的 `tar.exe`。
+- 使用:Windows 10/11 x64。WebView2 Runtime 随 Windows 11 与较新的 Windows 10 提供,缺失时安装 Microsoft Edge WebView2 Runtime 即可。
+- 从源码构建另需:Node.js/npm、Git、Cargo、curl、Windows PowerShell,以及 Windows 自带的 `tar.exe`。
 
 ## 快速开始
 
-构建并启动便携目录:
+从 [Releases](../../releases) 下载 `native-vscode-<版本>-win32-x64.zip`,解压到任意目录,双击 `native-vscode.exe`(也可以把项目文件夹拖给它,或作为参数传入)。
+
+`launch.cmd` 会在首次运行时通过官方 Server CLI 安装并校验固定版本的 Prettier 扩展(需要联网),然后启动宿主:
+
+```powershell
+& native-vscode/dist/launch.cmd D:\work\my-project
+```
+
+## 从源码构建
 
 ```powershell
 node native-vscode/scripts/build-native.cjs
 & native-vscode/dist/native-vscode.exe D:\work\my-project
-```
-
-首次运行用启动器安装并校验 Prettier 扩展:
-
-```powershell
-& native-vscode/dist/launch.cmd D:\work\my-project
 ```
 
 源码开发与环境变量覆盖(`VSCODE_VENDOR`、`VSCODE_REFERENCE`、`VSCODE_WORKSPACE`)见 [native-vscode/README.md](native-vscode/README.md)。
