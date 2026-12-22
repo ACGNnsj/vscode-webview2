@@ -496,14 +496,21 @@ fn rollback(plan: &ApplyPlan, backed_up: &[String], installed: &[String]) {
     }
 }
 
-/// A just-exited child or the virus scanner can hold a directory for a moment;
-/// retry briefly before treating it as a real failure.
+/// Access denied (5) and sharing violations (32) are transient while a scanner
+/// or a just-exited child still holds the entry; the latter maps to
+/// `Uncategorized`, not `PermissionDenied`.
+fn transient_lock(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
+        || matches!(error.raw_os_error(), Some(5) | Some(32))
+}
+
+/// Retries a rename briefly before treating a lock as a real failure.
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut last = None;
     for _ in 0..10 {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(error) if transient_lock(&error) => {
                 last = Some(error);
                 thread::sleep(Duration::from_millis(200));
             }

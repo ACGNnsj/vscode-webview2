@@ -34,6 +34,7 @@ RestartApplications=no
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Name: "shellcontext"; Description: "Add Explorer context menu entries (current user)"; Flags: unchecked
+Name: "prettier"; Description: "Install the pinned Prettier extension now (needs network)"; Flags: unchecked
 
 [Files]
 ; The portable tree itself; per-machine state a dev run left behind stays out.
@@ -45,11 +46,10 @@ Name: "{autodesktop}\native-vscode"; Filename: "{app}\native-vscode.exe"; Tasks:
 
 [Run]
 Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runhidden waituntilterminated; Tasks: shellcontext
+; Marks the registration as owned by this installation, so its uninstall
+; only removes what it added.
+Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
-
-[UninstallRun]
-; Removing the keys is a no-op when the user never registered them.
-Filename: "{app}\native-vscode.exe"; Parameters: "--unregister-shell"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterShell"
 
 [Code]
 const
@@ -57,14 +57,26 @@ const
   WebView2KeyUser = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2Url = 'https://developer.microsoft.com/microsoft-edge/webview2/';
 
-function WebView2RuntimeInstalled: Boolean;
+function HasWebView2Version(RootKey: Integer; SubKey: String): Boolean;
 var
   Version: String;
 begin
-  Result :=
-    (RegQueryStringValue(HKLM, WebView2Key, 'pv', Version) or
-     RegQueryStringValue(HKCU, WebView2KeyUser, 'pv', Version)) and
+  // Each branch validates its own value: a placeholder under one key must
+  // not hide a real runtime under the other.
+  Result := RegQueryStringValue(RootKey, SubKey, 'pv', Version) and
     (Version <> '') and (Version <> '0.0.0.0');
+end;
+
+function WebView2RuntimeInstalled: Boolean;
+begin
+  Result := HasWebView2Version(HKLM, WebView2Key) or HasWebView2Version(HKCU, WebView2KeyUser);
+end;
+
+function GetDataRoot(Param: String): String;
+begin
+  Result := GetEnv('VSCODE_DATA');
+  if Result = '' then
+    Result := ExpandConstant('{app}\.srv-data');
 end;
 
 procedure InitializeWizard;
@@ -73,7 +85,37 @@ var
 begin
   if WebView2RuntimeInstalled then
     exit;
-  if MsgBox('native-vscode needs the Microsoft Edge WebView2 Runtime, which is not installed.' + #13#10 +
-      'Open the Microsoft download page now?', mbConfirmation, MB_YESNO) = IDYES then
+  // SuppressibleMsgBox keeps silent installs non-interactive.
+  if SuppressibleMsgBox('native-vscode needs the Microsoft Edge WebView2 Runtime, which is not installed.' + #13#10 +
+      'Open the Microsoft download page now?', mbConfirmation, MB_YESNO, IDNO) = IDYES then
     ShellExec('open', WebView2Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  Parameters: String;
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  if not WizardIsTaskSelected('prettier') then
+    exit;
+  // Mirrors launch.cmd's first-run preparation; without network the editor
+  // still runs, just without the pinned Prettier extension.
+  Parameters := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\prepare-runtime.ps1') +
+    '" -RuntimeRoot "' + ExpandConstant('{app}') + '" -DataRoot "' + GetDataRoot('') + '"';
+  if (not Exec('powershell.exe', Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+    SuppressibleMsgBox('The pinned Prettier extension could not be prepared. native-vscode still runs without it.', mbInformation, MB_OK, IDOK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if CurUninstallStep <> usUninstall then
+    exit;
+  // Only remove the Explorer registration this installation added.
+  if FileExists(ExpandConstant('{app}\.shell-registered')) then
+    Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
