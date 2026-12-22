@@ -501,20 +501,10 @@ async fn serve_built_asset(
                 // async runtime and do it once per process.
                 let rewritten = tokio::task::spawn_blocking(move || -> Result<Bytes, ErrorBox> {
                     let source = fs::read(&file)?;
-                    let script = crate::workbench_html::rewrite_native_bundle(
+                    let script = crate::workbench_html::rewrite_native_workspace_provider(
                         std::str::from_utf8(&source)?,
                     )?;
-                    let script = crate::workbench_html::rewrite_native_profile_copy(&script)?;
-                    let script = crate::workbench_html::rewrite_native_file_dialog(&script)?;
-                    let script = crate::workbench_html::rewrite_native_folder_pick(&script)?;
-                    let script = crate::workbench_html::rewrite_native_open_file(&script)?;
-                    let script = crate::workbench_html::rewrite_native_save_dialog(&script)?;
-                    let script = crate::workbench_html::rewrite_native_save_pick(&script)?;
-                    let script = crate::workbench_html::rewrite_native_sign(&script)?;
-                    let script = crate::workbench_html::rewrite_native_vsda(&script)?;
-                    Ok(Bytes::from(
-                        crate::workbench_html::rewrite_native_copilot_plugins(&script)?,
-                    ))
+                    Ok(Bytes::from(script))
                 })
                 .await;
                 let body = match rewritten {

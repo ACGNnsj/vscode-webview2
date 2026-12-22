@@ -451,17 +451,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         root.join("web/out/vs/workbench/workbench.web.main.internal.js"),
         concat!(
             "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
-            "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-            "async sign(o){try{return await this.signValue(o)}catch{}return o}",
-            "async vsda(){let e=new yk,[t]=await Promise.all([",
-            "if(!this._agentHostService.listPluginInstallations)throw new Error(d(17987,null));",
-            "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();",
-            "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);",
-            "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);",
-            "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}",
-            "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);if(o.defaultUri||(o.defaultUri=await this.defaultFilePath(e)),this.shouldUseSimplified(e))return super.pickFileAndOpenSimplified(e,o,!1);let t=Ko();if(!af.supported(t))return this.showUnsupportedBrowserWarning(\"open\");",
-            "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");",
-            "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
+            "return globalThis.__nativeConnectionToken??o"
         ),
     )
     .unwrap();

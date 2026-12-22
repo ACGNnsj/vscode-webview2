@@ -1,0 +1,13 @@
+diff --git a/src/vs/workbench/contrib/chat/common/plugins/agentPluginServiceImpl.ts b/src/vs/workbench/contrib/chat/common/plugins/agentPluginServiceImpl.ts
+index 1a8de2c5..ba15f008 100644
+--- a/src/vs/workbench/contrib/chat/common/plugins/agentPluginServiceImpl.ts
++++ b/src/vs/workbench/contrib/chat/common/plugins/agentPluginServiceImpl.ts
+@@ -961,7 +961,7 @@ export class CopilotCliAgentPluginDiscovery extends AbstractAgentPluginDiscovery
+ 		let inventory: readonly IAgentPluginInstallation[];
+ 		try {
+ 			if (!this._agentHostService.listPluginInstallations) {
+-				throw new Error(localize('pluginRuntimeInventoryUnavailable', "Runtime plugin inventory is unavailable."));
++				return [];
+ 			}
+ 			inventory = await this._agentHostService.listPluginInstallations(COPILOT_CLI_AGENT_PROVIDER_ID);
+ 		} catch (error) {

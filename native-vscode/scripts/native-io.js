@@ -453,8 +453,9 @@
 
   // Pinned internal embedding seam: called before the stock remote provider is registered.
   globalThis.__nativeWorkspaceProvider = (original, parseGlob) => {
-    // With no folder there is nothing to serve natively; the stock remote
-    // provider stays in charge.
+    // An empty root list still registers the wrapper: every method falls back
+    // to the stock provider per path, and a later Add Folder update can take
+    // over without a reload.
     // Longest matching root wins, so a nested folder root is not shadowed by
     // its parent.
     const resolve = uri => {

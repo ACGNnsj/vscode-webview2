@@ -1,0 +1,98 @@
+diff --git a/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts b/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts
+index dbab19f2..5934be4c 100644
+--- a/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts
++++ b/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts
+@@ -34,6 +34,17 @@ import { EditorOpenSource } from '../../../../platform/editor/common/editor.js';
+ import { ILogService } from '../../../../platform/log/common/log.js';
+ import { IRemoteAgentService } from '../../remote/common/remoteAgentService.js';
+ 
++type NativeUri = NonNullable<Parameters<typeof URI.revive>[0]>;
++
++/** Hooks the native host injects into the Workbench page. */
++export interface INativeHostHooks {
++	__nativeOpenFolder?(options: IOpenDialogOptions): Promise<NativeUri | undefined>;
++	__nativeOpenFiles?(options: IOpenDialogOptions | boolean): Promise<NativeUri[] | undefined>;
++	__nativeSaveFile?(options: ISaveDialogOptions): Promise<NativeUri | undefined>;
++}
++
++export const nativeHost = globalThis as typeof globalThis & INativeHostHooks;
++
+ export abstract class AbstractFileDialogService implements IFileDialogService {
+ 
+ 	declare readonly _serviceBrand: undefined;
+@@ -328,6 +339,9 @@ export abstract class AbstractFileDialogService implements IFileDialogService {
+ 	}
+ 
+ 	private pickResource(options: IOpenDialogOptions): Promise<URI[] | undefined> {
++		if (options.canSelectFolders && !options.canSelectFiles && nativeHost.__nativeOpenFolder) {
++			return nativeHost.__nativeOpenFolder(options).then(folder => folder ? [URI.revive(folder)] : undefined);
++		}
+ 		return this.getSimpleFileDialog().showOpenDialog(options);
+ 	}
+ 
+diff --git a/src/vs/workbench/services/dialogs/browser/fileDialogService.ts b/src/vs/workbench/services/dialogs/browser/fileDialogService.ts
+index 1d7cc22f..a97f8aa3 100644
+--- a/src/vs/workbench/services/dialogs/browser/fileDialogService.ts
++++ b/src/vs/workbench/services/dialogs/browser/fileDialogService.ts
+@@ -6,7 +6,7 @@
+ import { IPickAndOpenOptions, ISaveDialogOptions, IOpenDialogOptions, IFileDialogService, FileFilter, IPromptButton } from '../../../../platform/dialogs/common/dialogs.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
+-import { AbstractFileDialogService } from './abstractFileDialogService.js';
++import { AbstractFileDialogService, nativeHost } from './abstractFileDialogService.js';
+ import { Schemas } from '../../../../base/common/network.js';
+ import { memoize } from '../../../../base/common/decorators.js';
+ import { HTMLFileSystemProvider } from '../../../../platform/files/browser/htmlFileSystemProvider.js';
+@@ -49,6 +49,15 @@ export class FileDialogService extends AbstractFileDialogService implements IFil
+ 	}
+ 
+ 	async pickFileAndOpen(options: IPickAndOpenOptions): Promise<void> {
++		if (nativeHost.__nativeOpenFiles) {
++			const resources = await nativeHost.__nativeOpenFiles(false);
++			if (resources?.length) {
++				const uri = URI.revive(resources[0]);
++				this.addFileToRecentlyOpened(uri);
++				await this.openerService.open(uri, { fromUserGesture: true, editorOptions: { pinned: true } });
++			}
++			return;
++		}
+ 		const schema = this.getFileSystemSchema(options);
+ 
+ 		if (!options.defaultUri) {
+@@ -115,6 +124,10 @@ export class FileDialogService extends AbstractFileDialogService implements IFil
+ 		const schema = this.getFileSystemSchema({ defaultUri, availableFileSystems });
+ 
+ 		const options = this.getPickFileToSaveDialogOptions(defaultUri, availableFileSystems);
++		if (nativeHost.__nativeSaveFile) {
++			const resource = await nativeHost.__nativeSaveFile(options);
++			return resource ? URI.revive(resource) : undefined;
++		}
+ 		if (this.shouldUseSimplified(schema)) {
+ 			return super.pickFileToSaveSimplified(schema, options);
+ 		}
+@@ -157,6 +170,10 @@ export class FileDialogService extends AbstractFileDialogService implements IFil
+ 	async showSaveDialog(options: ISaveDialogOptions): Promise<URI | undefined> {
+ 		const schema = this.getFileSystemSchema(options);
+ 
++		if (nativeHost.__nativeSaveFile) {
++			const resource = await nativeHost.__nativeSaveFile(options);
++			return resource ? URI.revive(resource) : undefined;
++		}
+ 		if (this.shouldUseSimplified(schema)) {
+ 			return super.showSaveDialogSimplified(schema, options);
+ 		}
+@@ -185,6 +202,14 @@ export class FileDialogService extends AbstractFileDialogService implements IFil
+ 	async showOpenDialog(options: IOpenDialogOptions): Promise<URI[] | undefined> {
+ 		const schema = this.getFileSystemSchema(options);
+ 
++		if (options.canSelectFolders && !options.canSelectFiles && nativeHost.__nativeOpenFolder) {
++			const folder = await nativeHost.__nativeOpenFolder(options);
++			return folder ? [URI.revive(folder)] : undefined;
++		}
++		if (options.canSelectFiles && nativeHost.__nativeOpenFiles) {
++			const resources = await nativeHost.__nativeOpenFiles(options);
++			return resources?.map(resource => URI.revive(resource));
++		}
+ 		if (this.shouldUseSimplified(schema)) {
+ 			return super.showOpenDialogSimplified(schema, options);
+ 		}

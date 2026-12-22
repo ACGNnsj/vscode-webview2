@@ -77,29 +77,24 @@ fn rewrites_only_workbench_configuration() {
         native_settings["configurationDefaults"]["workbench.editorLargeFileConfirmation"],
         serde_json::json!(64)
     );
-    let script = concat!(
-        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
-        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-        "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
-    );
-    let native = workbench_html::rewrite_native_bundle(script).unwrap();
+    let script = "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));return globalThis.__nativeConnectionToken??o";
+    let native = workbench_html::rewrite_native_workspace_provider(script).unwrap();
     assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)"));
-    assert!(native.contains("return (sg(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*dc.MB),{size:i??t}"));
-    assert!(!native.contains("n.defaultValue"));
-    assert!(workbench_html::rewrite_native_bundle(&format!(
-        "{script}return sg(n)&&(i=n.value*dc.MB),{{size:i??t}}"
-    ))
+    // The provider seam alone does not prove the payload came from the patched source.
+    assert!(workbench_html::rewrite_native_workspace_provider(
+        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))"
+    )
     .is_err());
-    assert!(workbench_html::rewrite_native_bundle(
+    assert!(workbench_html::rewrite_native_workspace_provider(
         "e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))"
     )
     .is_err());
-    assert!(workbench_html::rewrite_native_bundle("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_bundle("function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))").is_err());
-    assert!(
-        workbench_html::rewrite_native_bundle(&format!("function vI(s,o={{}}){{}};{script}"))
-            .is_err()
-    );
+    assert!(workbench_html::rewrite_native_workspace_provider("unrecognized build").is_err());
+    assert!(workbench_html::rewrite_native_workspace_provider("function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))").is_err());
+    assert!(workbench_html::rewrite_native_workspace_provider(&format!(
+        "function vI(s,o={{}}){{}};{script}"
+    ))
+    .is_err());
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
 }
@@ -128,114 +123,6 @@ fn merges_the_server_proposed_api_allowlist() {
         proposals["ms-toolsai.jupyter"],
         serde_json::json!(["notebookKernelSource"])
     );
-}
-
-#[test]
-fn mirrors_new_local_profiles_to_the_host() {
-    let script = concat!(
-        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
-        "async onDidChangeLocalProfiles(e){for(let t of e.removed){let i=this.remoteUserDataProfilesService?.profiles.find(n=>n.id===t.id);i&&await this.remoteUserDataProfilesService?.removeProfile(i)}}",
-        "return sg(n)&&(i=n.value*dc.MB),{size:i??t}"
-    );
-    let native = workbench_html::rewrite_native_bundle(script).unwrap();
-    assert!(native.contains("for(let t of e.added)"));
-    assert!(native.contains("createProfile(t.id,t.name"));
-    assert!(native.contains("for(let t of e.removed)"));
-}
-
-#[test]
-fn uses_native_connection_token_when_vsda_is_unavailable() {
-    let seam = "async sign(o){try{return await this.signValue(o)}catch{}return o}";
-    let native = workbench_html::rewrite_native_sign(seam).unwrap();
-    assert!(native.contains("return globalThis.__nativeConnectionToken??o"));
-    assert!(workbench_html::rewrite_native_sign("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_sign(&seam.repeat(2)).is_err());
-}
-
-#[test]
-fn rewrites_only_the_pinned_native_save_dialog() {
-    let seam = "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);";
-    let native = workbench_html::rewrite_native_save_dialog(seam).unwrap();
-    assert!(native.contains("if(globalThis.__nativeSaveFile)"));
-    assert!(native.contains("return a?L.revive(a):void 0"));
-    assert!(
-        native.find("if(globalThis.__nativeSaveFile)").unwrap()
-            < native.find("if(this.shouldUseSimplified(e))").unwrap(),
-        "Save As must reach the native dialog before the browser fallback"
-    );
-    assert!(workbench_html::rewrite_native_save_dialog("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_save_dialog(&seam.repeat(2)).is_err());
-}
-
-#[test]
-fn rewrites_only_the_pinned_native_file_dialog() {
-    let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
-    let native = workbench_html::rewrite_native_file_dialog(seam).unwrap();
-    assert!(native.contains("if(o.canSelectFiles&&globalThis.__nativeOpenFiles)"));
-    assert!(native.contains("return a?.map(L.revive)"));
-    assert!(native.contains("let t=this.getFilePickerWindow();"));
-    assert!(
-        native
-            .find("if(o.canSelectFiles&&globalThis.__nativeOpenFiles)")
-            .unwrap()
-            < native.find("if(this.shouldUseSimplified(e))").unwrap(),
-        "Show Local uses the remote schema and must reach the native branch first"
-    );
-    assert!(workbench_html::rewrite_native_file_dialog("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_file_dialog(&seam.repeat(2)).is_err());
-}
-
-#[test]
-fn rewrites_only_the_pinned_native_folder_pick() {
-    let seam = "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}";
-    let native = workbench_html::rewrite_native_folder_pick(seam).unwrap();
-    assert!(native
-        .contains("if(o?.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder)"));
-    assert!(native.contains("then(a=>a?[L.revive(a)]:void 0)"));
-    assert!(workbench_html::rewrite_native_folder_pick("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_folder_pick(&seam.repeat(2)).is_err());
-}
-
-#[test]
-fn rewrites_only_the_pinned_native_save_pick() {
-    let seam = "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);";
-    let native = workbench_html::rewrite_native_save_pick(seam).unwrap();
-    assert!(native
-        .contains("if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(i)"));
-    assert!(native.contains("return a?L.revive(a):void 0"));
-    assert!(native.contains("return super.pickFileToSaveSimplified(t,i);"));
-    assert!(
-        native.find("if(globalThis.__nativeSaveFile)").unwrap()
-            < native.find("if(this.shouldUseSimplified(t))").unwrap(),
-        "the native branch must run before the simplified picker"
-    );
-    assert!(workbench_html::rewrite_native_save_pick("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_save_pick(&seam.repeat(2)).is_err());
-}
-
-#[test]
-fn rewrites_only_the_pinned_native_open_file() {
-    let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";
-    let native = workbench_html::rewrite_native_open_file(seam).unwrap();
-    assert!(native.contains("if(globalThis.__nativeOpenFiles)"));
-    assert!(native.contains("const t=L.revive(a[0])"));
-    assert!(native.contains(
-        "await this.openerService.open(t,{fromUserGesture:!0,editorOptions:{pinned:!0}})"
-    ));
-    assert!(workbench_html::rewrite_native_open_file("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_open_file(&seam.repeat(2)).is_err());
-}
-
-#[test]
-fn routes_profile_copy_to_the_remote_extension_service() {
-    let seam = "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");";
-    let native = workbench_html::rewrite_native_profile_copy(seam).unwrap();
-    assert!(native.contains(
-        "if(this.extensionManagementServerService.remoteExtensionManagementServer)return this.extensionManagementServerService.remoteExtensionManagementServer.extensionManagementService.copyExtensions(e,t);"
-    ));
-    assert!(!native.contains("throw new Error(\"Not Supported\")"));
-    assert!(workbench_html::rewrite_native_profile_copy("unrecognized build").is_err());
-    assert!(workbench_html::rewrite_native_profile_copy(&seam.repeat(2)).is_err());
 }
 
 #[test]
@@ -274,27 +161,30 @@ fn rewrites_real_v1_151_native_bundle() {
     );
     let path = vendor.join("vscode-web/out/vs/workbench/workbench.web.main.internal.js");
     let script = std::fs::read_to_string(path).unwrap();
-    let native = workbench_html::rewrite_native_bundle(&script).unwrap();
-    let native = workbench_html::rewrite_native_profile_copy(&native).unwrap();
-    assert!(native.contains(
-        "remoteExtensionManagementServer.extensionManagementService.copyExtensions(e,t)"
-    ));
-    let native = workbench_html::rewrite_native_sign(&native).unwrap();
-    assert!(native.contains("return globalThis.__nativeConnectionToken??o"));
+    // The build-time patches are already in the bundle; only the workspace
+    // provider seam is still rewritten at serve time.
+    let native = workbench_html::rewrite_native_workspace_provider(&script).unwrap();
     assert_eq!(
         native
             .matches("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)")
             .count(),
         1
     );
-    assert!(native
-        .contains("(sg(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*dc.MB)"));
-    let native = workbench_html::rewrite_native_file_dialog(&native).unwrap();
-    assert!(native.contains("return a?.map(L.revive)"));
-    let native = workbench_html::rewrite_native_open_file(&native).unwrap();
-    assert!(native.contains(
-        "if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1)"
-    ));
+    // Property names survive minification, so they prove each source patch landed.
+    for marker in [
+        "__nativeConnectionToken",
+        "__nativeSaveFile",
+        "__nativeOpenFiles",
+        "__nativeOpenFolder",
+        "vsda is not part of the native payload",
+        "remoteExtensionManagementServer.extensionManagementService.copyExtensions(",
+        "createProfile(",
+    ] {
+        assert!(
+            script.contains(marker),
+            "patched bundle is missing {marker}"
+        );
+    }
 }
 
 #[test]

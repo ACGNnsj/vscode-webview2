@@ -1,132 +1,8 @@
 use std::io::{Error, ErrorKind, Result};
 
-pub fn rewrite_native_sign(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd OSS signing fallback; reverify when updating VS Code.
-    let seam = "async sign(o){try{return await this.signValue(o)}catch{}return o}";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench signing seam",
-        ));
-    }
-    Ok(script.replacen(
-        seam,
-        "async sign(o){try{return await this.signValue(o)}catch{}return globalThis.__nativeConnectionToken??o}",
-        1,
-    ))
-}
-
-/// The OSS payload ships no `vsda`, so the Workbench signer's lazy loader always
-/// fails; `sign` and `createNewMessage` already catch that and fall back to the
-/// native token. Make it fail without fetching the two missing assets, which
-/// otherwise leave a 404 for each in the console on every cold start.
-pub fn rewrite_native_vsda(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd vsda loader seam; reverify when updating VS Code.
-    let seam = "async vsda(){let e=new yk,[t]=await Promise.all([";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench vsda seam",
-        ));
-    }
-    Ok(script.replacen(
-        seam,
-        "async vsda(){throw new Error(\"vsda is not part of the native payload\");let e=new yk,[t]=await Promise.all([",
-        1,
-    ))
-}
-
-/// The bundled Copilot extension reads its CLI plugin inventory from an agent
-/// host this payload does not have. It throws, warns and retries three times
-/// before settling on an empty list, so answer the same empty list up front.
-pub fn rewrite_native_copilot_plugins(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd Copilot plugin-discovery seam; reverify when updating VS Code.
-    let seam = "if(!this._agentHostService.listPluginInstallations)throw new Error(d(17987,null));";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench Copilot plugin seam",
-        ));
-    }
-    Ok(script.replacen(
-        seam,
-        "if(!this._agentHostService.listPluginInstallations)return [];",
-        1,
-    ))
-}
-
-pub fn rewrite_native_file_dialog(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd file-dialog seam; reverify when updating VS Code.
-    let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench file-dialog seam",
-        ));
-    }
-    Ok(script.replacen(seam, "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(o.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder){let a=await globalThis.__nativeOpenFolder(o);return a?[L.revive(a)]:void 0}if(o.canSelectFiles&&globalThis.__nativeOpenFiles){let a=await globalThis.__nativeOpenFiles(o);return a?.map(L.revive)}if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();", 1))
-}
-
-/// File > Open Folder goes through `pickResource`, not `showOpenDialog`, so
-/// the native folder picker needs its own branch on that seam.
-pub fn rewrite_native_folder_pick(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd folder-pick seam; reverify when updating VS Code.
-    let seam = "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench folder-pick seam",
-        ));
-    }
-    Ok(script.replacen(
-        seam,
-        "pickResource(o){if(o?.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder)return globalThis.__nativeOpenFolder(o).then(a=>a?[L.revive(a)]:void 0);return this.getSimpleFileDialog().showOpenDialog(o)}",
-        1,
-    ))
-}
-pub fn rewrite_native_save_dialog(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd save-dialog seam; reverify when updating VS Code.
-    let seam = "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench save-dialog seam",
-        ));
-    }
-    Ok(script.replacen(seam, "async showSaveDialog(o){let e=this.getFileSystemSchema(o);if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(o);return a?L.revive(a):void 0}if(this.shouldUseSimplified(e))return super.showSaveDialogSimplified(e,o);", 1))
-}
-
-/// Editor Save As calls `pickFileToSave`, not `showSaveDialog`, so the native
-/// dialog needs its own branch there too.
-pub fn rewrite_native_save_pick(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd save-pick seam; reverify when updating VS Code.
-    let seam = "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench save-pick seam",
-        ));
-    }
-    Ok(script.replacen(seam, "async pickFileToSave(o,e){let t=this.getFileSystemSchema({defaultUri:o,availableFileSystems:e}),i=this.getPickFileToSaveDialogOptions(o,e);if(globalThis.__nativeSaveFile){let a=await globalThis.__nativeSaveFile(i);return a?L.revive(a):void 0}if(this.shouldUseSimplified(t))return super.pickFileToSaveSimplified(t,i);", 1))
-}
-
-pub fn rewrite_native_open_file(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd open-file seam; reverify when updating VS Code.
-    let seam = "async pickFileAndOpen(o){let e=this.getFileSystemSchema(o);";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench open-file seam",
-        ));
-    }
-    Ok(script.replacen(
-        seam,
-        "async pickFileAndOpen(o){if(globalThis.__nativeOpenFiles){const a=await globalThis.__nativeOpenFiles(!1);if(a?.length){const t=L.revive(a[0]);this.addFileToRecentlyOpened(t);await this.openerService.open(t,{fromUserGesture:!0,editorOptions:{pinned:!0}})}return}let e=this.getFileSystemSchema(o);",
-        1,
-    ))
-}
-
-pub fn rewrite_native_bundle(script: &str) -> Result<String> {
+/// The web Workbench has no server-backed workspace provider; the native host
+/// injects one so workspace folders are served through the bridge.
+pub fn rewrite_native_workspace_provider(script: &str) -> Result<String> {
     // ponytail: pinned 5333c1dd Workbench seam; reverify when updating VS Code.
     let seam = "e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))";
     if script.matches(seam).count() != 1 || script.matches("function vI(s,o={}){").count() != 1 {
@@ -135,45 +11,18 @@ pub fn rewrite_native_bundle(script: &str) -> Result<String> {
             "unsupported native Workbench provider seam",
         ));
     }
-    let profiles = "async onDidChangeLocalProfiles(e){for(let t of e.removed)";
-    if script.matches(profiles).count() != 1 {
+    // A vendor bundle that never saw the source patches still satisfies the
+    // seam check, but would silently lose the native dialogs, profiles and
+    // signer. The marker comes from 0004-native-sign.patch.
+    if !script.contains("__nativeConnectionToken") {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "unsupported native Workbench profile seam",
-        ));
-    }
-    let large_file = "return sg(n)&&(i=n.value*dc.MB),{size:i??t}";
-    if script.matches(large_file).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench large-file seam",
-        ));
-    }
-    let script = script.replacen(seam, "e.registerProvider(se.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),vI)))", 1);
-    let script = script.replacen(profiles, "async onDidChangeLocalProfiles(e){for(let t of e.added){this.remoteUserDataProfilesService&&!this.remoteUserDataProfilesService.profiles.some(i=>i.id===t.id)&&await this.remoteUserDataProfilesService.createProfile(t.id,t.name,{transient:t.isTransient,useDefaultFlags:t.useDefaultFlags})}for(let t of e.removed)", 1);
-    Ok(script.replacen(
-        large_file,
-        "return (sg(n)||this.resource?.scheme===se.vscodeRemote)&&(i=(n.value??64)*dc.MB),{size:i??t}",
-        1,
-    ))
-}
-
-/// In the web Workbench the common extension service refuses to copy extensions
-/// whenever a remote server exists, which makes Save Current Profile As throw
-/// 'Not Supported' and silently roll the new profile back. Route the copy to the
-/// remote server, which forwards it to the host's profile extension index.
-pub fn rewrite_native_profile_copy(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd Workbench profile-copy seam; reverify when updating VS Code.
-    let seam = "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)throw new Error(\"Not Supported\");";
-    if script.matches(seam).count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench profile-copy seam",
+            "vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs",
         ));
     }
     Ok(script.replacen(
         seam,
-        "copyExtensions(e,t){if(this.extensionManagementServerService.remoteExtensionManagementServer)return this.extensionManagementServerService.remoteExtensionManagementServer.extensionManagementService.copyExtensions(e,t);",
+        "e.registerProvider(se.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),vI)))",
         1,
     ))
 }
@@ -330,55 +179,4 @@ pub fn rewrite_native_main(main: &str, base_url: &str) -> String {
         1,
     );
     inject_secret_provider(main)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vsda_loader_fails_before_it_fetches_the_missing_assets() {
-        // The payload has no vsda; the signer already falls back on failure, so
-        // the rewrite only needs to fail before the two fetches.
-        let seam = "async vsda(){let e=new yk,[t]=await Promise.all([";
-        let script = format!("prefix {seam}rest()}};suffix");
-        let out = rewrite_native_vsda(&script).unwrap();
-        assert!(out.contains("async vsda(){throw new Error("));
-        assert!(out.contains("rest()};suffix"));
-        assert!(!out.contains(seam));
-    }
-
-    #[test]
-    fn copilot_plugin_discovery_answers_an_empty_inventory() {
-        // No agent host exists in this payload, so the extension must not warn
-        // and retry three times before settling on the same empty list.
-        let seam =
-            "if(!this._agentHostService.listPluginInstallations)throw new Error(d(17987,null));";
-        let script = format!("prefix {seam} suffix");
-        let out = rewrite_native_copilot_plugins(&script).unwrap();
-        assert!(out.contains("if(!this._agentHostService.listPluginInstallations)return [];"));
-        assert!(!out.contains("throw new Error(d(17987,null))"));
-    }
-
-    #[test]
-    fn file_dialog_routes_folders_to_the_native_picker() {
-        // ponytail: the seam is pinned; upstream changes fail loudly in rewrite.
-        let seam = "async showOpenDialog(o){let e=this.getFileSystemSchema(o);if(this.shouldUseSimplified(e))return super.showOpenDialogSimplified(e,o);let t=this.getFilePickerWindow();";
-        let script = format!("prefix {seam} suffix");
-        let out = rewrite_native_file_dialog(&script).unwrap();
-        assert!(out.contains("canSelectFiles&&globalThis.__nativeOpenFiles"));
-        assert!(out.contains("a?.map(L.revive)"));
-    }
-
-    #[test]
-    fn folder_pick_routes_folders_to_the_native_picker() {
-        // ponytail: the seam is pinned; upstream changes fail loudly in rewrite.
-        let seam = "pickResource(o){return this.getSimpleFileDialog().showOpenDialog(o)}";
-        let script = format!("prefix {seam} suffix");
-        let out = rewrite_native_folder_pick(&script).unwrap();
-        assert!(
-            out.contains("o?.canSelectFolders&&!o.canSelectFiles&&globalThis.__nativeOpenFolder")
-        );
-        assert!(out.contains("then(a=>a?[L.revive(a)]:void 0)"));
-    }
 }
