@@ -163,6 +163,7 @@ const PATCHES = [
   '0004-native-sign.patch',
   '0005-copilot-plugin-probe.patch',
   '0006-native-vsda.patch',
+  '0007-native-workspace-provider.patch',
 ];
 
 // Returns false instead of throwing so a failed patch stops the build with a

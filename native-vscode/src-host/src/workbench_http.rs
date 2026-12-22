@@ -497,17 +497,13 @@ async fn serve_built_asset(
         let cached = match cached {
             Some(cached) => cached,
             None => {
-                // The rewrite reads and scans a 25 MB bundle; keep it off the
-                // async runtime and do it once per process.
-                let rewritten = tokio::task::spawn_blocking(move || -> Result<Bytes, ErrorBox> {
-                    let source = fs::read(&file)?;
-                    let script = crate::workbench_html::rewrite_native_workspace_provider(
-                        std::str::from_utf8(&source)?,
-                    )?;
-                    Ok(Bytes::from(script))
+                // The bundle is 25 MB; read it off the async runtime and keep
+                // it cached for the rest of the process.
+                let read = tokio::task::spawn_blocking(move || -> Result<Bytes, ErrorBox> {
+                    Ok(Bytes::from(fs::read(&file)?))
                 })
                 .await;
-                let body = match rewritten {
+                let body = match read {
                     Ok(Ok(body)) => body,
                     _ => {
                         return reply(
@@ -516,6 +512,15 @@ async fn serve_built_asset(
                         )
                     }
                 };
+                // Every native adaptation is a build-time source patch now; a
+                // vendor bundle without them would silently lose the native
+                // dialogs, profiles, signer and workspace provider.
+                if !patched_bundle(&body) {
+                    return reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs",
+                    );
+                }
                 let etag = format!("\"{:x}\"", Sha256::digest(&body));
                 let mut cache = bundle_cache()
                     .lock()
@@ -536,6 +541,16 @@ async fn serve_built_asset(
         return bundle_response(&cached, req, public_host, head);
     }
     serve_plain_asset(file, req, public_host, head).await
+}
+
+/// The markers come from `0004-native-sign.patch` and
+/// `0007-native-workspace-provider.patch`; only a build that applied the
+/// patches in `native-vscode/patches/vscode` carries them.
+fn patched_bundle(body: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[b"__nativeConnectionToken", b"__nativeWorkspaceProvider"];
+    MARKERS
+        .iter()
+        .all(|marker| body.windows(marker.len()).any(|window| window == *marker))
 }
 
 fn bundle_response(
@@ -831,11 +846,22 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{
-        etag_matches, is_remote_resource_path, resource_relative_path, rewrite_fs_manifest,
-        workspace_query_path,
+        etag_matches, is_remote_resource_path, patched_bundle, resource_relative_path,
+        rewrite_fs_manifest, workspace_query_path,
     };
     use hyper::header;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_a_patched_bundle_is_served() {
+        assert!(patched_bundle(
+            b"prefix __nativeConnectionToken __nativeWorkspaceProvider suffix"
+        ));
+        // A vendor built before the workspace-provider patch has only 0004.
+        assert!(!patched_bundle(b"prefix __nativeConnectionToken suffix"));
+        assert!(!patched_bundle(b"plain upstream workbench"));
+        assert!(!patched_bundle(b""));
+    }
 
     #[test]
     fn etag_revalidation_accepts_wildcard_and_weak_tags() {

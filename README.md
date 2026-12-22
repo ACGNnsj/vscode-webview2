@@ -24,7 +24,7 @@ Rust 宿主 (src-host) ── bridge ── 官方 Node Extension Host
         └── 原生文件 / 终端 / 窗口
 ```
 
-Rust 宿主直接提供静态 Workbench 与扩展宿主,页面与扩展之间只走本地回环。固定的 Workbench 源码在构建期打补丁(`native-vscode/patches/vscode`),仅工作区提供器接缝在 HTTP 响应中重写(找不到唯一匹配就拒绝加载)。
+Rust 宿主直接提供静态 Workbench 与扩展宿主,页面与扩展之间只走本地回环。固定的 Workbench 源码在构建期打补丁(`native-vscode/patches/vscode`),运行时不再改写压缩后的 bundle;未打补丁的 vendor 在加载时被拒绝。
 
 ## 上游版本
 
