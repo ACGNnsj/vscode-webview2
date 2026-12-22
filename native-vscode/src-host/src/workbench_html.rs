@@ -1,32 +1,5 @@
 use std::io::{Error, ErrorKind, Result};
 
-/// The web Workbench has no server-backed workspace provider; the native host
-/// injects one so workspace folders are served through the bridge.
-pub fn rewrite_native_workspace_provider(script: &str) -> Result<String> {
-    // ponytail: pinned 5333c1dd Workbench seam; reverify when updating VS Code.
-    let seam = "e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))";
-    if script.matches(seam).count() != 1 || script.matches("function vI(s,o={}){").count() != 1 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "unsupported native Workbench provider seam",
-        ));
-    }
-    // A vendor bundle that never saw the source patches still satisfies the
-    // seam check, but would silently lose the native dialogs, profiles and
-    // signer. The marker comes from 0004-native-sign.patch.
-    if !script.contains("__nativeConnectionToken") {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs",
-        ));
-    }
-    Ok(script.replacen(
-        seam,
-        "e.registerProvider(se.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),vI)))",
-        1,
-    ))
-}
-
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
 pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
     rewrite_with_product(html, upstream, authority, None)

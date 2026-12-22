@@ -40,7 +40,7 @@ $env:VSCODE_WORKSPACE = (Resolve-Path native-vscode/demo-workspace).Path
 cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 ```
 
-工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。Rust 在 HTTP 响应中适配上述固定版本的 Workbench 文件提供器，让编辑器继续通过原生文件通道读写工作区；原始 vendor 文件保持不变。该接缝是固定版本的内部实现，升级时必须重新验证，找不到唯一匹配时拒绝加载。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径：官方 Node 宿主拒绝访问任何 UNC 主机路径（ERR_UNC_HOST_NOT_ALLOWED），上游 Server 无法在 UNC 上挂载工作区。工作区内的磁盘改动由原生监听器实时通知到编辑器。
+工作区以真实磁盘路径对应的 `vscode-remote` URI 传给官方 Node 扩展宿主。构建期补丁（`patches/vscode/0007-native-workspace-provider.patch`）把 Workbench 的文件提供器接到原生桥接服务上，让编辑器通过原生文件通道读写工作区，工作区外的路径仍回退到原提供器。这些补丁依赖固定版本的上游源码，升级时必须重新生成并验证。当前支持本地盘符工作区，启动时明确拒绝 UNC 路径：官方 Node 宿主拒绝访问任何 UNC 主机路径（ERR_UNC_HOST_NOT_ALLOWED），上游 Server 无法在 UNC 上挂载工作区。工作区内的磁盘改动由原生监听器实时通知到编辑器。
 
 ## 窗口操作
 

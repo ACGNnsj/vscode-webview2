@@ -552,10 +552,8 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
             }
             ("GET", BUNDLE) => {
                 assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-                assert!(
-                    body.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)"),
-                    "{response}"
-                );
+                // The bundle is served as built: every adaptation is a source patch.
+                assert!(body.contains("__nativeConnectionToken"), "{response}");
                 let headers = headers.to_ascii_lowercase();
                 assert!(headers.contains("cache-control: no-cache"), "{response}");
                 bundle_etag = headers

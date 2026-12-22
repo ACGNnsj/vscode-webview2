@@ -34,7 +34,7 @@
 - npm 上的 `vsda@1.0.0`（ISC）是同名不同包，不能作为依据。
 - 上游公开依赖里没有 vsda：`.scratch/native-build/src-build/remote/package.json` 与 `remote/pnpm-lock.yaml` 均无 vsda；上游只在 `build/gulpfile.vscode.ts:294` 写 `'node_modules/vsda/**', // retain copy of \`vsda\` in node_modules for internal use`，即微软内部构建注入。
 - 上游 OSS 里 vsda 是可选 cargo feature：`cli/Cargo.toml:94` `vsda = []`，`cli/src/tunnels/challenge.rs:6-25` 提供 `#[cfg(not(feature = "vsda"))]` 的无 vsda 回退实现。→ **server 侧不依赖 vsda 也能构建**。
-- 我们的 Web 端在缺 vsda 时已有回退：`native-vscode/src-host/src/workbench_html.rs:30` 把签名缝隙改写为 `async sign(o){try{return await this.signValue(o)}catch{}return globalThis.__nativeConnectionToken??o}`，`:20` 注释 `// ponytail: pinned 5333c1dd OSS signing fallback; reverify when updating VS Code.`；token 由 `native-vscode/src-host/src/main.rs:156` 注入页面。测试见 `native-vscode/src-host/tests/workbench_html.rs:134-140`。
+- 我们的 Web 端在缺 vsda 时已有回退：构建期补丁 `native-vscode/patches/vscode/0004-native-sign.patch` 让签名失败时返回 `globalThis.__nativeConnectionToken`（token 由 `native-vscode/src-host/src/main.rs` 注入页面），`0006-native-vsda.patch` 让 vsda 加载直接失败而不是请求缺失的资产。
 - 唯一硬依赖在我们自己的 Rust 侧，已于 2026-12-04 拆除：`native-vscode/src-host/src/bridge_ws.rs:62-83` 的 `authenticate` 现在接受 `helper: Option<Command>`；`None` 时 sign 回复直接携带 native connection token，凭证校验为 `signature == connection_token || match session { Some(session) => session.verify(signature).await?, None => false }`，其余一律 PermissionDenied。`native-vscode/src-host/src/bridge.rs:70-74` 依据 `vendor/vscode-server/node_modules/vsda` 目录是否存在决定是否启动助手。回归测试 `native-vscode/src-host/tests/bridge_ws.rs::token_handshake_without_vsda`（非 ignored）覆盖正确 token 通过 / 错误签名与纯 challenge echo 被拒 / 非法 role 被拒；`cargo test --test bridge_ws` 2 passed、`cargo check --all-targets` 通过。官方 addon 用例（`tests/bridge_ws.rs::official_handshake_*`、`tests/vsda.rs::official_adapter_*`）在缺少 `vendor/vscode-server/node_modules/vsda` 时自动跳过（OSS 产物不含该目录）。
 
 ## 4. 上游确有可自建的 server 目标
@@ -50,7 +50,7 @@
 | 位置 | 现状 | OSS 路线改动 |
 |---|---|---|
 | `native-vscode/scripts/build-native.cjs:199-220` | （旧版）下载官方 server zip | 已改为从固定 commit 源码自建：`:199-200` checkout vscode 与 vscode-test-web，`:207` 校验 node.exe 摘要，`:213-214` 五个安装根统一 `--node-linker=hoisted --package-import-method=copy`，`:218` `gulp vscode-web-min`，`:220` `gulp vscode-reh-win32-x64`（`VSCODE_OSS_BUILD=1`） |
-| `native-vscode/scripts/build-native.cjs` | （旧版）要求并拷贝 vsda web 资产 | 已删除：OSS web 产物不含 vsda，web 端回退到 native connection token（`workbench_html.rs` 补丁） |
+| `native-vscode/scripts/build-native.cjs` | （旧版）要求并拷贝 vsda web 资产 | 已删除：OSS web 产物不含 vsda，web 端回退到 native connection token（`patches/vscode/0004`、`0006`） |
 | `native-vscode/scripts/serve-web.cjs:56-61` | 断言 vsda web 资产存在 | 已改为只断言 `package.json` 与 workbench bundle；静态版本取自 `vendor/vscode-server/product.json` 的 `commit` |
 | `native-vscode/src-host/src/bridge.rs:70-74`、`bridge_ws.rs:62-110` | 原为 VSDA 助手硬依赖 | 已落地：助手改为可选（`vendor/vscode-server/node_modules/vsda` 不存在即不启动），缺失时只接受 native connection token |
 | `native-vscode/src-host/src/extension_cli.rs:91-101`、`eh_pipe.rs:21,38`、`terminal.rs:31-32`、`service_data.rs:80-82`、`bridge.rs:42` | 用 server 的 node.exe / out/*.js / product.json | 路径与文件名保持不变，改由自建 server 目录提供 |
@@ -60,7 +60,7 @@
 - 自建 `vscode-reh-win32-x64` 已跑通桌面复测：`dist` 的 `vendor/vscode-server` 全部来自本次自建产物，宿主能起 workbench、读工作区、打开与保存文件、接收系统拖放、跟随外部改动并重载，页面无错误。扩展宿主（`bootstrap-fork.js --type=extensionHost`）随内置扩展一起启动（JSON 语言服务实际运行）。`--install-extension` 仍只覆盖本地 VSIX 路径：OSS 构建无扩展市场，市场安装无法在离线产物上验证。
 - hoisted/isolated 门槛已实测通过：`build/lib/dependencies.ts:100-106` 在 hoisted 布局下要求 `modules.hoistedLocations` 存在且 `layoutLockfile.importers` 数量与 lockfile 一致，否则报 `pnpm installed ... with the hoisted linker ... Install it with the isolated linker.`。我们以 `--node-linker=hoisted --package-import-method=copy` 安装五个根（`extensions`、`extensions/copilot`、仓库根、`build`、`remote`，见 `build-native.cjs:213-214`），`gulp vscode-reh-win32-x64` 已跑通并产出 `node.exe`、`product.json`、`out/server-main.js`、`out/bootstrap-fork.js`、`out/nls.messages.json`（实测位于 `.scratch/native-build/vscode-reh-win32-x64/`）。
 - 许可文件已在新 `dist` 上实测落盘并通过 `assertLayout`：根 `LICENSE`（1066 B）、`LICENSE.txt`（1109 B）、`ThirdPartyNotices.txt`（183203 B），`vendor/vscode-web` 与 `vendor/vscode-server` 各自带 `LICENSE.txt`；同一 `dist` 的桌面复测全部通过。
-- 上游 OSS Web 产物里仍存在 `vsda` 引用（`out/vs/workbench/workbench.web.main.internal.js`、`out/vs/sessions/sessions.web.main.internal.js`）；workbench 缝隙已由 `workbench_html.rs` 补丁覆盖。桌面复测中页面无错误、`/static/build/node_modules/vsda/*` 全部 404，sessions 缝隙未触发（本产品不使用 VS Code Sessions / tunnels）。
+- 上游 OSS Web 产物里仍存在 `vsda` 引用（`out/vs/workbench/workbench.web.main.internal.js`、`out/vs/sessions/sessions.web.main.internal.js`）；workbench 缝隙已由构建期补丁（`native-vscode/patches/vscode`）覆盖。桌面复测中页面无错误、`/static/build/node_modules/vsda/*` 全部 404，sessions 缝隙未触发（本产品不使用 VS Code Sessions / tunnels）。
 - 任何法律判断（受限许可的具体适用、是否构成「集成产品」）仍需合格法律意见；本记录只做工程侧的可分发性判定。
 
 ## 7. 决策

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Track VS Code 1.151.1 (commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`): the Web and Windows x64 Server payloads come from the new upstream, pnpm moves to 12.26.0 (the version upstream pins), and the native Workbench seams are re-anchored to the renamed upstream identifiers.
-- The Workbench is patched at build time: the runtime string rewrites of the minified bundle became source patches in `native-vscode/patches/vscode`, applied by `build-native.cjs`; only the workspace-provider seam is still rewritten at serve time (#188).
+- The Workbench is patched at build time: the runtime string rewrites of the minified bundle became source patches in `native-vscode/patches/vscode`, applied by `build-native.cjs`; the workspace provider is the last one (`0007`), so the host serves the bundle unchanged and rejects vendor bundles without the patch markers (#188).
 - Root-table rebuilds for the native file service run on a serialized worker instead of the WebView2 message thread, and `user_event` plus the CLI handoff were split into smaller handlers (#189).
 - The README quick start now leads with the Release download instead of a source build, and `launch.cmd` keeps its console open with a hint when the first-run runtime preparation fails.
 
