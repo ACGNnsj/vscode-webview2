@@ -76,6 +76,17 @@ type ChangesCallback =
     dyn Fn(Vec<(u32, String, u8)>, std::sync::mpsc::Sender<()>) -> bool + Send + Sync;
 type WatchCallbacks = Arc<std::sync::Mutex<Vec<(u64, Arc<ChangesCallback>)>>>;
 
+/// The host callbacks one web message may use.
+struct HostCallbacks<'a> {
+    open_files: &'a dyn Fn(String, Value),
+    save_request: &'a dyn Fn(String, Value),
+    open_folder: &'a dyn Fn(String, Value),
+    secret: &'a dyn Fn(String, Value),
+    wait: &'a dyn Fn(String),
+    roots_request: &'a dyn Fn(String, Vec<PathBuf>),
+    update_request: &'a dyn Fn(String),
+}
+
 #[derive(Clone)]
 pub struct NativeIo {
     roots: Arc<std::sync::RwLock<Vec<Arc<Root>>>>,
@@ -987,19 +998,21 @@ impl NativeIo {
                 return Ok(());
             }
             Self::dispatch_message(
-                &open_files,
-                data,
-                &save_request,
-                &open_folder,
-                &secret,
-                &wait,
-                &roots_request,
-                &update_request,
+                &HostCallbacks {
+                    open_files: &open_files,
+                    save_request: &save_request,
+                    open_folder: &open_folder,
+                    secret: &secret,
+                    wait: &wait,
+                    roots_request: &roots_request,
+                    update_request: &update_request,
+                },
                 state.clone(),
                 sender,
                 args,
                 session_events.clone(),
                 deliver.clone(),
+                data,
             )?;
             Ok(())
         }));
@@ -1033,32 +1046,27 @@ impl NativeIo {
     }
 
     /// Routes one web message from the Workbench page to its handler.
-    #[allow(clippy::too_many_arguments)] // one parameter per host feature the message may use
     fn dispatch_message(
-        open_files: &impl Fn(String, Value),
-        data: Value,
-        save_request: &impl Fn(String, Value),
-        open_folder: &impl Fn(String, Value),
-        secret: &impl Fn(String, Value),
-        wait: &impl Fn(String),
-        roots_request: &impl Fn(String, Vec<PathBuf>),
-        update_request: &impl Fn(String),
+        callbacks: &HostCallbacks<'_>,
         state: NativeIo,
         sender: ICoreWebView2,
         args: ICoreWebView2WebMessageReceivedEventArgs,
         session_events: ReadSessions,
         deliver: impl Fn(LargeRead) + Clone + Send + 'static,
+        data: Value,
     ) -> windows::core::Result<()> {
         let kind = data["kind"].as_str().unwrap_or("").to_owned();
         match kind.as_str() {
-            "native-io-open-files" => Self::open_files_message(open_files, data),
-            "native-io-save-file" => Self::save_file_message(save_request, data),
-            "native-io-open-folder" => Self::open_folder_message(open_folder, data),
-            _ if kind.starts_with("native-io-secret-") => Self::secret_message(secret, data),
-            "native-io-wait-done" => Self::wait_done_message(wait, data),
-            "native-io-roots" => Self::roots_message(roots_request, data),
+            "native-io-open-files" => Self::open_files_message(callbacks.open_files, data),
+            "native-io-save-file" => Self::save_file_message(callbacks.save_request, data),
+            "native-io-open-folder" => Self::open_folder_message(callbacks.open_folder, data),
+            _ if kind.starts_with("native-io-secret-") => {
+                Self::secret_message(callbacks.secret, data)
+            }
+            "native-io-wait-done" => Self::wait_done_message(callbacks.wait, data),
+            "native-io-roots" => Self::roots_message(callbacks.roots_request, data),
             "native-io-update-download" | "native-io-update-check" | "native-io-update-apply" => {
-                Self::update_message(update_request, &kind)
+                Self::update_message(callbacks.update_request, &kind)
             }
             "native-io-reveal" => Self::reveal_message(state, data),
             "native-io-drop" => Self::drop_message(state, sender, args),
@@ -1071,7 +1079,7 @@ impl NativeIo {
     }
 
     fn open_files_message(
-        open_files: &impl Fn(String, Value),
+        open_files: &dyn Fn(String, Value),
         data: Value,
     ) -> windows::core::Result<()> {
         let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
@@ -1085,7 +1093,7 @@ impl NativeIo {
     }
 
     fn save_file_message(
-        save_request: &impl Fn(String, Value),
+        save_request: &dyn Fn(String, Value),
         data: Value,
     ) -> windows::core::Result<()> {
         let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
@@ -1098,7 +1106,7 @@ impl NativeIo {
     }
 
     fn open_folder_message(
-        open_folder: &impl Fn(String, Value),
+        open_folder: &dyn Fn(String, Value),
         data: Value,
     ) -> windows::core::Result<()> {
         let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
@@ -1110,7 +1118,7 @@ impl NativeIo {
         Ok(())
     }
 
-    fn secret_message(secret: &impl Fn(String, Value), data: Value) -> windows::core::Result<()> {
+    fn secret_message(secret: &dyn Fn(String, Value), data: Value) -> windows::core::Result<()> {
         let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
             return Ok(());
         };
@@ -1120,7 +1128,7 @@ impl NativeIo {
         Ok(())
     }
 
-    fn wait_done_message(wait: &impl Fn(String), data: Value) -> windows::core::Result<()> {
+    fn wait_done_message(wait: &dyn Fn(String), data: Value) -> windows::core::Result<()> {
         let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
             return Ok(());
         };
@@ -1130,7 +1138,7 @@ impl NativeIo {
     }
 
     fn roots_message(
-        roots_request: &impl Fn(String, Vec<PathBuf>),
+        roots_request: &dyn Fn(String, Vec<PathBuf>),
         data: Value,
     ) -> windows::core::Result<()> {
         let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
@@ -1150,7 +1158,7 @@ impl NativeIo {
         Ok(())
     }
 
-    fn update_message(update_request: &impl Fn(String), kind: &str) -> windows::core::Result<()> {
+    fn update_message(update_request: &dyn Fn(String), kind: &str) -> windows::core::Result<()> {
         match kind {
             "native-io-update-download" => {
                 update_request("download".to_owned());
