@@ -35,7 +35,8 @@
 先 `node native-vscode/scripts/test-native-workbench.cjs prepare` 创建一次性工作区,再以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主到该工作区:
 
 - [ ] `smoke`、`tabs`、`drop`、`openfile`
-- [ ] 多根:用 `.code-workspace` 启动后跑 `workspace`、`openfolder`(文件夹切换)
+- [ ] `workspace`(宿主只带文件夹参数启动,核对工作区 URI 并打开其中的文件)、`openfolder`(通过原生选择框切换文件夹)
+- [ ] 多根:用 `.code-workspace` 启动,手工确认每个根都出现在 Explorer,且各根内的文件能打开、修改并保存
 - [ ] 外部修改同步:`watch`(在窗口外改磁盘文件,编辑器跟随)
 - [ ] 大文件:`large`(50 MB 经 SharedBuffer 读入,字节数与磁盘一致)
 - [ ] `format`(装 Prettier 时)、`task`、`terminal`、`preview`、`reload`、`window`
@@ -43,7 +44,7 @@
 
 ## 4. 扩展
 
-- [ ] `VSCODE_EXTENSION_INDEX=<数据根>/extensions/extensions.json node native-vscode/scripts/test-native-extensions.cjs smoke`
+- [ ] `VSCODE_EXTENSION_INDEX=<数据根>/extensions/extensions.json node native-vscode/scripts/test-native-extensions.cjs smoke`(只在带扩展市场的产物上跑;自建 OSS 产物用下面的 install/uninstall/vsix 代替)
 - [ ] `test-native-extensions.cjs install <id>` / `uninstall <id>` / `version <id> <version>` 与 UI 一致
 - [ ] `test-native-activation.cjs`:Python、C++、Rust、Java、Notebook fixture 的十个扩展全部激活成功
 - [ ] `test-native-vsix.cjs <样本.vsix>`:真实命令面板与文件选择器安装、索引条目、重载后激活标记
