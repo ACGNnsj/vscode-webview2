@@ -148,8 +148,10 @@ enum AppEvent {
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),
     Update(Update),
-    /// The page asked for an update action: "download" or "check".
+    /// The page asked for an update action: "download", "check" or "apply".
     UpdateRequest(String),
+    /// The downloaded update finished staging, or failed with a reason.
+    UpdateStaged(Result<PathBuf, String>),
     PageReady(WindowId),
 }
 
@@ -250,6 +252,12 @@ fn queue_roots_update(
     request: String,
     roots: Vec<PathBuf>,
 ) {
+    // The page expects an answer for every request; an oversized list never
+    // reaches the worker.
+    if roots.len() > 32 {
+        let _ = events.send_event(AppEvent::RootsDone(id, request, false));
+        return;
+    }
     let job = RootsJob {
         native_io,
         id,
@@ -328,6 +336,9 @@ struct App {
     update_pending: bool,
     update_file: String,
     update_busy: bool,
+    update_apply_busy: bool,
+    /// A staged update whose windows are closing; the updater starts on exit.
+    pending_apply: Option<PathBuf>,
     update_state: PathBuf,
     update_vendor: PathBuf,
     update_scripts: PathBuf,
@@ -386,7 +397,8 @@ impl App {
         }
     }
 
-    /// Posts an update progress message to one window.
+    /// Posts an update progress message to one window. `can_apply` marks a
+    /// downloaded update as installable in place.
     fn hint_update_progress(
         &self,
         id: WindowId,
@@ -394,11 +406,12 @@ impl App {
         version: &str,
         file: &str,
         message: &str,
+        can_apply: bool,
     ) {
         if let Some(page) = self.pages.get(&id) {
             let _ = page
                 .native_io
-                .notify_update_progress(state, version, file, message);
+                .notify_update_progress(state, version, file, message, can_apply);
         }
     }
 
@@ -939,6 +952,8 @@ impl App {
             // The vetoed navigation is gone; a confirmed close starts over.
             page.closing = false;
         }
+        // The user kept a window (unsaved files): do not update behind it.
+        self.pending_apply = None;
     }
 
     fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
@@ -1026,7 +1041,7 @@ impl App {
             // Defensive: an empty update never clears a downloaded
             // pending hint; it only reports up-to-date.
             for id in self.pages.keys().copied() {
-                self.hint_update_progress(id, "up-to-date", "", "", "");
+                self.hint_update_progress(id, "up-to-date", "", "", "", false);
             }
         } else {
             // A check that re-announces the already-downloaded release
@@ -1051,7 +1066,7 @@ impl App {
             if !self.update_busy {
                 self.update_busy = true;
                 for id in self.pages.keys().copied() {
-                    self.hint_update_progress(id, "checking", "", "", "");
+                    self.hint_update_progress(id, "checking", "", "", "", false);
                 }
                 self.spawn_update_check();
             }
@@ -1068,10 +1083,12 @@ impl App {
                     .map(|u| u.version.clone())
                     .unwrap_or_default();
                 for id in self.pages.keys().copied() {
-                    self.hint_update_progress(id, "downloading", &version, "", "");
+                    self.hint_update_progress(id, "downloading", &version, "", "", false);
                 }
                 self.spawn_update_download();
             }
+        } else if action == "apply" {
+            self.request_update_apply();
         } else if let Some(file) = action.strip_prefix("downloaded:") {
             self.update_busy = false;
             self.update_pending = true;
@@ -1082,19 +1099,74 @@ impl App {
                 .map(|u| u.version.clone())
                 .unwrap_or_default();
             for id in self.pages.keys().copied() {
-                self.hint_update_progress(id, "downloaded", &version, file, "");
+                self.hint_update_progress(
+                    id,
+                    "downloaded",
+                    &version,
+                    file,
+                    "",
+                    self.can_apply_update(),
+                );
             }
         } else if let Some(message) = action.strip_prefix("check-failed:") {
             self.update_busy = false;
             for id in self.pages.keys().copied() {
-                self.hint_update_progress(id, "failed", "", "", message);
+                self.hint_update_progress(id, "failed", "", "", message, false);
             }
         } else if let Some(message) = action.strip_prefix("failed:") {
             self.update_busy = false;
             for id in self.pages.keys().copied() {
-                self.hint_update_progress(id, "failed", "", "", message);
+                self.hint_update_progress(id, "failed", "", "", message, false);
             }
         }
+    }
+
+    /// A staged update closes every window; a cancelled close aborts it.
+    fn on_update_staged(&mut self, result: Result<PathBuf, String>) {
+        self.update_apply_busy = false;
+        match result {
+            Ok(plan) => {
+                self.pending_apply = Some(plan);
+                let ids: Vec<WindowId> = self.pages.keys().copied().collect();
+                for id in ids {
+                    self.close(id);
+                }
+            }
+            Err(error) => {
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(id, "failed", "", "", &error, false);
+                }
+            }
+        }
+    }
+
+    /// Whether this install can update itself in place.
+    fn can_apply_update(&self) -> bool {
+        native_vscode_host::update::can_self_update(&self.install)
+    }
+
+    /// Stages the downloaded update, then closes every window. The updater
+    /// starts only after the event loop has exited.
+    fn request_update_apply(&mut self) {
+        if self.update_apply_busy || !self.update_pending {
+            return;
+        }
+        self.update_apply_busy = true;
+        let version = self
+            .update
+            .as_ref()
+            .map(|update| update.version.clone())
+            .unwrap_or_default();
+        for id in self.pages.keys().copied() {
+            self.hint_update_progress(id, "staging", &version, "", "", false);
+        }
+        let state = self.update_state.clone();
+        let install = self.install.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = native_vscode_host::update::stage_update(&state, &install, Vec::new());
+            let _ = events.send_event(AppEvent::UpdateStaged(result));
+        });
     }
 
     fn on_page_ready(&mut self, id: WindowId) {
@@ -1103,7 +1175,15 @@ impl App {
         if let Some(update) = &self.update {
             self.hint_update(id, update);
             if self.update_pending {
-                self.hint_update_progress(id, "downloaded", &update.version, &self.update_file, "");
+                let can_apply = self.can_apply_update();
+                self.hint_update_progress(
+                    id,
+                    "downloaded",
+                    &update.version,
+                    &self.update_file,
+                    "",
+                    can_apply,
+                );
             }
         }
     }
@@ -1870,6 +1950,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Update(update) => self.on_update(update),
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
+            AppEvent::UpdateStaged(result) => self.on_update_staged(result),
             AppEvent::PageReady(id) => self.on_page_ready(id),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),
@@ -2317,8 +2398,48 @@ fn initial_workbench_url(authority: &str, backend: &str, req: &cli::OpenRequest)
     cli::with_payload(&base, payload.as_deref())
 }
 
+/// Handles the hidden updater entry; true means the process is done.
+fn apply_update_request(
+    args: &[OsString],
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(index) = args.iter().position(|arg| arg == "--apply-update") else {
+        return Ok(false);
+    };
+    let Some(plan) = args.get(index + 1) else {
+        return Err("--apply-update needs a plan path".into());
+    };
+    let plan = PathBuf::from(plan);
+    native_vscode_host::update::apply_update(&plan)?;
+    Ok(true)
+}
+
+/// Parses the command line; None means --help was printed.
+fn launch_request(
+    args: &[OsString],
+) -> Result<Option<cli::OpenRequest>, Box<dyn std::error::Error + Send + Sync>> {
+    let command = match parse_command(args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    match command {
+        LaunchArgs::Help => {
+            println!("{}", cli::USAGE);
+            Ok(None)
+        }
+        LaunchArgs::Open(req) => Ok(Some(req)),
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The detached updater copy only swaps the install tree and relaunches:
+    // no window, instance lock or runtime setup.
+    if apply_update_request(&args)? {
+        return Ok(());
+    }
     // Registry activation starts us without an environment, so the protocol
     // command passes the data root as an argument instead of a `cmd /c set`.
     if let Some(root) = cli::take_data_root(&mut args) {
@@ -2329,19 +2450,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if run_shell_registration(&mut args)? {
         return Ok(());
     }
-    let command = match parse_command(&args) {
-        Ok(command) => command,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
-    let mut req = match command {
-        LaunchArgs::Help => {
-            println!("{}", cli::USAGE);
-            return Ok(());
-        }
-        LaunchArgs::Open(req) => req,
+    let Some(mut req) = launch_request(&args)? else {
+        return Ok(());
     };
     // Resolve every CLI-relative path against the invoking process CWD before
     // building the URI or forwarding the request, so the receiver never
@@ -2357,6 +2467,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
+    let update_state = native_vscode_host::data_root::state(&vendor);
     restore_recent_workspace(&mut req, &vendor);
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
@@ -2367,6 +2478,10 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if handoff_to_running(&data_root, &vendor, &req) {
         return Ok(());
     }
+    // A previous self-update may have left its updater copy or a half-swapped
+    // tree behind. Only this instance owns the install now: a second launch
+    // exited through the handoff above and must not wipe an in-flight update.
+    native_vscode_host::update::cleanup_updater(&update_state, &install);
     register_vscode_protocol(&data_root);
     let workspace_target = resolve_workspace_target(&req, &vendor, &install)?;
     let workspace = workspace_target.root().to_path_buf();
@@ -2421,7 +2536,6 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(listener) = listener {
         spawn_control_listener(listener, control_token.clone(), events.clone());
     }
-    let update_state = native_vscode_host::data_root::state(&state_vendor);
     let initial_pending =
         native_vscode_host::update::load_pending(&update_state).unwrap_or_default();
     let mut app = App {
@@ -2450,12 +2564,26 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .as_ref()
             .map_or_else(String::new, |pending| pending.file.display().to_string()),
         update_busy: false,
+        update_apply_busy: false,
+        pending_apply: None,
         update_state,
         update_vendor,
         update_scripts,
         monitors: Vec::new(),
     };
     event_loop.run_app(&mut app)?;
+    // Every window is closed: start the detached updater now, so it waits on
+    // this process exit instead of racing it.
+    if let Some(plan) = app.pending_apply.take() {
+        if let Err(error) =
+            native_vscode_host::update::spawn_updater(&plan, &app.update_state, &app.install)
+        {
+            App::show_message(
+                "native-vscode",
+                &format!("Could not start the updater:\n\n{error}"),
+            );
+        }
+    }
     Ok(())
 }
 

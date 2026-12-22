@@ -121,6 +121,8 @@ Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm
 
 启动时宿主在后台跑 `scripts/update.cjs check`：GitHub Releases API 只用来定位最新 release，版本、大小与 SHA-256 一律取自该 release 的 `release-manifest.json`。有新版时工作台弹通知并给出状态栏入口；离线、超时或 manifest 非法时静默跳过，不影响启动。
 
+下载完成后，若程序目录可写且不是开发模式，通知里提供 **Restart to Update**：宿主先把新包解压到程序目录下的 `.update-tmp`，再关闭所有窗口（未保存文件的取消会中止更新），最后由一份临时 updater 副本（不占用安装目录里的任何文件）等待宿主退出，做同卷两阶段替换（任一步失败自动回滚），并重启新版本。`.srv-data` 与用户文件不在替换范围内。`--apply-update <plan.json>` 是 updater 的隐藏入口，不要手动调用。开发模式（`VSCODE_VENDOR`/`VSCODE_RUNTIME` 覆盖）或目录不可写时仍只显示手动升级提示。
+
 要自己下载并校验时，用同一个脚本走 fail-closed 路径：
 
 ```powershell

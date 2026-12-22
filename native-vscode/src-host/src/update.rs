@@ -1,8 +1,11 @@
 //! Startup check for a newer published release.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    process::Command,
+    thread,
     time::Duration,
 };
 
@@ -242,6 +245,288 @@ pub fn load_pending(state: &Path) -> std::io::Result<Option<Pending>> {
         .filter(|pending| sha256_file(&pending.file).as_deref() == Some(pending.sha256.as_str())))
 }
 
+/// One in-process update: what to replace, where the new tree waits and where
+/// the old one is kept for a rollback. Written by the running host, read by the
+/// detached updater copy of this executable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApplyPlan {
+    pub install_root: PathBuf,
+    pub staging_dir: PathBuf,
+    pub backup_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub target_version: String,
+    pub managed_entries: Vec<String>,
+    pub relaunch_args: Vec<String>,
+}
+
+const UPDATE_TMP_DIR: &str = ".update-tmp";
+const UPDATER_DIR: &str = "updater";
+/// Entries the updater never replaces and never accepts inside an archive.
+const PRESERVED_ENTRIES: &[&str] = &[".srv-data", "native-vscode.exe.webview2", ".update-tmp"];
+
+/// In-place updates need the standard portable layout: a development override
+/// or a read-only install directory falls back to the manual hint.
+pub fn can_self_update(install_root: &Path) -> bool {
+    if std::env::var_os("VSCODE_VENDOR").is_some() || std::env::var_os("VSCODE_RUNTIME").is_some() {
+        return false;
+    }
+    let probe = install_root.join(format!(".update-probe-{}", std::process::id()));
+    match fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Reads `tar -tf` output: every entry must stay relative, may not traverse
+/// and may not touch a preserved entry. Returns the top-level names.
+fn archive_top_entries(listing: &str) -> Result<Vec<String>, String> {
+    let mut top = BTreeSet::new();
+    for raw in listing.lines() {
+        let line = raw.trim().replace('\\', "/");
+        let trimmed = line.strip_prefix("./").unwrap_or(&line);
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        // A drive letter or leading slash means the archive names an absolute path.
+        if trimmed.starts_with('/') || trimmed.contains(':') {
+            return Err(format!("unsafe archive entry: {raw}"));
+        }
+        let mut parts = trimmed.split('/').filter(|part| !part.is_empty());
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first == ".." || parts.any(|part| part == "..") {
+            return Err(format!("path traversal in archive: {raw}"));
+        }
+        // Win32 strips trailing dots and spaces, so ".srv-data." would address
+        // the live ".srv-data" directory.
+        if first.trim_end_matches(['.', ' ']) != first {
+            return Err(format!("ambiguous archive entry: {raw}"));
+        }
+        if PRESERVED_ENTRIES.contains(&first.to_ascii_lowercase().as_str()) {
+            return Err(format!("archive touches preserved entry: {first}"));
+        }
+        top.insert(first.to_owned());
+    }
+    if top.is_empty() {
+        return Err("archive has no entries".to_owned());
+    }
+    Ok(top.into_iter().collect())
+}
+
+fn inspect_zip_top_entries(zip: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("tar.exe")
+        .arg("-tf")
+        .arg(zip)
+        .output()
+        .map_err(|error| format!("run tar.exe -tf: {error}"))?;
+    if !output.status.success() {
+        return Err("downloaded archive is not readable".to_owned());
+    }
+    archive_top_entries(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Stages a verified download inside `install_root` (same volume, so the later
+/// renames stay atomic) and writes the plan the updater executes.
+pub fn stage_update(
+    state: &Path,
+    install_root: &Path,
+    relaunch_args: Vec<String>,
+) -> Result<PathBuf, String> {
+    if !can_self_update(install_root) {
+        return Err("the install directory is not writable for an in-place update".to_owned());
+    }
+    let pending = load_pending(state)
+        .map_err(|error| format!("read pending update: {error}"))?
+        .ok_or_else(|| "no verified pending update found".to_owned())?;
+    let managed_entries = inspect_zip_top_entries(&pending.file)?;
+    let stamp = format!("{}-{}", pending.version, std::process::id());
+    let tmp_root = install_root.join(UPDATE_TMP_DIR);
+    let staging_dir = tmp_root.join(format!("staging-{stamp}"));
+    let backup_dir = tmp_root.join(format!("backup-{stamp}"));
+    let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir).map_err(|error| format!("create staging: {error}"))?;
+    let status = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(&pending.file)
+        .arg("-C")
+        .arg(&staging_dir)
+        .status()
+        .map_err(|error| format!("extract archive: {error}"))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err("failed to extract the update archive".to_owned());
+    }
+    // A partial archive must never replace a working install.
+    if !staging_dir.join("native-vscode.exe").is_file()
+        || !staging_dir.join("vendor").is_dir()
+        || !staging_dir.join("scripts").is_dir()
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err("the extracted update is missing required runtime files".to_owned());
+    }
+    let plan = ApplyPlan {
+        install_root: install_root.to_owned(),
+        staging_dir,
+        backup_dir,
+        state_dir: state.to_owned(),
+        target_version: pending.version,
+        managed_entries,
+        relaunch_args,
+    };
+    let plan_path = tmp_root.join(format!("plan-{}.json", std::process::id()));
+    let body = serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?;
+    fs::write(&plan_path, body).map_err(|error| format!("write apply plan: {error}"))?;
+    Ok(plan_path)
+}
+
+/// Starts the detached updater copy. It must not run from the install tree:
+/// the copy's running image would otherwise keep the old executable locked.
+pub fn spawn_updater(plan_path: &Path, state: &Path, install_root: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+
+    let host = install_root.join("native-vscode.exe");
+    let directory = state.join(UPDATER_DIR);
+    fs::create_dir_all(&directory).map_err(|error| format!("create updater dir: {error}"))?;
+    let helper = directory.join(format!("updater-{}.exe", std::process::id()));
+    fs::copy(&host, &helper).map_err(|error| format!("copy updater: {error}"))?;
+    Command::new(&helper)
+        .arg("--apply-update")
+        .arg(plan_path)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("start updater: {error}"))?;
+    Ok(())
+}
+
+/// Runs in the updater copy: waits for the host to exit, swaps the managed
+/// entries, cleans up and relaunches. A failed swap is rolled back and the old
+/// build is relaunched too, so closed windows are never a dead end.
+pub fn apply_update(plan_path: &Path) -> Result<(), String> {
+    let body = fs::read_to_string(plan_path).map_err(|error| format!("read plan: {error}"))?;
+    let plan: ApplyPlan =
+        serde_json::from_str(&body).map_err(|error| format!("parse plan: {error}"))?;
+    // The running host keeps its own image locked, so a writable executable
+    // also proves it exited; WebView2 and helper children release their locks
+    // a moment later, so retry instead of racing them.
+    let result = wait_until_unlocked(
+        &plan.install_root.join("native-vscode.exe"),
+        Duration::from_secs(30),
+    )
+    .and_then(|()| {
+        wait_until_unlocked(
+            &plan
+                .install_root
+                .join("vendor")
+                .join("vscode-server")
+                .join("node.exe"),
+            Duration::from_secs(10),
+        )
+    })
+    .and_then(|()| swap_entries(&plan));
+    // A failed attempt keeps the plan and the pending record so the user can
+    // retry after the relaunched build reports the error.
+    if result.is_ok() {
+        let _ = fs::remove_file(pending_path(&plan.state_dir));
+        let _ = fs::remove_dir_all(&plan.staging_dir);
+        let _ = fs::remove_dir_all(&plan.backup_dir);
+        let _ = fs::remove_file(plan_path);
+    }
+    let exe = plan.install_root.join("native-vscode.exe");
+    if let Err(error) = Command::new(&exe)
+        .args(&plan.relaunch_args)
+        .current_dir(&plan.install_root)
+        .spawn()
+    {
+        return Err(match &result {
+            Ok(()) => format!("relaunch {}: {error}", exe.display()),
+            Err(apply) => format!("{apply}; relaunch {}: {error}", exe.display()),
+        });
+    }
+    result
+}
+
+/// Same-volume two-phase swap: move the old managed entries aside, then the
+/// staged ones in. Any failure rolls the tree back to the old entries.
+fn swap_entries(plan: &ApplyPlan) -> Result<(), String> {
+    let _ = fs::remove_dir_all(&plan.backup_dir);
+    fs::create_dir_all(&plan.backup_dir).map_err(|error| format!("create backup: {error}"))?;
+    let mut backed_up: Vec<String> = Vec::new();
+    let mut installed: Vec<String> = Vec::new();
+    for name in &plan.managed_entries {
+        let current = plan.install_root.join(name);
+        if !current.exists() {
+            continue;
+        }
+        let backup = plan.backup_dir.join(name);
+        if let Err(error) = fs::rename(&current, &backup) {
+            rollback(plan, &backed_up, &installed);
+            return Err(format!("backup {name} failed: {error}"));
+        }
+        backed_up.push(name.clone());
+    }
+    for name in &plan.managed_entries {
+        let staged = plan.staging_dir.join(name);
+        let target = plan.install_root.join(name);
+        if let Err(error) = fs::rename(&staged, &target) {
+            rollback(plan, &backed_up, &installed);
+            return Err(format!("install {name} failed: {error}"));
+        }
+        installed.push(name.clone());
+    }
+    Ok(())
+}
+
+fn rollback(plan: &ApplyPlan, backed_up: &[String], installed: &[String]) {
+    for name in installed.iter().rev() {
+        let target = plan.install_root.join(name);
+        let staged = plan.staging_dir.join(name);
+        if fs::rename(&target, &staged).is_err() {
+            let _ = remove_any(&target);
+        }
+    }
+    for name in backed_up.iter().rev() {
+        let backup = plan.backup_dir.join(name);
+        let target = plan.install_root.join(name);
+        let _ = fs::rename(&backup, &target);
+    }
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn wait_until_unlocked(path: &Path, timeout: Duration) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if fs::OpenOptions::new().write(true).open(path).is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("file is still locked: {}", path.display()));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Removes the previous updater copy and any half-finished swap directory.
+/// Best effort: a still-running updater image is cleaned on the next start.
+pub fn cleanup_updater(state: &Path, install_root: &Path) {
+    let _ = fs::remove_dir_all(state.join(UPDATER_DIR));
+    let _ = fs::remove_dir_all(install_root.join(UPDATE_TMP_DIR));
+}
+
 /// Reads the helper's answer. `Ok(None)` is an up-to-date answer; a broken or
 /// incomplete answer is an error.
 fn parse(text: &str) -> Result<Option<Update>, String> {
@@ -361,5 +646,94 @@ mod tests {
         fs::write(&file, b"payload!").expect("tamper");
         assert_eq!(load_pending(&state).expect("load"), None);
         let _ = fs::remove_dir_all(&state);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-vscode-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("scratch");
+        root
+    }
+
+    fn fake_plan(root: &Path, entries: &[&str]) -> ApplyPlan {
+        let install_root = root.join("install");
+        fs::create_dir_all(&install_root).expect("install");
+        ApplyPlan {
+            install_root,
+            staging_dir: root.join("staging"),
+            backup_dir: root.join("backup"),
+            state_dir: root.join("state"),
+            target_version: "9.9.9".to_owned(),
+            managed_entries: entries.iter().map(|entry| (*entry).to_owned()).collect(),
+            relaunch_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn archive_entries_must_stay_relative_and_managed() {
+        let top =
+            archive_top_entries("./native-vscode.exe\n./vendor/x\n./scripts/y\n").expect("entries");
+        assert_eq!(top, vec!["native-vscode.exe", "scripts", "vendor"]);
+        for bad in [
+            "../x",
+            "vendor/../x",
+            "/absolute",
+            "c:/windows",
+            ".srv-data/settings.json",
+            ".srv-data./x",
+            ".srv-data /x",
+            "native-vscode.exe.WebView2/x",
+            "",
+        ] {
+            assert!(archive_top_entries(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn swap_replaces_managed_entries_and_preserves_user_state() {
+        let root = scratch("swap-ok");
+        let plan = fake_plan(&root, &["native-vscode.exe", "vendor"]);
+        fs::create_dir_all(plan.install_root.join(".srv-data")).expect("data");
+        fs::write(plan.install_root.join(".srv-data/keep.txt"), b"keep").expect("keep");
+        fs::write(plan.install_root.join("native-vscode.exe"), b"old").expect("old");
+        fs::create_dir_all(plan.install_root.join("vendor")).expect("vendor");
+        fs::write(plan.install_root.join("vendor/old.txt"), b"old").expect("old vendor");
+        fs::create_dir_all(plan.staging_dir.join("vendor")).expect("staging");
+        fs::write(plan.staging_dir.join("native-vscode.exe"), b"new").expect("new");
+        fs::write(plan.staging_dir.join("vendor/new.txt"), b"new").expect("new vendor");
+        swap_entries(&plan).expect("swap");
+        assert_eq!(
+            fs::read(plan.install_root.join("native-vscode.exe")).expect("exe"),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(plan.install_root.join("vendor/new.txt")).expect("vendor"),
+            b"new"
+        );
+        assert!(!plan.install_root.join("vendor/old.txt").exists());
+        assert_eq!(
+            fs::read(plan.install_root.join(".srv-data/keep.txt")).expect("keep"),
+            b"keep"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_rolls_back_when_a_staged_entry_is_missing() {
+        let root = scratch("swap-rollback");
+        // "missing" is managed but absent from staging, so phase B fails
+        // after native-vscode.exe was already installed.
+        let plan = fake_plan(&root, &["native-vscode.exe", "missing"]);
+        fs::write(plan.install_root.join("native-vscode.exe"), b"old").expect("old");
+        fs::create_dir_all(&plan.staging_dir).expect("staging");
+        fs::write(plan.staging_dir.join("native-vscode.exe"), b"new").expect("new");
+        assert!(swap_entries(&plan).is_err());
+        assert_eq!(
+            fs::read(plan.install_root.join("native-vscode.exe")).expect("exe"),
+            b"old"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
