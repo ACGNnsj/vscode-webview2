@@ -1,5 +1,5 @@
 diff --git a/src/vs/workbench/services/remote/common/remoteFileSystemProviderClient.ts b/src/vs/workbench/services/remote/common/remoteFileSystemProviderClient.ts
-index 64ff29a5..79b8fd49 100644
+index 64ff29a5..cda2d59c 100644
 --- a/src/vs/workbench/services/remote/common/remoteFileSystemProviderClient.ts
 +++ b/src/vs/workbench/services/remote/common/remoteFileSystemProviderClient.ts
 @@ -4,10 +4,11 @@
@@ -24,7 +24,7 @@ index 64ff29a5..79b8fd49 100644
 +					// The native host injects a wrapper that serves its workspace
 +					// roots through the bridge and defers every other path here.
 +					const native = (globalThis as typeof globalThis & {
-+						__nativeWorkspaceProvider?: (original: IFileSystemProvider & IDisposable, parseGlob: typeof parseGlob) => IFileSystemProvider & IDisposable;
++						__nativeWorkspaceProvider?: (original: IFileSystemProvider & IDisposable, globParser: typeof parseGlob) => IFileSystemProvider & IDisposable;
 +					}).__nativeWorkspaceProvider;
 +					fileService.registerProvider(Schemas.vscodeRemote, disposables.add(native ? native(provider, parseGlob) : provider));
  				} else {

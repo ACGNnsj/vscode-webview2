@@ -543,11 +543,14 @@ async fn serve_built_asset(
     serve_plain_asset(file, req, public_host, head).await
 }
 
-/// The marker comes from `0004-native-sign.patch`; only a build that applied
-/// the patches in `native-vscode/patches/vscode` carries it.
+/// The markers come from `0004-native-sign.patch` and
+/// `0007-native-workspace-provider.patch`; only a build that applied the
+/// patches in `native-vscode/patches/vscode` carries them.
 fn patched_bundle(body: &[u8]) -> bool {
-    const MARKER: &[u8] = b"__nativeConnectionToken";
-    body.windows(MARKER.len()).any(|window| window == MARKER)
+    const MARKERS: &[&[u8]] = &[b"__nativeConnectionToken", b"__nativeWorkspaceProvider"];
+    MARKERS
+        .iter()
+        .all(|marker| body.windows(marker.len()).any(|window| window == *marker))
 }
 
 fn bundle_response(
@@ -851,7 +854,11 @@ mod tests {
 
     #[test]
     fn only_a_patched_bundle_is_served() {
-        assert!(patched_bundle(b"prefix __nativeConnectionToken suffix"));
+        assert!(patched_bundle(
+            b"prefix __nativeConnectionToken __nativeWorkspaceProvider suffix"
+        ));
+        // A vendor built before the workspace-provider patch has only 0004.
+        assert!(!patched_bundle(b"prefix __nativeConnectionToken suffix"));
         assert!(!patched_bundle(b"plain upstream workbench"));
         assert!(!patched_bundle(b""));
     }

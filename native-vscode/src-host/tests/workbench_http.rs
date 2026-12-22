@@ -451,6 +451,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         root.join("web/out/vs/workbench/workbench.web.main.internal.js"),
         concat!(
             "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
+            "globalThis.__nativeWorkspaceProvider(new s(a,i),vI);",
             "return globalThis.__nativeConnectionToken??o"
         ),
     )
