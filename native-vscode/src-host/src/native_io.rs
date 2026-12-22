@@ -1028,24 +1028,9 @@ impl NativeIo {
                     .filter_map(|root| root["path"].as_str())
                     .map(PathBuf::from)
                     .collect();
-                if roots.len() > 32 {
-                    // The worker enforces the cap too, but answer at once
-                    // instead of queueing work that cannot succeed.
-                    post(
-                        &sender,
-                        &json!({
-                            "kind": "native-io-roots-result",
-                            "channel": state.channel,
-                            "id": id,
-                            "ok": false,
-                        }),
-                    )?;
-                } else {
-                    // Opening the roots and restarting their watchers is slow
-                    // disk work; the roots worker answers with
-                    // native-io-roots-result.
-                    roots_request(id.to_owned(), roots);
-                }
+                // Opening the roots and restarting their watchers is slow disk
+                // work; the roots worker answers with native-io-roots-result.
+                roots_request(id.to_owned(), roots);
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {

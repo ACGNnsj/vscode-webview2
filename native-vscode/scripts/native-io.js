@@ -130,7 +130,8 @@
                 return undefined;
               });
           } else {
-            void vscode.window.showInformationMessage('native-vscode ' + version + ' downloaded to ' + file + '. Close native-vscode and run the downloaded installer to upgrade.');
+            vscode.window.showInformationMessage('native-vscode ' + version + ' downloaded to ' + file + '. Close native-vscode and run the downloaded installer to upgrade.')
+              .then(() => undefined, () => undefined);
           }
         }
         else if (state === 'failed' && detail) void vscode.window.showWarningMessage('native-vscode update: ' + detail);
@@ -601,24 +602,28 @@
       }
     };
   };
+  // Frame-checked messages: each one only runs for the extension-host iframe
+  // and after the browser's own dispatch was stopped.
+  const frameAction = data => {
+    if (matches(data, 'update-download')) return () => globalThis.__nativeUpdateDownload?.();
+    if (matches(data, 'update-check')) return () => globalThis.__nativeUpdateCheck?.();
+    if (matches(data, 'update-apply')) return () => globalThis.__nativeUpdateApply?.();
+    if (matches(data, 'reveal')) return () => globalThis.__nativeReveal(data.path);
+    if (matches(data, 'roots')) return () => applyRoots(data.roots);
+    if (matches(data, 'wait-done')) return () => {
+      if (typeof data.id === 'string' && data.id.length < 128) {
+        webview.postMessage(JSON.stringify(message('native-io-wait-done', { id: data.id })));
+      }
+    };
+    return null;
+  };
   addEventListener('message', async event => {
     const { data, source, origin: target } = event;
-    if (matches(data, 'update-download')) {
+    const action = frameAction(data);
+    if (action) {
       if (!frames().some(frame => frame.source === source && frame.target === target)) return;
       event.stopImmediatePropagation();
-      globalThis.__nativeUpdateDownload?.();
-      return;
-    }
-    if (matches(data, 'update-check')) {
-      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
-      event.stopImmediatePropagation();
-      globalThis.__nativeUpdateCheck?.();
-      return;
-    }
-    if (matches(data, 'update-apply')) {
-      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
-      event.stopImmediatePropagation();
-      globalThis.__nativeUpdateApply?.();
+      action();
       return;
     }
     if (matches(data, 'dispose')) {
@@ -635,26 +640,6 @@
       dropRelay = { source, target };
       for (const id of waitIds) source.postMessage(message('wait', { id, paths: waitPaths }), target);
       for (const drop of pendingDrops.splice(0)) source.postMessage(drop, target);
-      return;
-    }
-    if (matches(data, 'roots')) {
-      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
-      event.stopImmediatePropagation();
-      applyRoots(data.roots);
-      return;
-    }
-    if (matches(data, 'reveal')) {
-      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
-      event.stopImmediatePropagation();
-      globalThis.__nativeReveal(data.path);
-      return;
-    }
-    if (matches(data, 'wait-done')) {
-      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
-      event.stopImmediatePropagation();
-      if (typeof data.id === 'string' && data.id.length < 128) {
-        webview.postMessage(JSON.stringify(message('native-io-wait-done', { id: data.id })));
-      }
       return;
     }
     if (!matches(data, 'request') || typeof data.id !== 'string' || data.id.length >= 128 ||

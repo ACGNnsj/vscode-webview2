@@ -302,6 +302,11 @@ fn archive_top_entries(listing: &str) -> Result<Vec<String>, String> {
         if first == ".." || parts.any(|part| part == "..") {
             return Err(format!("path traversal in archive: {raw}"));
         }
+        // Win32 strips trailing dots and spaces, so ".srv-data." would address
+        // the live ".srv-data" directory.
+        if first.trim_end_matches(['.', ' ']) != first {
+            return Err(format!("ambiguous archive entry: {raw}"));
+        }
         if PRESERVED_ENTRIES.contains(&first.to_ascii_lowercase().as_str()) {
             return Err(format!("archive touches preserved entry: {first}"));
         }
@@ -401,38 +406,52 @@ pub fn spawn_updater(plan_path: &Path, state: &Path) -> Result<(), String> {
 }
 
 /// Runs in the updater copy: waits for the host to exit, swaps the managed
-/// entries, cleans up and relaunches the new build.
+/// entries, cleans up and relaunches. A failed swap is rolled back and the old
+/// build is relaunched too, so closed windows are never a dead end.
 pub fn apply_update(plan_path: &Path) -> Result<(), String> {
     let body = fs::read_to_string(plan_path).map_err(|error| format!("read plan: {error}"))?;
     let plan: ApplyPlan =
         serde_json::from_str(&body).map_err(|error| format!("parse plan: {error}"))?;
-    wait_for_pid(plan.parent_pid, Duration::from_secs(30))?;
     // WebView2 and helper children release their locks a moment after the
     // host exits, so retry instead of racing them.
-    wait_until_unlocked(
-        &plan.install_root.join("native-vscode.exe"),
-        Duration::from_secs(10),
-    )?;
-    wait_until_unlocked(
-        &plan
-            .install_root
-            .join("vendor")
-            .join("vscode-server")
-            .join("node.exe"),
-        Duration::from_secs(10),
-    )?;
-    swap_entries(&plan)?;
-    let _ = fs::remove_file(pending_path(&plan.state_dir));
-    let _ = fs::remove_dir_all(&plan.staging_dir);
-    let _ = fs::remove_dir_all(&plan.backup_dir);
-    let _ = fs::remove_file(plan_path);
+    let result = wait_for_pid(plan.parent_pid, Duration::from_secs(30))
+        .and_then(|()| {
+            wait_until_unlocked(
+                &plan.install_root.join("native-vscode.exe"),
+                Duration::from_secs(10),
+            )
+        })
+        .and_then(|()| {
+            wait_until_unlocked(
+                &plan
+                    .install_root
+                    .join("vendor")
+                    .join("vscode-server")
+                    .join("node.exe"),
+                Duration::from_secs(10),
+            )
+        })
+        .and_then(|()| swap_entries(&plan));
+    // A failed attempt keeps the plan and the pending record so the user can
+    // retry after the relaunched build reports the error.
+    if result.is_ok() {
+        let _ = fs::remove_file(pending_path(&plan.state_dir));
+        let _ = fs::remove_dir_all(&plan.staging_dir);
+        let _ = fs::remove_dir_all(&plan.backup_dir);
+        let _ = fs::remove_file(plan_path);
+    }
     let exe = plan.install_root.join("native-vscode.exe");
-    Command::new(&exe)
+    if let Err(error) = Command::new(&exe)
         .args(&plan.relaunch_args)
         .current_dir(&plan.install_root)
         .spawn()
-        .map_err(|error| format!("relaunch {}: {error}", exe.display()))?;
-    Ok(())
+    {
+        return Err(match &result {
+            Ok(()) => format!("relaunch {}: {error}", exe.display()),
+            Err(apply) => format!("{apply}; relaunch {}: {error}", exe.display()),
+        });
+    }
+    result
 }
 
 /// Same-volume two-phase swap: move the old managed entries aside, then the
@@ -691,6 +710,8 @@ mod tests {
             "/absolute",
             "c:/windows",
             ".srv-data/settings.json",
+            ".srv-data./x",
+            ".srv-data /x",
             "native-vscode.exe.WebView2/x",
             "",
         ] {

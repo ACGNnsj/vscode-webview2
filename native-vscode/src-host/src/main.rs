@@ -252,6 +252,12 @@ fn queue_roots_update(
     request: String,
     roots: Vec<PathBuf>,
 ) {
+    // The page expects an answer for every request; an oversized list never
+    // reaches the worker.
+    if roots.len() > 32 {
+        let _ = events.send_event(AppEvent::RootsDone(id, request, false));
+        return;
+    }
     let job = RootsJob {
         native_io,
         id,
@@ -2392,16 +2398,45 @@ fn initial_workbench_url(authority: &str, backend: &str, req: &cli::OpenRequest)
     cli::with_payload(&base, payload.as_deref())
 }
 
+/// Handles the hidden updater entry; true means the process is done.
+fn apply_update_request(
+    args: &[OsString],
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(index) = args.iter().position(|arg| arg == "--apply-update") else {
+        return Ok(false);
+    };
+    let Some(plan) = args.get(index + 1) else {
+        return Err("--apply-update needs a plan path".into());
+    };
+    native_vscode_host::update::apply_update(Path::new(plan))?;
+    Ok(true)
+}
+
+/// Parses the command line; None means --help was printed.
+fn launch_request(
+    args: &[OsString],
+) -> Result<Option<cli::OpenRequest>, Box<dyn std::error::Error + Send + Sync>> {
+    let command = match parse_command(args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    match command {
+        LaunchArgs::Help => {
+            println!("{}", cli::USAGE);
+            Ok(None)
+        }
+        LaunchArgs::Open(req) => Ok(Some(req)),
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The detached updater copy only swaps the install tree and relaunches:
     // no window, instance lock or runtime setup.
-    if let Some(index) = args.iter().position(|arg| arg == "--apply-update") {
-        let Some(plan) = args.get(index + 1) else {
-            eprintln!("--apply-update needs a plan path");
-            std::process::exit(2);
-        };
-        native_vscode_host::update::apply_update(Path::new(plan))?;
+    if apply_update_request(&args)? {
         return Ok(());
     }
     // Registry activation starts us without an environment, so the protocol
@@ -2414,19 +2449,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if run_shell_registration(&mut args)? {
         return Ok(());
     }
-    let command = match parse_command(&args) {
-        Ok(command) => command,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(2);
-        }
-    };
-    let mut req = match command {
-        LaunchArgs::Help => {
-            println!("{}", cli::USAGE);
-            return Ok(());
-        }
-        LaunchArgs::Open(req) => req,
+    let Some(mut req) = launch_request(&args)? else {
+        return Ok(());
     };
     // Resolve every CLI-relative path against the invoking process CWD before
     // building the URI or forwarding the request, so the receiver never
@@ -2442,10 +2466,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
-    // A previous self-update may have left its updater copy or a half-swapped
-    // tree behind; this start begins from a clean state.
     let update_state = native_vscode_host::data_root::state(&vendor);
-    native_vscode_host::update::cleanup_updater(&update_state, &install);
     restore_recent_workspace(&mut req, &vendor);
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
@@ -2456,6 +2477,10 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if handoff_to_running(&data_root, &vendor, &req) {
         return Ok(());
     }
+    // A previous self-update may have left its updater copy or a half-swapped
+    // tree behind. Only this instance owns the install now: a second launch
+    // exited through the handoff above and must not wipe an in-flight update.
+    native_vscode_host::update::cleanup_updater(&update_state, &install);
     register_vscode_protocol(&data_root);
     let workspace_target = resolve_workspace_target(&req, &vendor, &install)?;
     let workspace = workspace_target.root().to_path_buf();
