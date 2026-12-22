@@ -1050,6 +1050,8 @@ impl NativeIo {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
                 update_request("check".to_owned());
+            } else if kind == "native-io-update-apply" {
+                update_request("apply".to_owned());
             } else if kind == "native-io-reveal" {
                 let Some(path) = data["path"].as_str() else {
                     return Ok(());
@@ -2218,6 +2220,7 @@ impl Registration {
         version: &str,
         file: &str,
         message: &str,
+        can_apply: bool,
     ) -> windows::core::Result<()> {
         if !self.allowed_source()? {
             return Ok(());
@@ -2230,7 +2233,8 @@ impl Registration {
                 "state": state,
                 "version": version,
                 "file": file,
-                "message": message
+                "message": message,
+                "canApply": can_apply
             }),
         )
     }

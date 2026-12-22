@@ -119,8 +119,20 @@
         const detail = String(data.message || '');
         if (state === 'checking') void vscode.window.showInformationMessage('Checking for native-vscode updates\u2026');
         else if (state === 'downloading') void vscode.window.showInformationMessage('Downloading native-vscode ' + version + '\u2026');
+        else if (state === 'staging') void vscode.window.showInformationMessage('Preparing to install native-vscode ' + version + '\u2026');
         else if (state === 'up-to-date') void vscode.window.showInformationMessage('native-vscode is up to date.');
-        else if (state === 'downloaded') void vscode.window.showInformationMessage('native-vscode ' + version + ' downloaded to ' + file + '. Close native-vscode and run the downloaded installer to upgrade.');
+        else if (state === 'downloaded') {
+          if (data.canApply) {
+            void vscode.window.showInformationMessage(
+              'native-vscode ' + version + ' is ready to install.',
+              'Restart to Update', 'Later').then(choice => {
+                if (choice === 'Restart to Update') channel.postMessage(message('update-apply'));
+                return undefined;
+              });
+          } else {
+            void vscode.window.showInformationMessage('native-vscode ' + version + ' downloaded to ' + file + '. Close native-vscode and run the downloaded installer to upgrade.');
+          }
+        }
         else if (state === 'failed' && detail) void vscode.window.showWarningMessage('native-vscode update: ' + detail);
       }
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.checkForUpdate', () => {
@@ -181,8 +193,8 @@
         channel.onmessage = ({ data }) => {
           if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose') ||
               matches(data, 'reveal') || matches(data, 'update-download') ||
-              matches(data, 'update-check') || matches(data, 'wait-done') ||
-              matches(data, 'roots')) parent.postMessage(data, origin);
+              matches(data, 'update-check') || matches(data, 'update-apply') ||
+              matches(data, 'wait-done') || matches(data, 'roots')) parent.postMessage(data, origin);
         };
       }
     };
@@ -408,6 +420,11 @@
     catch { /* Best effort. */ }
   };
 
+  globalThis.__nativeUpdateApply = () => {
+    try { webview.postMessage(JSON.stringify(message('native-io-update-apply'))); }
+    catch { /* Best effort: the host answers with progress messages. */ }
+  };
+
   globalThis.__nativeReveal = path => {
     try { webview.postMessage(JSON.stringify(message('native-io-reveal', { path: String(path) }))); }
     catch { /* Revealing is best effort. */ }
@@ -596,6 +613,12 @@
       if (!frames().some(frame => frame.source === source && frame.target === target)) return;
       event.stopImmediatePropagation();
       globalThis.__nativeUpdateCheck?.();
+      return;
+    }
+    if (matches(data, 'update-apply')) {
+      if (!frames().some(frame => frame.source === source && frame.target === target)) return;
+      event.stopImmediatePropagation();
+      globalThis.__nativeUpdateApply?.();
       return;
     }
     if (matches(data, 'dispose')) {
