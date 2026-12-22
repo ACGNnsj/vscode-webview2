@@ -72,16 +72,50 @@ const MAX_METADATA: usize = 16 * 1024;
 pub const MAX_PROTOCOL_BODY: usize = MAX_TRANSFER as usize + MAX_METADATA + 4;
 const SCRIPT: &str = include_str!("../../scripts/native-io.js");
 
+type ChangesCallback =
+    dyn Fn(Vec<(u32, String, u8)>, std::sync::mpsc::Sender<()>) -> bool + Send + Sync;
+
 #[derive(Clone)]
 pub struct NativeIo {
-    root: Arc<PathBuf>,
-    root_handle: Arc<File>,
-    root_dirs: Arc<Vec<File>>,
+    roots: Arc<std::sync::RwLock<Vec<Arc<Root>>>>,
+    /// One watcher per root, restarted when the root list changes.
+    watches: Arc<std::sync::Mutex<Vec<native_watch::Watch>>>,
+    watch_changes: Arc<std::sync::Mutex<Option<Arc<ChangesCallback>>>>,
     origin: String,
     channel: String,
     script: String,
     transfers: Limiter,
     external: ExternalFiles,
+}
+
+/// One allowed workspace root: its finalized path, the directory handle that
+/// proves it, and the cached ancestor chain used for locked opens.
+struct Root {
+    path: PathBuf,
+    handle: File,
+    dirs: Vec<File>,
+}
+
+/// The URI path form of a host path (`/d:/Work`), matching the Workbench's
+/// folder URIs: forward slashes and a lowercase drive letter.
+fn uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace(char::from(92), "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    if raw.as_bytes().get(1) == Some(&58) {
+        format!("/{}{}", raw[..1].to_lowercase(), &raw[1..])
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// The root table injected into the page script.
+fn roots_json(roots: &[Arc<Root>]) -> String {
+    let value: Vec<Value> = roots
+        .iter()
+        .enumerate()
+        .map(|(index, root)| json!({"index": index, "path": uri_path(&root.path)}))
+        .collect();
+    serde_json::to_string(&value).unwrap_or_else(|_| "[]".to_owned())
 }
 
 pub type ExternalFiles = Arc<std::sync::Mutex<Vec<PathBuf>>>;
@@ -275,6 +309,12 @@ impl LockedPath {
 
 impl NativeIo {
     pub fn new(workspace: impl AsRef<Path>, origin: &str) -> io::Result<Self> {
+        Self::with_roots([workspace.as_ref().to_path_buf()], origin)
+    }
+
+    /// Opens several workspace roots. Every root gets its own proven path and
+    /// handle chain; requests address one by index.
+    pub fn with_roots(roots: impl IntoIterator<Item = PathBuf>, origin: &str) -> io::Result<Self> {
         let uri: wry::http::Uri = origin.parse().map_err(io::Error::other)?;
         if uri.scheme_str() != Some("http")
             || uri.host() != Some("localhost")
@@ -285,23 +325,124 @@ impl NativeIo {
             ));
         }
         let origin = format!("http://localhost:{}", uri.port_u16().unwrap());
-        let root_handle = open_dir(workspace.as_ref())?;
-        let root = final_path(&root_handle)?;
-        let root_dirs = Arc::new(LockedPath::directory(&root, false)?);
+        let mut opened: Vec<Arc<Root>> = Vec::new();
+        for root in roots {
+            let handle = open_dir(&root)?;
+            let path = final_path(&handle)?;
+            if opened.iter().any(|existing| existing.path == path) {
+                continue;
+            }
+            let dirs = LockedPath::directory(&path, false)?;
+            opened.push(Arc::new(Root { path, handle, dirs }));
+        }
+        if opened.is_empty() {
+            return Err(io::Error::other("native I/O needs a workspace folder"));
+        }
         let channel = format!("native-io-{:032x}", rand::random::<u128>());
         let script = SCRIPT
             .replace("__NATIVE_IO_CHANNEL__", &channel)
-            .replace("__NATIVE_IO_ORIGIN__", &origin);
+            .replace("__NATIVE_IO_ORIGIN__", &origin)
+            .replace("__NATIVE_IO_ROOTS__", &roots_json(&opened));
         Ok(Self {
-            root: Arc::new(root),
-            root_handle: Arc::new(root_handle),
-            root_dirs,
+            roots: Arc::new(std::sync::RwLock::new(opened)),
+            watches: Arc::new(std::sync::Mutex::new(Vec::new())),
+            watch_changes: Arc::new(std::sync::Mutex::new(None)),
             origin,
             channel,
             script,
             transfers: Limiter::new(16),
             external: ExternalFiles::default(),
         })
+    }
+
+    fn roots(&self) -> Vec<Arc<Root>> {
+        self.roots
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn root(&self, index: usize) -> io::Result<Arc<Root>> {
+        self.roots()
+            .get(index)
+            .cloned()
+            .ok_or_else(|| denied("unknown workspace root"))
+    }
+
+    /// Replaces the served roots (the Workbench added or removed folders).
+    /// Every root is opened and proven before the old list is swapped out, so
+    /// a bad entry leaves the previous handles in place.
+    pub fn set_roots(&self, paths: &[PathBuf]) -> io::Result<()> {
+        if paths.is_empty() || paths.len() > 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native I/O root count out of bounds",
+            ));
+        }
+        let mut opened: Vec<Arc<Root>> = Vec::new();
+        for path in paths {
+            let handle = open_dir(path)?;
+            let path = final_path(&handle)?;
+            if opened.iter().any(|existing| existing.path == path) {
+                continue;
+            }
+            let dirs = LockedPath::directory(&path, false)?;
+            opened.push(Arc::new(Root { path, handle, dirs }));
+        }
+        if opened.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native I/O needs a workspace folder",
+            ));
+        }
+        *self
+            .roots
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = opened;
+        self.start_watches();
+        Ok(())
+    }
+
+    /// (Re)starts one watcher per root with the registered change callback.
+    fn start_watches(&self) {
+        let callback = self
+            .watch_changes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(callback) = callback else {
+            return;
+        };
+        let mut watches = self
+            .watches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        watches.clear();
+        for (index, root) in self.roots().iter().enumerate() {
+            let callback = callback.clone();
+            match Watch::start(&root.path, true, move |batch, stop| {
+                let batch: Vec<(u32, String, u8)> = batch
+                    .into_iter()
+                    .map(|(path, kind)| (index as u32, path, kind))
+                    .collect();
+                let (ack, delivered) = std::sync::mpsc::channel();
+                if !callback(batch, ack) {
+                    return false;
+                }
+                // Wait for the UI to consume the batch before posting another one.
+                loop {
+                    match delivered.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(()) => return true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            if !stop.load(std::sync::atomic::Ordering::Relaxed) => {}
+                        Err(_) => return false,
+                    }
+                }
+            }) {
+                Ok(watch) => watches.push(watch),
+                Err(error) => eprintln!("workspace watch unavailable: {error}"),
+            }
+        }
     }
 
     pub fn external_files(&self) -> ExternalFiles {
@@ -394,8 +535,19 @@ impl NativeIo {
     // Hold every directory in the absolute walk without delete sharing.
     // Newly created leaves use CREATE_NEW; existing leaves open without following
     // reparse points and are checked by handle, not by a separate canonicalize.
+    #[cfg(test)]
     fn locked(&self, relative: &str, allow_root: bool) -> io::Result<LockedPath> {
-        let mut path = self.root.as_ref().clone();
+        self.locked_at(0, relative, allow_root)
+    }
+
+    fn locked_at(
+        &self,
+        root_index: usize,
+        relative: &str,
+        allow_root: bool,
+    ) -> io::Result<LockedPath> {
+        let root = self.root(root_index)?;
+        let mut path = root.path.clone();
         if relative.is_empty() {
             if !allow_root {
                 return Err(denied("cannot mutate the workspace root"));
@@ -415,11 +567,11 @@ impl NativeIo {
         let mut dirs = Vec::with_capacity(ancestors.len());
         // ponytail: reuse the cached root-chain handles (try_clone) instead of
         // reopening every ancestor on every request; sub-root dirs still open fresh.
-        let prefix_len = self.root_dirs.len();
+        let prefix_len = root.dirs.len();
         let mut index = 0usize;
         while let Some(dir) = ancestors.pop() {
             let handle = if index < prefix_len {
-                match self.root_dirs[index].try_clone() {
+                match root.dirs[index].try_clone() {
                     Ok(file) => file,
                     Err(_) => open_dir(dir)?,
                 }
@@ -429,7 +581,7 @@ impl NativeIo {
             dirs.push(handle);
             index += 1;
         }
-        if final_path(&self.root_handle)? != *self.root {
+        if final_path(&root.handle)? != root.path {
             return Err(denied("selected workspace moved"));
         }
         Ok(LockedPath { path, dirs })
@@ -437,14 +589,24 @@ impl NativeIo {
 
     fn open_leaf(&self, path: &Path, options: &mut OpenOptions) -> io::Result<File> {
         let file = open_no_follow(path, options.share_mode(FILE_SHARE_READ.0))?;
-        if !final_path(&file)?.starts_with(self.root.as_path()) {
+        let opened = final_path(&file)?;
+        if !self
+            .roots()
+            .iter()
+            .any(|root| opened.starts_with(&root.path))
+        {
             return Err(denied("opened path is outside selected workspace"));
         }
         Ok(file)
     }
 
+    #[cfg(test)]
     fn open_read(&self, relative: &str) -> io::Result<ReadSession> {
-        let entry = self.locked(relative, true)?;
+        self.open_read_at(0, relative)
+    }
+
+    fn open_read_at(&self, root_index: usize, relative: &str) -> io::Result<ReadSession> {
+        let entry = self.locked_at(root_index, relative, true)?;
         let file = self.open_leaf(&entry.path, OpenOptions::new().read(true))?;
         let metadata = file.metadata()?;
         if metadata.is_dir() {
@@ -457,8 +619,13 @@ impl NativeIo {
         })
     }
 
+    #[cfg(test)]
     fn read(&self, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
-        let session = self.open_read(relative)?;
+        self.read_at(0, relative, max)
+    }
+
+    fn read_at(&self, root_index: usize, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+        let session = self.open_read_at(root_index, relative)?;
         if session.size > max {
             return Ok(None);
         }
@@ -467,8 +634,13 @@ impl NativeIo {
         Ok((bytes.len() as u64 <= max).then_some(bytes))
     }
 
+    #[cfg(test)]
     fn read_session(&self, relative: &str) -> io::Result<ReadSession> {
-        let session = self.open_read(relative)?;
+        self.read_session_at(0, relative)
+    }
+
+    fn read_session_at(&self, root_index: usize, relative: &str) -> io::Result<ReadSession> {
+        let session = self.open_read_at(root_index, relative)?;
         if session.size > MAX_READ {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
@@ -580,15 +752,16 @@ impl NativeIo {
             return error(StatusCode::BAD_REQUEST, "invalid native operation or path");
         }
         let path = data["path"].as_str().unwrap();
+        let root_index = data["rootIndex"].as_u64().unwrap_or(0) as usize;
         if op == Some("read") {
-            return match self.read(path, SMALL) {
+            return match self.read_at(root_index, path, SMALL) {
                 Ok(Some(bytes)) => reply(StatusCode::OK, bytes, "application/octet-stream"),
                 Ok(None) => reply(StatusCode::NO_CONTENT, Vec::new(), "text/plain"),
                 Err(e) => error(status(&e), &e.to_string()),
             };
         }
         match self
-            .operation(op, path, &data, bytes)
+            .operation(root_index, op, path, &data, bytes)
             .and_then(|v| Ok(serde_json::to_vec(&v)?))
         {
             Ok(bytes) => reply(StatusCode::OK, bytes, "application/json"),
@@ -598,6 +771,7 @@ impl NativeIo {
 
     fn operation(
         &self,
+        root_index: usize,
         op: Option<&str>,
         path: &str,
         data: &Value,
@@ -608,7 +782,7 @@ impl NativeIo {
                 .as_bool()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
         };
-        let entry = self.locked(path, matches!(op, Some("stat" | "readdir")))?;
+        let entry = self.locked_at(root_index, path, matches!(op, Some("stat" | "readdir")))?;
         match op {
             Some("stat") => {
                 let file = self.open_leaf(
@@ -675,7 +849,10 @@ impl NativeIo {
             )?)),
             Some("rename") => {
                 let to = data["to"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
-                let dest = self.locked(to, false)?;
+                let dest_root = data["toRootIndex"]
+                    .as_u64()
+                    .map_or(root_index, |index| index as usize);
+                let dest = self.locked_at(dest_root, to, false)?;
                 let source = self.open_leaf(
                     &entry.path,
                     OpenOptions::new().access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0),
@@ -708,8 +885,12 @@ impl NativeIo {
         open_folder: impl Fn(String, Value) + Send + 'static,
         secret: impl Fn(String, Value) + Send + 'static,
         wait: impl Fn(String) + Send + 'static,
+        roots_request: impl Fn(Vec<PathBuf>) -> bool + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
-        changes: impl Fn(native_watch::Changes, std::sync::mpsc::Sender<()>) -> bool + Send + 'static,
+        changes: impl Fn(Vec<(u32, String, u8)>, std::sync::mpsc::Sender<()>) -> bool
+            + Send
+            + Sync
+            + 'static,
         update_request: impl Fn(String) + Send + 'static,
     ) -> windows::core::Result<Registration> {
         let state = self.clone();
@@ -777,6 +958,25 @@ impl NativeIo {
                     return Ok(());
                 };
                 wait(id.to_owned());
+            } else if kind == "native-io-roots" {
+                let roots: Vec<PathBuf> = data["roots"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|root| root["path"].as_str())
+                    .map(PathBuf::from)
+                    .collect();
+                // The page only switches its router after this answer: a
+                // rejected root list must not leave the two sides disagreeing.
+                let ok = !roots.is_empty() && roots.len() <= 32 && roots_request(roots);
+                post(
+                    &sender,
+                    &json!({
+                        "kind": "native-io-roots-result",
+                        "channel": state.channel,
+                        "ok": ok,
+                    }),
+                )?;
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
@@ -837,6 +1037,7 @@ impl NativeIo {
                 let Some(path) = data["path"].as_str() else {
                     return Ok(());
                 };
+                let root_index = data["rootIndex"].as_u64().unwrap_or(0) as usize;
                 let (id, path) = (id.to_owned(), path.to_owned());
                 let control = Arc::new(ReadControl::default());
                 {
@@ -852,7 +1053,7 @@ impl NativeIo {
                 thread::spawn(move || {
                     let permit = Arc::new(state.transfers.acquire());
                     if !control.is_cancelled() {
-                        match state.read_session(&path) {
+                        match state.read_session_at(root_index, &path) {
                             Ok(mut session) => loop {
                                 if control.is_cancelled() {
                                     break;
@@ -916,25 +1117,12 @@ impl NativeIo {
         unsafe {
             core.add_WebMessageReceived(&handler, &mut token)?;
         }
-        let watch = Watch::start(&self.root, true, move |batch, stop| {
-            let (ack, delivered) = std::sync::mpsc::channel();
-            if !changes(batch, ack) {
-                return false;
-            }
-            // Wait for the UI to consume the batch before posting another one.
-            loop {
-                match delivered.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(()) => return true,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        if !stop.load(std::sync::atomic::Ordering::Relaxed) => {}
-                    Err(_) => return false,
-                }
-            }
-        })
-        .map_err(|error| eprintln!("workspace watch unavailable: {error}"))
-        .ok();
+        *self
+            .watch_changes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(changes));
+        self.start_watches();
         Ok(Registration {
-            _watch: watch,
             core,
             controller,
             token,
@@ -1208,7 +1396,7 @@ impl NativeIo {
             .unwrap()
             .iter()
             .any(|grant| grant == &path);
-        if !path.starts_with(self.root.as_path()) && !granted {
+        if !self.roots().iter().any(|root| path.starts_with(&root.path)) && !granted {
             return Err(denied("reveal outside the selected workspace"));
         }
         // Explorer rejects the extended-length prefix, and an unquoted path
@@ -1248,11 +1436,14 @@ impl NativeIo {
             return Ok((None, None));
         }
         let absolute = final_path(&file)?;
-        if let Ok(relative) = absolute.strip_prefix(self.root.as_path()) {
+        for (index, root) in self.roots().iter().enumerate() {
+            let Ok(relative) = absolute.strip_prefix(&root.path) else {
+                continue;
+            };
             let Some(relative) = relative.to_str().map(|p| p.replace(char::from(92), "/")) else {
                 return Ok((None, None));
             };
-            return Ok(if self.locked(&relative, false).is_ok() {
+            return Ok(if self.locked_at(index, &relative, false).is_ok() {
                 (Some(relative), None)
             } else {
                 (None, None)
@@ -1760,7 +1951,6 @@ impl Drop for LargeRead {
 }
 
 pub struct Registration {
-    _watch: Option<native_watch::Watch>,
     core: ICoreWebView2,
     controller: ICoreWebView2Controller,
     token: i64,
@@ -1882,8 +2072,14 @@ impl Registration {
         post(&self.core, &reply)
     }
 
-    pub fn deliver_changes(&self, changes: Vec<(String, u8)>) -> windows::core::Result<()> {
+    pub fn deliver_changes(&self, changes: Vec<(u32, String, u8)>) -> windows::core::Result<()> {
         if self.allowed_source()? {
+            // Each entry names its root: a multi-root window must not resolve
+            // a change against the wrong folder.
+            let changes: Vec<Value> = changes
+                .into_iter()
+                .map(|(root, path, kind)| json!([root, path, kind]))
+                .collect();
             post(
                 &self.core,
                 &json!({"kind": "native-io-changes", "channel": self.state.channel, "changes": changes}),
@@ -2057,6 +2253,23 @@ mod tests {
                 dir
             }
         }
+    }
+
+    #[test]
+    fn set_roots_rejects_empty_and_out_of_bounds() {
+        let root = scratch_root(&format!("native-roots-{}", rand::random::<u64>()));
+        let io = NativeIo::new(&root, "http://localhost:12345/").unwrap();
+        assert!(io.set_roots(&[]).is_err());
+        let many: Vec<PathBuf> = (0..33).map(|index| root.join(index.to_string())).collect();
+        assert!(io.set_roots(&many).is_err());
+        // A valid list swaps in and keeps serving the first root.
+        io.set_roots(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(
+            io.read("missing.txt", 16).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        drop(io);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

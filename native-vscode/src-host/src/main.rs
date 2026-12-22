@@ -126,9 +126,14 @@ enum AppEvent {
         Option<Vec<String>>,
         Option<String>,
     ),
-    FilesChanged(WindowId, Vec<(String, u8)>, std::sync::mpsc::Sender<()>),
+    FilesChanged(
+        WindowId,
+        Vec<(u32, String, u8)>,
+        std::sync::mpsc::Sender<()>,
+    ),
     /// The page reports that the editor a `--wait` launch opened is closed.
     WaitDone(WindowId, String),
+    /// The Workbench's folder list changed; the native jail follows it.
     ClosedPage(WindowId),
     CloseCancelled(WindowId),
     FolderSwitchTimeout(u64),
@@ -728,6 +733,10 @@ impl App {
                 move |wait_id| {
                     let _ = events.send_event(AppEvent::WaitDone(id, wait_id));
                 }
+            },
+            {
+                let native_io = self.backend.native_io.clone();
+                move |roots| native_io.set_roots(&roots).is_ok()
             },
             {
                 let events = self.events.clone();
@@ -1776,6 +1785,15 @@ fn grant_request_files(native_io: &NativeIo, request: &cli::OpenRequest, authori
         paths.push(left.clone());
         paths.push(right.clone());
     }
+    // The workspace file is edited in a normal tab, outside every folder root.
+    if let Some(file) = &request.workspace_file {
+        paths.push(file.clone());
+    }
+    if let Some(workspace) = &request.workspace_file {
+        // The workspace file itself is not a folder root; the Workbench reads
+        // it through the remote file service.
+        paths.push(workspace.clone());
+    }
     let mut granted = true;
     for path in &paths {
         if native_io.register_external_file(path, authority).is_err() {
@@ -1990,6 +2008,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
+    // A recent workspace file reopens as a workspace, not as its directory.
+    if req.workspace_file.is_none() {
+        if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
+            if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
+                req.workspace_file = Some(saved);
+            }
+        }
+    }
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
     let update_vendor = vendor.clone();
@@ -2027,47 +2053,55 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     register_vscode_protocol(&data_root);
-    let workspace = if let Some(file) = &req.workspace_file {
+    let workspace_target = if let Some(file) = &req.workspace_file {
         if !file.is_file() {
             eprintln!("workspace file does not exist: {}", file.display());
             std::process::exit(2);
         }
-        // The backend roots at the file's directory; the Workbench opens the
-        // folders the file names through the remote file service.
-        file.parent()
-            .filter(|parent| parent.is_dir())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-    } else if let Some(folder) = req.folders.first() {
-        if !folder.is_dir() {
-            let reason = if folder.exists() {
-                "is not a folder"
-            } else {
-                "does not exist"
-            };
-            eprintln!("workspace {reason}: {}", folder.display());
-            std::process::exit(2);
-        }
-        folder.clone()
+        native_vscode_host::workspace::resolve(file)?
     } else {
-        // ponytail: CLI folder > VSCODE_WORKSPACE > last workspace > bundled demo.
-        // A stale path is skipped instead of leaving the host with no folder.
-        let mut candidates = Vec::new();
-        if let Some(env) = std::env::var_os("VSCODE_WORKSPACE").map(PathBuf::from) {
-            candidates.push(env);
-        }
-        if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
-            candidates.push(saved);
-        }
-        let fallback = install.join("demo-workspace");
-        native_vscode_host::workspace_state::resolve(&candidates).unwrap_or(fallback)
+        let folder = if let Some(folder) = req.folders.first() {
+            if !folder.is_dir() {
+                let reason = if folder.exists() {
+                    "is not a folder"
+                } else {
+                    "does not exist"
+                };
+                eprintln!("workspace {reason}: {}", folder.display());
+                std::process::exit(2);
+            }
+            folder.clone()
+        } else {
+            // ponytail: CLI folder > VSCODE_WORKSPACE > last workspace > bundled demo.
+            // A stale path is skipped instead of leaving the host with no folder.
+            let mut candidates = Vec::new();
+            if let Some(env) = std::env::var_os("VSCODE_WORKSPACE").map(PathBuf::from) {
+                candidates.push(env);
+            }
+            if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
+                candidates.push(saved);
+            }
+            let fallback = install.join("demo-workspace");
+            native_vscode_host::workspace_state::resolve(&candidates).unwrap_or(fallback)
+        };
+        native_vscode_host::workspace::WorkspaceTarget::Folder(folder)
     };
+    let workspace = workspace_target.root().to_path_buf();
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
     let app_reference = reference.clone();
     perf_mark("P2 start-desktop");
-    let backend = Desktop::start(vendor, workspace.clone(), reference)?;
-    native_vscode_host::workspace_state::save(&state_vendor, &workspace);
+    let backend = Desktop::start_with_roots(
+        vendor,
+        workspace.clone(),
+        workspace_target.roots(),
+        reference,
+    )?;
+    let saved_target = workspace_target
+        .workspace_file()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| workspace.clone());
+    native_vscode_host::workspace_state::save(&state_vendor, &saved_target);
     // Files outside the workspace need an explicit grant before the file service
     // will serve them; only the requested files are granted.
     let authority = backend
