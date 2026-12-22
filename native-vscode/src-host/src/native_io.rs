@@ -797,96 +797,118 @@ impl NativeIo {
         };
         let entry = self.locked_at(root_index, path, matches!(op, Some("stat" | "readdir")))?;
         match op {
-            Some("stat") => {
-                let file = self.open_leaf(
-                    &entry.path,
-                    OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0),
-                )?;
-                let m = file.metadata()?;
-                let millis = |t: io::Result<_>| {
-                    t.ok()
-                        .and_then(|t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |t| t.as_millis())
-                };
-                Ok(
-                    json!({"type": if m.is_dir() {2} else {1}, "ctime": millis(m.created()), "mtime": millis(m.modified()), "size": m.len()}),
-                )
-            }
-            Some("readdir") => {
-                let _dir = self.open_leaf(&entry.path, OpenOptions::new().read(true))?;
-                if !_dir.metadata()?.is_dir() {
-                    return Err(io::ErrorKind::NotADirectory.into());
-                }
-                let mut entries = Vec::new();
-                for entry in fs::read_dir(&entry.path)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str().filter(|n| validate_name(n).is_ok()) else {
-                        continue;
-                    };
-                    match leaf_metadata(&entry.path()) {
-                        Ok(m) => entries.push(json!([name, if m.is_dir() { 2 } else { 1 }])),
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(json!(entries))
-            }
-            Some("mkdir") => match create_child(
-                entry.parent(),
-                entry.path.file_name().unwrap(),
-                SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-                FILE_DIRECTORY_FILE,
-            ) {
-                Ok(_) => Ok(json!(true)),
-                Err(e)
-                    if e.kind() == io::ErrorKind::AlreadyExists
-                        && leaf_metadata(&entry.path)?.is_dir() =>
-                {
-                    Ok(json!(false))
-                }
-                Err(e) => Err(e),
-            },
+            Some("stat") => self.stat_entry(&entry),
+            Some("readdir") => self.readdir_entry(&entry),
+            Some("mkdir") => self.mkdir_entry(&entry),
             Some("write") => Ok(json!(Self::write(
                 &entry,
                 bytes,
                 flag("create")?,
                 flag("overwrite")?
             )?)),
-            Some("rename") => {
-                let to = data["to"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
-                let dest_root = data["toRootIndex"]
-                    .as_u64()
-                    .map_or(root_index, |index| index as usize);
-                let dest = self.locked_at(dest_root, to, false)?;
-                let source = self.open_leaf(
-                    &entry.path,
-                    OpenOptions::new().access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0),
-                )?;
-                if root_index == dest_root && path == to {
-                    return Ok(json!(false));
-                }
-                match leaf_metadata(&dest.path) {
-                    Ok(_) => (),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e),
-                }
-                rename_handle(&source, &dest, flag("overwrite")?)?;
-                Ok(json!(true))
-            }
+            Some("rename") => self.rename_entry(root_index, path, &entry, data),
             Some("delete") => {
                 delete_locked(&entry.path, flag("recursive")?)?;
                 Ok(Value::Null)
             }
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
+    }
+
+    fn stat_entry(&self, entry: &LockedPath) -> io::Result<Value> {
+        let file = self.open_leaf(
+            &entry.path,
+            OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0),
+        )?;
+        let metadata = file.metadata()?;
+        let millis = |time: io::Result<_>| {
+            time.ok()
+                .and_then(|time: std::time::SystemTime| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_millis())
+        };
+        Ok(json!({
+            "type": if metadata.is_dir() { 2 } else { 1 },
+            "ctime": millis(metadata.created()),
+            "mtime": millis(metadata.modified()),
+            "size": metadata.len(),
+        }))
+    }
+
+    fn readdir_entry(&self, entry: &LockedPath) -> io::Result<Value> {
+        let directory = self.open_leaf(&entry.path, OpenOptions::new().read(true))?;
+        if !directory.metadata()?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let mut entries = Vec::new();
+        for child in fs::read_dir(&entry.path)? {
+            let child = child?;
+            let name = child.file_name();
+            let Some(name) = name.to_str().filter(|n| validate_name(n).is_ok()) else {
+                continue;
+            };
+            match leaf_metadata(&child.path()) {
+                Ok(metadata) => entries.push(json!([name, if metadata.is_dir() { 2 } else { 1 }])),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(json!(entries))
+    }
+
+    fn mkdir_entry(&self, entry: &LockedPath) -> io::Result<Value> {
+        match create_child(
+            entry.parent(),
+            entry.path.file_name().unwrap(),
+            SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            FILE_DIRECTORY_FILE,
+        ) {
+            Ok(_) => Ok(json!(true)),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && leaf_metadata(&entry.path)?.is_dir() =>
+            {
+                Ok(json!(false))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn rename_entry(
+        &self,
+        root_index: usize,
+        path: &str,
+        entry: &LockedPath,
+        data: &Value,
+    ) -> io::Result<Value> {
+        let to = data["to"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let dest_root = data["toRootIndex"]
+            .as_u64()
+            .map_or(root_index, |index| index as usize);
+        let dest = self.locked_at(dest_root, to, false)?;
+        let source = self.open_leaf(
+            &entry.path,
+            OpenOptions::new().access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0),
+        )?;
+        if root_index == dest_root && path == to {
+            return Ok(json!(false));
+        }
+        match leaf_metadata(&dest.path) {
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let overwrite = data["overwrite"]
+            .as_bool()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        rename_handle(&source, &dest, overwrite)?;
+        Ok(json!(true))
     }
 
     #[allow(clippy::too_many_arguments)] // ponytail: callbacks one per host feature; a struct when a ninth arrives

@@ -75,9 +75,14 @@ fn percent_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(byte);
+        // Read the escape from bytes: slicing a str at byte offsets would
+        // panic when a `%` is followed by a multi-byte character.
+        if bytes[index] == b'%' {
+            if let (Some(high), Some(low)) = (
+                bytes.get(index + 1).and_then(|byte| hex(*byte)),
+                bytes.get(index + 2).and_then(|byte| hex(*byte)),
+            ) {
+                out.push(high << 4 | low);
                 index += 3;
                 continue;
             }
@@ -86,6 +91,15 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The folders a workspace file names. Relative entries are resolved against
@@ -105,18 +119,20 @@ pub fn folders(file: &Path) -> io::Result<Vec<PathBuf>> {
                 eprintln!("skip unsupported workspace folder URI: {uri}");
                 continue;
             };
+            // A local file URI has an empty host (`file:///d:/work`); a named
+            // host is a UNC share, which this host does not serve.
+            if !rest.starts_with('/') {
+                eprintln!("skip unsupported workspace folder URI: {uri}");
+                continue;
+            }
+            // Decode first: the drive colon may be percent-encoded.
+            let decoded = percent_decode(rest);
             // `file:///d:/work` carries a rooted URI path, not a Windows path.
-            let bytes = rest.as_bytes();
-            let path = if bytes.len() > 2
-                && bytes[0] == b'/'
-                && bytes[1].is_ascii_alphabetic()
-                && bytes[2] == b':'
-            {
-                &rest[1..]
-            } else {
-                rest
+            let path = match decoded.as_bytes() {
+                [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &decoded[1..],
+                _ => decoded.as_str(),
             };
-            PathBuf::from(percent_decode(path))
+            PathBuf::from(path)
         } else {
             continue;
         };
@@ -235,7 +251,9 @@ fn remove_trailing_commas(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{folders, is_workspace_file, resolve, strip_jsonc, WorkspaceTarget};
+    use super::{
+        folders, is_workspace_file, percent_decode, resolve, strip_jsonc, WorkspaceTarget,
+    };
     use std::path::Path;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -253,6 +271,31 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&strip_jsonc(text)).unwrap();
         assert_eq!(value["a"], "x,}");
         assert_eq!(value["b"], serde_json::json!([1, 2]));
+    }
+
+    #[test]
+    fn percent_decoding_handles_multibyte_and_bad_escapes() {
+        assert_eq!(percent_decode("%E4%B8%AD"), "中");
+        // A literal % before a multi-byte character must not panic.
+        assert_eq!(percent_decode("%中"), "%中");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%2"), "%2");
+    }
+
+    #[test]
+    fn file_uri_folders_decode_the_drive_colon() {
+        let root = scratch("native-workspace-uri");
+        let folder = root.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = root.join("app.code-workspace");
+        let path = folder.to_string_lossy().replace(char::from(92), "/");
+        let uri = format!("file:///{}", path.replacen(char::from(58), "%3A", 1));
+        std::fs::write(&file, format!(r#"{{"folders":[{{"uri":"{uri}"}}]}}"#)).unwrap();
+        assert_eq!(
+            folders(&file).unwrap(),
+            vec![folder.canonicalize().unwrap()]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
