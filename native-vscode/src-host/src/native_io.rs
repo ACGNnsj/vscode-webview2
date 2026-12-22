@@ -81,6 +81,8 @@ pub struct NativeIo {
     roots: Arc<std::sync::RwLock<Vec<Arc<Root>>>>,
     /// One watcher per window and root, restarted when either list changes.
     watches: Arc<std::sync::Mutex<Vec<native_watch::Watch>>>,
+    /// Serializes root swaps, watcher restarts and window registration changes.
+    update: Arc<std::sync::Mutex<()>>,
     watch_changes: WatchCallbacks,
     watch_seq: Arc<std::sync::atomic::AtomicU64>,
     origin: String,
@@ -381,6 +383,7 @@ impl NativeIo {
         Ok(Self {
             roots: Arc::new(std::sync::RwLock::new(opened)),
             watches: Arc::new(std::sync::Mutex::new(Vec::new())),
+            update: Arc::new(std::sync::Mutex::new(())),
             watch_changes: Arc::new(std::sync::Mutex::new(Vec::new())),
             watch_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             origin,
@@ -421,16 +424,22 @@ impl NativeIo {
                 .map(|path| host_root(path))
                 .collect::<io::Result<Vec<_>>>()?,
         )?;
+        // The swap and the watcher restart are one step: a concurrent window
+        // attach or drop must not interleave with them.
+        let _update = self
+            .update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         *self
             .roots
             .write()
             .unwrap_or_else(|error| error.into_inner()) = opened;
-        self.start_watches();
+        self.restart_watches();
         Ok(())
     }
 
     /// (Re)starts one watcher per root with the registered change callback.
-    fn start_watches(&self) {
+    fn restart_watches(&self) {
         let callbacks = self
             .watch_changes
             .lock()
@@ -1019,9 +1028,24 @@ impl NativeIo {
                     .filter_map(|root| root["path"].as_str())
                     .map(PathBuf::from)
                     .collect();
-                // Opening the roots and restarting their watchers is slow disk
-                // work; the roots worker answers with native-io-roots-result.
-                roots_request(id.to_owned(), roots);
+                if roots.len() > 32 {
+                    // The worker enforces the cap too, but answer at once
+                    // instead of queueing work that cannot succeed.
+                    post(
+                        &sender,
+                        &json!({
+                            "kind": "native-io-roots-result",
+                            "channel": state.channel,
+                            "id": id,
+                            "ok": false,
+                        }),
+                    )?;
+                } else {
+                    // Opening the roots and restarting their watchers is slow
+                    // disk work; the roots worker answers with
+                    // native-io-roots-result.
+                    roots_request(id.to_owned(), roots);
+                }
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
@@ -1165,11 +1189,17 @@ impl NativeIo {
         let watch_id = self
             .watch_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.watch_changes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push((watch_id, Arc::new(changes)));
-        self.start_watches();
+        {
+            let _update = self
+                .update
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.watch_changes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((watch_id, Arc::new(changes)));
+            self.restart_watches();
+        }
         Ok(Registration {
             watch_id,
             core,
@@ -2287,12 +2317,19 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         // This window is gone; its watcher callbacks must not keep posting.
-        self.state
-            .watch_changes
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|(id, _)| *id != self.watch_id);
-        self.state.start_watches();
+        {
+            let _update = self
+                .state
+                .update
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.state
+                .watch_changes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|(id, _)| *id != self.watch_id);
+            self.state.restart_watches();
+        }
         for (_, control) in self
             .sessions
             .lock()

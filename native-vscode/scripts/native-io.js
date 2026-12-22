@@ -209,6 +209,9 @@
   // The extension host reports the live folder list; validate it before it
   // reaches both the router and the host.
   let pendingRoots = null;
+  // The host applies root lists in order, so send one at a time and keep only
+  // the latest waiting list: a stale answer must never desync the two tables.
+  let waitingRoots = null;
   const validateRoots = value => {
     if (!Array.isArray(value) || value.length > 32) return null;
     const next = [];
@@ -223,16 +226,22 @@
     }
     return next.length ? next : null;
   };
+  const sendRoots = () => {
+    if (pendingRoots || !waitingRoots) return;
+    // The router switches only after the host confirms this exact list, so a
+    // rejected update cannot leave the two sides disagreeing.
+    pendingRoots = { id: crypto.randomUUID(), roots: waitingRoots };
+    waitingRoots = null;
+    webview.postMessage(JSON.stringify(message('native-io-roots', {
+      id: pendingRoots.id,
+      roots: pendingRoots.roots.map(({ index, path }) => ({ index, path }))
+    })));
+  };
   const applyRoots = value => {
     const next = validateRoots(value);
     if (!next) return;
-    // The router switches only after the host confirms this exact list, so a
-    // rejected update cannot leave the two sides disagreeing.
-    pendingRoots = { id: crypto.randomUUID(), roots: next };
-    webview.postMessage(JSON.stringify(message('native-io-roots', {
-      id: pendingRoots.id,
-      roots: next.map(({ index, path }) => ({ index, path }))
-    })));
+    waitingRoots = next;
+    sendRoots();
   };
   const large = new Map();
   const pendingDrops = [];
@@ -276,13 +285,15 @@
     if (matches(data, 'native-io-save-file-result')) takeLarge(data.id)?.(data.resource, data.error);
     if (matches(data, 'native-io-secret-result')) takeLarge(data.id)?.(data, data.error);
     if (matches(data, 'native-io-roots-result')) {
-      // Only the answer to the latest request may change the router.
+      // Only the answer to the request in flight may change the router.
       if (!pendingRoots || data.id !== pendingRoots.id) return;
       if (data.ok) {
         roots.length = 0;
         roots.push(...pendingRoots.roots);
       }
       pendingRoots = null;
+      // A newer list may have arrived while this one was in flight.
+      sendRoots();
     }
     if (matches(data, 'native-io-drop')) {
       const drop = message('drop', { paths: data.paths || [], resources: data.resources || [], error: data.error, folderUri: workspaceRoot() });
