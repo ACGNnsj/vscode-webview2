@@ -158,10 +158,12 @@ fn notify() {
 }
 
 pub fn register(executable: &Path, data_root: &Path) -> io::Result<()> {
-    let file = command_line(executable, data_root, "\"%1\"");
+    // The stored command must not depend on the process that later runs it.
+    let data_root = std::path::absolute(data_root)?;
+    let file = command_line(executable, &data_root, "\"%1\"");
     // A doubled trailing backslash survives the CRT parsing of a drive root
     // (`"D:\"` would parse as `D:"`); a normal directory just gains one.
-    let folder = command_line(executable, data_root, "\"%V\\\\\"");
+    let folder = command_line(executable, &data_root, "\"%V\\\\\"");
     menu(
         &format!("Software\\Classes\\*\\shell\\{MENU}"),
         "Open with Native VS Code",
