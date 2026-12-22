@@ -1,0 +1,65 @@
+# 发版验收清单
+
+每次打 Release tag(触发 `.github/workflows/release.yml`)之前,按顺序跑完本清单。所有 UI 脚本共享同一个宿主窗口,必须串行;每个脚本的参数与环境变量见 `native-vscode/README.md` 的「验收」一节。
+
+## 0. 无 UI 的自动检查
+
+- [ ] `cargo fmt --manifest-path native-vscode/src-host/Cargo.toml -- --check`
+- [ ] `cargo clippy --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml --all-targets -- -D warnings`
+- [ ] `cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path native-vscode/src-host/Cargo.toml`
+- [ ] `node native-vscode/scripts/test-build-native.cjs`
+- [ ] `node native-vscode/scripts/test-package-release.cjs`
+- [ ] `node native-vscode/scripts/test-native-io.cjs`
+- [ ] `node native-vscode/scripts/test-update.cjs`
+- [ ] `node native-vscode/scripts/test-jupyter-zeromq.cjs`
+- [ ] `node native-vscode/scripts/test-terminal-host.cjs`
+- [ ] master 上的 integration lane(对固定上游 bundle 的完整构建)最近一次通过
+
+## 1. 构建与首启
+
+- [ ] `node native-vscode/scripts/build-native.cjs` 成功替换 `native-vscode/dist`
+- [ ] `node native-vscode/scripts/test-prepare-runtime.cjs --vendor native-vscode/dist` 通过
+- [ ] `node native-vscode/scripts/test-runtime-relocation.cjs` 通过
+- [ ] 解压/拷贝到干净目录,双击 `native-vscode.exe` 能启动,可写状态落在 EXE 同级 `.srv-data`
+- [ ] `launch.cmd` 首次运行联网安装 Prettier VSIX 成功;断网时控制台保留错误信息而不是一闪而过
+- [ ] 手工:在未装 WebView2 Runtime 的干净 Windows 10 上启动,出现带下载链接的弹窗而不是无响应
+
+## 2. 窗口与编辑器
+
+- [ ] 以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主,运行 `node native-vscode/scripts/test-window-chrome.cjs`:文件菜单、按钮布局、最大化/还原、重载状态、八处缩放命中区
+- [ ] 设置 `VSCODE_HOST_PID` 后运行 `test-window-chrome.cjs close`:未保存编辑下按钮/系统关闭可取消,还原后可真正关闭
+- [ ] 手工:拖动标题栏、双击最大化、四边缩放、多显示器不同 DPI 下重开窗口后位置/大小正确
+
+## 3. 工作区与文件通道
+
+先 `node native-vscode/scripts/test-native-workbench.cjs prepare` 创建一次性工作区,再以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主到该工作区:
+
+- [ ] `smoke`、`tabs`、`drop`、`openfile`
+- [ ] `workspace`(宿主只带文件夹参数启动,核对工作区 URI 并打开其中的文件)、`openfolder`(通过原生选择框切换文件夹)
+- [ ] 多根:用 `.code-workspace` 启动,手工确认每个根都出现在 Explorer,且各根内的文件能打开、修改并保存
+- [ ] 外部修改同步:`watch`(在窗口外改磁盘文件,编辑器跟随)
+- [ ] 大文件:`large`(50 MB 经 SharedBuffer 读入,字节数与磁盘一致)
+- [ ] `format`(装 Prettier 时)、`task`、`terminal`、`preview`、`reload`、`window`
+- [ ] `notebook`(可选:需 `VSCODE_NOTEBOOK_PYTHON` 与已装 Python/Jupyter 扩展)
+
+## 4. 扩展
+
+- [ ] `VSCODE_EXTENSION_INDEX=<数据根>/extensions/extensions.json node native-vscode/scripts/test-native-extensions.cjs smoke`(只在带扩展市场的产物上跑;自建 OSS 产物用下面的 install/uninstall/vsix 代替)
+- [ ] `test-native-extensions.cjs install <id>` / `uninstall <id>` / `version <id> <version>` 与 UI 一致
+- [ ] `test-native-activation.cjs`:Python、C++、Rust、Java、Notebook fixture 的十个扩展全部激活成功
+- [ ] `test-native-vsix.cjs <样本.vsix>`:真实命令面板与文件选择器安装、索引条目、重载后激活标记
+- [ ] 手工:中文语言包、GitLens、Python、TypeScript、Prettier 逐个安装 → 重启后保留 → 升级 → 卸载
+
+## 5. Shell 集成与协议
+
+- [ ] 非管理员 HKCU 下 `native-vscode.exe --register-shell`,资源管理器右键菜单出现;`--unregister-shell` 后注册表项与 `vscode` 协议完全清理
+- [ ] `vscode://file/<path>:<line>:<col>` 在已运行实例中打开到指定位置
+- [ ] `cargo test shell_integration`(随第 0 节)
+
+## 6. 发布产物
+
+- [ ] `node native-vscode/scripts/package-release.cjs` 成功
+- [ ] zip 内含 `LICENSE`、`LICENSE.txt`、`ThirdPartyNotices.txt`(测试已断言)
+- [ ] `release-manifest.json` 的 `gitCommit` 等于 tag 指向的提交,`upstream` 与 `runtime-manifest.json` 一致
+- [ ] Release notes 含 SHA-256、上游 pin 与 `docs/vscode-payload-license.md` 的许可说明
+- [ ] 把 zip 解压到干净目录,双击 `native-vscode.exe` 再启动一次

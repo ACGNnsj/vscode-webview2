@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - A `release` workflow builds the portable package on `v*` tags and publishes the zip with its manifest and SHA-256 to GitHub Releases.
+- A pre-release acceptance checklist (`docs/acceptance-checklist.md`) maps every automated suite and the remaining manual GUI checks to the release flow; the packager test now asserts the zip carries `LICENSE`, `LICENSE.txt` and `ThirdPartyNotices.txt`.
 
 ### Changed
 

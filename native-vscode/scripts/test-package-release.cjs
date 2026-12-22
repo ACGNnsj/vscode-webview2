@@ -87,6 +87,10 @@ async function main() {
     assert.ok(entries.every((entry) => !entry.includes('/prebuilds/linux-')), 'the zip carries linux prebuilds');
     assert.ok(entries.some((entry) => entry.endsWith('/prebuilds/win32-x64/conpty/conpty.node')), 'the zip lost the win32-x64 prebuild');
     assert.ok(entries.some((entry) => entry.endsWith('/xterm/dist/a.js')), 'the zip lost runtime files');
+    // The release notes point at these, so the archive itself must carry them.
+    for (const name of ['LICENSE', 'LICENSE.txt', 'ThirdPartyNotices.txt']) {
+      assert.ok(entries.includes(`./${name}`), `the zip lost ${name}`);
+    }
     console.log(JSON.stringify({ mode: 'package-release', zip: path.basename(result.zip), sha256: result.sha256, entries: entries.length }));
   } finally {
     await fs.rm(scratch, { recursive: true, force: true });
