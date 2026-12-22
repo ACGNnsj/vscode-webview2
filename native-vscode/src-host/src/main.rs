@@ -2253,6 +2253,70 @@ fn resolve_workspace_target(
     ))
 }
 
+/// Checks for a release in the background; startup stays silent either way.
+fn spawn_update_check(events: EventLoopProxy<AppEvent>, vendor: PathBuf, scripts: PathBuf) {
+    std::thread::spawn(move || {
+        // Startup stays silent: no update and a failed check are the same here.
+        if let Ok(Some(update)) =
+            native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION"))
+        {
+            let _ = events.send_event(AppEvent::Update(update));
+        }
+    });
+}
+
+/// Serves second-instance requests; every handoff is answered by the UI loop.
+fn spawn_control_listener(
+    listener: std::net::TcpListener,
+    token: std::sync::Arc<str>,
+    events: EventLoopProxy<AppEvent>,
+) {
+    std::thread::spawn(move || {
+        cli::serve_control(listener, &token, move |mode, text| {
+            // The grant must use the current backend, so the request goes
+            // through the event loop instead of a stale clone.
+            let Some(request) = cli::decode_request(&text) else {
+                return cli::ControlReply::Reject;
+            };
+            let (reply, answer) = std::sync::mpsc::channel();
+            if events
+                .send_event(AppEvent::CliHandoff(mode, request, reply))
+                .is_err()
+            {
+                return cli::ControlReply::Reject;
+            }
+            answer.recv().unwrap_or(cli::ControlReply::Reject)
+        });
+    });
+}
+
+/// A recent workspace file reopens as a workspace, not as its directory, but
+/// only when the command line names no target of its own.
+fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path) {
+    if req.workspace_file.is_some()
+        || !req.folders.is_empty()
+        || std::env::var_os("VSCODE_WORKSPACE").is_some()
+    {
+        return;
+    }
+    if let Some(saved) = native_vscode_host::workspace_state::load(vendor) {
+        if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
+            req.workspace_file = Some(saved);
+        }
+    }
+}
+
+/// The URL the first window opens: the workspace file or backend URL plus the
+/// CLI payload.
+fn initial_workbench_url(authority: &str, backend: &str, req: &cli::OpenRequest) -> String {
+    let payload = cli::launch_payload(authority, req);
+    let base = match &req.workspace_file {
+        Some(file) => cli::workspace_url(backend, authority, file),
+        None => backend.to_owned(),
+    };
+    cli::with_payload(&base, payload.as_deref())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Registry activation starts us without an environment, so the protocol
@@ -2293,18 +2357,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
-    // A recent workspace file reopens as a workspace, not as its directory,
-    // but only when the command line names no target of its own.
-    if req.workspace_file.is_none()
-        && req.folders.is_empty()
-        && std::env::var_os("VSCODE_WORKSPACE").is_none()
-    {
-        if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
-            if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
-                req.workspace_file = Some(saved);
-            }
-        }
-    }
+    restore_recent_workspace(&mut req, &vendor);
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
     let update_vendor = vendor.clone();
@@ -2355,53 +2408,18 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let port = listener.local_addr().ok()?.port();
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
-    let payload = cli::launch_payload(authority, &req);
-    let base = match &req.workspace_file {
-        Some(file) => cli::workspace_url(&backend.url, authority, file),
-        None => backend.url.clone(),
-    };
-    let initial_url = cli::with_payload(&base, payload.as_deref());
+    let initial_url = initial_workbench_url(authority, &backend.url, &req);
     eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
-    {
-        let proxy = events.clone();
-        let check_vendor = update_vendor.clone();
-        let check_scripts = update_scripts.clone();
-        std::thread::spawn(move || {
-            // Startup stays silent: no update and a failed check are the same here.
-            if let Ok(Some(update)) = native_vscode_host::update::check(
-                &check_vendor,
-                &check_scripts,
-                env!("CARGO_PKG_VERSION"),
-            ) {
-                let _ = proxy.send_event(AppEvent::Update(update));
-            }
-        });
-    }
-    {
-        if let Some(listener) = listener {
-            let token = control_token.clone();
-            let proxy = events.clone();
-            std::thread::spawn(move || {
-                cli::serve_control(listener, &token, move |mode, text| {
-                    // The grant must use the current backend, so the request
-                    // goes through the event loop instead of a stale clone.
-                    let Some(request) = cli::decode_request(&text) else {
-                        return cli::ControlReply::Reject;
-                    };
-                    let (reply, answer) = std::sync::mpsc::channel();
-                    if proxy
-                        .send_event(AppEvent::CliHandoff(mode, request, reply))
-                        .is_err()
-                    {
-                        return cli::ControlReply::Reject;
-                    }
-                    answer.recv().unwrap_or(cli::ControlReply::Reject)
-                });
-            });
-        }
+    spawn_update_check(
+        events.clone(),
+        update_vendor.clone(),
+        update_scripts.clone(),
+    );
+    if let Some(listener) = listener {
+        spawn_control_listener(listener, control_token.clone(), events.clone());
     }
     let update_state = native_vscode_host::data_root::state(&state_vendor);
     let initial_pending =
