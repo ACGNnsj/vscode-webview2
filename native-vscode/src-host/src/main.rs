@@ -1336,6 +1336,14 @@ impl App {
             Ok(webview) => webview,
             Err(error) => {
                 eprintln!("create WebView2: {error}");
+                // A double-clicked exe has no console; without this dialog a
+                // missing WebView2 runtime looks like nothing happened.
+                Self::show_message(
+                    "native-vscode",
+                    &format!(
+                        "The Workbench window could not be created:\n\n{error}\n\nIf the Microsoft Edge WebView2 Runtime is missing, install it from:\nhttps://developer.microsoft.com/microsoft-edge/webview2/"
+                    ),
+                );
                 return false;
             }
         };
@@ -1872,7 +1880,11 @@ impl ApplicationHandler<AppEvent> for App {
         self.refresh_monitors(event_loop);
         if self.pages.is_empty() {
             let url = self.initial_url.clone();
-            self.open(event_loop, &url);
+            // The failure already showed its dialog; without a window the
+            // event loop would idle forever, so leave instead.
+            if !self.open(event_loop, &url) {
+                event_loop.exit();
+            }
         }
     }
 
@@ -2081,8 +2093,231 @@ fn register_vscode_protocol(data_root: &Path) {
 }
 const DATA_ROOT_ENV: &str = "VSCODE_DATA";
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() {
     perf_init();
+    if let Err(error) = run() {
+        report_startup_error(error.as_ref());
+        std::process::exit(1);
+    }
+}
+
+/// A GUI launch has no console: a startup failure must reach the user as a
+/// native dialog, not only as stderr.
+fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
+    // A console or CI run still gets the text on stderr.
+    eprintln!("native-vscode failed to start: {error}");
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push('\n');
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    if text.to_lowercase().contains("webview2") {
+        text.push_str("\n\nInstall the Microsoft Edge WebView2 Runtime, then start native-vscode again:\nhttps://developer.microsoft.com/microsoft-edge/webview2/");
+    }
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "native-vscode"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+/// Runs `--register-shell` / `--unregister-shell`; true means the process is
+/// done and the caller must return.
+fn run_shell_registration(
+    args: &mut Vec<OsString>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--register-shell" || arg == "--unregister-shell")
+    else {
+        return Ok(false);
+    };
+    let register = args[index] == "--register-shell";
+    args.remove(index);
+    if !args.is_empty() {
+        eprintln!("--register-shell takes no other arguments\n{}", cli::USAGE);
+        std::process::exit(2);
+    }
+    let result = if register {
+        let runtime = runtime_root()?;
+        let install = install_root()?;
+        if std::env::var_os(DATA_ROOT_ENV).is_none() {
+            std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
+        }
+        let vendor = std::env::var_os("VSCODE_VENDOR")
+            .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+            .canonicalize()?;
+        let data_root = native_vscode_host::data_root::root(&vendor);
+        native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
+    } else {
+        // Unregistration must work even when the runtime payload is gone.
+        native_vscode_host::shell_integration::unregister()
+    };
+    if let Err(error) = result {
+        eprintln!("shell integration: {error}");
+        std::process::exit(1);
+    }
+    Ok(true)
+}
+
+/// Forwards the request to a running instance; true means this process is done.
+fn handoff_to_running(data_root: &Path, vendor: &Path, req: &cli::OpenRequest) -> bool {
+    let Some((port, _token, _)) = cli::read_rendezvous(data_root) else {
+        return false;
+    };
+    if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        return false;
+    }
+    // The official desktop reuses an open window unless `--new-window`
+    // is given (`forceNewWindow: args['new-window']` in the pinned
+    // upstream), so an unqualified second instance reuses the window.
+    let mode = if req.new_window {
+        cli::HandoffMode::New
+    } else {
+        cli::HandoffMode::Reuse
+    };
+    match cli::try_handoff(data_root, &cli::encode_request(req), mode, req.wait) {
+        cli::HandoffOutcome::Accepted => {
+            // A handed-off target still becomes the next startup's workspace.
+            if let Some(workspace) = &req.workspace_file {
+                native_vscode_host::workspace_state::save(vendor, workspace);
+            } else if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
+                native_vscode_host::workspace_state::save(vendor, folder);
+            }
+            true
+        }
+        // The live instance refused this request (for example, a
+        // folder switch is already in progress). A second host
+        // against the same profile cannot succeed, so report the
+        // refusal instead of falling back to startup.
+        cli::HandoffOutcome::Rejected => {
+            eprintln!("the running native-vscode instance refused this request");
+            std::process::exit(2);
+        }
+        cli::HandoffOutcome::Unavailable => false,
+    }
+}
+
+/// The workspace the command line selects: a workspace file, the first
+/// folder, or the usual fallback chain.
+fn resolve_workspace_target(
+    req: &cli::OpenRequest,
+    vendor: &Path,
+    install: &Path,
+) -> Result<native_vscode_host::workspace::WorkspaceTarget, Box<dyn std::error::Error + Send + Sync>>
+{
+    if let Some(file) = &req.workspace_file {
+        if !file.is_file() {
+            eprintln!("workspace file does not exist: {}", file.display());
+            std::process::exit(2);
+        }
+        return Ok(native_vscode_host::workspace::resolve(file)?);
+    }
+    let folder = if let Some(folder) = req.folders.first() {
+        if !folder.is_dir() {
+            let reason = if folder.exists() {
+                "is not a folder"
+            } else {
+                "does not exist"
+            };
+            eprintln!("workspace {reason}: {}", folder.display());
+            std::process::exit(2);
+        }
+        folder.clone()
+    } else {
+        // ponytail: CLI folder > VSCODE_WORKSPACE > last workspace > bundled demo.
+        // A stale path is skipped instead of leaving the host with no folder.
+        let mut candidates = Vec::new();
+        if let Some(env) = std::env::var_os("VSCODE_WORKSPACE").map(PathBuf::from) {
+            candidates.push(env);
+        }
+        if let Some(saved) = native_vscode_host::workspace_state::load(vendor) {
+            candidates.push(saved);
+        }
+        let fallback = install.join("demo-workspace");
+        native_vscode_host::workspace_state::resolve(&candidates).unwrap_or(fallback)
+    };
+    Ok(native_vscode_host::workspace::WorkspaceTarget::Folder(
+        folder,
+    ))
+}
+
+/// Checks for a release in the background; startup stays silent either way.
+fn spawn_update_check(events: EventLoopProxy<AppEvent>, vendor: PathBuf, scripts: PathBuf) {
+    std::thread::spawn(move || {
+        // Startup stays silent: no update and a failed check are the same here.
+        if let Ok(Some(update)) =
+            native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION"))
+        {
+            let _ = events.send_event(AppEvent::Update(update));
+        }
+    });
+}
+
+/// Serves second-instance requests; every handoff is answered by the UI loop.
+fn spawn_control_listener(
+    listener: std::net::TcpListener,
+    control_key: std::sync::Arc<str>,
+    events: EventLoopProxy<AppEvent>,
+) {
+    std::thread::spawn(move || {
+        cli::serve_control(listener, &control_key, move |mode, text| {
+            // The grant must use the current backend, so the request goes
+            // through the event loop instead of a stale clone.
+            let Some(request) = cli::decode_request(&text) else {
+                return cli::ControlReply::Reject;
+            };
+            let (reply, answer) = std::sync::mpsc::channel();
+            if events
+                .send_event(AppEvent::CliHandoff(mode, request, reply))
+                .is_err()
+            {
+                return cli::ControlReply::Reject;
+            }
+            answer.recv().unwrap_or(cli::ControlReply::Reject)
+        });
+    });
+}
+
+/// A recent workspace file reopens as a workspace, not as its directory, but
+/// only when the command line names no target of its own.
+fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path) {
+    if req.workspace_file.is_some()
+        || !req.folders.is_empty()
+        || std::env::var_os("VSCODE_WORKSPACE").is_some()
+    {
+        return;
+    }
+    if let Some(saved) = native_vscode_host::workspace_state::load(vendor) {
+        if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
+            req.workspace_file = Some(saved);
+        }
+    }
+}
+
+/// The URL the first window opens: the workspace file or backend URL plus the
+/// CLI payload.
+fn initial_workbench_url(authority: &str, backend: &str, req: &cli::OpenRequest) -> String {
+    let payload = cli::launch_payload(authority, req);
+    let base = match &req.workspace_file {
+        Some(file) => cli::workspace_url(backend, authority, file),
+        None => backend.to_owned(),
+    };
+    cli::with_payload(&base, payload.as_deref())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Registry activation starts us without an environment, so the protocol
     // command passes the data root as an argument instead of a `cmd /c set`.
@@ -2091,35 +2326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // Explorer integration is an explicit one-shot action: a portable copy
     // must never modify the registry just by starting.
-    if let Some(index) = args
-        .iter()
-        .position(|arg| arg == "--register-shell" || arg == "--unregister-shell")
-    {
-        let register = args[index] == "--register-shell";
-        args.remove(index);
-        if !args.is_empty() {
-            eprintln!("--register-shell takes no other arguments\n{}", cli::USAGE);
-            std::process::exit(2);
-        }
-        let result = if register {
-            let runtime = runtime_root()?;
-            let install = install_root()?;
-            if std::env::var_os(DATA_ROOT_ENV).is_none() {
-                std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
-            }
-            let vendor = std::env::var_os("VSCODE_VENDOR")
-                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
-                .canonicalize()?;
-            let data_root = native_vscode_host::data_root::root(&vendor);
-            native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
-        } else {
-            // Unregistration must work even when the runtime payload is gone.
-            native_vscode_host::shell_integration::unregister()
-        };
-        if let Err(error) = result {
-            eprintln!("shell integration: {error}");
-            std::process::exit(1);
-        }
+    if run_shell_registration(&mut args)? {
         return Ok(());
     }
     let command = match parse_command(&args) {
@@ -2150,90 +2357,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
-    // A recent workspace file reopens as a workspace, not as its directory,
-    // but only when the command line names no target of its own.
-    if req.workspace_file.is_none()
-        && req.folders.is_empty()
-        && std::env::var_os("VSCODE_WORKSPACE").is_none()
-    {
-        if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
-            if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
-                req.workspace_file = Some(saved);
-            }
-        }
-    }
+    restore_recent_workspace(&mut req, &vendor);
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
     let update_vendor = vendor.clone();
     let update_scripts = runtime.join("scripts");
     let data_root = native_vscode_host::data_root::root(&vendor);
     // Second instance: hand the request to the first one and exit cleanly.
-    if let Some((port, _token, _)) = cli::read_rendezvous(&data_root) {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            // The official desktop reuses an open window unless `--new-window`
-            // is given (`forceNewWindow: args['new-window']` in the pinned
-            // upstream), so an unqualified second instance reuses the window.
-            let mode = if req.new_window {
-                cli::HandoffMode::New
-            } else {
-                cli::HandoffMode::Reuse
-            };
-            match cli::try_handoff(&data_root, &cli::encode_request(&req), mode, req.wait) {
-                cli::HandoffOutcome::Accepted => {
-                    // A handed-off target still becomes the next startup's workspace.
-                    if let Some(workspace) = &req.workspace_file {
-                        native_vscode_host::workspace_state::save(&vendor, workspace);
-                    } else if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
-                        native_vscode_host::workspace_state::save(&vendor, folder);
-                    }
-                    return Ok(());
-                }
-                // The live instance refused this request (for example, a
-                // folder switch is already in progress). A second host
-                // against the same profile cannot succeed, so report the
-                // refusal instead of falling back to startup.
-                cli::HandoffOutcome::Rejected => {
-                    eprintln!("the running native-vscode instance refused this request");
-                    std::process::exit(2);
-                }
-                cli::HandoffOutcome::Unavailable => {}
-            }
-        }
+    if handoff_to_running(&data_root, &vendor, &req) {
+        return Ok(());
     }
     register_vscode_protocol(&data_root);
-    let workspace_target = if let Some(file) = &req.workspace_file {
-        if !file.is_file() {
-            eprintln!("workspace file does not exist: {}", file.display());
-            std::process::exit(2);
-        }
-        native_vscode_host::workspace::resolve(file)?
-    } else {
-        let folder = if let Some(folder) = req.folders.first() {
-            if !folder.is_dir() {
-                let reason = if folder.exists() {
-                    "is not a folder"
-                } else {
-                    "does not exist"
-                };
-                eprintln!("workspace {reason}: {}", folder.display());
-                std::process::exit(2);
-            }
-            folder.clone()
-        } else {
-            // ponytail: CLI folder > VSCODE_WORKSPACE > last workspace > bundled demo.
-            // A stale path is skipped instead of leaving the host with no folder.
-            let mut candidates = Vec::new();
-            if let Some(env) = std::env::var_os("VSCODE_WORKSPACE").map(PathBuf::from) {
-                candidates.push(env);
-            }
-            if let Some(saved) = native_vscode_host::workspace_state::load(&vendor) {
-                candidates.push(saved);
-            }
-            let fallback = install.join("demo-workspace");
-            native_vscode_host::workspace_state::resolve(&candidates).unwrap_or(fallback)
-        };
-        native_vscode_host::workspace::WorkspaceTarget::Folder(folder)
-    };
+    let workspace_target = resolve_workspace_target(&req, &vendor, &install)?;
     let workspace = workspace_target.root().to_path_buf();
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
@@ -2273,53 +2408,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let port = listener.local_addr().ok()?.port();
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
-    let payload = cli::launch_payload(authority, &req);
-    let base = match &req.workspace_file {
-        Some(file) => cli::workspace_url(&backend.url, authority, file),
-        None => backend.url.clone(),
-    };
-    let initial_url = cli::with_payload(&base, payload.as_deref());
+    let initial_url = initial_workbench_url(authority, &backend.url, &req);
     eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
-    {
-        let proxy = events.clone();
-        let check_vendor = update_vendor.clone();
-        let check_scripts = update_scripts.clone();
-        std::thread::spawn(move || {
-            // Startup stays silent: no update and a failed check are the same here.
-            if let Ok(Some(update)) = native_vscode_host::update::check(
-                &check_vendor,
-                &check_scripts,
-                env!("CARGO_PKG_VERSION"),
-            ) {
-                let _ = proxy.send_event(AppEvent::Update(update));
-            }
-        });
-    }
-    {
-        if let Some(listener) = listener {
-            let token = control_token.clone();
-            let proxy = events.clone();
-            std::thread::spawn(move || {
-                cli::serve_control(listener, &token, move |mode, text| {
-                    // The grant must use the current backend, so the request
-                    // goes through the event loop instead of a stale clone.
-                    let Some(request) = cli::decode_request(&text) else {
-                        return cli::ControlReply::Reject;
-                    };
-                    let (reply, answer) = std::sync::mpsc::channel();
-                    if proxy
-                        .send_event(AppEvent::CliHandoff(mode, request, reply))
-                        .is_err()
-                    {
-                        return cli::ControlReply::Reject;
-                    }
-                    answer.recv().unwrap_or(cli::ControlReply::Reject)
-                });
-            });
-        }
+    spawn_update_check(
+        events.clone(),
+        update_vendor.clone(),
+        update_scripts.clone(),
+    );
+    if let Some(listener) = listener {
+        spawn_control_listener(listener, control_token.clone(), events.clone());
     }
     let update_state = native_vscode_host::data_root::state(&state_vendor);
     let initial_pending =
