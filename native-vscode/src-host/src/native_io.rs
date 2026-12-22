@@ -1196,14 +1196,19 @@ impl NativeIo {
         sender: ICoreWebView2,
         data: Value,
     ) -> windows::core::Result<()> {
-        let value = match state.drop_uris(&data["uris"]) {
-            Ok((paths, resources)) => {
-                json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources})
-            }
-            Err(error) => {
-                json!({"kind": "native-io-drop", "channel": state.channel, "paths": [], "resources": [], "error": error})
-            }
+        let (paths, resources, error) = match state.drop_uris(&data["uris"]) {
+            Ok((paths, resources)) => (paths, resources, None),
+            Err(error) => (Vec::new(), Vec::new(), Some(error)),
         };
+        let mut value = json!({
+            "kind": "native-io-drop",
+            "channel": state.channel,
+            "paths": paths,
+            "resources": resources
+        });
+        if let Some(error) = error {
+            value["error"] = error.into();
+        }
         post(&sender, &value)?;
 
         Ok(())

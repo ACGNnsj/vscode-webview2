@@ -119,7 +119,7 @@
         const detail = String(data.message || '');
         if (state === 'checking') void vscode.window.showInformationMessage('Checking for native-vscode updates\u2026');
         else if (state === 'downloading') void vscode.window.showInformationMessage('Downloading native-vscode ' + version + '\u2026');
-        else if (state === 'staging') void vscode.window.showInformationMessage('Preparing to install native-vscode ' + version + '\u2026');
+        else if (state === 'staging') vscode.window.showInformationMessage(`Preparing to install native-vscode ${version}\u2026`).then(() => undefined, () => undefined);
         else if (state === 'up-to-date') void vscode.window.showInformationMessage('native-vscode is up to date.');
         else if (state === 'downloaded') {
           if (data.canApply) {
