@@ -2268,11 +2268,11 @@ fn spawn_update_check(events: EventLoopProxy<AppEvent>, vendor: PathBuf, scripts
 /// Serves second-instance requests; every handoff is answered by the UI loop.
 fn spawn_control_listener(
     listener: std::net::TcpListener,
-    token: std::sync::Arc<str>,
+    control_key: std::sync::Arc<str>,
     events: EventLoopProxy<AppEvent>,
 ) {
     std::thread::spawn(move || {
-        cli::serve_control(listener, &token, move |mode, text| {
+        cli::serve_control(listener, &control_key, move |mode, text| {
             // The grant must use the current backend, so the request goes
             // through the event loop instead of a stale clone.
             let Some(request) = cli::decode_request(&text) else {
