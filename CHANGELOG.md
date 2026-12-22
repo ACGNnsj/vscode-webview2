@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.28] - 2026-12-23
+
 ### Added
 
 - A `release` workflow builds the portable package on `v*` tags and publishes the zip with its manifest and SHA-256 to GitHub Releases.
@@ -18,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Workbench is patched at build time: the runtime string rewrites of the minified bundle became source patches in `native-vscode/patches/vscode`, applied by `build-native.cjs`; the workspace provider is the last one (`0007`), so the host serves the bundle unchanged and rejects vendor bundles without the patch markers (#188).
 - Root-table rebuilds for the native file service run on a serialized worker instead of the WebView2 message thread, and `user_event` plus the CLI handoff were split into smaller handlers (#189).
 - The README quick start now leads with the Release download instead of a source build, and `launch.cmd` keeps its console open with a hint when the first-run runtime preparation fails.
+- The Workbench bundle is read and validated on a blocking worker, so the marker check never runs on the async runtime.
 
 ## [0.3.27] - 2026-12-15
 

@@ -497,30 +497,36 @@ async fn serve_built_asset(
         let cached = match cached {
             Some(cached) => cached,
             None => {
-                // The bundle is 25 MB; read it off the async runtime and keep
-                // it cached for the rest of the process.
+                // The bundle is 25 MB; read and check it off the async runtime
+                // and keep it cached for the rest of the process.
                 let read = tokio::task::spawn_blocking(move || -> Result<Bytes, ErrorBox> {
-                    Ok(Bytes::from(fs::read(&file)?))
+                    let body = Bytes::from(fs::read(&file)?);
+                    // Every native adaptation is a build-time source patch now;
+                    // a vendor bundle without them would silently lose the
+                    // native dialogs, profiles, signer and workspace provider.
+                    if !patched_bundle(&body) {
+                        return Err("vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs".into());
+                    }
+                    Ok(body)
                 })
                 .await;
                 let body = match read {
                     Ok(Ok(body)) => body,
-                    _ => {
+                    Ok(Err(error)) => {
+                        eprintln!("Workbench bundle rejected: {error}");
                         return reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "Workbench bundle unavailable",
-                        )
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("Workbench bundle read failed: {error}");
+                        return reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Workbench bundle unavailable",
+                        );
                     }
                 };
-                // Every native adaptation is a build-time source patch now; a
-                // vendor bundle without them would silently lose the native
-                // dialogs, profiles, signer and workspace provider.
-                if !patched_bundle(&body) {
-                    return reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs",
-                    );
-                }
                 let etag = format!("\"{:x}\"", Sha256::digest(&body));
                 let mut cache = bundle_cache()
                     .lock()
