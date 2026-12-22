@@ -935,7 +935,7 @@ impl NativeIo {
         open_folder: impl Fn(String, Value) + Send + 'static,
         secret: impl Fn(String, Value) + Send + 'static,
         wait: impl Fn(String) + Send + 'static,
-        roots_request: impl Fn(Vec<PathBuf>) -> bool + Send + 'static,
+        roots_request: impl Fn(String, Vec<PathBuf>) + Send + 'static,
         save_request: impl Fn(String, Value) + Send + 'static,
         changes: impl Fn(Vec<(u32, String, u8)>, std::sync::mpsc::Sender<()>) -> bool
             + Send
@@ -1019,18 +1019,9 @@ impl NativeIo {
                     .filter_map(|root| root["path"].as_str())
                     .map(PathBuf::from)
                     .collect();
-                // The page only switches its router after this answer: a
-                // rejected root list must not leave the two sides disagreeing.
-                let ok = roots.len() <= 32 && roots_request(roots);
-                post(
-                    &sender,
-                    &json!({
-                        "kind": "native-io-roots-result",
-                        "channel": state.channel,
-                        "id": id,
-                        "ok": ok,
-                    }),
-                )?;
+                // Opening the roots and restarting their watchers is slow disk
+                // work; the roots worker answers with native-io-roots-result.
+                roots_request(id.to_owned(), roots);
             } else if kind == "native-io-update-download" {
                 update_request("download".to_owned());
             } else if kind == "native-io-update-check" {
@@ -2134,6 +2125,17 @@ impl Registration {
             reply["error"] = error.into();
         }
         post(&self.core, &reply)
+    }
+
+    /// Answers a `native-io-roots` request from the roots worker.
+    pub fn answer_roots(&self, id: &str, ok: bool) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        post(
+            &self.core,
+            &json!({"kind":"native-io-roots-result","channel":self.state.channel,"id":id,"ok":ok}),
+        )
     }
 
     pub fn deliver_changes(&self, changes: Vec<(u32, String, u8)>) -> windows::core::Result<()> {

@@ -126,6 +126,7 @@ enum AppEvent {
         Option<Vec<String>>,
         Option<String>,
     ),
+    RootsDone(WindowId, String, bool),
     FilesChanged(
         WindowId,
         Vec<(u32, String, u8)>,
@@ -197,6 +198,43 @@ fn secret_queue(
                     events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
                 {
                     eprintln!("queue secret result: {error}");
+                }
+            }
+        });
+        sender
+    })
+}
+
+/// Rebuilding the served roots opens every directory and restarts its
+/// watchers, so it runs here instead of the WebView2 message thread. Jobs are
+/// serialized: two root lists must never interleave their handles.
+struct RootsJob {
+    native_io: NativeIo,
+    id: WindowId,
+    request: String,
+    roots: Vec<PathBuf>,
+}
+
+fn roots_queue(events: EventLoopProxy<AppEvent>) -> &'static std::sync::mpsc::Sender<RootsJob> {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<RootsJob>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<RootsJob>();
+        std::thread::spawn(move || {
+            for RootsJob {
+                native_io,
+                id,
+                request,
+                roots,
+            } in receiver
+            {
+                let result = native_io.set_roots(&roots);
+                if let Err(error) = &result {
+                    eprintln!("roots update rejected: {error}");
+                }
+                let ok = result.is_ok();
+                if let Err(error) = events.send_event(AppEvent::RootsDone(id, request, ok)) {
+                    eprintln!("queue roots result: {error}");
                 }
             }
         });
@@ -736,7 +774,21 @@ impl App {
             },
             {
                 let native_io = self.backend.native_io.clone();
-                move |roots| native_io.set_roots(&roots).is_ok()
+                let events = self.events.clone();
+                move |request, roots| {
+                    let job = RootsJob {
+                        native_io: native_io.clone(),
+                        id,
+                        request,
+                        roots,
+                    };
+                    if let Err(error) = roots_queue(events.clone()).send(job) {
+                        // The worker is gone; still answer so the page is not
+                        // left waiting on a root list that will never apply.
+                        let job = error.0;
+                        let _ = events.send_event(AppEvent::RootsDone(job.id, job.request, false));
+                    }
+                }
             },
             {
                 let events = self.events.clone();
@@ -1225,6 +1277,13 @@ impl ApplicationHandler<AppEvent> for App {
                         error.as_deref(),
                     ) {
                         eprintln!("answer secret request: {error}");
+                    }
+                }
+            }
+            AppEvent::RootsDone(id, request, ok) => {
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.native_io.answer_roots(&request, ok) {
+                        eprintln!("answer roots request: {error}");
                     }
                 }
             }
