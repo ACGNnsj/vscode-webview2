@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -20,6 +20,9 @@ const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenRequest {
     pub folders: Vec<PathBuf>,
+    /// A `.code-workspace` file: the backend roots at its directory and the
+    /// Workbench opens every folder named inside it.
+    pub workspace_file: Option<PathBuf>,
     pub files: Vec<PathBuf>,
     pub goto: Option<String>,
     pub diff: Option<(PathBuf, PathBuf)>,
@@ -36,72 +39,18 @@ pub enum LaunchArgs {
 }
 
 /// Parse the host command line. Positional paths are classified by `is_dir()`:
-/// directories become workspaces, files become payload `openFile` entries.
+/// directories become workspaces, `.code-workspace` files open as multi-root
+/// workspaces, and other files become payload `openFile` entries.
 pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
-    let mut req = OpenRequest {
-        folders: vec![],
-        files: vec![],
-        goto: None,
-        diff: None,
-        profile: None,
-        wait: false,
-        new_window: false,
-        reuse_window: false,
-    };
+    let mut req = OpenRequest::default();
     let mut i = 0;
     while i < args.len() {
         let text = args[i].to_string_lossy();
         match text.as_ref() {
             "--help" | "-h" => return Ok(LaunchArgs::Help),
-            "-g" | "--goto" => {
-                let value = args.get(i + 1).map(|v| v.to_string_lossy());
-                // A flag is never a valid operand: report the missing value and
-                // leave the flag in place so option validation can reject it.
-                match value.as_deref() {
-                    Some(v) if v.starts_with(char::from(45)) => {
-                        return Err(format!("--goto needs a value\n{USAGE}"));
-                    }
-                    None => {
-                        return Err(format!("--goto needs a value\n{USAGE}"));
-                    }
-                    _ => {}
-                }
-                if req.goto.is_some() {
-                    return Err(format!("--goto specified more than once\n{USAGE}"));
-                }
-                req.goto = Some(value.unwrap().into_owned());
-                i += 1;
-            }
-            "-d" | "--diff" => {
-                let operand = |index: usize| -> Option<PathBuf> {
-                    let value = args.get(index)?.to_string_lossy();
-                    (!value.is_empty() && !value.starts_with(char::from(45)))
-                        .then(|| PathBuf::from(value.as_ref()))
-                };
-                match (operand(i + 1), operand(i + 2)) {
-                    (Some(left), Some(right)) => {
-                        if req.diff.is_some() {
-                            return Err(format!("--diff specified more than once\n{USAGE}"));
-                        }
-                        req.diff = Some((left, right));
-                        i += 2;
-                    }
-                    _ => return Err(format!("--diff needs two files\n{USAGE}")),
-                }
-            }
-            "--profile" => {
-                let value = args.get(i + 1).map(|value| value.to_string_lossy());
-                match value {
-                    Some(value) if !value.is_empty() && !value.starts_with(char::from(45)) => {
-                        if req.profile.is_some() {
-                            return Err(format!("--profile specified more than once\n{USAGE}"));
-                        }
-                        req.profile = Some(value.into_owned());
-                        i += 1;
-                    }
-                    _ => return Err(format!("--profile needs a value\n{USAGE}")),
-                }
-            }
+            "-g" | "--goto" => i += parse_goto(args, i, &mut req)?,
+            "-d" | "--diff" => i += parse_diff(args, i, &mut req)?,
+            "--profile" => i += parse_profile(args, i, &mut req)?,
             "--wait" | "-w" => req.wait = true,
             "--new-window" | "-n" => req.new_window = true,
             "--reuse-window" | "-r" => req.reuse_window = true,
@@ -112,33 +61,103 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 .get(..9)
                 .is_some_and(|p| p.eq_ignore_ascii_case("vscode://")) =>
             {
-                match vscode_url_request(&text) {
-                    Some((path, goto)) => {
-                        if goto.is_some() && req.goto.is_some() {
-                            return Err(format!("--goto specified more than once\n{USAGE}"));
-                        }
-                        if goto.is_some() {
-                            req.goto = goto;
-                        }
-                        req.files.push(path);
-                    }
-                    None => return Err(format!("invalid vscode:// URL: {text}\n{USAGE}")),
-                }
+                parse_vscode_url(&text, &mut req)?
             }
             _ if text.starts_with(char::from(45)) => {
                 return Err(format!("unknown option: {text}\n{USAGE}"))
             }
-            _ => {
-                let path = PathBuf::from(&args[i]);
-                if path.is_dir() {
-                    req.folders.push(path);
-                } else {
-                    req.files.push(path);
-                }
-            }
+            _ => classify_path(&mut req, &args[i])?,
         }
         i += 1;
     }
+    validate_request(&req)?;
+    Ok(LaunchArgs::Open(req))
+}
+
+/// The next argument, when it is a real operand rather than a flag.
+fn operand(args: &[std::ffi::OsString], index: usize) -> Option<String> {
+    let value = args.get(index)?.to_string_lossy();
+    (!value.is_empty() && !value.starts_with(char::from(45))).then(|| value.into_owned())
+}
+
+fn parse_goto(
+    args: &[std::ffi::OsString],
+    index: usize,
+    req: &mut OpenRequest,
+) -> Result<usize, String> {
+    let Some(value) = operand(args, index + 1) else {
+        return Err(format!("--goto needs a value\n{USAGE}"));
+    };
+    if req.goto.is_some() {
+        return Err(format!("--goto specified more than once\n{USAGE}"));
+    }
+    req.goto = Some(value);
+    Ok(1)
+}
+
+fn parse_diff(
+    args: &[std::ffi::OsString],
+    index: usize,
+    req: &mut OpenRequest,
+) -> Result<usize, String> {
+    let (Some(left), Some(right)) = (operand(args, index + 1), operand(args, index + 2)) else {
+        return Err(format!("--diff needs two files\n{USAGE}"));
+    };
+    if req.diff.is_some() {
+        return Err(format!("--diff specified more than once\n{USAGE}"));
+    }
+    req.diff = Some((PathBuf::from(left), PathBuf::from(right)));
+    Ok(2)
+}
+
+fn parse_profile(
+    args: &[std::ffi::OsString],
+    index: usize,
+    req: &mut OpenRequest,
+) -> Result<usize, String> {
+    let Some(value) = operand(args, index + 1) else {
+        return Err(format!("--profile needs a value\n{USAGE}"));
+    };
+    if req.profile.is_some() {
+        return Err(format!("--profile specified more than once\n{USAGE}"));
+    }
+    req.profile = Some(value);
+    Ok(1)
+}
+
+fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
+    let Some((path, goto)) = vscode_url_request(text) else {
+        return Err(format!("invalid vscode:// URL: {text}\n{USAGE}"));
+    };
+    if goto.is_some() && req.goto.is_some() {
+        return Err(format!("--goto specified more than once\n{USAGE}"));
+    }
+    if goto.is_some() {
+        req.goto = goto;
+    }
+    req.files.push(path);
+    Ok(())
+}
+
+fn classify_path(req: &mut OpenRequest, arg: &std::ffi::OsString) -> Result<(), String> {
+    let path = PathBuf::from(arg);
+    if path.is_dir() {
+        req.folders.push(path);
+    } else if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("code-workspace"))
+    {
+        if req.workspace_file.is_some() {
+            return Err(format!("only one workspace file can open\n{USAGE}"));
+        }
+        req.workspace_file = Some(path);
+    } else {
+        req.files.push(path);
+    }
+    Ok(())
+}
+
+fn validate_request(req: &OpenRequest) -> Result<(), String> {
     if req.diff.is_some() && req.goto.is_some() {
         return Err(format!("--diff and --goto are exclusive\n{USAGE}"));
     }
@@ -152,7 +171,7 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--new-window and --reuse-window are exclusive\n{USAGE}"
         ));
     }
-    Ok(LaunchArgs::Open(req))
+    Ok(())
 }
 
 /// Protocol activation (`vscode://` from the registry) carries no environment,
@@ -189,6 +208,9 @@ pub fn resolve_request_paths(request: &mut OpenRequest) -> Result<(), String> {
         .iter()
         .map(|p| resolve_cli_path(p))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(file) = &request.workspace_file {
+        request.workspace_file = Some(resolve_cli_path(file)?);
+    }
     if let Some((left, right)) = &request.diff {
         request.diff = Some((resolve_cli_path(left)?, resolve_cli_path(right)?));
     }
@@ -379,13 +401,34 @@ pub fn launch_payload(authority: &str, request: &OpenRequest) -> Option<String> 
 /// Append the encoded official payload query to the Workbench base URL.
 pub fn with_payload(base: &str, payload: Option<&str>) -> String {
     match payload {
-        Some(p) => format!(
-            "{}?payload={}",
-            base.trim_end_matches(char::from(63)),
-            url_encode(p)
-        ),
+        Some(p) => {
+            let base = base.trim_end_matches(char::from(63));
+            format!("{base}{}payload={}", query_separator(base), url_encode(p))
+        }
         None => base.to_owned(),
     }
+}
+
+/// `?` unless the URL already has a query, decided after any trailing `?` is
+/// trimmed so a bare question mark does not swallow the first parameter.
+fn query_separator(base: &str) -> char {
+    if base.contains(char::from(63)) {
+        char::from(38)
+    } else {
+        char::from(63)
+    }
+}
+
+/// A Workbench URL that opens a `.code-workspace` file, which in turn names
+/// every folder of the multi-root workspace.
+pub fn workspace_url(base: &str, authority: &str, file: &Path) -> String {
+    let uri = remote_uri(authority, file);
+    let base = base.trim_end_matches(char::from(63));
+    format!(
+        "{base}{}workspace={}",
+        query_separator(base),
+        url_encode(&uri)
+    )
 }
 
 /// The path form the Workbench uses for a remote document (`/d:/work/a.rs`),
@@ -716,6 +759,7 @@ fn read_control_frame(stream: &mut TcpStream) -> Option<String> {
 pub fn encode_request(req: &OpenRequest) -> String {
     serde_json::json!({
         "folders": req.folders.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "workspace_file": req.workspace_file.as_ref().map(|p| p.to_string_lossy()),
         "files": req.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "goto": req.goto,
         "diff": req.diff.as_ref().map(|(left, right)| vec![
@@ -745,6 +789,7 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
     };
     Some(OpenRequest {
         folders: strings("folders"),
+        workspace_file: v["workspace_file"].as_str().map(PathBuf::from),
         files: strings("files"),
         goto: v["goto"].as_str().map(|s| s.to_owned()),
         diff: v["diff"].as_array().and_then(|pair| {
@@ -923,6 +968,7 @@ mod tests {
     fn empty_request() -> OpenRequest {
         OpenRequest {
             folders: vec![],
+            workspace_file: None,
             files: vec![],
             goto: None,
             diff: None,
@@ -1046,7 +1092,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut buf = [0u8; 2];
-        assert_eq!(client.read(&mut buf).unwrap(), 2);
+        client.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ok");
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(server);
@@ -1066,7 +1112,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut buf = [0u8; 2];
-        assert_eq!(client.read(&mut buf).unwrap(), 2);
+        client.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"no");
         drop(server);
     }
@@ -1171,6 +1217,26 @@ mod tests {
         assert_eq!(v[1][1], "vscode-remote://localhost:51789/c:/b.rs");
         assert_eq!(v[2][0], "profile");
         assert_eq!(v[2][1], "work");
+    }
+
+    #[test]
+    fn workspace_files_are_classified_and_url_encoded() {
+        let args = [std::ffi::OsString::from("D:/work/app.code-workspace")];
+        match parse_args(&args) {
+            Ok(LaunchArgs::Open(req)) => assert_eq!(
+                req.workspace_file,
+                Some(PathBuf::from("D:/work/app.code-workspace"))
+            ),
+            _ => panic!("expected a workspace request"),
+        }
+        assert_eq!(
+            workspace_url(
+                "http://localhost:51789/",
+                "localhost:51789",
+                Path::new("D:/app.code-workspace")
+            ),
+            "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp.code-workspace"
+        );
     }
 
     #[test]

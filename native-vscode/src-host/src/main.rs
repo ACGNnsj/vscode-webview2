@@ -237,6 +237,8 @@ struct PendingSwitch {
     handoff: Option<cli::OpenRequest>,
     /// Wait marker the launcher is blocked on, released when the editor closes.
     wait_id: Option<String>,
+    /// Workspace file named by `open_url`, kept when companion files arrive.
+    workspace_file: Option<PathBuf>,
     gen: u64,
 }
 
@@ -851,6 +853,9 @@ impl App {
         fallbacks.push(self.install.join("demo-workspace"));
         let olds: HashSet<WindowId> = self.pages.keys().copied().collect();
         self.switch_seq += 1;
+        let workspace_file = open_url
+            .as_deref()
+            .and_then(|url| Self::workspace_from_open_url(url, &self.backend.url));
         // A switch replacing another one discards its pending work: release a
         // launcher blocked on it instead of leaving it waiting forever.
         if let Some(wait_id) = self
@@ -869,6 +874,7 @@ impl App {
             open_url,
             handoff: None,
             wait_id: None,
+            workspace_file,
             gen: self.switch_seq,
         };
         // The window cap is rechecked when the replacement opens; closing
@@ -929,7 +935,17 @@ impl App {
                     .trim_end_matches(char::from(47));
                 grant_request_files(&self.backend.native_io, handoff, authority);
                 let payload = cli::launch_payload(authority, handoff);
-                cli::with_payload(&self.backend.url, payload.as_deref())
+                // A pending workspace navigation stays the target when the
+                // handoff only adds companion files.
+                let workspace_file = handoff
+                    .workspace_file
+                    .clone()
+                    .or_else(|| pending.workspace_file.clone());
+                let base = match &workspace_file {
+                    Some(file) => cli::workspace_url(&self.backend.url, authority, file),
+                    None => self.backend.url.clone(),
+                };
+                cli::with_payload(&base, payload.as_deref())
             } else {
                 pending
                     .open_url
@@ -1029,9 +1045,10 @@ impl App {
         );
     }
 
-    /// The workspace a window URL opens, if it opens one: folder and workspace
-    /// URLs carry it percent-encoded in the query, plain window URLs carry none.
-    fn folder_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
+    /// The target a window URL opens: `(is_workspace, path)`. Folder and
+    /// workspace URLs carry it percent-encoded in the query, plain window
+    /// URLs carry none.
+    fn open_url_target(url: &str, backend_url: &str) -> Option<(bool, PathBuf)> {
         let authority = backend_url
             .trim_start_matches("http://")
             .trim_end_matches(char::from(47));
@@ -1042,7 +1059,7 @@ impl App {
                 continue;
             }
             let decoded = Self::percent_decode(value)?;
-            // Folder opens carry a full vscode-remote URI on this backend; a
+            // Open URLs carry a full vscode-remote URI on this backend; a
             // bare path is accepted as-is, anything else is not servable here.
             let path = match decoded.split_once("://") {
                 Some(("vscode-remote", rest)) => {
@@ -1050,19 +1067,41 @@ impl App {
                     if host != authority {
                         continue;
                     }
-                    path.to_owned()
+                    // The URI path is percent-encoded a second time.
+                    Self::percent_decode(path)?
                 }
                 None if !decoded.is_empty() => decoded,
                 _ => continue,
             };
             // The Workbench sends a bare folder as a rooted path (`/d:/work/app`),
             // which Windows does not treat as absolute on its own.
-            let folder = PathBuf::from(path.strip_prefix('/').unwrap_or(path.as_str()));
-            if folder.is_absolute() {
-                return Some(folder);
+            let rooted = match path.strip_prefix('/') {
+                Some(rooted) => rooted,
+                None => path.as_str(),
+            };
+            let path = PathBuf::from(rooted);
+            if path.is_absolute() {
+                return Some((key == "workspace", path));
             }
         }
         None
+    }
+
+    /// The directory a window URL opens: a workspace file roots the backend
+    /// at its directory.
+    fn folder_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
+        let (workspace, path) = Self::open_url_target(url, backend_url)?;
+        if !workspace {
+            return Some(path);
+        }
+        let parent = path.parent().map(Path::to_path_buf);
+        parent.or(Some(path))
+    }
+
+    /// The `.code-workspace` file a window URL opens, if any.
+    fn workspace_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
+        let (workspace, path) = Self::open_url_target(url, backend_url)?;
+        workspace.then_some(path)
     }
 
     /// Percent-decodes one query value; invalid escapes decline the switch.
@@ -1096,6 +1135,15 @@ impl App {
                 drive.to_ascii_lowercase().to_string() + ":" + chars.as_str()
             }
             _ => text.to_owned(),
+        }
+    }
+
+    /// Compares two files by canonical form; when either cannot be resolved,
+    /// the normalized spelling decides so two failures never look equal.
+    fn same_path(left: &Path, right: &Path) -> bool {
+        match (left.canonicalize(), right.canonicalize()) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => Self::normalize_path(left) == Self::normalize_path(right),
         }
     }
 
@@ -1219,6 +1267,16 @@ impl ApplicationHandler<AppEvent> for App {
                 // launcher start its own backend on this data root, whose
                 // WebView2 profile this instance already holds, so the
                 // second window would never appear.
+                // A cold start rejects a missing workspace file with status 2;
+                // the handoff must not acknowledge it and switch anyway.
+                if request
+                    .workspace_file
+                    .as_ref()
+                    .is_some_and(|file| !file.is_file())
+                {
+                    let _ = reply.send(cli::ControlReply::Reject);
+                    return;
+                }
                 if request.folders.len() > 1 {
                     eprintln!(
                         "multiple folders handed off; only the first opens: {}",
@@ -1239,7 +1297,30 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = reply.send(cli::ControlReply::Reject);
                     return;
                 }
-                let named = request.folders.first().cloned();
+                // A queued switch already opens one workspace: a different
+                // one must not replace it after the earlier launcher was
+                // told the request was accepted.
+                if let Some(incoming) = &request.workspace_file {
+                    let queued = self.pending_switch.as_ref().and_then(|pending| {
+                        pending
+                            .handoff
+                            .as_ref()
+                            .and_then(|handoff| handoff.workspace_file.as_ref())
+                            .or(pending.workspace_file.as_ref())
+                    });
+                    if queued.is_some_and(|queued| !Self::same_path(queued, incoming)) {
+                        let _ = reply.send(cli::ControlReply::Reject);
+                        return;
+                    }
+                }
+                // A workspace file switches the backend to its directory;
+                // this is the same precedence a cold start uses.
+                let named = request
+                    .workspace_file
+                    .as_ref()
+                    .and_then(|file| file.parent())
+                    .map(Path::to_path_buf)
+                    .or_else(|| request.folders.first().cloned());
                 let switch_folder = named
                     .as_ref()
                     .filter(|folder| !Self::same_workspace(folder, &self.workspace))
@@ -1267,6 +1348,9 @@ impl ApplicationHandler<AppEvent> for App {
                         let carried = self.pending_switch.take();
                         let carried_wait =
                             carried.as_ref().and_then(|pending| pending.wait_id.clone());
+                        let carried_workspace = carried
+                            .as_ref()
+                            .and_then(|pending| pending.workspace_file.clone());
                         let carried = carried.and_then(|pending| pending.handoff);
                         self.start_folder_switch(folder, None);
                         let mut queued_wait = None;
@@ -1284,8 +1368,14 @@ impl ApplicationHandler<AppEvent> for App {
                                 if merged.profile.is_none() {
                                     merged.profile = carried.profile.take();
                                 }
+                                if merged.workspace_file.is_none() {
+                                    merged.workspace_file = carried.workspace_file.take();
+                                }
                             }
                             pending.handoff = Some(merged);
+                            if pending.workspace_file.is_none() {
+                                pending.workspace_file = carried_workspace;
+                            }
                             // A wait already blocked on the older switch
                             // keeps its own registered sender.
                             if pending.wait_id.is_none() {
@@ -1310,11 +1400,33 @@ impl ApplicationHandler<AppEvent> for App {
                     // A switch is already closing the old windows: queue the
                     // files for the replacement instead of opening them on
                     // the backend that is about to stop.
+                    if let Some(file) = &request.workspace_file {
+                        let conflict = self.pending_switch.as_ref().is_some_and(|pending| {
+                            match pending
+                                .handoff
+                                .as_ref()
+                                .and_then(|handoff| handoff.workspace_file.as_ref())
+                            {
+                                Some(queued) => !Self::same_path(queued, file),
+                                // The replacement opens the pending folder, so a
+                                // workspace from another directory cannot ride along.
+                                None => file.parent().is_none_or(|parent| {
+                                    !Self::same_workspace(parent, &pending.folder)
+                                }),
+                            }
+                        });
+                        if conflict {
+                            let _ = reply.send(cli::ControlReply::Reject);
+                            return;
+                        }
+                    }
                     let wait_id = Self::wait_marker(&request);
                     let mut queued_wait = None;
                     if let Some(pending) = &mut self.pending_switch {
+                        let pending_workspace = pending.workspace_file.clone();
                         let slot = pending.handoff.get_or_insert_with(|| cli::OpenRequest {
                             folders: vec![],
+                            workspace_file: None,
                             files: vec![],
                             goto: None,
                             diff: None,
@@ -1332,6 +1444,12 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         if slot.profile.is_none() {
                             slot.profile.clone_from(&request.profile);
+                        }
+                        if slot.workspace_file.is_none() {
+                            slot.workspace_file.clone_from(&request.workspace_file);
+                        }
+                        if slot.workspace_file.is_none() {
+                            slot.workspace_file = pending_workspace;
                         }
                         if pending.wait_id.is_none() {
                             pending.wait_id = wait_id;
@@ -1353,6 +1471,10 @@ impl ApplicationHandler<AppEvent> for App {
                         .trim_end_matches(char::from(47));
                     let granted = grant_request_files(&self.backend.native_io, &request, authority);
                     let payload = cli::launch_payload(authority, &request);
+                    let base = match &request.workspace_file {
+                        Some(file) => cli::workspace_url(&base, authority, file),
+                        None => base,
+                    };
                     let url = cli::with_payload(&base, payload.as_deref());
                     let wait_id = Self::wait_marker(&request);
                     let url = match &wait_id {
@@ -1797,13 +1919,48 @@ fn register_vscode_protocol(data_root: &Path) {
         let _ = RegCloseKey(hkey);
     }
 }
+const DATA_ROOT_ENV: &str = "VSCODE_DATA";
+
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     perf_init();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Registry activation starts us without an environment, so the protocol
     // command passes the data root as an argument instead of a `cmd /c set`.
     if let Some(root) = cli::take_data_root(&mut args) {
-        std::env::set_var("VSCODE_DATA", root);
+        std::env::set_var(DATA_ROOT_ENV, root);
+    }
+    // Explorer integration is an explicit one-shot action: a portable copy
+    // must never modify the registry just by starting.
+    if let Some(index) = args
+        .iter()
+        .position(|arg| arg == "--register-shell" || arg == "--unregister-shell")
+    {
+        let register = args[index] == "--register-shell";
+        args.remove(index);
+        if !args.is_empty() {
+            eprintln!("--register-shell takes no other arguments\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+        let result = if register {
+            let runtime = runtime_root()?;
+            let install = install_root()?;
+            if std::env::var_os(DATA_ROOT_ENV).is_none() {
+                std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
+            }
+            let vendor = std::env::var_os("VSCODE_VENDOR")
+                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+                .canonicalize()?;
+            let data_root = native_vscode_host::data_root::root(&vendor);
+            native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
+        } else {
+            // Unregistration must work even when the runtime payload is gone.
+            native_vscode_host::shell_integration::unregister()
+        };
+        if let Err(error) = result {
+            eprintln!("shell integration: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     let command = match parse_command(&args) {
         Ok(command) => command,
@@ -1828,8 +1985,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let runtime = runtime_root()?;
     let install = install_root()?;
-    if std::env::var_os("VSCODE_DATA").is_none() {
-        std::env::set_var("VSCODE_DATA", install.join(".srv-data"));
+    if std::env::var_os(DATA_ROOT_ENV).is_none() {
+        std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
     }
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
@@ -1870,7 +2027,18 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
     register_vscode_protocol(&data_root);
-    let workspace = if let Some(folder) = req.folders.first() {
+    let workspace = if let Some(file) = &req.workspace_file {
+        if !file.is_file() {
+            eprintln!("workspace file does not exist: {}", file.display());
+            std::process::exit(2);
+        }
+        // The backend roots at the file's directory; the Workbench opens the
+        // folders the file names through the remote file service.
+        file.parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else if let Some(folder) = req.folders.first() {
         if !folder.is_dir() {
             let reason = if folder.exists() {
                 "is not a folder"
@@ -1924,7 +2092,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
     let payload = cli::launch_payload(authority, &req);
-    let initial_url = cli::with_payload(&backend.url, payload.as_deref());
+    let base = match &req.workspace_file {
+        Some(file) => cli::workspace_url(&backend.url, authority, file),
+        None => backend.url.clone(),
+    };
+    let initial_url = cli::with_payload(&base, payload.as_deref());
     eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -2125,6 +2297,7 @@ mod tests {
         let native_io = NativeIo::new(&dir, "http://localhost:51789").unwrap();
         let request = cli::OpenRequest {
             folders: vec![],
+            workspace_file: None,
             files: vec![file],
             goto: Some(format!("{}:3:1", neighbor.display())),
             diff: None,
@@ -2171,9 +2344,16 @@ mod tests {
             Some(PathBuf::from("d:/work/app"))
         );
         let workspace = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp.code-workspace";
+        // The backend roots at the workspace file's directory.
         assert_eq!(
             App::folder_from_open_url(workspace, backend),
-            Some(PathBuf::from("d:/app.code-workspace"))
+            Some(PathBuf::from("d:/"))
+        );
+        // The URI path is encoded a second time inside the query value.
+        let spaced = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fmy%2520folder%2Fapp.code-workspace";
+        assert_eq!(
+            App::folder_from_open_url(spaced, backend),
+            Some(PathBuf::from("d:/my folder"))
         );
         assert_eq!(App::folder_from_open_url(backend, backend), None);
         assert_eq!(
