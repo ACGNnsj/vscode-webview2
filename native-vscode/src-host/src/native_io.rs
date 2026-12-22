@@ -15,7 +15,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::Arc,
     thread,
     time::UNIX_EPOCH,
@@ -135,6 +135,18 @@ fn host_root(path: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "workspace root is not absolute",
+        ));
+    }
+    // The rest of the host refuses UNC workspaces; a network share must not
+    // enter through the page's root update either.
+    if matches!(
+        converted.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace root cannot be a UNC path",
         ));
     }
     Ok(converted)
