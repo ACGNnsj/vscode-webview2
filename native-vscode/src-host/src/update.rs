@@ -463,7 +463,7 @@ fn swap_entries(plan: &ApplyPlan) -> Result<(), String> {
             continue;
         }
         let backup = plan.backup_dir.join(name);
-        if let Err(error) = fs::rename(&current, &backup) {
+        if let Err(error) = rename_with_retry(&current, &backup) {
             rollback(plan, &backed_up, &installed);
             return Err(format!("backup {name} failed: {error}"));
         }
@@ -472,7 +472,7 @@ fn swap_entries(plan: &ApplyPlan) -> Result<(), String> {
     for name in &plan.managed_entries {
         let staged = plan.staging_dir.join(name);
         let target = plan.install_root.join(name);
-        if let Err(error) = fs::rename(&staged, &target) {
+        if let Err(error) = rename_with_retry(&staged, &target) {
             rollback(plan, &backed_up, &installed);
             return Err(format!("install {name} failed: {error}"));
         }
@@ -494,6 +494,23 @@ fn rollback(plan: &ApplyPlan, backed_up: &[String], installed: &[String]) {
         let target = plan.install_root.join(name);
         let _ = fs::rename(&backup, &target);
     }
+}
+
+/// A just-exited child or the virus scanner can hold a directory for a moment;
+/// retry briefly before treating it as a real failure.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for _ in 0..10 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                last = Some(error);
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename retries exhausted")))
 }
 
 fn remove_any(path: &Path) -> std::io::Result<()> {

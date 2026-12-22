@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An optional per-user Windows installer (Inno Setup) is built by the release workflow: no administrator needed, WebView2 detection with the Microsoft download page, optional Explorer context-menu registration, and cleanup on uninstall. The workflow signs the host and installer when a certificate secret is configured.
 - `Restart to Update` installs a downloaded release in place: the host stages it under the program directory, closes every window (the unload veto aborts it), swaps the tree transactionally with rollback, and relaunches; `--apply-update <plan.json>` is the hidden updater entry point. Development overrides or a read-only directory keep the manual hint.
 ## [0.3.28] - 2026-12-23
 

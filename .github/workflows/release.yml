@@ -34,8 +34,59 @@ jobs:
           node-version: "22"
       - name: Build the portable package
         run: node native-vscode/scripts/build-native.cjs
+      - name: Sign the host (optional)
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PFX) {
+            Write-Output 'No signing certificate configured; skipping.'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          try {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe not found' }
+            & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 native-vscode/dist/native-vscode.exe
+            if ($LASTEXITCODE -ne 0) { throw 'signing the host failed' }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
       - name: Pack the release archive
         run: node native-vscode/scripts/package-release.cjs
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build the installer
+        run: |
+          $version = (Get-Content native-vscode/release/release-manifest.json | ConvertFrom-Json).version
+          $source = (Resolve-Path native-vscode/dist).Path
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found' }
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$source" native-vscode/installer/native-vscode.iss
+          if ($LASTEXITCODE -ne 0) { throw 'the installer build failed' }
+      - name: Sign the installer (optional)
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PFX) {
+            Write-Output 'No signing certificate configured; skipping.'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          try {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe not found' }
+            foreach ($setup in Get-ChildItem native-vscode/release/*-setup.exe) {
+              & $signtool.FullName sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $setup.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signing $($setup.Name) failed" }
+            }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,10 +94,15 @@ jobs:
         run: |
           $manifest = Get-Content native-vscode/release/release-manifest.json | ConvertFrom-Json
           $zip = Join-Path native-vscode/release $manifest.artifact.file
+          $assets = @($zip, (Join-Path (Get-Location) 'native-vscode/release/release-manifest.json'))
+          $setup = Get-ChildItem native-vscode/release/*-setup.exe -ErrorAction SilentlyContinue
+          if ($setup) { $assets += $setup.FullName }
           $notes = @'
           Portable build of native-vscode {0} for Windows x64.
 
           Unzip anywhere and run native-vscode.exe (or launch.cmd to also install the pinned Prettier extension first). Requires the Microsoft Edge WebView2 Runtime, which ships with Windows 11 and recent Windows 10.
+
+          A per-user installer (native-vscode-{0}-win32-x64-setup.exe) is attached when available: it installs under %LOCALAPPDATA%\Programs, adds Start menu shortcuts and can register the Explorer context menu.
 
           - artifact: {1} ({2} bytes)
           - sha256: {3}
@@ -56,8 +112,8 @@ jobs:
           Licenses: this project is MIT (LICENSE in the archive). The embedded VS Code Web/Server payload is MIT (LICENSE.txt, ThirdPartyNotices.txt in the archive) and is documented in docs/vscode-payload-license.md in the repository.
           '@ -f $manifest.version, $manifest.artifact.file, $manifest.artifact.bytes, $manifest.artifact.sha256, $manifest.gitCommit, $manifest.upstream.version, $manifest.upstream.commit
           if (gh release view $env:TAG 2>$null) {
-            gh release upload $env:TAG $zip native-vscode/release/release-manifest.json --clobber
+            gh release upload $env:TAG $assets --clobber
             gh release edit $env:TAG --title "native-vscode $($manifest.version)" --notes $notes
           } else {
-            gh release create $env:TAG --title "native-vscode $($manifest.version)" --notes $notes $zip native-vscode/release/release-manifest.json
+            gh release create $env:TAG --title "native-vscode $($manifest.version)" --notes $notes $assets
           }
