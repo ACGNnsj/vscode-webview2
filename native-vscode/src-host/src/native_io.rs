@@ -15,7 +15,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::Arc,
     thread,
     time::UNIX_EPOCH,
@@ -135,6 +135,21 @@ fn host_root(path: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "workspace root is not absolute",
+        ));
+    }
+    // The rest of the host refuses UNC workspaces; a network share must not
+    // enter through the page's root update either. Allow the local disk forms
+    // instead of denying UNC kinds one by one: `\\.\UNC\...` is DeviceNS and
+    // `\\?\GLOBALROOT\Device\Mup\...` is Verbatim, both network paths.
+    let local = matches!(
+        converted.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !local {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace root must be a local disk path",
         ));
     }
     Ok(converted)

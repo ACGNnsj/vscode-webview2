@@ -842,6 +842,7 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 mod tests {
     use super::{
         etag_matches, is_remote_resource_path, resource_relative_path, rewrite_fs_manifest,
+        workspace_query_path,
     };
     use hyper::header;
     use std::path::{Path, PathBuf};
@@ -857,6 +858,16 @@ mod tests {
         assert!(etag_matches(Some(&value("\"x\", \"abc\"")), "\"abc\""));
         assert!(!etag_matches(Some(&value("\"other\"")), "\"abc\""));
         assert!(!etag_matches(None, "\"abc\""));
+    }
+
+    #[test]
+    fn workspace_query_paths_keep_the_uri_leading_slash() {
+        let query = "workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp.code-workspace";
+        assert_eq!(
+            workspace_query_path(query, "localhost:51789").as_deref(),
+            Some("/d:/app.code-workspace")
+        );
+        assert_eq!(workspace_query_path(query, "localhost:1"), None);
     }
 
     #[test]
@@ -969,7 +980,15 @@ fn workspace_query_path(query: &str, authority: &str) -> Option<String> {
         if host != authority {
             continue;
         }
-        return percent_decode(path);
+        // `split_once` consumed the separator, but a URI with an authority
+        // requires its path to start with `/` (the folderUri form does).
+        return percent_decode(path).map(|path| {
+            if path.starts_with('/') {
+                path
+            } else {
+                format!("/{path}")
+            }
+        });
     }
     None
 }
