@@ -166,14 +166,19 @@ const PATCHES = [
 ];
 
 async function applyPatches(source) {
+  let failure = null;
   for (const patch of PATCHES) {
     const file = path.join(__dirname, '..', 'patches', 'vscode', patch);
     try {
       await run('git', ['apply', '--check', file], source);
       await run('git', ['apply', file], source);
     } catch (error) {
-      throw new Error(`cannot apply ${patch}: ${error.message}`, { cause: error });
+      failure = `cannot apply ${patch}: ${error.message}`;
+      break;
     }
+  }
+  if (failure) {
+    throw new Error(failure);
   }
 }
 
