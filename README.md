@@ -39,10 +39,10 @@ VS Code 1.151.1(commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`),Node 24.22.3�
 
 从 [Releases](../../releases) 下载 `native-vscode-<版本>-win32-x64.zip`,解压到任意目录,双击 `native-vscode.exe`(也可以把项目文件夹拖给它,或作为参数传入)。
 
-`launch.cmd` 会在首次运行时通过官方 Server CLI 安装并校验固定版本的 Prettier 扩展(需要联网),然后启动宿主:
+`launch.cmd`(解压目录根下)会在首次运行时通过官方 Server CLI 安装并校验固定版本的 Prettier 扩展(需要联网),然后启动宿主:
 
 ```powershell
-& native-vscode/dist/launch.cmd D:\work\my-project
+& .\launch.cmd D:\work\my-project
 ```
 
 ## 从源码构建
