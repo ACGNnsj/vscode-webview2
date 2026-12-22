@@ -527,6 +527,606 @@ impl App {
         }
     }
 
+    fn on_read(&mut self, id: WindowId, read: LargeRead) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.deliver(read) {
+                eprintln!("native I/O delivery: {error}");
+            }
+        }
+    }
+
+    fn on_open_files(&mut self, id: WindowId, request: String, options: serde_json::Value) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.open_files(&request, options) {
+                eprintln!("native file dialog: {error}");
+            }
+        }
+    }
+
+    fn on_save_file(&mut self, id: WindowId, request: String, options: serde_json::Value) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.save_file(&request, &options) {
+                eprintln!("native save dialog: {error}");
+            }
+        }
+    }
+
+    fn on_open_folder(&mut self, id: WindowId, request: String, options: serde_json::Value) {
+        self.open_folder(id, &request, &options);
+    }
+
+    fn on_secret(&mut self, id: WindowId, request: String, data: serde_json::Value) {
+        let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
+        let events = self.events.clone();
+        // A write can wait on another instance's lock; never sleep on
+        // the UI thread. The worker keeps requests in order and the
+        // result comes back as SecretDone.
+        if let Err(error) = secret_queue(root, events).send(SecretJob { id, request, data }) {
+            // The worker is gone; still answer the request so the
+            // page is not left waiting forever.
+            let job = error.0;
+            if let Err(error) = self.events.send_event(AppEvent::SecretDone(
+                job.id,
+                job.request,
+                None,
+                None,
+                Some("secret worker unavailable".to_owned()),
+            )) {
+                eprintln!("queue secret result: {error}");
+            }
+        }
+    }
+
+    fn on_secret_done(
+        &mut self,
+        id: WindowId,
+        request: String,
+        value: Option<String>,
+        keys: Option<Vec<String>>,
+        error: Option<String>,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.answer_secret(
+                &request,
+                value.as_deref(),
+                keys.as_deref(),
+                error.as_deref(),
+            ) {
+                eprintln!("answer secret request: {error}");
+            }
+        }
+    }
+
+    fn on_wait_done(&mut self, window: WindowId, id: String) {
+        // BroadcastChannel spans every window of this origin: only
+        // the window the wait belongs to may release it.
+        if self.wait_windows.get(&id) == Some(&window) {
+            self.finish_wait(&id);
+        }
+    }
+
+    fn on_folder_switch_timeout(&mut self, gen: u64) {
+        // ponytail: 60s covers a save dialog; the old backend keeps
+        // running, so answering here leaves a consistent state.
+        if self
+            .pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.gen == gen)
+        {
+            if let Some(pending) = self.pending_switch.take() {
+                eprintln!("folder switch aborted: a window stayed open");
+                if let Some(wait_id) = pending.wait_id.as_deref() {
+                    // Dropping the sender tells the launcher the open
+                    // failed, so `--wait` exits with an error instead
+                    // of reporting success.
+                    self.abandon_wait(wait_id);
+                }
+                // A CLI-initiated switch has no dialog to answer and
+                // its launcher already exited; tell the user here.
+                if pending.handoff.is_some() {
+                    let folder = pending.folder.clone();
+                    Self::notify_switch_aborted(&folder);
+                }
+                if let (Some(request), Some(id)) = (pending.request, pending.id) {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.native_io.answer_folder(
+                            &request,
+                            None,
+                            Some("a window stayed open; folder switch aborted"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_cli_handoff(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: cli::HandoffMode,
+        request: cli::OpenRequest,
+        reply: std::sync::mpsc::Sender<cli::ControlReply>,
+    ) {
+        // One backend serves one workspace. A folder named by a
+        // second instance therefore runs the same two-phase switch
+        // an in-window open does; rejecting it would make the
+        // launcher start its own backend on this data root, whose
+        // WebView2 profile this instance already holds, so the
+        // second window would never appear.
+        // A cold start rejects a missing workspace file with status 2;
+        // the handoff must not acknowledge it and switch anyway.
+        if request
+            .workspace_file
+            .as_ref()
+            .is_some_and(|file| !file.is_file())
+        {
+            let _ = reply.send(cli::ControlReply::Reject);
+            return;
+        }
+        if request.folders.len() > 1 {
+            eprintln!(
+                "multiple folders handed off; only the first opens: {}",
+                request.folders[1..]
+                    .iter()
+                    .map(|folder| folder.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        // A blocked --wait launcher owns this switch: merging another
+        // request would change the documents it waits for.
+        if self
+            .pending_switch
+            .as_ref()
+            .is_some_and(|pending| pending.wait_id.is_some())
+        {
+            let _ = reply.send(cli::ControlReply::Reject);
+            return;
+        }
+        // A queued switch already opens one workspace: a different
+        // one must not replace it after the earlier launcher was
+        // told the request was accepted.
+        if let Some(incoming) = &request.workspace_file {
+            let queued = self.pending_switch.as_ref().and_then(|pending| {
+                pending
+                    .handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.workspace_file.as_ref())
+                    .or(pending.workspace_file.as_ref())
+            });
+            if queued.is_some_and(|queued| !Self::same_path(queued, incoming)) {
+                let _ = reply.send(cli::ControlReply::Reject);
+                return;
+            }
+        }
+        // A workspace file switches the backend to its directory;
+        // this is the same precedence a cold start uses.
+        let named = request
+            .workspace_file
+            .as_ref()
+            .and_then(|file| file.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| request.folders.first().cloned());
+        let switch_folder = named
+            .as_ref()
+            .filter(|folder| !Self::same_workspace(folder, &self.workspace))
+            .cloned();
+        if named.as_ref().is_some_and(|folder| !folder.is_dir()) {
+            let _ = reply.send(cli::ControlReply::Reject);
+        } else if let Some(folder) = switch_folder {
+            self.handoff_switch(folder, request, reply);
+        } else if self.pending_switch.is_some() {
+            self.handoff_queue(request, reply);
+        } else {
+            self.handoff_open(event_loop, mode, request, reply);
+        }
+    }
+
+    /// Switches to the requested folder, carrying a queued handoff along.
+    fn handoff_switch(
+        &mut self,
+        folder: PathBuf,
+        request: cli::OpenRequest,
+        reply: std::sync::mpsc::Sender<cli::ControlReply>,
+    ) {
+        // A different folder is already switching: refuse instead
+        // of overwriting its pending target. Fail closed so the
+        // launcher reports failure rather than a false success.
+        let busy_elsewhere = self
+            .pending_switch
+            .as_ref()
+            .is_some_and(|pending| !Self::same_workspace(&pending.folder, &folder));
+        if busy_elsewhere {
+            eprintln!(
+                "folder switch already in progress; refusing {}",
+                folder.display()
+            );
+            let _ = reply.send(cli::ControlReply::Reject);
+        } else {
+            // Files a queued handoff already named ride along into
+            // the replacement switch.
+            let wait_id = Self::wait_marker(&request);
+            let carried = self.pending_switch.take();
+            let carried_wait = carried.as_ref().and_then(|pending| pending.wait_id.clone());
+            let carried_workspace = carried
+                .as_ref()
+                .and_then(|pending| pending.workspace_file.clone());
+            let carried = carried.and_then(|pending| pending.handoff);
+            self.start_folder_switch(folder, None);
+            let mut queued_wait = None;
+            if let Some(pending) = &mut self.pending_switch {
+                let mut merged = request.clone();
+                if let Some(mut carried) = carried {
+                    carried.files.extend(merged.files);
+                    merged.files = carried.files;
+                    if merged.goto.is_none() {
+                        merged.goto = carried.goto.take();
+                    }
+                    if merged.diff.is_none() {
+                        merged.diff = carried.diff.take();
+                    }
+                    if merged.profile.is_none() {
+                        merged.profile = carried.profile.take();
+                    }
+                    if merged.workspace_file.is_none() {
+                        merged.workspace_file = carried.workspace_file.take();
+                    }
+                }
+                pending.handoff = Some(merged);
+                if pending.workspace_file.is_none() {
+                    pending.workspace_file = carried_workspace;
+                }
+                // A wait already blocked on the older switch
+                // keeps its own registered sender.
+                if pending.wait_id.is_none() {
+                    pending.wait_id = carried_wait;
+                }
+                if pending.wait_id.is_none() {
+                    pending.wait_id.clone_from(&wait_id);
+                    queued_wait = wait_id;
+                }
+            }
+            // Acknowledge at queue time: the launcher ack budget
+            // (5s) is far shorter than a vetoed switch, and the
+            // timeout path tells the user if the switch aborts.
+            let answer = match &queued_wait {
+                Some(id) => self.register_wait(id),
+                None if request.wait => cli::ControlReply::Reject,
+                None => cli::ControlReply::Accept,
+            };
+            let _ = reply.send(answer);
+        }
+    }
+
+    /// Queues the request behind the switch that is already closing windows.
+    fn handoff_queue(
+        &mut self,
+        request: cli::OpenRequest,
+        reply: std::sync::mpsc::Sender<cli::ControlReply>,
+    ) {
+        // A switch is already closing the old windows: queue the
+        // files for the replacement instead of opening them on
+        // the backend that is about to stop.
+        if let Some(file) = &request.workspace_file {
+            let conflict = self.pending_switch.as_ref().is_some_and(|pending| {
+                match pending
+                    .handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.workspace_file.as_ref())
+                {
+                    Some(queued) => !Self::same_path(queued, file),
+                    // The replacement opens the pending folder, so a
+                    // workspace from another directory cannot ride along.
+                    None => file
+                        .parent()
+                        .is_none_or(|parent| !Self::same_workspace(parent, &pending.folder)),
+                }
+            });
+            if conflict {
+                let _ = reply.send(cli::ControlReply::Reject);
+                return;
+            }
+        }
+        let wait_id = Self::wait_marker(&request);
+        let mut queued_wait = None;
+        if let Some(pending) = &mut self.pending_switch {
+            let pending_workspace = pending.workspace_file.clone();
+            let slot = pending.handoff.get_or_insert_with(|| cli::OpenRequest {
+                folders: vec![],
+                workspace_file: None,
+                files: vec![],
+                goto: None,
+                diff: None,
+                profile: None,
+                wait: false,
+                new_window: false,
+                reuse_window: false,
+            });
+            slot.files.extend(request.files.iter().cloned());
+            if slot.goto.is_none() {
+                slot.goto = request.goto.clone();
+            }
+            if slot.diff.is_none() {
+                slot.diff.clone_from(&request.diff);
+            }
+            if slot.profile.is_none() {
+                slot.profile.clone_from(&request.profile);
+            }
+            if slot.workspace_file.is_none() {
+                slot.workspace_file.clone_from(&request.workspace_file);
+            }
+            if slot.workspace_file.is_none() {
+                slot.workspace_file = pending_workspace;
+            }
+            if pending.wait_id.is_none() {
+                pending.wait_id = wait_id;
+                queued_wait.clone_from(&pending.wait_id);
+            }
+        }
+        let answer = match &queued_wait {
+            Some(id) => self.register_wait(id),
+            None if request.wait => cli::ControlReply::Reject,
+            None => cli::ControlReply::Accept,
+        };
+        let _ = reply.send(answer);
+    }
+
+    /// Opens the request in this window and acknowledges the launcher.
+    fn handoff_open(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: cli::HandoffMode,
+        request: cli::OpenRequest,
+        reply: std::sync::mpsc::Sender<cli::ControlReply>,
+    ) {
+        // The receiver owns the file service, so it must grant
+        // the files the launcher asked for.
+        let base = self.backend.url.clone();
+        let authority = base
+            .trim_start_matches("http://")
+            .trim_end_matches(char::from(47));
+        let granted = grant_request_files(&self.backend.native_io, &request, authority);
+        let payload = cli::launch_payload(authority, &request);
+        let base = match &request.workspace_file {
+            Some(file) => cli::workspace_url(&base, authority, file),
+            None => base,
+        };
+        let url = cli::with_payload(&base, payload.as_deref());
+        let wait_id = Self::wait_marker(&request);
+        let url = match &wait_id {
+            Some(id) => cli::with_wait(url, &request, id),
+            None => url,
+        };
+        let opened = if mode == cli::HandoffMode::Reuse {
+            self.open_with(event_loop, &url, false)
+        } else {
+            self.open(event_loop, &url)
+        };
+        let answer = if !opened || (wait_id.is_some() && !granted) {
+            if let Some(id) = &wait_id {
+                self.abandon_wait(id);
+            }
+            cli::ControlReply::Reject
+        } else {
+            match &wait_id {
+                Some(id) => {
+                    let answer = self.register_wait(id);
+                    self.map_wait_window(id);
+                    answer
+                }
+                None => cli::ControlReply::Accept,
+            }
+        };
+        let _ = reply.send(answer);
+    }
+
+    fn on_files_changed(
+        &mut self,
+        id: WindowId,
+        changes: Vec<(u32, String, u8)>,
+        ack: std::sync::mpsc::Sender<()>,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.deliver_changes(changes) {
+                eprintln!("workspace watch delivery: {error}");
+            }
+        }
+        let _ = ack.send(());
+    }
+
+    fn on_close_cancelled(&mut self, id: WindowId) {
+        if let Some(page) = self.pages.get_mut(&id) {
+            // The vetoed navigation is gone; a confirmed close starts over.
+            page.closing = false;
+        }
+    }
+
+    fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        // A veto clears this flag through CloseCancelled, so a later
+        // confirmed close sets it again.
+        if !self.pages.get(&id).is_some_and(|page| page.closing) {
+            return;
+        }
+        if let Some(page) = self.pages.get(&id) {
+            window_state::save(
+                &self.backend.data_root,
+                &WindowState {
+                    width: page.geometry.size.width,
+                    height: page.geometry.size.height,
+                    x: page.geometry.position.x,
+                    y: page.geometry.position.y,
+                    maximized: page.window.is_maximized(),
+                },
+            );
+        }
+        self.pages.remove(&id);
+        // Closing the window disposes its editors, including any the
+        // wait marker was blocked on.
+        let waits: Vec<String> = self
+            .wait_windows
+            .iter()
+            .filter(|(_, window)| **window == id)
+            .map(|(wait, _)| wait.clone())
+            .collect();
+        for wait in waits {
+            self.finish_wait(&wait);
+        }
+        if self.active_window == Some(id) {
+            self.active_window = self.pages.keys().next().copied();
+        }
+        // A folder switch commits only after every old window is gone;
+        // a vetoed window keeps the old backend alive instead.
+        if let Some(mut pending) = self.pending_switch.take() {
+            if pending.olds.remove(&id) && pending.olds.is_empty() {
+                self.execute_switch(event_loop, pending);
+                return;
+            }
+            self.pending_switch = Some(pending);
+        }
+        if self.pages.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn on_open(&mut self, event_loop: &ActiveEventLoop, url: String) {
+        // Only an explicit workspace open moves the backend: a plain
+        // window URL opens where it is, while a folder or workspace
+        // URL switches first. Pickers alone never reach this path
+        // with a workspace, so extensions cannot move the backend
+        // unless they really open one.
+        match Self::open_intent(&url, &self.backend.url, &self.workspace) {
+            OpenIntent::Switch(folder) => {
+                // A switch is already closing the old windows; starting
+                // another would overwrite it and strand its target.
+                // ponytail: refuse instead of queueing; the user can
+                // repeat the open once the switch settles.
+                let same_or = self
+                    .pending_switch
+                    .as_ref()
+                    .is_none_or(|pending| Self::same_workspace(&pending.folder, &folder));
+                if same_or {
+                    self.start_folder_switch(folder, Some(url));
+                } else {
+                    eprintln!(
+                        "folder switch already in progress; ignoring {} until it settles",
+                        folder.display()
+                    );
+                }
+            }
+            OpenIntent::Missing(folder) => Self::report_missing_folder(&folder),
+            OpenIntent::InPlace => {
+                self.open(event_loop, &url);
+            }
+        }
+    }
+
+    fn on_update(&mut self, update: Update) {
+        self.update_busy = false;
+        if update.version.is_empty() {
+            // Defensive: an empty update never clears a downloaded
+            // pending hint; it only reports up-to-date.
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "up-to-date", "", "", "");
+            }
+        } else {
+            // A check that re-announces the already-downloaded release
+            // must not clear its downloaded state.
+            let same_pending = self.update_pending
+                && self.update.as_ref().is_some_and(|current| {
+                    current.version == update.version && current.sha256 == update.sha256
+                });
+            self.update = Some(update.clone());
+            self.update_pending = same_pending;
+            if !same_pending {
+                self.update_file = String::new();
+            }
+            for id in self.pages.keys().copied() {
+                self.hint_update(id, &update);
+            }
+        }
+    }
+
+    fn on_update_request(&mut self, action: String) {
+        if action == "check" {
+            if !self.update_busy {
+                self.update_busy = true;
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(id, "checking", "", "", "");
+                }
+                self.spawn_update_check();
+            }
+        } else if action == "download" {
+            if self.update_busy {
+                eprintln!("update download already in progress");
+            } else if self.update.is_none() {
+                eprintln!("update download requested with no available update");
+            } else {
+                self.update_busy = true;
+                let version = self
+                    .update
+                    .as_ref()
+                    .map(|u| u.version.clone())
+                    .unwrap_or_default();
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(id, "downloading", &version, "", "");
+                }
+                self.spawn_update_download();
+            }
+        } else if let Some(file) = action.strip_prefix("downloaded:") {
+            self.update_busy = false;
+            self.update_pending = true;
+            self.update_file = file.to_owned();
+            let version = self
+                .update
+                .as_ref()
+                .map(|u| u.version.clone())
+                .unwrap_or_default();
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "downloaded", &version, file, "");
+            }
+        } else if let Some(message) = action.strip_prefix("check-failed:") {
+            self.update_busy = false;
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "failed", "", "", message);
+            }
+        } else if let Some(message) = action.strip_prefix("failed:") {
+            self.update_busy = false;
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "failed", "", "", message);
+            }
+        }
+    }
+
+    fn on_page_ready(&mut self, id: WindowId) {
+        // The check can finish before the Workbench exists, so the hint
+        // is posted again once the page is ready.
+        if let Some(update) = &self.update {
+            self.hint_update(id, update);
+            if self.update_pending {
+                self.hint_update_progress(id, "downloaded", &update.version, &self.update_file, "");
+            }
+        }
+    }
+
+    fn on_chrome(&mut self, id: WindowId, command: Chrome) {
+        let Some(page) = &self.pages.get(&id) else {
+            return;
+        };
+        let result = match command {
+            Chrome::Minimize => return page.window.set_minimized(true),
+            Chrome::ToggleMaximize => {
+                return page.window.set_maximized(!page.window.is_maximized());
+            }
+            Chrome::Drag => page.window.drag_window(),
+            Chrome::Resize(direction) if !page.window.is_maximized() => {
+                page.window.drag_resize_window(direction)
+            }
+            _ => return,
+        };
+        if let Err(error) = result {
+            eprintln!("move or resize native window: {error}");
+        }
+    }
     /// Answers a root list the roots worker finished with.
     fn answer_roots(&mut self, id: WindowId, request: String, ok: bool) {
         if let Some(page) = self.pages.get(&id) {
@@ -1240,555 +1840,31 @@ impl App {
 impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::Read(id, read) => {
-                if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.deliver(read) {
-                        eprintln!("native I/O delivery: {error}");
-                    }
-                }
-            }
-            AppEvent::OpenFiles(id, request, options) => {
-                if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.open_files(&request, options) {
-                        eprintln!("native file dialog: {error}");
-                    }
-                }
-            }
-            AppEvent::SaveFile(id, request, options) => {
-                if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.save_file(&request, &options) {
-                        eprintln!("native save dialog: {error}");
-                    }
-                }
-            }
-            AppEvent::OpenFolder(id, request, options) => {
-                self.open_folder(id, &request, &options);
-            }
-            AppEvent::Secret(id, request, data) => {
-                let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
-                let events = self.events.clone();
-                // A write can wait on another instance's lock; never sleep on
-                // the UI thread. The worker keeps requests in order and the
-                // result comes back as SecretDone.
-                if let Err(error) = secret_queue(root, events).send(SecretJob { id, request, data })
-                {
-                    // The worker is gone; still answer the request so the
-                    // page is not left waiting forever.
-                    let job = error.0;
-                    if let Err(error) = self.events.send_event(AppEvent::SecretDone(
-                        job.id,
-                        job.request,
-                        None,
-                        None,
-                        Some("secret worker unavailable".to_owned()),
-                    )) {
-                        eprintln!("queue secret result: {error}");
-                    }
-                }
-            }
+            AppEvent::Read(id, read) => self.on_read(id, read),
+            AppEvent::OpenFiles(id, request, options) => self.on_open_files(id, request, options),
+            AppEvent::SaveFile(id, request, options) => self.on_save_file(id, request, options),
+            AppEvent::OpenFolder(id, request, options) => self.on_open_folder(id, request, options),
+            AppEvent::Secret(id, request, data) => self.on_secret(id, request, data),
             AppEvent::SecretDone(id, request, value, keys, error) => {
-                if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.answer_secret(
-                        &request,
-                        value.as_deref(),
-                        keys.as_deref(),
-                        error.as_deref(),
-                    ) {
-                        eprintln!("answer secret request: {error}");
-                    }
-                }
+                self.on_secret_done(id, request, value, keys, error)
             }
             AppEvent::RootsDone(id, request, ok) => self.answer_roots(id, request, ok),
-            AppEvent::WaitDone(window, id) => {
-                // BroadcastChannel spans every window of this origin: only
-                // the window the wait belongs to may release it.
-                if self.wait_windows.get(&id) == Some(&window) {
-                    self.finish_wait(&id);
-                }
-            }
-            AppEvent::FolderSwitchTimeout(gen) => {
-                // ponytail: 60s covers a save dialog; the old backend keeps
-                // running, so answering here leaves a consistent state.
-                if self
-                    .pending_switch
-                    .as_ref()
-                    .is_some_and(|pending| pending.gen == gen)
-                {
-                    if let Some(pending) = self.pending_switch.take() {
-                        eprintln!("folder switch aborted: a window stayed open");
-                        if let Some(wait_id) = pending.wait_id.as_deref() {
-                            // Dropping the sender tells the launcher the open
-                            // failed, so `--wait` exits with an error instead
-                            // of reporting success.
-                            self.abandon_wait(wait_id);
-                        }
-                        // A CLI-initiated switch has no dialog to answer and
-                        // its launcher already exited; tell the user here.
-                        if pending.handoff.is_some() {
-                            let folder = pending.folder.clone();
-                            Self::notify_switch_aborted(&folder);
-                        }
-                        if let (Some(request), Some(id)) = (pending.request, pending.id) {
-                            if let Some(page) = self.pages.get(&id) {
-                                let _ = page.native_io.answer_folder(
-                                    &request,
-                                    None,
-                                    Some("a window stayed open; folder switch aborted"),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            AppEvent::WaitDone(window, id) => self.on_wait_done(window, id),
+            AppEvent::FolderSwitchTimeout(gen) => self.on_folder_switch_timeout(gen),
             AppEvent::CliHandoff(mode, request, reply) => {
-                // One backend serves one workspace. A folder named by a
-                // second instance therefore runs the same two-phase switch
-                // an in-window open does; rejecting it would make the
-                // launcher start its own backend on this data root, whose
-                // WebView2 profile this instance already holds, so the
-                // second window would never appear.
-                // A cold start rejects a missing workspace file with status 2;
-                // the handoff must not acknowledge it and switch anyway.
-                if request
-                    .workspace_file
-                    .as_ref()
-                    .is_some_and(|file| !file.is_file())
-                {
-                    let _ = reply.send(cli::ControlReply::Reject);
-                    return;
-                }
-                if request.folders.len() > 1 {
-                    eprintln!(
-                        "multiple folders handed off; only the first opens: {}",
-                        request.folders[1..]
-                            .iter()
-                            .map(|folder| folder.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
-                // A blocked --wait launcher owns this switch: merging another
-                // request would change the documents it waits for.
-                if self
-                    .pending_switch
-                    .as_ref()
-                    .is_some_and(|pending| pending.wait_id.is_some())
-                {
-                    let _ = reply.send(cli::ControlReply::Reject);
-                    return;
-                }
-                // A queued switch already opens one workspace: a different
-                // one must not replace it after the earlier launcher was
-                // told the request was accepted.
-                if let Some(incoming) = &request.workspace_file {
-                    let queued = self.pending_switch.as_ref().and_then(|pending| {
-                        pending
-                            .handoff
-                            .as_ref()
-                            .and_then(|handoff| handoff.workspace_file.as_ref())
-                            .or(pending.workspace_file.as_ref())
-                    });
-                    if queued.is_some_and(|queued| !Self::same_path(queued, incoming)) {
-                        let _ = reply.send(cli::ControlReply::Reject);
-                        return;
-                    }
-                }
-                // A workspace file switches the backend to its directory;
-                // this is the same precedence a cold start uses.
-                let named = request
-                    .workspace_file
-                    .as_ref()
-                    .and_then(|file| file.parent())
-                    .map(Path::to_path_buf)
-                    .or_else(|| request.folders.first().cloned());
-                let switch_folder = named
-                    .as_ref()
-                    .filter(|folder| !Self::same_workspace(folder, &self.workspace))
-                    .cloned();
-                if named.as_ref().is_some_and(|folder| !folder.is_dir()) {
-                    let _ = reply.send(cli::ControlReply::Reject);
-                } else if let Some(folder) = switch_folder {
-                    // A different folder is already switching: refuse instead
-                    // of overwriting its pending target. Fail closed so the
-                    // launcher reports failure rather than a false success.
-                    let busy_elsewhere = self
-                        .pending_switch
-                        .as_ref()
-                        .is_some_and(|pending| !Self::same_workspace(&pending.folder, &folder));
-                    if busy_elsewhere {
-                        eprintln!(
-                            "folder switch already in progress; refusing {}",
-                            folder.display()
-                        );
-                        let _ = reply.send(cli::ControlReply::Reject);
-                    } else {
-                        // Files a queued handoff already named ride along into
-                        // the replacement switch.
-                        let wait_id = Self::wait_marker(&request);
-                        let carried = self.pending_switch.take();
-                        let carried_wait =
-                            carried.as_ref().and_then(|pending| pending.wait_id.clone());
-                        let carried_workspace = carried
-                            .as_ref()
-                            .and_then(|pending| pending.workspace_file.clone());
-                        let carried = carried.and_then(|pending| pending.handoff);
-                        self.start_folder_switch(folder, None);
-                        let mut queued_wait = None;
-                        if let Some(pending) = &mut self.pending_switch {
-                            let mut merged = request.clone();
-                            if let Some(mut carried) = carried {
-                                carried.files.extend(merged.files);
-                                merged.files = carried.files;
-                                if merged.goto.is_none() {
-                                    merged.goto = carried.goto.take();
-                                }
-                                if merged.diff.is_none() {
-                                    merged.diff = carried.diff.take();
-                                }
-                                if merged.profile.is_none() {
-                                    merged.profile = carried.profile.take();
-                                }
-                                if merged.workspace_file.is_none() {
-                                    merged.workspace_file = carried.workspace_file.take();
-                                }
-                            }
-                            pending.handoff = Some(merged);
-                            if pending.workspace_file.is_none() {
-                                pending.workspace_file = carried_workspace;
-                            }
-                            // A wait already blocked on the older switch
-                            // keeps its own registered sender.
-                            if pending.wait_id.is_none() {
-                                pending.wait_id = carried_wait;
-                            }
-                            if pending.wait_id.is_none() {
-                                pending.wait_id.clone_from(&wait_id);
-                                queued_wait = wait_id;
-                            }
-                        }
-                        // Acknowledge at queue time: the launcher ack budget
-                        // (5s) is far shorter than a vetoed switch, and the
-                        // timeout path tells the user if the switch aborts.
-                        let answer = match &queued_wait {
-                            Some(id) => self.register_wait(id),
-                            None if request.wait => cli::ControlReply::Reject,
-                            None => cli::ControlReply::Accept,
-                        };
-                        let _ = reply.send(answer);
-                    }
-                } else if self.pending_switch.is_some() {
-                    // A switch is already closing the old windows: queue the
-                    // files for the replacement instead of opening them on
-                    // the backend that is about to stop.
-                    if let Some(file) = &request.workspace_file {
-                        let conflict = self.pending_switch.as_ref().is_some_and(|pending| {
-                            match pending
-                                .handoff
-                                .as_ref()
-                                .and_then(|handoff| handoff.workspace_file.as_ref())
-                            {
-                                Some(queued) => !Self::same_path(queued, file),
-                                // The replacement opens the pending folder, so a
-                                // workspace from another directory cannot ride along.
-                                None => file.parent().is_none_or(|parent| {
-                                    !Self::same_workspace(parent, &pending.folder)
-                                }),
-                            }
-                        });
-                        if conflict {
-                            let _ = reply.send(cli::ControlReply::Reject);
-                            return;
-                        }
-                    }
-                    let wait_id = Self::wait_marker(&request);
-                    let mut queued_wait = None;
-                    if let Some(pending) = &mut self.pending_switch {
-                        let pending_workspace = pending.workspace_file.clone();
-                        let slot = pending.handoff.get_or_insert_with(|| cli::OpenRequest {
-                            folders: vec![],
-                            workspace_file: None,
-                            files: vec![],
-                            goto: None,
-                            diff: None,
-                            profile: None,
-                            wait: false,
-                            new_window: false,
-                            reuse_window: false,
-                        });
-                        slot.files.extend(request.files.iter().cloned());
-                        if slot.goto.is_none() {
-                            slot.goto = request.goto.clone();
-                        }
-                        if slot.diff.is_none() {
-                            slot.diff.clone_from(&request.diff);
-                        }
-                        if slot.profile.is_none() {
-                            slot.profile.clone_from(&request.profile);
-                        }
-                        if slot.workspace_file.is_none() {
-                            slot.workspace_file.clone_from(&request.workspace_file);
-                        }
-                        if slot.workspace_file.is_none() {
-                            slot.workspace_file = pending_workspace;
-                        }
-                        if pending.wait_id.is_none() {
-                            pending.wait_id = wait_id;
-                            queued_wait.clone_from(&pending.wait_id);
-                        }
-                    }
-                    let answer = match &queued_wait {
-                        Some(id) => self.register_wait(id),
-                        None if request.wait => cli::ControlReply::Reject,
-                        None => cli::ControlReply::Accept,
-                    };
-                    let _ = reply.send(answer);
-                } else {
-                    // The receiver owns the file service, so it must grant
-                    // the files the launcher asked for.
-                    let base = self.backend.url.clone();
-                    let authority = base
-                        .trim_start_matches("http://")
-                        .trim_end_matches(char::from(47));
-                    let granted = grant_request_files(&self.backend.native_io, &request, authority);
-                    let payload = cli::launch_payload(authority, &request);
-                    let base = match &request.workspace_file {
-                        Some(file) => cli::workspace_url(&base, authority, file),
-                        None => base,
-                    };
-                    let url = cli::with_payload(&base, payload.as_deref());
-                    let wait_id = Self::wait_marker(&request);
-                    let url = match &wait_id {
-                        Some(id) => cli::with_wait(url, &request, id),
-                        None => url,
-                    };
-                    let opened = if mode == cli::HandoffMode::Reuse {
-                        self.open_with(event_loop, &url, false)
-                    } else {
-                        self.open(event_loop, &url)
-                    };
-                    let answer = if !opened || (wait_id.is_some() && !granted) {
-                        if let Some(id) = &wait_id {
-                            self.abandon_wait(id);
-                        }
-                        cli::ControlReply::Reject
-                    } else {
-                        match &wait_id {
-                            Some(id) => {
-                                let answer = self.register_wait(id);
-                                self.map_wait_window(id);
-                                answer
-                            }
-                            None => cli::ControlReply::Accept,
-                        }
-                    };
-                    let _ = reply.send(answer);
-                }
+                self.on_cli_handoff(event_loop, mode, request, reply)
             }
-            AppEvent::FilesChanged(id, changes, ack) => {
-                if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.deliver_changes(changes) {
-                        eprintln!("workspace watch delivery: {error}");
-                    }
-                }
-                let _ = ack.send(());
-            }
-            AppEvent::CloseCancelled(id) => {
-                if let Some(page) = self.pages.get_mut(&id) {
-                    // The vetoed navigation is gone; a confirmed close starts over.
-                    page.closing = false;
-                }
-            }
-            AppEvent::ClosedPage(id) => {
-                // A veto clears this flag through CloseCancelled, so a later
-                // confirmed close sets it again.
-                if !self.pages.get(&id).is_some_and(|page| page.closing) {
-                    return;
-                }
-                if let Some(page) = self.pages.get(&id) {
-                    window_state::save(
-                        &self.backend.data_root,
-                        &WindowState {
-                            width: page.geometry.size.width,
-                            height: page.geometry.size.height,
-                            x: page.geometry.position.x,
-                            y: page.geometry.position.y,
-                            maximized: page.window.is_maximized(),
-                        },
-                    );
-                }
-                self.pages.remove(&id);
-                // Closing the window disposes its editors, including any the
-                // wait marker was blocked on.
-                let waits: Vec<String> = self
-                    .wait_windows
-                    .iter()
-                    .filter(|(_, window)| **window == id)
-                    .map(|(wait, _)| wait.clone())
-                    .collect();
-                for wait in waits {
-                    self.finish_wait(&wait);
-                }
-                if self.active_window == Some(id) {
-                    self.active_window = self.pages.keys().next().copied();
-                }
-                // A folder switch commits only after every old window is gone;
-                // a vetoed window keeps the old backend alive instead.
-                if let Some(mut pending) = self.pending_switch.take() {
-                    if pending.olds.remove(&id) && pending.olds.is_empty() {
-                        self.execute_switch(event_loop, pending);
-                        return;
-                    }
-                    self.pending_switch = Some(pending);
-                }
-                if self.pages.is_empty() {
-                    event_loop.exit();
-                }
-            }
-            AppEvent::Open(url) => {
-                // Only an explicit workspace open moves the backend: a plain
-                // window URL opens where it is, while a folder or workspace
-                // URL switches first. Pickers alone never reach this path
-                // with a workspace, so extensions cannot move the backend
-                // unless they really open one.
-                match Self::open_intent(&url, &self.backend.url, &self.workspace) {
-                    OpenIntent::Switch(folder) => {
-                        // A switch is already closing the old windows; starting
-                        // another would overwrite it and strand its target.
-                        // ponytail: refuse instead of queueing; the user can
-                        // repeat the open once the switch settles.
-                        let same_or = self
-                            .pending_switch
-                            .as_ref()
-                            .is_none_or(|pending| Self::same_workspace(&pending.folder, &folder));
-                        if same_or {
-                            self.start_folder_switch(folder, Some(url));
-                        } else {
-                            eprintln!(
-                                "folder switch already in progress; ignoring {} until it settles",
-                                folder.display()
-                            );
-                        }
-                    }
-                    OpenIntent::Missing(folder) => Self::report_missing_folder(&folder),
-                    OpenIntent::InPlace => {
-                        self.open(event_loop, &url);
-                    }
-                }
-            }
-
+            AppEvent::FilesChanged(id, changes, ack) => self.on_files_changed(id, changes, ack),
+            AppEvent::CloseCancelled(id) => self.on_close_cancelled(id),
+            AppEvent::ClosedPage(id) => self.on_closed_page(event_loop, id),
+            AppEvent::Open(url) => self.on_open(event_loop, url),
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
-            AppEvent::Update(update) => {
-                self.update_busy = false;
-                if update.version.is_empty() {
-                    // Defensive: an empty update never clears a downloaded
-                    // pending hint; it only reports up-to-date.
-                    for id in self.pages.keys().copied() {
-                        self.hint_update_progress(id, "up-to-date", "", "", "");
-                    }
-                } else {
-                    // A check that re-announces the already-downloaded release
-                    // must not clear its downloaded state.
-                    let same_pending = self.update_pending
-                        && self.update.as_ref().is_some_and(|current| {
-                            current.version == update.version && current.sha256 == update.sha256
-                        });
-                    self.update = Some(update.clone());
-                    self.update_pending = same_pending;
-                    if !same_pending {
-                        self.update_file = String::new();
-                    }
-                    for id in self.pages.keys().copied() {
-                        self.hint_update(id, &update);
-                    }
-                }
-            }
-            AppEvent::UpdateRequest(action) => {
-                if action == "check" {
-                    if !self.update_busy {
-                        self.update_busy = true;
-                        for id in self.pages.keys().copied() {
-                            self.hint_update_progress(id, "checking", "", "", "");
-                        }
-                        self.spawn_update_check();
-                    }
-                } else if action == "download" {
-                    if self.update_busy {
-                        eprintln!("update download already in progress");
-                    } else if self.update.is_none() {
-                        eprintln!("update download requested with no available update");
-                    } else {
-                        self.update_busy = true;
-                        let version = self
-                            .update
-                            .as_ref()
-                            .map(|u| u.version.clone())
-                            .unwrap_or_default();
-                        for id in self.pages.keys().copied() {
-                            self.hint_update_progress(id, "downloading", &version, "", "");
-                        }
-                        self.spawn_update_download();
-                    }
-                } else if let Some(file) = action.strip_prefix("downloaded:") {
-                    self.update_busy = false;
-                    self.update_pending = true;
-                    self.update_file = file.to_owned();
-                    let version = self
-                        .update
-                        .as_ref()
-                        .map(|u| u.version.clone())
-                        .unwrap_or_default();
-                    for id in self.pages.keys().copied() {
-                        self.hint_update_progress(id, "downloaded", &version, file, "");
-                    }
-                } else if let Some(message) = action.strip_prefix("check-failed:") {
-                    self.update_busy = false;
-                    for id in self.pages.keys().copied() {
-                        self.hint_update_progress(id, "failed", "", "", message);
-                    }
-                } else if let Some(message) = action.strip_prefix("failed:") {
-                    self.update_busy = false;
-                    for id in self.pages.keys().copied() {
-                        self.hint_update_progress(id, "failed", "", "", message);
-                    }
-                }
-            }
-            AppEvent::PageReady(id) => {
-                // The check can finish before the Workbench exists, so the hint
-                // is posted again once the page is ready.
-                if let Some(update) = &self.update {
-                    self.hint_update(id, update);
-                    if self.update_pending {
-                        self.hint_update_progress(
-                            id,
-                            "downloaded",
-                            &update.version,
-                            &self.update_file,
-                            "",
-                        );
-                    }
-                }
-            }
+            AppEvent::Update(update) => self.on_update(update),
+            AppEvent::UpdateRequest(action) => self.on_update_request(action),
+            AppEvent::PageReady(id) => self.on_page_ready(id),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
-            AppEvent::Chrome(id, command) => {
-                let Some(page) = &self.pages.get(&id) else {
-                    return;
-                };
-                let result = match command {
-                    Chrome::Minimize => return page.window.set_minimized(true),
-                    Chrome::ToggleMaximize => {
-                        return page.window.set_maximized(!page.window.is_maximized());
-                    }
-                    Chrome::Drag => page.window.drag_window(),
-                    Chrome::Resize(direction) if !page.window.is_maximized() => {
-                        page.window.drag_resize_window(direction)
-                    }
-                    _ => return,
-                };
-                if let Err(error) = result {
-                    eprintln!("move or resize native window: {error}");
-                }
-            }
+            AppEvent::Chrome(id, command) => self.on_chrome(id, command),
         }
     }
 
