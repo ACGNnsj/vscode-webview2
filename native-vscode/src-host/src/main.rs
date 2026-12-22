@@ -242,6 +242,26 @@ fn roots_queue(events: EventLoopProxy<AppEvent>) -> &'static std::sync::mpsc::Se
     })
 }
 
+/// Queues one root list for the worker; a missing worker still answers.
+fn queue_roots_update(
+    native_io: NativeIo,
+    events: EventLoopProxy<AppEvent>,
+    id: WindowId,
+    request: String,
+    roots: Vec<PathBuf>,
+) {
+    let job = RootsJob {
+        native_io,
+        id,
+        request,
+        roots,
+    };
+    if let Err(error) = roots_queue(events.clone()).send(job) {
+        let job = error.0;
+        let _ = events.send_event(AppEvent::RootsDone(job.id, job.request, false));
+    }
+}
+
 fn window_message(message: &str) -> Option<Chrome> {
     Some(match message {
         "window:ready" => {
@@ -504,6 +524,15 @@ impl App {
             // The control thread owns the socket; wait for it to flush the
             // answer before a possible process exit turns it into EOF.
             let _ = acked.recv_timeout(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// Answers a root list the roots worker finished with.
+    fn answer_roots(&mut self, id: WindowId, request: String, ok: bool) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.answer_roots(&request, ok) {
+                eprintln!("answer roots request: {error}");
+            }
         }
     }
 
@@ -776,18 +805,7 @@ impl App {
                 let native_io = self.backend.native_io.clone();
                 let events = self.events.clone();
                 move |request, roots| {
-                    let job = RootsJob {
-                        native_io: native_io.clone(),
-                        id,
-                        request,
-                        roots,
-                    };
-                    if let Err(error) = roots_queue(events.clone()).send(job) {
-                        // The worker is gone; still answer so the page is not
-                        // left waiting on a root list that will never apply.
-                        let job = error.0;
-                        let _ = events.send_event(AppEvent::RootsDone(job.id, job.request, false));
-                    }
+                    queue_roots_update(native_io.clone(), events.clone(), id, request, roots);
                 }
             },
             {
@@ -1280,13 +1298,7 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
-            AppEvent::RootsDone(id, request, ok) => {
-                if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.native_io.answer_roots(&request, ok) {
-                        eprintln!("answer roots request: {error}");
-                    }
-                }
-            }
+            AppEvent::RootsDone(id, request, ok) => self.answer_roots(id, request, ok),
             AppEvent::WaitDone(window, id) => {
                 // BroadcastChannel spans every window of this origin: only
                 // the window the wait belongs to may release it.
