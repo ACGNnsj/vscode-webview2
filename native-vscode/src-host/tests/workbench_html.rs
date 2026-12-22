@@ -77,21 +77,24 @@ fn rewrites_only_workbench_configuration() {
         native_settings["configurationDefaults"]["workbench.editorLargeFileConfirmation"],
         serde_json::json!(64)
     );
-    let script = "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))";
+    let script = "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));return globalThis.__nativeConnectionToken??o";
     let native = workbench_html::rewrite_native_workspace_provider(script).unwrap();
     assert!(native.contains("globalThis.__nativeWorkspaceProvider(new s(a,i),vI)"));
+    // The provider seam alone does not prove the payload came from the patched source.
+    assert!(workbench_html::rewrite_native_workspace_provider(
+        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))"
+    )
+    .is_err());
     assert!(workbench_html::rewrite_native_workspace_provider(
         "e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))"
     )
     .is_err());
     assert!(workbench_html::rewrite_native_workspace_provider("unrecognized build").is_err());
     assert!(workbench_html::rewrite_native_workspace_provider("function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));e.registerProvider(se.vscodeRemote,n.add(new s(a,i)))").is_err());
-    assert!(
-        workbench_html::rewrite_native_workspace_provider(&format!(
-            "function vI(s,o={{}}){{}};{script}"
-        ))
-        .is_err()
-    );
+    assert!(workbench_html::rewrite_native_workspace_provider(&format!(
+        "function vI(s,o={{}}){{}};{script}"
+    ))
+    .is_err());
     assert!(result.contains(r#"<a href="http://localhost:8012/">unchanged</a>"#));
     assert!(workbench_html::rewrite("<html></html>", "localhost:8012", "localhost:8015").is_err());
 }
@@ -177,7 +180,10 @@ fn rewrites_real_v1_151_native_bundle() {
         "remoteExtensionManagementServer.extensionManagementService.copyExtensions(",
         "createProfile(",
     ] {
-        assert!(script.contains(marker), "patched bundle is missing {marker}");
+        assert!(
+            script.contains(marker),
+            "patched bundle is missing {marker}"
+        );
     }
 }
 

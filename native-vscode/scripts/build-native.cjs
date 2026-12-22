@@ -155,12 +155,18 @@ async function fetchSource(url, commit, directory) {
 
 // The Workbench is patched at the TypeScript source level. Runtime string
 // rewrites of the minified bundle would break whenever the minifier reshapes it.
-async function applyPatches(source, directory) {
-  const patches = (await fs.readdir(directory)).filter(file => file.endsWith('.patch')).sort();
+const PATCH_DIRECTORY = path.join(__dirname, '..', 'patches', 'vscode');
+
+async function applyPatches(source) {
+  const patches = (await fs.readdir(PATCH_DIRECTORY)).filter(file => file.endsWith('.patch')).sort();
   for (const patch of patches) {
-    const file = path.join(directory, patch);
-    await run('git', ['apply', '--check', file], source);
-    await run('git', ['apply', file], source);
+    const file = path.join(PATCH_DIRECTORY, patch);
+    try {
+      await run('git', ['apply', '--check', file], source);
+      await run('git', ['apply', file], source);
+    } catch (error) {
+      throw new Error(`cannot apply ${patch}: ${error.message}`, { cause: error });
+    }
   }
 }
 
@@ -276,7 +282,7 @@ async function main() {
     fetchSource('https://github.com/microsoft/vscode-test-web.git', REFERENCE_COMMIT, path.join(work, 'vscode-test-web-26b5cb18')),
     download(NODE, downloads),
   ]);
-  await applyPatches(source, path.join(native, 'patches/vscode'));
+  await applyPatches(source);
   const nodeHome = await extractArchive(nodeArchive, path.join(work, 'node'), `node-v${NODE_VERSION}-win-x64`);
   const buildNode = path.join(nodeHome, 'node.exe');
   const npxCli = path.join(nodeHome, 'node_modules', 'npm', 'bin', 'npx-cli.js');

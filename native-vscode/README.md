@@ -28,7 +28,7 @@ node native-vscode/scripts/build-native.cjs
 
 源码开发仍可使用已有目录和环境覆盖：
 
-- `VSCODE_VENDOR/vscode-web`：官方 Web 构建（含 VSDA WASM）。
+- `VSCODE_VENDOR/vscode-web`：必须是经 `build-native.cjs` 打补丁后构建的 Web 产物（如 `native-vscode/dist/vendor/vscode-web`）。原生文件对话框、profile 与签名回退现在是编译期补丁，未打补丁的上游构建在加载时会被拒绝。
 - `VSCODE_VENDOR/vscode-server`：官方 Server 解包目录（含 `node.exe` 和原生 VSDA）。
 - `VSCODE_REFERENCE`：已构建的 `reference/vscode-test-web`（含 `views/`、`out/browser/esm/main.js` 和项目依赖）。
 

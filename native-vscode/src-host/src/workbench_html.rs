@@ -11,6 +11,15 @@ pub fn rewrite_native_workspace_provider(script: &str) -> Result<String> {
             "unsupported native Workbench provider seam",
         ));
     }
+    // A vendor bundle that never saw the source patches still satisfies the
+    // seam check, but would silently lose the native dialogs, profiles and
+    // signer. The marker comes from 0004-native-sign.patch.
+    if !script.contains("__nativeConnectionToken") {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs",
+        ));
+    }
     Ok(script.replacen(
         seam,
         "e.registerProvider(se.vscodeRemote,n.add(globalThis.__nativeWorkspaceProvider(new s(a,i),vI)))",

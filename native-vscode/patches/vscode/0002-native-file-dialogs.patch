@@ -1,12 +1,12 @@
 diff --git a/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts b/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts
-index dbab19f2..ac9f4002 100644
+index dbab19f2..5934be4c 100644
 --- a/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts
 +++ b/src/vs/workbench/services/dialogs/browser/abstractFileDialogService.ts
 @@ -34,6 +34,17 @@ import { EditorOpenSource } from '../../../../platform/editor/common/editor.js';
  import { ILogService } from '../../../../platform/log/common/log.js';
  import { IRemoteAgentService } from '../../remote/common/remoteAgentService.js';
  
-+type NativeUri = Parameters<typeof URI.revive>[0];
++type NativeUri = NonNullable<Parameters<typeof URI.revive>[0]>;
 +
 +/** Hooks the native host injects into the Workbench page. */
 +export interface INativeHostHooks {
