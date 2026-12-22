@@ -1,0 +1,14 @@
+diff --git a/src/vs/platform/sign/common/abstractSignService.ts b/src/vs/platform/sign/common/abstractSignService.ts
+index b49a8ea7..d515a8f5 100644
+--- a/src/vs/platform/sign/common/abstractSignService.ts
++++ b/src/vs/platform/sign/common/abstractSignService.ts
+@@ -67,6 +67,8 @@ export abstract class AbstractSignService implements ISignService {
+ 		} catch (e) {
+ 			// ignore errors silently
+ 		}
+-		return value;
++		// The native host authenticates with its own connection token.
++		const nativeToken = (globalThis as typeof globalThis & { __nativeConnectionToken?: string }).__nativeConnectionToken;
++		return nativeToken ?? value;
+ 	}
+ }

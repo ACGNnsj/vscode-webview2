@@ -1,0 +1,2 @@
+# git apply matches the patch bytes against the pinned checkout, which is LF.
+native-vscode/patches/vscode/*.patch text eol=lf

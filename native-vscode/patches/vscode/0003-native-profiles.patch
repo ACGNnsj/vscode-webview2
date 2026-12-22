@@ -1,0 +1,29 @@
+diff --git a/src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts b/src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts
+index cb03e51d..6359b4d4 100644
+--- a/src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts
++++ b/src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts
+@@ -1130,7 +1130,7 @@ export class ExtensionManagementService extends CommontExtensionManagementServic
+ 
+ 	copyExtensions(from: URI, to: URI): Promise<void> {
+ 		if (this.extensionManagementServerService.remoteExtensionManagementServer) {
+-			throw new Error('Not Supported');
++			return this.extensionManagementServerService.remoteExtensionManagementServer.extensionManagementService.copyExtensions(from, to);
+ 		}
+ 		if (this.extensionManagementServerService.localExtensionManagementServer) {
+ 			return this.extensionManagementServerService.localExtensionManagementServer.extensionManagementService.copyExtensions(from, to);
+diff --git a/src/vs/workbench/services/userDataProfile/common/remoteUserDataProfiles.ts b/src/vs/workbench/services/userDataProfile/common/remoteUserDataProfiles.ts
+index 5c9ca3c7..e5c3b60b 100644
+--- a/src/vs/workbench/services/userDataProfile/common/remoteUserDataProfiles.ts
++++ b/src/vs/workbench/services/userDataProfile/common/remoteUserDataProfiles.ts
+@@ -70,6 +70,11 @@ class RemoteUserDataProfilesService extends Disposable implements IRemoteUserDat
+ 	}
+ 
+ 	private async onDidChangeLocalProfiles(e: DidChangeProfilesEvent): Promise<void> {
++		for (const profile of e.added) {
++			if (this.remoteUserDataProfilesService && !this.remoteUserDataProfilesService.profiles.some(p => p.id === profile.id)) {
++				await this.remoteUserDataProfilesService.createProfile(profile.id, profile.name, { transient: profile.isTransient, useDefaultFlags: profile.useDefaultFlags });
++			}
++		}
+ 		for (const profile of e.removed) {
+ 			const remoteProfile = this.remoteUserDataProfilesService?.profiles.find(p => p.id === profile.id);
+ 			if (remoteProfile) {
