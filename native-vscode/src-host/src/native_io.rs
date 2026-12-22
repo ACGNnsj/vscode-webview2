@@ -138,15 +138,18 @@ fn host_root(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     // The rest of the host refuses UNC workspaces; a network share must not
-    // enter through the page's root update either.
-    if matches!(
+    // enter through the page's root update either. Allow the local disk forms
+    // instead of denying UNC kinds one by one: `\\.\UNC\...` is DeviceNS and
+    // `\\?\GLOBALROOT\Device\Mup\...` is Verbatim, both network paths.
+    let local = matches!(
         converted.components().next(),
         Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
-    ) {
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !local {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "workspace root cannot be a UNC path",
+            "workspace root must be a local disk path",
         ));
     }
     Ok(converted)
