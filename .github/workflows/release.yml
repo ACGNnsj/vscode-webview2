@@ -45,7 +45,7 @@ jobs:
     timeout-minutes: 240
     # The publish step uploads the release assets; the other jobs only read.
     permissions: # nosemgrep
-      contents: write
+      contents: write # nosemgrep
     defaults:
       run:
         shell: pwsh
