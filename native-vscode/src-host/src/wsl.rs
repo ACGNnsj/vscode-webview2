@@ -647,6 +647,7 @@ fn hide_window_tokio(_cmd: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::{decode_wsl_output, validate_distro, validate_linux_path, wsl_query, wsl_target};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn decodes_utf16le_and_utf8_distro_lists() {
@@ -680,6 +681,85 @@ mod tests {
         wire
     }
 
+    /// Plain HTTP is forwarded to the upstream and carries the Workbench
+    /// origin in CORS.
+    #[tokio::test]
+    async fn forwards_plain_http_with_cors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _read = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                .await
+                .unwrap();
+        });
+        let (proxy_port, proxy) =
+            super::start_wsl_proxy(upstream_port, "http://localhost:51789".to_owned())
+                .await
+                .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost:51789\r\nOrigin: http://localhost:51789\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin: http://localhost:51789"),
+            "{response}"
+        );
+        server.await.unwrap();
+        proxy.abort();
+    }
+
+    /// A WebSocket upgrade is tunneled to the upstream byte for byte.
+    #[tokio::test]
+    async fn tunnels_websocket_upgrades() {
+        use futures_util::{SinkExt, StreamExt};
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let reply = tokio_tungstenite::tungstenite::Message::Binary(message.into_data());
+                if ws.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (proxy_port, proxy) =
+            super::start_wsl_proxy(upstream_port, "http://localhost:51789".to_owned())
+                .await
+                .unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{proxy_port}/?reconnectionToken=t&reconnection=false&skipWebSocketFrames=false"
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                control("{\"type\":\"auth\"}").into(),
+            ))
+            .await
+            .unwrap();
+        let echoed = client.next().await.unwrap().unwrap();
+        assert_eq!(echoed.into_data().first(), Some(&2));
+        drop(client);
+        proxy.abort();
+        server.abort();
+    }
+
     /// End-to-end proxy check against a live Linux `code-server` in WSL:
     /// plain HTTP gets the Workbench CORS origin, and a WebSocket handshake
     /// tunnels through to the server's auth handshake.
@@ -691,6 +771,8 @@ mod tests {
 
         // The CI integration lane passes --include-ignored, so #[ignore]
         // alone is not enough: skip unless the WSL server is actually there.
+        // CI has no WSL distro; the fake-upstream tests below cover the proxy
+        // itself on every run.
         let (Ok(port), Ok(token)) = (
             std::env::var("VSCODE_WSL_TEST_PORT"),
             std::env::var("VSCODE_WSL_TEST_TOKEN"),
