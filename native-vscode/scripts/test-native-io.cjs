@@ -127,6 +127,7 @@ async function main() {
       }
       const request = JSON.parse(opts.body);
       calls.push(request);
+      if (request.op === 'wsl-list') return new Response(JSON.stringify({ distros: ['Ubuntu-26.04', 'Debian'] }));
       if (request.path === '../outside') return new Response('denied', { status: 403 });
       if (request.path === 'missing') return new Response('missing', { status: 200, headers: { 'native-io-status': '404' } });
       if (request.path === 'large.bin' || request.path === 'chunked.bin' || request.path.startsWith('chunk/')) return new Response(null, { status: 204 });
@@ -158,9 +159,9 @@ async function main() {
   // A remote (WSL) window must not get Windows pickers: the dialog seam falls
   // back to the Workbench's remote-aware pickers when the authority differs.
   pageConfig.remoteAuthority = 'localhost:54321';
-  for (const name of ['__nativeOpenFolder', '__nativeOpenFiles', '__nativeSaveFile']) {
-    assert.equal(sandbox[name], undefined, name + ' must be off in a remote window');
-  }
+  assert.equal(sandbox.__nativeOpenFolder, undefined, 'native folder picker must be off in a remote window');
+  assert.equal(sandbox.__nativeOpenFiles, undefined, 'native file picker must be off in a remote window');
+  assert.equal(sandbox.__nativeSaveFile, undefined, 'native save picker must be off in a remote window');
   // The host's own authority keeps them on.
   pageConfig.remoteAuthority = 'localhost:12345';
   assert.equal(typeof sandbox.__nativeOpenFolder, 'function');

@@ -350,14 +350,6 @@
       if (dropRelay) dropRelay.source.postMessage(update, dropRelay.target);
       else pendingDrops.push(update);
     }
-    if (matches(data, 'native-io-wsl-list-result')) {
-      // The extension host frame asked for this list; it filters by id.
-      for (const frame of frames()) {
-        frame.source.postMessage(
-          message('wsl-list-result', { id: data.id, distros: data.distros, error: data.error }),
-          frame.target);
-      }
-    }
     if (matches(data, 'native-io-update-progress')) {
       const progress = message('update-progress', { state: data.state, version: data.version, file: data.file, message: data.message, canApply: Boolean(data.canApply) });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
@@ -666,9 +658,24 @@
     if (matches(data, 'reveal')) return () => globalThis.__nativeReveal(data.path);
     if (matches(data, 'roots')) return () => applyRoots(data.roots);
     if (matches(data, 'wsl-list')) return () => {
-      if (typeof data.id === 'string' && data.id.length < 128) {
-        webview.postMessage(JSON.stringify(message('native-io-wsl-list', { id: data.id })));
-      }
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = result => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('wsl-list-result', { id: data.id, distros: result.distros, error: result.error }),
+            frame.target);
+        }
+      };
+      // The host owns wsl.exe; its protocol pool answers off the UI thread.
+      fetch('http://nativeio.localhost/io/' + channelName, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'wsl-list' }), signal: AbortSignal.timeout(timeout)
+      }).then(async response => {
+        if (response.ok) return response.json();
+        throw new Error((await response.text()) || 'native I/O error ' + response.status);
+      }).then(
+        value => answer({ distros: value?.distros }),
+        error => answer({ error: String(error) }));
     };
     if (matches(data, 'open-wsl')) return () => {
       if (typeof data.distro === 'string' && typeof data.folder === 'string') {

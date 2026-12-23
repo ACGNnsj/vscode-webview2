@@ -143,6 +143,10 @@ fn percent_decode(input: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = input.get(i + 1..i + 3)?;
+            // from_str_radix would also accept a leading '+' ('%+F').
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {

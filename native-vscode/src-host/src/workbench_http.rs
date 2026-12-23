@@ -980,6 +980,10 @@ mod tests {
             "native-vscode.checkForUpdate"
         );
         assert_eq!(
+            manifest["contributes"]["commands"][2]["command"],
+            "native-vscode.openWslFolder"
+        );
+        assert_eq!(
             manifest["contributes"]["menus"]["explorer/context"][0]["command"],
             "native-vscode.revealFileInOS"
         );

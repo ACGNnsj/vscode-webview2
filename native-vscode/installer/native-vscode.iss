@@ -53,11 +53,6 @@ Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runh
 Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
 
-[UninstallDelete]
-; The shell-registration marker is written after install, so the uninstaller
-; does not know it otherwise; a missing file is a no-op.
-Type: files; Name: "{app}\.shell-registered"
-
 [Code]
 const
   WebView2Key = 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
@@ -121,8 +116,10 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  // Only remove the Explorer registration this installation added.
+  // Only remove the Explorer registration this installation added, and keep
+  // the marker when that fails so a later uninstall retries it.
   if FileExists(ExpandConstant('{app}\.shell-registered')) then
-    Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
-      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      DeleteFile(ExpandConstant('{app}\.shell-registered'));
 end;

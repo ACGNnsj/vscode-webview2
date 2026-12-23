@@ -796,6 +796,19 @@ impl NativeIo {
             return error(StatusCode::BAD_REQUEST, "invalid native I/O metadata");
         };
         let op = data["op"].as_str();
+        // Listing distros needs no workspace path, and this handler already runs
+        // on the protocol worker pool: wsl.exe must not block the UI thread.
+        if op == Some("wsl-list") && !binary {
+            return match crate::wsl::list_distros() {
+                Ok(distros) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "distros": distros }))
+                        .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+            };
+        }
         if binary != (op == Some("write")) || data["path"].as_str().is_none() {
             return error(StatusCode::BAD_REQUEST, "invalid native operation or path");
         }
@@ -1061,7 +1074,6 @@ impl NativeIo {
             "native-io-save-file" => Self::save_file_message(callbacks.save_request, data),
             "native-io-open-folder" => Self::open_folder_message(callbacks.open_folder, data),
             "native-io-open-wsl" => Self::open_wsl_message(callbacks.open_folder, data),
-            "native-io-wsl-list" => Self::wsl_list_message(sender, data),
             _ if kind.starts_with("native-io-secret-") => {
                 Self::secret_message(callbacks.secret, data)
             }
@@ -1122,34 +1134,19 @@ impl NativeIo {
 
     /// A WSL open already chose its distro and Linux folder in the Workbench,
     /// so no Windows picker runs: the request only names the remote target.
+    /// The app's open-folder handler reads the `wslDistro`/`wslFolder` keys.
     fn open_wsl_message(
         open_folder: &dyn Fn(String, Value),
         data: Value,
     ) -> windows::core::Result<()> {
-        open_folder(String::new(), data);
-        Ok(())
-    }
-
-    /// Answers the page's distro list; the host owns wsl.exe.
-    fn wsl_list_message(sender: ICoreWebView2, data: Value) -> windows::core::Result<()> {
-        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
-            return Ok(());
-        };
-        // wsl.exe --list is short-lived (one process, no dialog), so it runs
-        // here instead of through a worker.
-        let (distros, error) = match crate::wsl::list_distros() {
-            Ok(distros) => (distros, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
-        post(
-            &sender,
-            &serde_json::json!({
-                "kind": "native-io-wsl-list-result",
-                "id": id,
-                "distros": distros,
-                "error": error,
+        open_folder(
+            String::new(),
+            serde_json::json!({
+                "wslDistro": data["distro"],
+                "wslFolder": data["folder"],
             }),
-        )
+        );
+        Ok(())
     }
 
     fn secret_message(secret: &dyn Fn(String, Value), data: Value) -> windows::core::Result<()> {
@@ -2546,6 +2543,22 @@ mod tests {
                 dir
             }
         }
+    }
+
+    #[test]
+    fn wsl_open_requests_map_onto_the_open_folder_payload() {
+        let seen = std::sync::Mutex::new(None);
+        NativeIo::open_wsl_message(
+            &|request, options| {
+                assert!(request.is_empty());
+                *seen.lock().unwrap() = Some(options);
+            },
+            serde_json::json!({"distro": "Ubuntu-26.04", "folder": "/home/me/app"}),
+        )
+        .unwrap();
+        let options = seen.into_inner().unwrap().unwrap();
+        assert_eq!(options["wslDistro"], "Ubuntu-26.04");
+        assert_eq!(options["wslFolder"], "/home/me/app");
     }
 
     #[test]
