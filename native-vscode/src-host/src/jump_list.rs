@@ -180,6 +180,8 @@ fn string_prop_variant(text: &str) -> PROPVARIANT {
     // which owns it until PropVariantClear.
     unsafe {
         let memory = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
+        // A null pointer would make the copy below write through it.
+        assert!(!memory.is_null(), "jump list title allocation failed");
         std::ptr::copy_nonoverlapping(wide.as_ptr(), memory, wide.len());
         let unit = PROPVARIANT_0_0 {
             vt: VT_LPWSTR,
