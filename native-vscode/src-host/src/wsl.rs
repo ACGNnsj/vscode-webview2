@@ -310,13 +310,28 @@ impl WslManager {
         install_server(distro, &self.commit, &tarball).await
     }
 
-    /// Downloads the Linux server payload of this release into the data root.
+    /// Downloads the Linux server payload of this release into the data root,
+    /// reusing a verified download from an earlier distro when possible.
     async fn download_server(&self) -> Result<std::path::PathBuf, String> {
         let directory = crate::update::download_directory(&self.state);
+        let (_, sidecar) = crate::update::wsl_server_paths(&directory, &self.commit);
+        let probe = {
+            let directory = directory.clone();
+            let commit = self.commit.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::update::cached_wsl_server(&directory, &commit)
+            })
+        };
+        if let Some(cached) = probe
+            .await
+            .map_err(|error| format!("WSL server cache check: {error}"))?
+        {
+            return Ok(cached);
+        }
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|error| format!("create {}: {error}", directory.display()))?;
-        crate::update::download_wsl_server(
+        let updated = crate::update::download_wsl_server(
             &self.vendor,
             &self.scripts,
             &directory,
@@ -328,7 +343,16 @@ impl WslManager {
             "the WSL server download produced no usable file; \
              set VSCODE_WSL_SERVER_TAR to a matching vscode-reh-linux-x64.tar.gz"
                 .to_owned()
-        })
+        })?;
+        // Pin the verified payload, so the next distro can reuse it.
+        let entry = serde_json::json!({
+            "file": updated.file.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "bytes": updated.update.bytes,
+            "sha256": updated.update.sha256,
+        });
+        crate::data_root::write_atomic(&sidecar, &entry.to_string())
+            .map_err(|error| format!("write {}: {error}", sidecar.display()))?;
+        Ok(updated.file)
     }
 
     /// Kill every distro server and proxy. Called before the process exits so

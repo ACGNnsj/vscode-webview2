@@ -135,7 +135,7 @@ pub async fn download_wsl_server(
     directory: &Path,
     current: &str,
     upstream: &str,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<Updated>, String> {
     let node = vendor.join("vscode-server").join("node.exe");
     let script = scripts.join("update.cjs");
     if !script.is_file() {
@@ -168,10 +168,32 @@ pub async fn download_wsl_server(
             stderr.to_owned()
         });
     }
-    Ok(
-        parse_download(&String::from_utf8_lossy(&output.stdout), directory)
-            .map(|updated| updated.file),
+    Ok(parse_download(
+        &String::from_utf8_lossy(&output.stdout),
+        directory,
+    ))
+}
+
+/// The cached WSL server payload for `commit`: the tarball and the sidecar
+/// that pins its size and SHA-256.
+pub fn wsl_server_paths(directory: &Path, commit: &str) -> (PathBuf, PathBuf) {
+    (
+        directory.join(format!("vscode-reh-linux-x64-{commit}.tar.gz")),
+        directory.join(format!("vscode-reh-linux-x64-{commit}.json")),
     )
+}
+
+/// A previously downloaded WSL server payload for `commit`, re-verified
+/// against its sidecar: a second distro reuses it instead of downloading.
+pub fn cached_wsl_server(directory: &Path, commit: &str) -> Option<PathBuf> {
+    let (file, sidecar) = wsl_server_paths(directory, commit);
+    let entry: serde_json::Value = serde_json::from_str(&fs::read_to_string(sidecar).ok()?).ok()?;
+    let sha256 = entry["sha256"].as_str()?;
+    let bytes = entry["bytes"].as_u64()?;
+    if fs::metadata(&file).ok()?.len() != bytes || sha256_file(&file).as_deref() != Some(sha256) {
+        return None;
+    }
+    Some(file)
 }
 
 /// Whether `file` is strictly inside `directory`. Windows paths compare
@@ -658,6 +680,33 @@ mod tests {
         assert!(parse(CURRENT).expect("answer").is_none());
         assert!(parse("not json").is_err());
         assert!(parse("{}").is_err());
+    }
+
+    #[test]
+    fn cached_wsl_server_trusts_only_a_verified_sidecar() {
+        let directory =
+            std::env::temp_dir().join(format!("native-wsl-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let commit = "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d";
+        let (file, sidecar) = wsl_server_paths(&directory, commit);
+        assert_eq!(cached_wsl_server(&directory, commit), None);
+        fs::write(&file, b"payload").unwrap();
+        let sha256 = sha256_file(&file).unwrap();
+        fs::write(
+            &sidecar,
+            serde_json::json!({ "bytes": 7, "sha256": sha256 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(cached_wsl_server(&directory, commit), Some(file));
+        // Bytes changed after the sidecar was written: the cache is refused.
+        fs::write(
+            wsl_server_paths(&directory, commit).0.as_path(),
+            b"tampered",
+        )
+        .unwrap();
+        assert_eq!(cached_wsl_server(&directory, commit), None);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

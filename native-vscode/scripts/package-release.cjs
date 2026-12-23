@@ -83,7 +83,11 @@ async function packageRelease(options = {}) {
           entry.bytes > 0 && /^[0-9a-f]{64}$/.test(String(entry.sha256))) {
         wslServer = { file: entry.file, bytes: entry.bytes, sha256: entry.sha256 };
       }
-    } catch { /* a malformed descriptor leaves the payload out */ }
+    } catch (error) {
+      // In CI a malformed descriptor would silently drop the WSL payload
+      // from the release; locally it only means "no payload".
+      if (process.env.CI) throw new Error('invalid WSL_SERVER_MANIFEST: ' + error.message);
+    }
   }
   const manifest = {
     name: 'native-vscode',

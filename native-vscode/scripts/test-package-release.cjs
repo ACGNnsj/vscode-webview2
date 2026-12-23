@@ -79,6 +79,15 @@ async function main() {
       [],
       'the packager left a staging file'
     );
+    // In CI a malformed descriptor must fail instead of dropping the payload.
+    process.env.CI = '1';
+    process.env.WSL_SERVER_MANIFEST = 'not json';
+    await assert.rejects(
+      packageRelease({ dist, out, repo: scratch }),
+      /invalid WSL_SERVER_MANIFEST/
+    );
+    delete process.env.CI;
+    delete process.env.WSL_SERVER_MANIFEST;
     // A dirty tracked tree makes the recorded commit a lie.
     await fs.appendFile(path.join(dist, 'native-vscode.exe'), 'dirty');
     await assert.rejects(packageRelease({ dist, out, repo: scratch }), /tracked changes/);
