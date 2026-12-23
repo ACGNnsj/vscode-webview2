@@ -44,8 +44,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 240
     # The publish step uploads the release assets; the other jobs only read.
-    permissions: # nosemgrep
-      contents: write # nosemgrep
+    permissions:
+      contents: write
     defaults:
       run:
         shell: pwsh
