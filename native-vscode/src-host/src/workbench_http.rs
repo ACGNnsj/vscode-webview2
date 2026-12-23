@@ -169,7 +169,10 @@ async fn proxy(
                 "/" => {
                     let remote = match wsl_remote(wsl, req.uri().query()).await {
                         Ok(remote) => remote,
-                        Err(error) => {
+                        Err(WslPageError::Refused) => {
+                            return Ok(reply(StatusCode::FORBIDDEN, "WSL page request refused"));
+                        }
+                        Err(WslPageError::Server(error)) => {
                             eprintln!("WSL server: {error}");
                             return Ok(reply(StatusCode::BAD_GATEWAY, "WSL server unavailable"));
                         }
@@ -423,12 +426,22 @@ async fn proxy(
     Ok(reply(StatusCode::NOT_FOUND, "Workbench route not found"))
 }
 
+/// Why a WSL page request did not render.
+#[derive(Debug)]
+pub(crate) enum WslPageError {
+    /// The request was not one this host generated (missing or wrong key, or
+    /// a malformed Linux path).
+    Refused,
+    /// The distro's server could not be started.
+    Server(String),
+}
+
 /// The remote override a page request asks for (`?wsl=<distro>`), starting the
 /// distro's Linux server when needed. `None` is an ordinary local window.
-async fn wsl_remote(
+pub(crate) async fn wsl_remote(
     wsl: Option<&crate::wsl::WslManager>,
     query: Option<&str>,
-) -> Result<Option<crate::workbench_html::RemoteOverride>, String> {
+) -> Result<Option<crate::workbench_html::RemoteOverride>, WslPageError> {
     let (Some(manager), Some(query)) = (wsl, query) else {
         return Ok(None);
     };
@@ -438,16 +451,19 @@ async fn wsl_remote(
     // Only URLs this host generated may start a distro server: without the
     // key, any web page could frame the fixed loopback port and open a folder.
     if crate::wsl::query_param(query, "wslKey").as_deref() != Some(manager.key()) {
-        return Err("WSL page request without the host key".to_owned());
+        return Err(WslPageError::Refused);
     }
     if let Some(folder) = &folder {
-        crate::wsl::validate_linux_path(folder)?;
+        crate::wsl::validate_linux_path(folder).map_err(|_| WslPageError::Refused)?;
     }
     let tarball = std::env::var_os("VSCODE_WSL_SERVER_TAR").map(std::path::PathBuf::from);
-    let endpoint = manager.ensure_session(&distro, tarball.as_deref()).await?;
+    let endpoint = manager
+        .ensure_session(&distro, tarball.as_deref())
+        .await
+        .map_err(WslPageError::Server)?;
     Ok(Some(crate::workbench_html::RemoteOverride {
         authority: endpoint.proxy_authority(),
-        connection_token: endpoint.connection_token,
+        signing_key: endpoint.signing_key,
         distro: endpoint.distro,
         folder,
     }))

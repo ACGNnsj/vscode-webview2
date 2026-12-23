@@ -135,6 +135,15 @@ impl Desktop {
         let (ready, received) = mpsc::sync_channel(1);
         let data_root = crate::data_root::root(&vendor);
         let thread = thread::spawn(move || {
+            // The Linux server in WSL must be the same build as the bundled
+            // Windows one, so the Workbench/server handshake accepts it; the
+            // commit names its install directory too. Read it before the
+            // runtime starts: it is blocking file I/O.
+            let server_commit = std::fs::read(vendor.join("vscode-server/product.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|product| product["commit"].as_str().map(str::to_owned))
+                .unwrap_or_default();
             // HTTP, WebSockets, the extension-host relay and the terminal
             // relay all share this runtime; one thread would serialize them.
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -157,14 +166,6 @@ impl Desktop {
                 let native_io = crate::native_io::NativeIo::with_roots(roots, &url)?;
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
-                // The Linux server in WSL must be the same build as the
-                // bundled Windows one, so the Workbench/server handshake
-                // accepts it; the commit names its install directory too.
-                let server_commit = std::fs::read(vendor.join("vscode-server/product.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|product| product["commit"].as_str().map(str::to_owned))
-                    .unwrap_or_default();
                 let wsl = std::sync::Arc::new(crate::wsl::WslManager::new(
                     server_commit,
                     format!("http://{authority}"),

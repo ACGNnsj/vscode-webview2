@@ -180,7 +180,7 @@ fn injects_the_secret_storage_provider_before_create() {
 fn a_remote_override_owns_the_remote_connection() {
     let remote = workbench_html::RemoteOverride {
         authority: "localhost:4321".into(),
-        connection_token: "token-1".into(),
+        signing_key: "token-1".into(),
         distro: "Ubuntu-26.04".into(),
         folder: Some("/home/me/app".into()),
     };

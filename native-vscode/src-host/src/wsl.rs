@@ -38,7 +38,7 @@ type ProxyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
 pub struct WslEndpoint {
     pub distro: String,
     pub proxy_port: u16,
-    pub connection_token: String,
+    pub signing_key: String,
 }
 
 impl WslEndpoint {
@@ -239,7 +239,7 @@ impl WslManager {
         let endpoint = WslEndpoint {
             distro: distro.to_owned(),
             proxy_port,
-            connection_token: token,
+            signing_key: token,
         };
         let session = Arc::new(WslSession {
             endpoint: endpoint.clone(),

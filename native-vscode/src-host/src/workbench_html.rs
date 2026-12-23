@@ -70,7 +70,7 @@ pub fn rewrite_native(
 pub struct RemoteOverride {
     /// Loopback proxy authority the Workbench connects to (`localhost:<port>`).
     pub authority: String,
-    pub connection_token: String,
+    pub signing_key: String,
     pub distro: String,
     /// Linux folder opened in the remote window.
     pub folder: Option<String>,
@@ -90,7 +90,7 @@ pub fn configure(
         .map_or(authority, |remote| remote.authority.as_str())
         .into();
     if let Some(remote) = remote {
-        config["connectionToken"] = remote.connection_token.as_str().into();
+        config["connectionToken"] = remote.signing_key.as_str().into();
         config["windowIndicator"] = serde_json::json!({
             "label": format!("$(remote) WSL: {}", remote.distro),
             "tooltip": format!("Editing in WSL: {}", remote.distro),
