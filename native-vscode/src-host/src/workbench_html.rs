@@ -33,6 +33,7 @@ pub fn rewrite_native(
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
 ) -> Result<String> {
+    let folder = workspace.map(uri_path);
     let invalid = || {
         Error::new(
             ErrorKind::InvalidData,
@@ -54,7 +55,14 @@ pub fn rewrite_native(
     let mut config: serde_json::Value =
         serde_json::from_str(&decoded.replace(upstream, authority))?;
     config.as_object_mut().ok_or_else(invalid)?;
-    configure(&mut config, authority, product, workspace, None, None);
+    configure(
+        &mut config,
+        authority,
+        product,
+        folder.as_deref(),
+        None,
+        None,
+    );
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -82,7 +90,7 @@ pub fn configure(
     config: &mut serde_json::Value,
     authority: &str,
     product: Option<&serde_json::Value>,
-    workspace: Option<&std::path::Path>,
+    folder_uri: Option<&str>,
     workspace_uri: Option<&str>,
     remote: Option<&RemoteOverride>,
 ) {
@@ -141,21 +149,29 @@ pub fn configure(
             "authority": authority,
             "path": workspace_uri,
         });
-    } else if let Some(workspace) = workspace {
-        let path = workspace.to_string_lossy().replace(char::from(92), "/");
-        let path = path.strip_prefix("//?/").unwrap_or(&path);
-        let path = if path.as_bytes().get(1) == Some(&b':') {
-            format!("/{}{}", path[..1].to_lowercase(), &path[1..])
-        } else {
-            path.to_owned()
-        };
-        config["folderUri"] =
-            serde_json::json!({"scheme":"vscode-remote","authority":authority,"path":path});
+    } else if let Some(folder_uri) = folder_uri {
+        config["folderUri"] = serde_json::json!({
+            "scheme": "vscode-remote",
+            "authority": authority,
+            "path": folder_uri,
+        });
     }
-    if workspace.is_some() || remote.is_some() {
+    if folder_uri.is_some() || workspace_uri.is_some() || remote.is_some() {
         config["configurationDefaults"]["window.menuBarVisibility"] = "visible".into();
         config["configurationDefaults"]["chat.disableAIFeatures"] = true.into();
         config["configurationDefaults"]["workbench.editorLargeFileConfirmation"] = 64.into();
+    }
+}
+
+/// The Workbench's URI path form of a host path: forward slashes, a lowercase
+/// drive letter and the leading slash (`/d:/Work`).
+pub fn uri_path(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy().replace(char::from(92), "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    if path.as_bytes().get(1) == Some(&b':') {
+        format!("/{}{}", path[..1].to_lowercase(), &path[1..])
+    } else {
+        path.to_owned()
     }
 }
 

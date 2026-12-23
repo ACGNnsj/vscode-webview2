@@ -83,7 +83,7 @@ pub fn workbench_page(
     reference: &Path,
     authority: &str,
     product: Option<&serde_json::Value>,
-    workspace: Option<&Path>,
+    folder_uri: Option<&str>,
     workspace_uri: Option<&str>,
     remote: Option<&crate::workbench_html::RemoteOverride>,
 ) -> io::Result<String> {
@@ -115,7 +115,7 @@ pub fn workbench_page(
         &mut config,
         authority,
         product,
-        workspace,
+        folder_uri,
         workspace_uri,
         remote,
     );
@@ -230,7 +230,7 @@ mod tests {
             &reference,
             "localhost:1234",
             None,
-            Some(Path::new("D:/{{WORKBENCH_MAIN}}")),
+            Some("/d:/{{WORKBENCH_MAIN}}"),
             None,
             None,
         )

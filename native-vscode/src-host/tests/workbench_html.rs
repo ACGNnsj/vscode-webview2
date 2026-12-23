@@ -189,7 +189,7 @@ fn a_remote_override_owns_the_remote_connection() {
         &mut config,
         "localhost:1234",
         None,
-        Some(std::path::Path::new("D:/local")),
+        Some("/d:/local"),
         None,
         Some(&remote),
     );

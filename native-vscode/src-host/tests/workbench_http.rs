@@ -40,7 +40,6 @@ async fn upgrades_only_the_workbench_origin() {
                 &server_authority,
                 None,
                 None,
-                None,
                 Some(&gallery()),
                 None,
                 None,
@@ -88,7 +87,6 @@ async fn accepts_only_local_worker_asset_hosts() {
             workbench_http::serve_with_upgrade(
                 io,
                 &format!("localhost:{port}"),
-                None,
                 None,
                 None,
                 None,
@@ -175,7 +173,6 @@ async fn serves_only_files_inside_the_extension_resource_root() {
             workbench_http::serve_with_upgrade(
                 io,
                 &server_authority,
-                None,
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
@@ -379,7 +376,6 @@ async fn serves_local_gallery() {
                 &server_authority,
                 None,
                 None,
-                None,
                 Some(shared.as_ref()),
                 None,
                 None,
@@ -494,6 +490,10 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let authority = format!("localhost:{}", addr.port());
+    let root_page = format!(
+        "/?folder=vscode-remote%3A%2F%2F{}%2Fd%3A%2FNative%20Workspace",
+        authority.replace(':', "%3A")
+    );
     let server_authority = authority.clone();
     let server = tokio::spawn(async move {
         let assets = static_assets::Assets {
@@ -506,7 +506,6 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 io,
                 &server_authority,
                 None,
-                Some(std::path::Path::new("D:/Native Workspace")),
                 None,
                 None,
                 Some(&assets),
@@ -521,7 +520,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
     let mut bundle_etag = String::new();
     let mut asset_etag = String::default();
     for (method, path, origin) in [
-        ("GET", "/", None),
+        ("GET", root_page.as_str(), None),
         ("GET", "/callback", None),
         ("GET", "/static/build/hello.txt", None),
         ("HEAD", "/static/build/hello.txt", None),
@@ -551,7 +550,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
         io.read_to_string(&mut response).await.unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         match (method, path) {
-            ("GET", "/") => {
+            ("GET", _) if path == root_page => {
                 assert!(response.starts_with("HTTP/1.1 200"), "{response}");
                 assert!(body.contains(&authority), "{response}");
                 assert!(

@@ -42,6 +42,8 @@ mod safety {
                 std::process::id(),
                 rand::random::<u64>()
             ));
+            // The file service only accepts absolute roots.
+            let root = std::path::absolute(root).unwrap();
             let manifest = root.join("vendor/extensions/prettier-vscode/extension/package.json");
             fs::create_dir_all(manifest.parent().unwrap()).unwrap();
             fs::write(

@@ -520,6 +520,13 @@ pub fn workspace_url(base: &str, authority: &str, file: &Path) -> String {
     )
 }
 
+/// A Workbench URL that opens one folder of this host.
+pub fn folder_url(base: &str, authority: &str, folder: &Path) -> String {
+    let uri = remote_uri(authority, folder);
+    let base = base.trim_end_matches(char::from(63));
+    format!("{base}{}folder={}", query_separator(base), url_encode(&uri))
+}
+
 /// The path form the Workbench uses for a remote document (`/d:/work/a.rs`),
 /// lowercased so the page-side wait relay can compare it with `doc.uri.path`.
 pub fn wait_path_key(path: &Path) -> String {

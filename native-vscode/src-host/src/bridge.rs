@@ -24,7 +24,6 @@ pub async fn run(
     reference: PathBuf,
     signer_script: PathBuf,
     extension: Option<Arc<str>>,
-    workspace: Option<PathBuf>,
     external: crate::native_io::ExternalFiles,
     wsl: Arc<crate::wsl::WslManager>,
     mut shutdown: oneshot::Receiver<()>,
@@ -66,7 +65,6 @@ pub async fn run(
                 let extension = extension.clone();
                 let product = product.clone();
                 let gallery = gallery.clone();
-                let workspace = workspace.clone();
                 let resource_root = resource_root.clone();
                 let connection_token = connection_token.clone();
                 let wsl = wsl.clone();
@@ -75,7 +73,7 @@ pub async fn run(
                     // the process lifetime.
                     let web_root = vendor.join("vscode-web");
                     let assets = crate::static_assets::Assets { web_root: &web_root, reference: &reference };
-                    let result=workbench_http::serve_with_upgrade(io,&authority,Some(&product),workspace.as_deref(),Some(&resource_root),Some(&gallery),Some(&assets),extension.as_deref(),Some(&wsl),move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,&authority,Some(&product),Some(&resource_root),Some(&gallery),Some(&assets),extension.as_deref(),Some(&wsl),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let connection_token = connection_token.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
