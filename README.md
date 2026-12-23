@@ -10,6 +10,7 @@
 - 集成终端:官方 pty 宿主,经原生通道转发。
 - 工作区监听:磁盘改动实时同步;`fileChange` 事件按窗口 session 隔离。
 - 多窗口:单实例交接,最多 16 个窗口;`vscode://` 链接交给已运行实例,已有其他 `vscode://` 注册时不覆盖。
+- WSL 远程窗口:`--remote wsl+<发行版> /home/me/project` 在 WSL 内运行 Linux server,文件、终端与扩展宿主都在发行版里,页面仍共享本机 Origin(同一套主题、密钥与 WebView2 profile)。
 - 权限默认收紧:摄像头、麦克风、定位、MIDI、其他传感器默认拒绝,且只信任 Workbench 主 Origin。
 - 窗口/工作区状态原子保存;更新检查区分「已是最新」与失败;下载后可在通知里 Restart to Update,原地替换(失败回滚)并重启。
 

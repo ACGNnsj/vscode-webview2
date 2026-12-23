@@ -57,7 +57,16 @@
 - [ ] `vscode://file/<path>:<line>:<col>` 在已运行实例中打开到指定位置
 - [ ] `cargo test shell_integration`(随第 0 节)
 
-## 6. 发布产物
+## 6. WSL 远程窗口
+
+设 `VSCODE_WSL_SERVER_TAR` 指向同 commit 的 `vscode-reh-linux-x64.tar.gz`：
+
+- [ ] `native-vscode.exe --remote wsl+<发行版> /home/<user>/repo`：左下角显示 `WSL: <发行版>`，Explorer 列出 Linux 目录并可打开、修改、保存文件
+- [ ] 集成终端运行在 WSL 里（`ps -ef` 能看到 WSL 内的 ptyHost 与 bash/zsh），扩展宿主进程也在 WSL 内
+- [ ] 关闭窗口后 WSL 内的 `vscode-server` 随宿主退出；再次启动复用已安装的 server
+- [ ] `native-vscode.exe --remote wsl+<发行版>`（不带路径）、`--wait`、`--goto` 与 `--remote` 组合都被明确拒绝
+
+## 7. 发布产物
 
 - [ ] `node native-vscode/scripts/package-release.cjs` 成功
 - [ ] zip 内含 `LICENSE`、`LICENSE.txt`、`ThirdPartyNotices.txt`(测试已断言)

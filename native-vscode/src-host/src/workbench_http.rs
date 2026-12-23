@@ -61,6 +61,7 @@ pub async fn serve(io: TcpStream, authority: &str) -> Result<(), ErrorBox> {
         None,
         None,
         None,
+        None,
         |_| async {},
     )
     .await
@@ -76,6 +77,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     gallery: Option<&crate::gallery::Gallery>,
     assets: Option<&crate::static_assets::Assets<'_>>,
     extension: Option<&str>,
+    wsl: Option<&crate::wsl::WslManager>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -112,6 +114,7 @@ where
                         gallery,
                         assets,
                         extension,
+                        wsl,
                     )
                     .await
                     {
@@ -140,6 +143,7 @@ async fn proxy(
     gallery: Option<&crate::gallery::Gallery>,
     assets: Option<&crate::static_assets::Assets<'_>>,
     extension: Option<&str>,
+    wsl: Option<&crate::wsl::WslManager>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -163,16 +167,35 @@ async fn proxy(
             let head = *req.method() == Method::HEAD;
             match path {
                 "/" => {
+                    let remote = match wsl_remote(wsl, req.uri().query()).await {
+                        Ok(remote) => remote,
+                        Err(WslPageError::Refused) => {
+                            return Ok(reply(StatusCode::FORBIDDEN, "WSL page request refused"));
+                        }
+                        Err(WslPageError::Server(error)) => {
+                            eprintln!("WSL server: {error}");
+                            return Ok(reply(StatusCode::BAD_GATEWAY, "WSL server unavailable"));
+                        }
+                    };
                     // Rendering reads the Workbench template and bootstrap;
                     // keep those file reads off the async runtime.
                     let reference = assets.reference.to_path_buf();
                     let authority = authority.to_owned();
                     let product = product.cloned();
-                    let workspace = workspace.map(Path::to_path_buf);
-                    let workspace_uri = req
-                        .uri()
-                        .query()
-                        .and_then(|query| workspace_query_path(query, &authority));
+                    // A remote window's folder lives on the remote backend;
+                    // the local workspace only describes this Windows host.
+                    let workspace = if remote.is_some() {
+                        None
+                    } else {
+                        workspace.map(Path::to_path_buf)
+                    };
+                    let workspace_uri = if remote.is_some() {
+                        None
+                    } else {
+                        req.uri()
+                            .query()
+                            .and_then(|query| workspace_query_path(query, &authority))
+                    };
                     let page = tokio::task::spawn_blocking(move || {
                         crate::static_assets::workbench_page(
                             &reference,
@@ -180,6 +203,7 @@ async fn proxy(
                             product.as_ref(),
                             workspace.as_deref(),
                             workspace_uri.as_deref(),
+                            remote.as_ref(),
                         )
                     })
                     .await;
@@ -400,6 +424,49 @@ async fn proxy(
         return Ok(serve_remote_resource(&req, root).await);
     }
     Ok(reply(StatusCode::NOT_FOUND, "Workbench route not found"))
+}
+
+/// Why a WSL page request did not render.
+#[derive(Debug)]
+pub(crate) enum WslPageError {
+    /// The request was not one this host generated (missing or wrong key, or
+    /// a malformed Linux path).
+    Refused,
+    /// The distro's server could not be started.
+    Server(String),
+}
+
+/// The remote override a page request asks for (`?wsl=<distro>`), starting the
+/// distro's Linux server when needed. `None` is an ordinary local window.
+pub(crate) async fn wsl_remote(
+    wsl: Option<&crate::wsl::WslManager>,
+    query: Option<&str>,
+) -> Result<Option<crate::workbench_html::RemoteOverride>, WslPageError> {
+    let (Some(manager), Some(query)) = (wsl, query) else {
+        return Ok(None);
+    };
+    let Some((distro, folder)) = crate::wsl::wsl_query(query) else {
+        return Ok(None);
+    };
+    // Only URLs this host generated may start a distro server: without the
+    // key, any web page could frame the fixed loopback port and open a folder.
+    if crate::wsl::query_param(query, "wslKey").as_deref() != Some(manager.key()) {
+        return Err(WslPageError::Refused);
+    }
+    if let Some(folder) = &folder {
+        crate::wsl::validate_linux_path(folder).map_err(|_| WslPageError::Refused)?;
+    }
+    let tarball = std::env::var_os("VSCODE_WSL_SERVER_TAR").map(std::path::PathBuf::from);
+    let endpoint = manager
+        .ensure_session(&distro, tarball.as_deref())
+        .await
+        .map_err(WslPageError::Server)?;
+    Ok(Some(crate::workbench_html::RemoteOverride {
+        authority: endpoint.proxy_authority(),
+        signing_key: endpoint.signing_key,
+        distro: endpoint.distro,
+        folder,
+    }))
 }
 
 /// A response the Rust host generated itself, carrying the headers the

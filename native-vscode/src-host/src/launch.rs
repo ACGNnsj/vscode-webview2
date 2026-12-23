@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder inside a WSL distro\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -27,15 +27,47 @@ pub struct OpenRequest {
     pub goto: Option<String>,
     pub diff: Option<(PathBuf, PathBuf)>,
     pub profile: Option<String>,
+    /// Open the folder on another backend instead of this Windows host.
+    pub remote: Option<RemoteTarget>,
     pub wait: bool,
     pub new_window: bool,
     pub reuse_window: bool,
 }
 
+/// The backend a request targets; currently only WSL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteTarget {
+    Wsl { distro: String },
+}
+
+impl RemoteTarget {
+    /// Parse the official `--remote` authority syntax (`wsl+<distro>`).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let Some(distro) = spec.strip_prefix("wsl+") else {
+            return Err(format!(
+                "unsupported remote authority: {spec} (only wsl+<distro> is supported)"
+            ));
+        };
+        crate::wsl::validate_distro(distro)?;
+        Ok(Self::Wsl {
+            distro: distro.to_owned(),
+        })
+    }
+
+    /// The authority spelling used on the command line and the control channel.
+    pub fn spec(&self) -> String {
+        match self {
+            Self::Wsl { distro } => format!("wsl+{distro}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchArgs {
     Help,
-    Open(OpenRequest),
+    // Boxed: OpenRequest carries every launch option, and the enum is
+    // returned by value on the hot startup path.
+    Open(Box<OpenRequest>),
 }
 
 /// Parse the host command line. Positional paths are classified by `is_dir()`:
@@ -43,6 +75,9 @@ pub enum LaunchArgs {
 /// workspaces, and other files become payload `openFile` entries.
 pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     let mut req = OpenRequest::default();
+    // Positionals wait until the loop ends: `--remote` decides whether they
+    // are Linux folders or Windows paths, wherever it appears on the line.
+    let mut positionals: Vec<std::ffi::OsString> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let text = args[i].to_string_lossy();
@@ -51,27 +86,34 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "-g" | "--goto" => i += parse_goto(args, i, &mut req)?,
             "-d" | "--diff" => i += parse_diff(args, i, &mut req)?,
             "--profile" => i += parse_profile(args, i, &mut req)?,
+            "--remote" => i += parse_remote(args, i, &mut req)?,
             "--wait" | "-w" => req.wait = true,
             "--new-window" | "-n" => req.new_window = true,
             "--reuse-window" | "-r" => req.reuse_window = true,
-            // OS `vscode://` links arrive as one positional argument; map
-            // them onto the same open/goto request a CLI launch builds, so
-            // handoff and cold start share one path (ticket #156).
-            _ if text
-                .get(..9)
-                .is_some_and(|p| p.eq_ignore_ascii_case("vscode://")) =>
-            {
-                parse_vscode_url(&text, &mut req)?
-            }
             _ if text.starts_with(char::from(45)) => {
                 return Err(format!("unknown option: {text}\n{USAGE}"))
             }
-            _ => classify_path(&mut req, &args[i])?,
+            _ => positionals.push(args[i].clone()),
         }
         i += 1;
     }
+    // One ordered pass keeps the payload's file order identical to the line.
+    for arg in &positionals {
+        let text = arg.to_string_lossy();
+        // OS `vscode://` links arrive as one positional argument; map them
+        // onto the same open/goto request a CLI launch builds, so handoff and
+        // cold start share one path (ticket #156).
+        if text
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("vscode://"))
+        {
+            parse_vscode_url(&text, &mut req)?;
+        } else {
+            classify_path(&mut req, arg)?;
+        }
+    }
     validate_request(&req)?;
-    Ok(LaunchArgs::Open(req))
+    Ok(LaunchArgs::Open(Box::new(req)))
 }
 
 /// The next argument, when it is a real operand rather than a flag.
@@ -125,6 +167,21 @@ fn parse_profile(
     Ok(1)
 }
 
+fn parse_remote(
+    args: &[std::ffi::OsString],
+    index: usize,
+    req: &mut OpenRequest,
+) -> Result<usize, String> {
+    let Some(value) = operand(args, index + 1) else {
+        return Err(format!("--remote needs a value\n{USAGE}"));
+    };
+    if req.remote.is_some() {
+        return Err(format!("--remote specified more than once\n{USAGE}"));
+    }
+    req.remote = Some(RemoteTarget::parse(&value)?);
+    Ok(1)
+}
+
 fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
     let Some((path, goto)) = vscode_url_request(text) else {
         return Err(format!("invalid vscode:// URL: {text}\n{USAGE}"));
@@ -141,6 +198,15 @@ fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
 
 fn classify_path(req: &mut OpenRequest, arg: &std::ffi::OsString) -> Result<(), String> {
     let path = PathBuf::from(arg);
+    if req.remote.is_some() {
+        // A positional path in a WSL window is a Linux folder: the Windows
+        // file system cannot classify it, and there is exactly one.
+        if !req.folders.is_empty() || req.workspace_file.is_some() {
+            return Err(format!("only one folder can open with --remote\n{USAGE}"));
+        }
+        req.folders.push(path);
+        return Ok(());
+    }
     if path.is_dir() {
         req.folders.push(path);
     } else if path
@@ -171,6 +237,24 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
             "--new-window and --reuse-window are exclusive\n{USAGE}"
         ));
     }
+    if req.remote.is_some() {
+        // Phase 1 opens one remote folder; files, goto, diffs, workspace
+        // files and wait markers still assume Windows paths.
+        if req.workspace_file.is_some()
+            || !req.files.is_empty()
+            || req.goto.is_some()
+            || req.diff.is_some()
+            || req.wait
+        {
+            return Err(format!(
+                "--remote only opens a folder in this release\n{USAGE}"
+            ));
+        }
+        let Some(folder) = req.folders.first() else {
+            return Err(format!("--remote needs a folder path\n{USAGE}"));
+        };
+        crate::wsl::validate_linux_path(&folder.to_string_lossy())?;
+    }
     Ok(())
 }
 
@@ -198,6 +282,11 @@ pub fn resolve_cli_path(path: &Path) -> Result<PathBuf, String> {
 /// Resolve every path a request names against the invoking process CWD, so a
 /// handoff carries absolute paths instead of the receiver's CWD.
 pub fn resolve_request_paths(request: &mut OpenRequest) -> Result<(), String> {
+    // Remote paths are Linux paths; resolving them against the Windows CWD
+    // would turn /home/me into <drive>:\home\me.
+    if request.remote.is_some() {
+        return Ok(());
+    }
     request.folders = request
         .folders
         .iter()
@@ -767,6 +856,7 @@ pub fn encode_request(req: &OpenRequest) -> String {
             right.to_string_lossy(),
         ]),
         "profile": req.profile,
+        "remote": req.remote.as_ref().map(RemoteTarget::spec),
         "wait": req.wait,
         "new_window": req.new_window,
         "reuse_window": req.reuse_window,
@@ -799,6 +889,9 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
             ))
         }),
         profile: v["profile"].as_str().map(|s| s.to_owned()),
+        remote: v["remote"]
+            .as_str()
+            .and_then(|spec| RemoteTarget::parse(spec).ok()),
         wait: v["wait"].as_bool().unwrap_or(false),
         new_window: v["new_window"].as_bool().unwrap_or(false),
         reuse_window: v["reuse_window"].as_bool().unwrap_or(false),
@@ -948,6 +1041,71 @@ mod tests {
             "vscode-remote://localhost:51789/c:/Work/a%23b%25.rs"
         );
     }
+    #[test]
+    fn remote_requests_classify_linux_folders() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        match parse(&["--remote", "wsl+Ubuntu", "/home/me/app"]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(
+                    req.remote,
+                    Some(RemoteTarget::Wsl {
+                        distro: "Ubuntu".into()
+                    })
+                );
+                assert_eq!(req.folders, vec![PathBuf::from("/home/me/app")]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // --remote may follow the path: positionals are classified after the
+        // whole line is read.
+        match parse(&["/home/me/app", "--remote", "wsl+Ubuntu"]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(req.folders, vec![PathBuf::from("/home/me/app")]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(parse(&["--remote", "ssh+box", "/home/me"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "/home/me", "/home/other"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-g", "a.txt:1"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "relative/path"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-w"]).is_err());
+    }
+    #[test]
+    fn positional_order_is_preserved_for_urls_and_paths() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        match parse(&["C:/a.rs", "vscode://file/C:/b.rs"]) {
+            Ok(LaunchArgs::Open(req)) => assert_eq!(
+                req.files,
+                vec![PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs")]
+            ),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    #[test]
+    fn remote_survives_the_control_channel() {
+        let request = OpenRequest {
+            folders: vec![PathBuf::from("/home/me/app")],
+            remote: Some(RemoteTarget::Wsl {
+                distro: "Ubuntu-26.04".into(),
+            }),
+            ..empty_request()
+        };
+        assert_eq!(decode_request(&encode_request(&request)).unwrap(), request);
+    }
     fn temp_rendezvous(name: &str, port: u16) -> PathBuf {
         // The user temp directory can be unwritable under a sandbox, so the
         // fixture lives in the build tree instead.
@@ -973,6 +1131,7 @@ mod tests {
             goto: None,
             diff: None,
             profile: None,
+            remote: None,
             wait: false,
             new_window: false,
             reuse_window: false,

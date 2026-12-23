@@ -175,3 +175,33 @@ fn injects_the_secret_storage_provider_before_create() {
         .unwrap();
     assert!(!out.contains("secretStorageProvider"));
 }
+
+#[test]
+fn a_remote_override_owns_the_remote_connection() {
+    let remote = workbench_html::RemoteOverride {
+        authority: "localhost:4321".into(),
+        signing_key: "token-1".into(),
+        distro: "Ubuntu-26.04".into(),
+        folder: Some("/home/me/app".into()),
+    };
+    let mut config = serde_json::json!({});
+    workbench_html::configure(
+        &mut config,
+        "localhost:1234",
+        None,
+        Some(std::path::Path::new("D:/local")),
+        None,
+        Some(&remote),
+    );
+    assert_eq!(config["remoteAuthority"], "localhost:4321");
+    assert_eq!(config["connectionToken"], "token-1");
+    assert_eq!(config["folderUri"]["authority"], "localhost:4321");
+    assert_eq!(config["folderUri"]["path"], "/home/me/app");
+    assert_eq!(
+        config["windowIndicator"]["label"],
+        "$(remote) WSL: Ubuntu-26.04"
+    );
+    // The local Windows workspace must not leak into a remote window.
+    assert!(config.get("workspaceUri").is_none());
+    assert_ne!(config["folderUri"]["path"], "/d:/local");
+}

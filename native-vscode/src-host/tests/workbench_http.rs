@@ -15,6 +15,8 @@ mod vsix;
 mod workbench_html;
 #[path = "../src/workbench_http.rs"]
 mod workbench_http;
+#[path = "../src/wsl.rs"]
+mod wsl;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -36,6 +38,7 @@ async fn upgrades_only_the_workbench_origin() {
                 None,
                 None,
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 |_| async {},
@@ -86,6 +89,7 @@ async fn accepts_only_local_worker_asset_hosts() {
                 None,
                 None,
                 Some(&assets),
+                None,
                 None,
                 |_| async {},
             )
@@ -171,6 +175,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 |_| async {},
@@ -374,6 +379,7 @@ async fn serves_local_gallery() {
                 Some(shared.as_ref()),
                 None,
                 None,
+                None,
                 |_| async {},
             )
             .await
@@ -501,6 +507,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 None,
                 Some(&assets),
                 Some("native script"),
+                None,
                 |_| async {},
             )
             .await
@@ -683,4 +690,34 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
     assert!(response.starts_with("HTTP/1.1 304"), "{response}");
     server.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn wsl_page_requests_need_the_host_key() {
+    let wsl = wsl::WslManager::new(
+        "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d".to_owned(),
+        "http://localhost:51789".to_owned(),
+    );
+    // Missing and wrong keys are refused before any distro is touched; a
+    // regression that dropped the comparison would try to start wsl.exe.
+    for query in [
+        "wsl=Ubuntu-26.04&wslFolder=%2Fhome",
+        "wsl=Ubuntu-26.04&wslKey=wrong&wslFolder=%2Fhome",
+    ] {
+        match workbench_http::wsl_remote(Some(&wsl), Some(query)).await {
+            Err(workbench_http::WslPageError::Refused) => {}
+            other => panic!("expected a refusal for {query}: {other:?}"),
+        }
+    }
+    // A request that is not a WSL page stays local.
+    assert!(
+        workbench_http::wsl_remote(Some(&wsl), Some("folder=%2Ftmp"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(workbench_http::wsl_remote(None, Some("wsl=Ubuntu-26.04"))
+        .await
+        .unwrap()
+        .is_none());
 }

@@ -40,6 +40,7 @@ pub mod workbench_html;
 pub mod workbench_http;
 pub mod workspace;
 pub mod workspace_state;
+pub mod wsl;
 
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
