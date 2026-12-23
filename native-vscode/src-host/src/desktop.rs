@@ -169,6 +169,9 @@ impl Desktop {
                 let wsl = std::sync::Arc::new(crate::wsl::WslManager::new(
                     server_commit,
                     format!("http://{authority}"),
+                    vendor.clone(),
+                    scripts.clone(),
+                    crate::data_root::state(&vendor),
                 ));
                 perf_mark("P3 bridge-ready");
                 ready

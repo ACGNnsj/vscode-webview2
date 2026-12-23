@@ -12,6 +12,9 @@ const { spawn } = require('node:child_process');
 const script = path.join(__dirname, 'update.cjs');
 const payload = Buffer.from('native-vscode release payload');
 const digest = crypto.createHash('sha256').update(payload).digest('hex');
+const wslPayload = Buffer.from('linux server payload');
+const wslDigest = crypto.createHash('sha256').update(wslPayload).digest('hex');
+const wslFile = 'vscode-reh-linux-x64-abc.tar.gz';
 const repo = 'mock/native-vscode';
 
 // The helper runs in its own process so this one keeps serving the mock
@@ -51,7 +54,8 @@ async function main() {
         assets: [
           // The API digest is deliberately wrong: the manifest is the authority.
           { name: 'release-manifest.json', browser_download_url: manifestUrl, digest: 'sha256:' + 'b'.repeat(64), size: 1 },
-          { name: 'native-vscode-9.9.9-win32-x64.zip', browser_download_url: base + '/artifact.zip' }
+          { name: 'native-vscode-9.9.9-win32-x64.zip', browser_download_url: base + '/artifact.zip' },
+          { name: wslFile, browser_download_url: base + '/wsl.tar.gz' }
         ]
       }));
       return;
@@ -69,6 +73,11 @@ async function main() {
     if (request.url === '/artifact.zip') {
       response.writeHead(200, { 'content-type': 'application/octet-stream' });
       response.end(payload);
+      return;
+    }
+    if (request.url === '/wsl.tar.gz') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      response.end(wslPayload);
       return;
     }
     response.writeHead(404);
@@ -139,6 +148,21 @@ async function main() {
     const escaped = await run(['download', '--repo', repo, '--api-base', base, '--out', '../escape.zip'], directory);
     assert.notEqual(escaped.status, 0, 'an output outside the directory fails');
     assert.equal(fs.existsSync(path.join(directory, '..', 'escape.zip')), false, 'nothing is written outside');
+
+    // The WSL server payload rides the same release as a second entry.
+    manifest = {
+      version: good.version,
+      artifact: good.artifact,
+      wslServer: { file: wslFile, bytes: wslPayload.length, sha256: wslDigest }
+    };
+    const wsl = await run(['wsl-server', '--repo', repo, '--api-base', base, '--out', 'wsl.tar.gz'], directory);
+    assert.equal(wsl.status, 0, wsl.stderr);
+    assert.deepEqual(fs.readFileSync(path.join(directory, 'wsl.tar.gz')), wslPayload);
+    fs.rmSync(path.join(directory, 'wsl.tar.gz'), { force: true });
+    manifest = { version: good.version, artifact: good.artifact };
+    const missing = await run(['wsl-server', '--repo', repo, '--api-base', base, '--out', 'wsl.tar.gz'], directory);
+    assert.notEqual(missing.status, 0, 'a release without the WSL payload fails');
+    assert.match(missing.stderr, /VSCODE_WSL_SERVER_TAR/);
   } finally {
     server.close();
     fs.rmSync(directory, { recursive: true, force: true });

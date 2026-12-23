@@ -72,6 +72,13 @@ async function packageRelease(options = {}) {
   assert.equal(listed.status, 0, 'the staged archive is not readable: ' + listed.stderr);
   const sha256 = await build.sha256File(stage);
   const { size } = await fs.stat(stage);
+  // The ubuntu job builds the WSL Linux server and drops its descriptor here;
+  // without it (a local package) the manifest just has no WSL payload.
+  const wslServer = await fs
+    .readFile(path.join(out, 'wsl-server.json'), 'utf8')
+    .then(JSON.parse)
+    .then(entry => ({ file: entry.file, bytes: entry.bytes, sha256: entry.sha256 }))
+    .catch(() => null);
   const manifest = {
     name: 'native-vscode',
     version,
@@ -79,6 +86,7 @@ async function packageRelease(options = {}) {
     gitCommit: commit,
     upstream: { version: build.VERSION, commit: build.COMMIT, referenceCommit: build.REFERENCE_COMMIT },
     artifact: { file: path.basename(zip), bytes: size, sha256 },
+    ...(wslServer ? { wslServer } : {}),
   };
   await fs.writeFile(manifestStage, JSON.stringify(manifest, null, 2) + '\n');
   await fs.rename(stage, zip);

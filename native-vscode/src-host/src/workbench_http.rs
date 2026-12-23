@@ -456,9 +456,8 @@ pub(crate) async fn wsl_remote(
     if let Some(folder) = &folder {
         crate::wsl::validate_linux_path(folder).map_err(|_| WslPageError::Refused)?;
     }
-    let tarball = std::env::var_os("VSCODE_WSL_SERVER_TAR").map(std::path::PathBuf::from);
     let endpoint = manager
-        .ensure_session(&distro, tarball.as_deref())
+        .ensure_session(&distro)
         .await
         .map_err(WslPageError::Server)?;
     Ok(Some(crate::workbench_html::RemoteOverride {

@@ -50,7 +50,7 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 `native-vscode.exe --remote wsl+<发行版> /home/me/project` 把工作区放进 WSL 发行版：宿主在该发行版里安装并启动一份 Linux `vscode-server`，再起一个仅回环的代理端口转发 WebSocket 与 `/vscode-remote-resource`。Workbench 页面仍由本机端口提供（同一 Origin：主题、密钥与 WebView2 profile 不变），左下角显示 `WSL: <发行版>`；本地 native-io 的 roots 为空，文件、终端与扩展宿主都由 WSL 内的 server 提供。
 
-- 需要同 commit 的 Linux server：`$HOME/.native-vscode-server/bin/<commit>/bin/code-server`；缺失时从 `VSCODE_WSL_SERVER_TAR` 指向的 `vscode-reh-linux-x64.tar.gz` 经 stdin 流式解压安装（WSL 内不需要联网）。
+- 需要同 commit 的 Linux server：`$HOME/.native-vscode-server/bin/<commit>/bin/code-server`；缺失时优先用 `VSCODE_WSL_SERVER_TAR` 指向的 `vscode-reh-linux-x64.tar.gz`，未设置则从本版本 Release 的 `wslServer` 载荷下载、按 SHA-256 校验后经 stdin 流式解压安装（WSL 内不需要联网）。
 - 连接 token 由宿主随机生成，经 stdin 写入 `$HOME/.native-vscode-server/tokens/`（权限 0600），不出现在 `ps` 命令行里。
 - 同一发行版的多个窗口复用同一份 server 与代理端口；宿主退出时一并关闭。
 - 命令面板的 `Open Folder in WSL` 先列出已安装的发行版，再输入 Linux 绝对路径，以新窗口打开。

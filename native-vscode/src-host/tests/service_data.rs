@@ -18,6 +18,8 @@ mod native_io;
 mod process_tree;
 #[path = "../src/service_data.rs"]
 mod service_data;
+#[path = "../src/update.rs"]
+mod update;
 #[path = "../src/vsix.rs"]
 mod vsix;
 #[path = "../src/wsl.rs"]

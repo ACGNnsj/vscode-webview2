@@ -44,7 +44,7 @@ function parseArgs(argv) {
     else if (flag === '--out') { options.out = value; index++; }
     else throw new Error('unknown option: ' + flag);
   }
-  if (!options.command) throw new Error('usage: update.cjs <check|download> [options]');
+  if (!options.command) throw new Error('usage: update.cjs <check|download|wsl-server> [options]');
   return options;
 }
 
@@ -144,15 +144,13 @@ async function check(options) {
   return result;
 }
 
-async function download(options) {
-  const release = await latestRelease(options);
-  const manifest = await readManifest(release, options);
-  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
-  if (!asset) throw new Error('release has no ' + manifest.artifact.file);
+// Downloads one manifest entry (file/bytes/sha256) and prints the same JSON
+// shape for every artifact, so one host-side parser covers them all.
+async function downloadEntry(meta, asset, options, out, manifest) {
   // The artifact lands in the current directory. A name that tries to leave
   // it is refused before anything is written.
   const base = path.resolve(process.cwd()) + path.sep;
-  const target = path.resolve(base, String(options.out || manifest.artifact.file || ''));
+  const target = path.resolve(base, String(out || meta.file || ''));
   if (!target.startsWith(base)) {
     throw new Error('the output must stay inside ' + base);
   }
@@ -176,7 +174,7 @@ async function download(options) {
         transform(chunk, encoding, callback) {
           bytes += chunk.length;
           // Stop at the published size instead of accepting unbounded bytes.
-          if (bytes > manifest.artifact.bytes) {
+          if (bytes > meta.bytes) {
             callback(new Error('download exceeds the manifest size'));
             return;
           }
@@ -195,12 +193,12 @@ async function download(options) {
         throw error;
       });
       const hash = digest.digest('hex');
-      if (bytes !== manifest.artifact.bytes || hash !== manifest.artifact.sha256) {
+      if (bytes !== meta.bytes || hash !== meta.sha256) {
         // Fail closed: the artifact is rejected, so nothing is published.
-        throw new Error('verification failed: ' + bytes + ' of ' + manifest.artifact.bytes + ' bytes, sha256 ' + hash);
+        throw new Error('verification failed: ' + bytes + ' of ' + meta.bytes + ' bytes, sha256 ' + hash);
       }
       fs.renameSync(part, target);
-      process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash, artifact: manifest.artifact.file, version: manifest.version, url: asset.browser_download_url }));
+      process.stdout.write(JSON.stringify({ file: target, bytes, sha256: hash, artifact: meta.file, version: manifest.version, url: asset.browser_download_url }));
     } finally {
       // The staging file never survives this attempt, not even when the
       // publication fails.
@@ -209,10 +207,34 @@ async function download(options) {
   });
 }
 
+async function download(options) {
+  const release = await latestRelease(options);
+  const manifest = await readManifest(release, options);
+  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
+  if (!asset) throw new Error('release has no ' + manifest.artifact.file);
+  await downloadEntry(manifest.artifact, asset, options, options.out, manifest);
+}
+
+// The Linux vscode-server payload WSL windows run (the manifest carries it
+// only when the release built one).
+async function wslServer(options) {
+  const release = await latestRelease(options);
+  const manifest = await readManifest(release, options);
+  const meta = manifest.wslServer;
+  if (!meta || !/^[0-9a-f]{64}$/.test(String(meta.sha256)) ||
+      !Number.isSafeInteger(meta.bytes) || meta.bytes <= 0 || typeof meta.file !== 'string') {
+    throw new Error('this release carries no WSL server payload; set VSCODE_WSL_SERVER_TAR');
+  }
+  const asset = (release.assets || []).find(item => item.name === meta.file);
+  if (!asset) throw new Error('release has no ' + meta.file);
+  await downloadEntry(meta, asset, options, options.out, manifest);
+}
+
 async function main(argv) {
   const options = parseArgs(argv);
   if (options.command === 'check') return check(options);
   if (options.command === 'download') return download(options);
+  if (options.command === 'wsl-server') return wslServer(options);
   throw new Error('unknown command: ' + options.command);
 }
 

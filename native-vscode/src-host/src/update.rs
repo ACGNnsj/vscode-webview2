@@ -127,6 +127,50 @@ pub fn download(vendor: &Path, scripts: &Path, directory: &Path, current: &str) 
     })
 }
 
+/// Downloads the WSL Linux server payload of the latest release through the
+/// helper. The release must carry one; its error explains when it does not.
+pub async fn download_wsl_server(
+    vendor: &Path,
+    scripts: &Path,
+    directory: &Path,
+    current: &str,
+) -> Result<Option<PathBuf>, String> {
+    let node = vendor.join("vscode-server").join("node.exe");
+    let script = scripts.join("update.cjs");
+    if !script.is_file() {
+        return Err("update helper is missing".to_owned());
+    }
+    let mut command = tokio::process::Command::new(&node);
+    command
+        .arg(&script)
+        .arg("wsl-server")
+        .arg("--current")
+        .arg(current)
+        .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(|error| error.to_string())?;
+    let output = tokio::time::timeout(DOWNLOAD_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "WSL server download timed out".to_owned())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        return Err(if stderr.is_empty() {
+            "the WSL server download failed".to_owned()
+        } else {
+            stderr.to_owned()
+        });
+    }
+    Ok(
+        parse_download(&String::from_utf8_lossy(&output.stdout), directory)
+            .map(|updated| updated.file),
+    )
+}
+
 /// Whether `file` is strictly inside `directory`. Windows paths compare
 /// case-insensitively, and the helper may spell the drive differently.
 fn path_within(file: &Path, directory: &Path) -> bool {
