@@ -10,9 +10,6 @@ on:
     tags:
       - "v*"
 
-permissions: # NOSONAR: the publish job uploads the release assets; every other job only reads
-  contents: write
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -46,6 +43,9 @@ jobs:
     needs: wsl-server
     runs-on: windows-latest
     timeout-minutes: 240
+    # The publish step uploads the release assets; the other jobs only read.
+    permissions: # nosemgrep
+      contents: write
     defaults:
       run:
         shell: pwsh
