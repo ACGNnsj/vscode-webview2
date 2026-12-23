@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.29] - 2026-12-23
+
 ### Added
 
 - WSL remote windows: `native-vscode --remote wsl+<distro> /home/me/project` starts that distro's Linux `vscode-server` inside WSL and proxies its WebSocket and remote-resource traffic over a loopback port, while the Workbench page keeps the host origin (same theme, secrets and WebView2 profile). The Linux server payload comes from `VSCODE_WSL_SERVER_TAR` in this phase; the `Open Folder in WSL` command picks a distro and a Linux folder from the Command Palette.
