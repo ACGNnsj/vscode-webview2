@@ -62,7 +62,7 @@ async function main() {
         webviewListeners.message({ data: { kind: 'native-io-roots-result', channel, id: data.id, ok: true } });
         return;
       }
-      if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check') { updateRequests.push(data.kind); return; }
+      if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check' || data.kind === 'native-io-update-apply') { updateRequests.push(data.kind); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
@@ -369,6 +369,14 @@ async function main() {
   webviewListeners.message({ data: { kind: 'native-io-update-progress', channel, state: 'checking', version: '' } });
   await new Promise(resolve => setImmediate(resolve));
   assert(infos.some(([text]) => text.includes('Checking for native-vscode updates')), 'progress hint must toast in the worker');
+  // canApply survives the relay: the toast offers the in-place restart.
+  updateChoice = 'Restart to Update';
+  webviewListeners.message({ data: { kind: 'native-io-update-progress', channel, state: 'downloaded', version: '9.9.9', file: 'x.zip', canApply: true } });
+  await new Promise(resolve => setImmediate(resolve));
+  const readyToast = infos.at(-1);
+  assert.match(readyToast[0], /ready to install/, 'an installable download must say so');
+  assert.deepEqual(readyToast[1], ['Restart to Update', 'Later']);
+  assert.equal(updateRequests.at(-1), 'native-io-update-apply', 'Restart to Update must reach the host');
   const disposedEvents = [];
   provider.onDidChangeFile(value => disposedEvents.push(...value));
   const disposing = provider.readFile(uri('/chunk/dispose'));

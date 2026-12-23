@@ -135,6 +135,8 @@ Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm
 
 发布产物是自包含目录树：解压后宿主与 `vendor`、`scripts` 同级即可运行，不能只拷 `native-vscode.exe`。运行前需要 Windows WebView2 Runtime（见「启动」）。
 
+Release 同时附带可选的按用户安装包 `native-vscode-<版本>-win32-x64-setup.exe`（Inno Setup）：装到 `%LOCALAPPDATA%\Programs\native-vscode`，不需要管理员；可选桌面图标与资源管理器右键菜单，卸载时清理 HKCU 注册。缺少 WebView2 Runtime 时安装向导会提示并打开微软下载页。安装包只在 CI 构建 Release 时生成，本地复现：`iscc /DAppVersion=<版本> /DSourceDir=<dist 绝对路径> native-vscode/installer/native-vscode.iss`。
+
 安装：
 
 1. 校验 ZIP：`Get-FileHash .\native-vscode-<版本>-win32-x64.zip -Algorithm SHA256`，与同目录 `release-manifest.json` 的 `artifact.sha256` 逐字一致。

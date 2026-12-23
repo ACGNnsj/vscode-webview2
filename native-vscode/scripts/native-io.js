@@ -321,7 +321,7 @@
       else pendingDrops.push(update);
     }
     if (matches(data, 'native-io-update-progress')) {
-      const progress = message('update-progress', { state: data.state, version: data.version, file: data.file, message: data.message });
+      const progress = message('update-progress', { state: data.state, version: data.version, file: data.file, message: data.message, canApply: Boolean(data.canApply) });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(progress, dropRelay.target);
       else pendingDrops.push(progress);
