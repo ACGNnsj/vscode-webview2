@@ -96,10 +96,16 @@
       // With WebView2 non-client region support the caption is native: the
       // drag regions move the window, snap and maximize; controls stay no-drag.
       ".monaco-workbench.web .part.titlebar, .monaco-workbench.web .part.titlebar .titlebar-drag-region { app-region: drag; }" +
+      // Everything clickable in the titlebar stays interactive: controls are
+      // often links or role=button elements, not native buttons.
       ".monaco-workbench.web .part.titlebar .menubar," +
       ".monaco-workbench.web .part.titlebar .window-controls-container," +
+      ".monaco-workbench.web .part.titlebar .command-center," +
+      ".monaco-workbench.web .part.titlebar .monaco-action-bar," +
       ".monaco-workbench.web .part.titlebar button," +
       ".monaco-workbench.web .part.titlebar input," +
+      ".monaco-workbench.web .part.titlebar a," +
+      ".monaco-workbench.web .part.titlebar [role=button]," +
       ".monaco-workbench.web .part.titlebar .titlebar-right > :not(.titlebar-drag-region) { app-region: no-drag; }" +
       ".monaco-workbench.web .part.titlebar .titlebar-right .window-controls-container.native-window-controls { display: flex; width: auto; flex: none; height: 100%; z-index: 1; }" +
       ".native-window-controls button { display: grid; place-items: center; width: 44px; height: 100%; padding: 0; border: 0; background: transparent; color: inherit; }" +
@@ -107,7 +113,8 @@
       ".native-window-controls button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -2px; }" +
       ".native-window-controls button[data-window-action=close]:hover { background: #c42b1c; color: white; }" +
       ".native-window-controls .codicon { font-size: 12px; }" +
-      ".native-window-edge { position: fixed; z-index: 10000; touch-action: none; }" +
+      // The resize strips sit above the caption, so they must not become it.
+      ".native-window-edge { position: fixed; z-index: 10000; touch-action: none; app-region: no-drag; }" +
       "[data-native-maximized] .native-window-edge, :fullscreen .native-window-edge { display: none; }";
     document.head.append(style);
     const edge = '5px';
