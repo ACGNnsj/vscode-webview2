@@ -174,7 +174,10 @@ async fn proxy(
                         }
                         Err(WslPageError::Server(error)) => {
                             eprintln!("WSL server: {error}");
-                            return Ok(reply(StatusCode::BAD_GATEWAY, "WSL server unavailable"));
+                            return Ok(reply_text(
+                                StatusCode::BAD_GATEWAY,
+                                format!("WSL server unavailable: {error}"),
+                            ));
                         }
                     };
                     // Rendering reads the Workbench template and bootstrap;
@@ -456,9 +459,8 @@ pub(crate) async fn wsl_remote(
     if let Some(folder) = &folder {
         crate::wsl::validate_linux_path(folder).map_err(|_| WslPageError::Refused)?;
     }
-    let tarball = std::env::var_os("VSCODE_WSL_SERVER_TAR").map(std::path::PathBuf::from);
     let endpoint = manager
-        .ensure_session(&distro, tarball.as_deref())
+        .ensure_session(&distro)
         .await
         .map_err(WslPageError::Server)?;
     Ok(Some(crate::workbench_html::RemoteOverride {
@@ -1150,6 +1152,18 @@ fn full(text: impl Into<Bytes>) -> Body {
 fn reply(status: StatusCode, text: &'static str) -> Response<Body> {
     let mut response = Response::new(full(text));
     *response.status_mut() = status;
+    response
+}
+
+/// Like `reply`, for a body built at runtime: the explicit plain-text type
+/// keeps a message that quotes a helper's stderr from being sniffed as HTML.
+fn reply_text(status: StatusCode, text: impl Into<String>) -> Response<Body> {
+    let mut response = Response::new(full(text.into()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
 }
 

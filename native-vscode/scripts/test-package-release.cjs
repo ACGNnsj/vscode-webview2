@@ -58,13 +58,22 @@ async function main() {
     git('init', '-q');
     git('add', '-A');
     git('-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', 'fixture');
+    // The release workflow exports the WSL server descriptor; it lands in the
+    // manifest only when it is complete.
+    process.env.WSL_SERVER_MANIFEST = JSON.stringify({
+      file: 'vscode-reh-linux-x64-abc.tar.gz', bytes: 7, sha256: 'd'.repeat(64), extra: 'dropped'
+    });
     const result = await packageRelease({ dist, out, repo: scratch });
+    delete process.env.WSL_SERVER_MANIFEST;
     assert.ok(result.zip.endsWith('.zip'));
     assert.equal(result.sha256, await build.sha256File(result.zip));
     assert.equal(result.manifest.artifact.sha256, result.sha256);
     assert.equal(result.manifest.upstream.commit, build.COMMIT);
     assert.equal(result.manifest.version, await hostVersion());
     assert.equal(result.manifest.gitCommit, git('rev-parse', 'HEAD'));
+    assert.deepEqual(result.manifest.wslServer, {
+      file: 'vscode-reh-linux-x64-abc.tar.gz', bytes: 7, sha256: 'd'.repeat(64)
+    });
     assert.deepEqual(
       (await fs.readdir(out)).filter((name) => name.endsWith('.tmp')),
       [],

@@ -9,6 +9,8 @@ mod gallery;
 mod native_io;
 #[path = "../src/static_assets.rs"]
 mod static_assets;
+#[path = "../src/update.rs"]
+mod update;
 #[path = "../src/vsix.rs"]
 mod vsix;
 #[path = "../src/workbench_html.rs"]
@@ -697,6 +699,9 @@ async fn wsl_page_requests_need_the_host_key() {
     let wsl = wsl::WslManager::new(
         "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d".to_owned(),
         "http://localhost:51789".to_owned(),
+        std::path::PathBuf::from("."),
+        std::path::PathBuf::from("."),
+        std::path::PathBuf::from("."),
     );
     // Missing and wrong keys are refused before any distro is touched; a
     // regression that dropped the comparison would try to start wsl.exe.

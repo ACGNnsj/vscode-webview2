@@ -69,6 +69,11 @@ pub struct WslManager {
     /// it or the Workbench/server handshake refuses the connection.
     commit: String,
     allowed_origin: String,
+    /// The payload and helper that can download the Linux server when the
+    /// user did not point `VSCODE_WSL_SERVER_TAR` at one.
+    vendor: std::path::PathBuf,
+    scripts: std::path::PathBuf,
+    state: std::path::PathBuf,
     /// Unguessable marker the host puts in every WSL page URL: a web page
     /// cannot start a WSL server by framing the fixed loopback port.
     key: String,
@@ -76,9 +81,10 @@ pub struct WslManager {
     /// and the server it reaches always agree, even across a restart.
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<WslSession>>>,
-    /// Serializes `ensure_session` so two page loads cannot start two servers
-    /// for the same distro (the loser would kill the winner's server on drop).
-    ensure: tokio::sync::Mutex<()>,
+    /// One initialization lock per distro: two page loads for the same distro
+    /// must not start two servers (the loser would kill the winner's), while
+    /// a slow download in one distro must not stall another window.
+    ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Distro names are passed as `wsl.exe` arguments and then spliced into shell
@@ -201,14 +207,23 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
 }
 
 impl WslManager {
-    pub fn new(commit: String, allowed_origin: String) -> Self {
+    pub fn new(
+        commit: String,
+        allowed_origin: String,
+        vendor: std::path::PathBuf,
+        scripts: std::path::PathBuf,
+        state: std::path::PathBuf,
+    ) -> Self {
         Self {
             commit,
             allowed_origin,
+            vendor,
+            scripts,
+            state,
             key: random_token(),
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            ensure: tokio::sync::Mutex::new(()),
+            ensure: Mutex::new(HashMap::new()),
         }
     }
 
@@ -229,11 +244,7 @@ impl WslManager {
     }
 
     /// Gets or starts the distro's Linux `vscode-server` plus its proxy port.
-    pub async fn ensure_session(
-        &self,
-        distro: &str,
-        tarball: Option<&Path>,
-    ) -> Result<WslEndpoint, String> {
+    pub async fn ensure_session(&self, distro: &str) -> Result<WslEndpoint, String> {
         validate_distro(distro)?;
         if self.commit.is_empty()
             || !self
@@ -243,11 +254,18 @@ impl WslManager {
         {
             return Err("bundled server commit is missing or invalid".to_owned());
         }
-        let _ensure = self.ensure.lock().await;
+        let ensure = self
+            .ensure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(distro.to_owned())
+            .or_default()
+            .clone();
+        let _ensure = ensure.lock().await;
         if let Some(existing) = self.live_session(distro) {
             return Ok(existing.endpoint.clone());
         }
-        ensure_server_installed(distro, &self.commit, tarball).await?;
+        self.ensure_server(distro).await?;
         let token = self.token_for(distro);
         let (mut child, wsl_port) = start_wsl_server(distro, &self.commit, &token).await?;
         let (proxy_port, proxy_task) =
@@ -275,6 +293,42 @@ impl WslManager {
             .insert(distro.to_owned(), session);
         drop(previous);
         Ok(endpoint)
+    }
+
+    /// Makes sure the distro has the server for the pinned commit: installs
+    /// from `VSCODE_WSL_SERVER_TAR` when set, otherwise from the release's
+    /// verified Linux server payload.
+    async fn ensure_server(&self, distro: &str) -> Result<(), String> {
+        if server_installed(distro, &self.commit).await {
+            return Ok(());
+        }
+        let tarball = match std::env::var_os("VSCODE_WSL_SERVER_TAR").map(std::path::PathBuf::from)
+        {
+            Some(path) => path,
+            None => self.download_server().await?,
+        };
+        install_server(distro, &self.commit, &tarball).await
+    }
+
+    /// Downloads the Linux server payload of this release into the data root.
+    async fn download_server(&self) -> Result<std::path::PathBuf, String> {
+        let directory = crate::update::download_directory(&self.state);
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .map_err(|error| format!("create {}: {error}", directory.display()))?;
+        crate::update::download_wsl_server(
+            &self.vendor,
+            &self.scripts,
+            &directory,
+            env!("CARGO_PKG_VERSION"),
+            &self.commit,
+        )
+        .await?
+        .ok_or_else(|| {
+            "the WSL server download produced no usable file; \
+             set VSCODE_WSL_SERVER_TAR to a matching vscode-reh-linux-x64.tar.gz"
+                .to_owned()
+        })
     }
 
     /// Kill every distro server and proxy. Called before the process exits so
@@ -351,29 +405,20 @@ fn wsl_command(distro: &str, args: &[&str]) -> Command {
     cmd
 }
 
-/// Checks that the distro has the server for `commit`; if not, streams
-/// `tarball` through stdin into a fresh directory (WSL needs no network).
-async fn ensure_server_installed(
-    distro: &str,
-    commit: &str,
-    tarball: Option<&Path>,
-) -> Result<(), String> {
+/// Whether the distro already has the server for `commit`.
+async fn server_installed(distro: &str, commit: &str) -> bool {
     let check = format!("test -x \"$HOME/.native-vscode-server/bin/{commit}/bin/code-server\"");
     let mut cmd = wsl_command(distro, &["sh", "-c", &check]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_window_tokio(&mut cmd);
-    if cmd.status().await.is_ok_and(|status| status.success()) {
-        return Ok(());
-    }
+    cmd.status().await.is_ok_and(|status| status.success())
+}
 
-    let tarball = tarball.ok_or_else(|| {
-        format!(
-            "Linux vscode-server ({commit}) is not installed in WSL distro '{distro}'. \
-             Set VSCODE_WSL_SERVER_TAR to a matching vscode-reh-linux-x64.tar.gz."
-        )
-    })?;
+/// Streams `tarball` through stdin into a fresh server directory (the distro
+/// needs no network for this step).
+async fn install_server(distro: &str, commit: &str, tarball: &Path) -> Result<(), String> {
     let install = format!(
         "set -e; dir=\"$HOME/.native-vscode-server/bin/{commit}\"; tmp=\"$dir.tmp.$$\"; \
          rm -rf \"$tmp\"; mkdir -p \"$tmp\"; \

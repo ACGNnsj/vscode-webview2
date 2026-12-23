@@ -10,18 +10,42 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # The WSL remote backend needs the Linux server built from the same pinned
+  # commit; it is produced once per release and carried in the manifest.
+  wsl-server:
+    name: build the WSL Linux server
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.22.3"
+      - name: Install the Linux build toolchain
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3 pkg-config libkrb5-dev
+      - name: Build the Linux server payload
+        run: node native-vscode/scripts/build-linux-server.cjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wsl-server
+          path: |
+            native-vscode/release/vscode-reh-linux-x64-*.tar.gz
+            native-vscode/release/wsl-server.json
   release:
     name: package and publish
+    needs: wsl-server
     runs-on: windows-latest
     timeout-minutes: 240
+    # The publish step uploads the release assets; the other jobs only read.
+    permissions:
+      contents: write
     defaults:
       run:
         shell: pwsh
@@ -32,6 +56,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - name: Fetch the WSL server payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wsl-server
+          path: native-vscode/release
       - name: Build the portable package
         run: node native-vscode/scripts/build-native.cjs
       - name: Sign the host (optional)
@@ -54,7 +83,13 @@ jobs:
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
       - name: Pack the release archive
-        run: node native-vscode/scripts/package-release.cjs
+        run: |
+          # The WSL payload descriptor comes from the ubuntu job; the packager
+          # merges it into the manifest through the environment.
+          $wslServer = Get-ChildItem native-vscode/release/wsl-server.json -ErrorAction SilentlyContinue
+          if ($wslServer) { $env:WSL_SERVER_MANIFEST = Get-Content $wslServer.FullName -Raw }
+          node native-vscode/scripts/package-release.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
       - name: Build the installer
@@ -97,6 +132,8 @@ jobs:
           $assets = @($zip, (Join-Path (Get-Location) 'native-vscode/release/release-manifest.json'))
           $setup = Get-ChildItem native-vscode/release/*-setup.exe -ErrorAction SilentlyContinue
           if ($setup) { $assets += $setup.FullName }
+          $wsl = Get-ChildItem native-vscode/release/vscode-reh-linux-x64-*.tar.gz -ErrorAction SilentlyContinue
+          if ($wsl) { $assets += $wsl.FullName }
           $notes = @'
           Portable build of native-vscode {0} for Windows x64.
 
@@ -111,6 +148,9 @@ jobs:
 
           Licenses: this project is MIT (LICENSE in the archive). The embedded VS Code Web/Server payload is MIT (LICENSE.txt, ThirdPartyNotices.txt in the archive) and is documented in docs/vscode-payload-license.md in the repository.
           '@ -f $manifest.version, $manifest.artifact.file, $manifest.artifact.bytes, $manifest.artifact.sha256, $manifest.gitCommit, $manifest.upstream.version, $manifest.upstream.commit
+          if ($manifest.wslServer) {
+            $notes += "`n`n- WSL Linux server: $($manifest.wslServer.file) ($($manifest.wslServer.bytes) bytes)`n- wsl sha256: $($manifest.wslServer.sha256)"
+          }
           if (gh release view $env:TAG 2>$null) {
             gh release upload $env:TAG $assets --clobber
             gh release edit $env:TAG --title "native-vscode $($manifest.version)" --notes $notes

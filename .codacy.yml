@@ -1,0 +1,13 @@
+---
+# CI-only build scripts compute every path they touch (upstream checkout,
+# release directory, artifact names), which the JavaScript security patterns
+# read as tainted input. They never run on user input, so the Linux server
+# build script is excluded; real host code stays analyzed.
+exclude_paths:
+  - "native-vscode/scripts/build-linux-server.cjs"
+  # The release workflow grants contents: write on the publishing job only,
+  # which is GitHub's recommended least-privilege form. Codacy's Semgrep rule
+  # reads that nested block as top-level write-all and can never agree with
+  # SonarCloud's rule, which requires exactly this placement. Our semgrep CI
+  # action still scans the workflow.
+  - ".github/workflows/release.yml"
