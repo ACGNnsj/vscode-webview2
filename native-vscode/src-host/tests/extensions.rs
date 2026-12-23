@@ -4,6 +4,8 @@
 mod extensions;
 #[path = "../src/native_io.rs"]
 mod native_io;
+#[path = "../src/wsl.rs"]
+mod wsl;
 
 use extensions::Extensions;
 use serde_json::{json, Value};

@@ -1060,6 +1060,8 @@ impl NativeIo {
             "native-io-open-files" => Self::open_files_message(callbacks.open_files, data),
             "native-io-save-file" => Self::save_file_message(callbacks.save_request, data),
             "native-io-open-folder" => Self::open_folder_message(callbacks.open_folder, data),
+            "native-io-open-wsl" => Self::open_wsl_message(callbacks.open_folder, data),
+            "native-io-wsl-list" => Self::wsl_list_message(sender, data),
             _ if kind.starts_with("native-io-secret-") => {
                 Self::secret_message(callbacks.secret, data)
             }
@@ -1116,6 +1118,38 @@ impl NativeIo {
         open_folder(id.to_owned(), data.clone());
 
         Ok(())
+    }
+
+    /// A WSL open already chose its distro and Linux folder in the Workbench,
+    /// so no Windows picker runs: the request only names the remote target.
+    fn open_wsl_message(
+        open_folder: &dyn Fn(String, Value),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        open_folder(String::new(), data);
+        Ok(())
+    }
+
+    /// Answers the page's distro list; the host owns wsl.exe.
+    fn wsl_list_message(sender: ICoreWebView2, data: Value) -> windows::core::Result<()> {
+        let Some(id) = data["id"].as_str().filter(|id| id.len() < 128) else {
+            return Ok(());
+        };
+        // wsl.exe --list is short-lived (one process, no dialog), so it runs
+        // here instead of through a worker.
+        let (distros, error) = match crate::wsl::list_distros() {
+            Ok(distros) => (distros, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        post(
+            &sender,
+            &serde_json::json!({
+                "kind": "native-io-wsl-list-result",
+                "id": id,
+                "distros": distros,
+                "error": error,
+            }),
+        )
     }
 
     fn secret_message(secret: &dyn Fn(String, Value), data: Value) -> windows::core::Result<()> {

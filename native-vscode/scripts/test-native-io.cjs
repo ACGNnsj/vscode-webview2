@@ -9,6 +9,9 @@ async function main() {
   const workerOrigin = 'http://v--abc.localhost:12345';
   const channel = 'native-io-test';
   const root = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/workspace' };
+  // The page configuration is mutable so the remote-window behavior can be
+  // checked after the local one.
+  const pageConfig = { folderUri: root };
   const source = readFileSync(require.resolve('./native-io.js'), 'utf8')
     .replaceAll('__NATIVE_IO_ORIGIN__', origin)
     .replaceAll('__NATIVE_IO_CHANNEL__', channel)
@@ -36,7 +39,7 @@ async function main() {
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [], rootUpdates = [], rootListeners = [];
   const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
-  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [];
+  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -63,6 +66,11 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-update-download' || data.kind === 'native-io-update-check' || data.kind === 'native-io-update-apply') { updateRequests.push(data.kind); return; }
+      if (data.kind === 'native-io-wsl-list') {
+        webviewListeners.message({ data: { kind: 'native-io-wsl-list-result', channel, id: data.id, distros: ['Ubuntu-26.04', 'Debian'] } });
+        return;
+      }
+      if (data.kind === 'native-io-open-wsl') { wslOpened.push(data); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
@@ -106,7 +114,7 @@ async function main() {
     setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
     DragEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
     document: { addEventListener(name, fn) { documentListeners[name] = fn; }, querySelectorAll: () => [{ contentWindow: frame, src: frameUrl }],
-      getElementById(id) { if (id === 'monaco-workbench-editor-drop-overlay') return overlay; assert.equal(id, 'vscode-workbench-web-configuration'); return { getAttribute: () => JSON.stringify({ folderUri: root }) }; } },
+      getElementById(id) { if (id === 'monaco-workbench-editor-drop-overlay') return overlay; assert.equal(id, 'vscode-workbench-web-configuration'); return { getAttribute: () => JSON.stringify(pageConfig) }; } },
     async fetch(url, opts) {
       assert.equal(url, 'http://nativeio.localhost/io/' + channel);
       assert.equal(opts.method, 'POST');
@@ -147,6 +155,15 @@ async function main() {
   assert.deepEqual({ ...await sandbox.__nativeOpenFolder() },
     { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/work app/project' });
   assert.equal(await sandbox.__nativeOpenFolder(), undefined);
+  // A remote (WSL) window must not get Windows pickers: the dialog seam falls
+  // back to the Workbench's remote-aware pickers when the authority differs.
+  pageConfig.remoteAuthority = 'localhost:54321';
+  for (const name of ['__nativeOpenFolder', '__nativeOpenFiles', '__nativeSaveFile']) {
+    assert.equal(sandbox[name], undefined, name + ' must be off in a remote window');
+  }
+  // The host's own authority keeps them on.
+  pageConfig.remoteAuthority = 'localhost:12345';
+  assert.equal(typeof sandbox.__nativeOpenFolder, 'function');
   assert.equal(await sandbox.__nativeSecretStorageProvider.get('k'), 'stored');
   assert.deepEqual(await sandbox.__nativeSecretStorageProvider.keys(), ['a']);
   await sandbox.__nativeSecretStorageProvider.set('k', 'v');
@@ -307,6 +324,9 @@ async function main() {
     env: { openExternal(value) { openedExternally.push(value); }, clipboard: { writeText(value) { copied.push(value); } } },
     StatusBarAlignment: { Right: 2 },
     window: { showWarningMessage(text) { warnings.push(text); },
+      showErrorMessage(text) { warnings.push(text); },
+      showQuickPick(items) { return Promise.resolve(items[0]); },
+      showInputBox() { return Promise.resolve('/home/me/project'); },
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
       createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
       tabGroups },
@@ -399,16 +419,26 @@ async function main() {
   assert.deepEqual(saveCalls[0].defaultUri, external);
   // Reveal in File Explorer: the extension host forwards the path to the page.
   // The restart case activates the extension twice, so only the last one matters.
-  assert.equal(registered.at(-1)[0], 'native-vscode.revealFileInOS');
-  registered.at(-1)[1](external);
+  const revealCommand = registered.findLast(([name]) => name === 'native-vscode.revealFileInOS');
+  assert(revealCommand, 'reveal command must be registered');
+  revealCommand[1](external);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(revealed, [external.path]);
   // The Command Palette passes no resource, so the active editor is revealed.
   const activeEditor = { scheme: 'vscode-remote', authority: 'localhost:12345', path: '/d:/active.txt' };
   vscode.window.activeTextEditor = { document: { uri: activeEditor } };
-  registered.at(-1)[1]();
+  revealCommand[1]();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(revealed, [external.path, activeEditor.path]);
+  // Open Folder in WSL: distro list from the host, then the chosen folder is
+  // sent back as an open request.
+  const openWsl = registered.findLast(([name]) => name === 'native-vscode.openWslFolder');
+  assert(openWsl, 'Open Folder in WSL command must be registered');
+  await openWsl[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    wslOpened.map(({ distro, folder }) => ({ distro, folder })),
+    [{ distro: 'Ubuntu-26.04', folder: '/home/me/project' }]);
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

@@ -20,6 +20,8 @@ mod process_tree;
 mod service_data;
 #[path = "../src/vsix.rs"]
 mod vsix;
+#[path = "../src/wsl.rs"]
+mod wsl;
 
 #[cfg(windows)]
 mod safety {

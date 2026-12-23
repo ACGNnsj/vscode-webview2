@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- WSL remote windows: `native-vscode --remote wsl+<distro> /home/me/project` starts that distro's Linux `vscode-server` inside WSL and proxies its WebSocket and remote-resource traffic over a loopback port, while the Workbench page keeps the host origin (same theme, secrets and WebView2 profile). The Linux server payload comes from `VSCODE_WSL_SERVER_TAR` in this phase.
+- WSL remote windows: `native-vscode --remote wsl+<distro> /home/me/project` starts that distro's Linux `vscode-server` inside WSL and proxies its WebSocket and remote-resource traffic over a loopback port, while the Workbench page keeps the host origin (same theme, secrets and WebView2 profile). The Linux server payload comes from `VSCODE_WSL_SERVER_TAR` in this phase; the `Open Folder in WSL` command picks a distro and a Linux folder from the Command Palette.
+- In a WSL window the Windows native file pickers stay off (the dialog seam falls back to the Workbench's remote-aware pickers), and the installer excludes non-`win32-x64` prebuilds and removes its shell-registration marker on uninstall.
 - An optional per-user Windows installer (Inno Setup) is built by the release workflow: no administrator needed, WebView2 detection with the Microsoft download page, optional Explorer context-menu registration, and cleanup on uninstall. The workflow signs the host and installer when a certificate secret is configured.
 - `Restart to Update` installs a downloaded release in place: the host stages it under the program directory, closes every window (the unload veto aborts it), swaps the tree transactionally with rollback, and relaunches; `--apply-update <plan.json>` is the hidden updater entry point. Development overrides or a read-only directory keep the manual hint.
 ## [0.3.28] - 2026-12-23

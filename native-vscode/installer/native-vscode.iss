@@ -38,7 +38,9 @@ Name: "prettier"; Description: "Install the pinned Prettier extension now (needs
 
 [Files]
 ; The portable tree itself; per-machine state a dev run left behind stays out.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*"
+; The prebuild exclusions mirror package-release.cjs: this installer is
+; win32-x64 only, and Inno's "*" also matches path separators.
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,*win32-arm64*,*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
 
 [Icons]
 Name: "{group}\native-vscode"; Filename: "{app}\native-vscode.exe"
@@ -50,6 +52,11 @@ Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runh
 ; only removes what it added.
 Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; The shell-registration marker is written after install, so the uninstaller
+; does not know it otherwise; a missing file is a no-op.
+Type: files; Name: "{app}\.shell-registered"
 
 [Code]
 const
