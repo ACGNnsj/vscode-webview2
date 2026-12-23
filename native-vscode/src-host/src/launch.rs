@@ -90,15 +90,6 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--wait" | "-w" => req.wait = true,
             "--new-window" | "-n" => req.new_window = true,
             "--reuse-window" | "-r" => req.reuse_window = true,
-            // OS `vscode://` links arrive as one positional argument; map
-            // them onto the same open/goto request a CLI launch builds, so
-            // handoff and cold start share one path (ticket #156).
-            _ if text
-                .get(..9)
-                .is_some_and(|p| p.eq_ignore_ascii_case("vscode://")) =>
-            {
-                parse_vscode_url(&text, &mut req)?
-            }
             _ if text.starts_with(char::from(45)) => {
                 return Err(format!("unknown option: {text}\n{USAGE}"))
             }
@@ -106,8 +97,20 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         }
         i += 1;
     }
+    // One ordered pass keeps the payload's file order identical to the line.
     for arg in &positionals {
-        classify_path(&mut req, arg)?;
+        let text = arg.to_string_lossy();
+        // OS `vscode://` links arrive as one positional argument; map them
+        // onto the same open/goto request a CLI launch builds, so handoff and
+        // cold start share one path (ticket #156).
+        if text
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("vscode://"))
+        {
+            parse_vscode_url(&text, &mut req)?;
+        } else {
+            classify_path(&mut req, arg)?;
+        }
     }
     validate_request(&req)?;
     Ok(LaunchArgs::Open(Box::new(req)))
@@ -1073,6 +1076,24 @@ mod tests {
         assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-g", "a.txt:1"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "relative/path"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-w"]).is_err());
+    }
+    #[test]
+    fn positional_order_is_preserved_for_urls_and_paths() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        match parse(&["C:/a.rs", "vscode://file/C:/b.rs"]) {
+            Ok(LaunchArgs::Open(req)) => assert_eq!(
+                req.files,
+                vec![PathBuf::from("C:/a.rs"), PathBuf::from("C:/b.rs")]
+            ),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
     #[test]
     fn remote_survives_the_control_channel() {

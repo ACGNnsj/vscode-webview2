@@ -300,7 +300,12 @@ fn drain_stderr(
             log.push_str(&line);
             log.push('\n');
             if log.len() > cap {
-                let cut = log.len() - cap;
+                // Drain at a char boundary: cutting a multibyte character
+                // would make String::drain panic.
+                let mut cut = log.len() - cap;
+                while !log.is_char_boundary(cut) {
+                    cut += 1;
+                }
                 log.drain(..cut);
             }
         }
@@ -684,11 +689,16 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let port: u16 = std::env::var("VSCODE_WSL_TEST_PORT")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let token = std::env::var("VSCODE_WSL_TEST_TOKEN").unwrap();
+        // The CI integration lane passes --include-ignored, so #[ignore]
+        // alone is not enough: skip unless the WSL server is actually there.
+        let (Ok(port), Ok(token)) = (
+            std::env::var("VSCODE_WSL_TEST_PORT"),
+            std::env::var("VSCODE_WSL_TEST_TOKEN"),
+        ) else {
+            eprintln!("skipping: VSCODE_WSL_TEST_PORT / VSCODE_WSL_TEST_TOKEN not set");
+            return;
+        };
+        let port: u16 = port.parse().unwrap();
         let origin = "http://localhost:51789".to_owned();
         let (proxy_port, proxy) = super::start_wsl_proxy(port, origin.clone()).await.unwrap();
 
