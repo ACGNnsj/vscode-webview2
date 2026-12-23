@@ -29,6 +29,7 @@
 - [ ] 以 `VSCODE_WEBVIEW2_DEBUG_PORT=9227` 启动宿主,运行 `node native-vscode/scripts/test-window-chrome.cjs`:文件菜单、按钮布局、最大化/还原、重载状态、八处缩放命中区
 - [ ] 设置 `VSCODE_HOST_PID` 后运行 `test-window-chrome.cjs close`:未保存编辑下按钮/系统关闭可取消,还原后可真正关闭
 - [ ] 手工:拖动标题栏、双击最大化、四边缩放、多显示器不同 DPI 下重开窗口后位置/大小正确
+- [ ] 手工:标题栏用真实鼠标拖动/双击最大化/拖到屏幕边缘贴边分屏(WebView2 非客户区 caption);窗口按钮与菜单仍可点击
 
 ## 3. 工作区与文件通道
 

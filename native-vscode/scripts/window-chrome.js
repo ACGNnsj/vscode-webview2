@@ -93,6 +93,14 @@
 
     const style = document.createElement('style');
     style.textContent =
+      // With WebView2 non-client region support the caption is native: the
+      // drag regions move the window, snap and maximize; controls stay no-drag.
+      ".monaco-workbench.web .part.titlebar, .monaco-workbench.web .part.titlebar .titlebar-drag-region { app-region: drag; }" +
+      ".monaco-workbench.web .part.titlebar .menubar," +
+      ".monaco-workbench.web .part.titlebar .window-controls-container," +
+      ".monaco-workbench.web .part.titlebar button," +
+      ".monaco-workbench.web .part.titlebar input," +
+      ".monaco-workbench.web .part.titlebar .titlebar-right > :not(.titlebar-drag-region) { app-region: no-drag; }" +
       ".monaco-workbench.web .part.titlebar .titlebar-right .window-controls-container.native-window-controls { display: flex; width: auto; flex: none; height: 100%; z-index: 1; }" +
       ".native-window-controls button { display: grid; place-items: center; width: 44px; height: 100%; padding: 0; border: 0; background: transparent; color: inherit; }" +
       ".native-window-controls button:hover { background: var(--vscode-toolbar-hoverBackground); }" +
