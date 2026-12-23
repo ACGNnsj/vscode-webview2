@@ -196,6 +196,21 @@ pub fn cached_wsl_server(directory: &Path, commit: &str) -> Option<PathBuf> {
     Some(file)
 }
 
+/// Removes WSL server payloads for other commits: only the pinned one can
+/// ever install again.
+pub fn prune_wsl_server_cache(directory: &Path, commit: &str) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("vscode-reh-linux-x64-") && !name.contains(commit) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Whether `file` is strictly inside `directory`. Windows paths compare
 /// case-insensitively, and the helper may spell the drive differently.
 fn path_within(file: &Path, directory: &Path) -> bool {
@@ -684,8 +699,9 @@ mod tests {
 
     #[test]
     fn cached_wsl_server_trusts_only_a_verified_sidecar() {
-        let directory =
-            std::env::temp_dir().join(format!("native-wsl-cache-{}", std::process::id()));
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-wsl-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let commit = "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d";
@@ -699,13 +715,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cached_wsl_server(&directory, commit), Some(file));
-        // Bytes changed after the sidecar was written: the cache is refused.
-        fs::write(
-            wsl_server_paths(&directory, commit).0.as_path(),
-            b"tampered",
-        )
-        .unwrap();
+        // Same length, different bytes: only the SHA-256 check can refuse it.
+        fs::write(wsl_server_paths(&directory, commit).0.as_path(), b"PAYLOAD").unwrap();
         assert_eq!(cached_wsl_server(&directory, commit), None);
+        // A newer commit prunes older payloads but keeps its own.
+        let (other, other_sidecar) = wsl_server_paths(&directory, "f".repeat(40).as_str());
+        fs::write(&other, b"old").unwrap();
+        fs::write(&other_sidecar, b"{}").unwrap();
+        prune_wsl_server_cache(&directory, commit);
+        assert!(!other.exists());
+        assert!(wsl_server_paths(&directory, commit).0.exists());
         let _ = fs::remove_dir_all(&directory);
     }
 

@@ -80,14 +80,26 @@ async function main() {
       'the packager left a staging file'
     );
     // In CI a malformed descriptor must fail instead of dropping the payload.
+    const previousCi = process.env.CI;
     process.env.CI = '1';
-    process.env.WSL_SERVER_MANIFEST = 'not json';
-    await assert.rejects(
-      packageRelease({ dist, out, repo: scratch }),
-      /invalid WSL_SERVER_MANIFEST/
-    );
-    delete process.env.CI;
-    delete process.env.WSL_SERVER_MANIFEST;
+    try {
+      for (const descriptor of [
+        'not json',
+        // Parses, but sha256 is an array: coercing it would accept the field
+        // and preserve the wrong type.
+        JSON.stringify({ file: 'x.tar.gz', bytes: 1, sha256: ['d'.repeat(64)] }),
+      ]) {
+        process.env.WSL_SERVER_MANIFEST = descriptor;
+        await assert.rejects(
+          packageRelease({ dist, out, repo: scratch }),
+          /invalid WSL_SERVER_MANIFEST/
+        );
+      }
+    } finally {
+      if (previousCi === undefined) delete process.env.CI;
+      else process.env.CI = previousCi;
+      delete process.env.WSL_SERVER_MANIFEST;
+    }
     // A dirty tracked tree makes the recorded commit a lie.
     await fs.appendFile(path.join(dist, 'native-vscode.exe'), 'dirty');
     await assert.rejects(packageRelease({ dist, out, repo: scratch }), /tracked changes/);
