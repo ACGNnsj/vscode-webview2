@@ -140,7 +140,36 @@
         channel.postMessage(message('update-check'));
       }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.revealFileInOS', reveal));
+      // Open Folder in WSL: the host owns wsl.exe, so it lists the distros and
+      // opens the window; this side only asks the questions.
+      const wslLists = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openWslFolder', async () => {
+        const id = crypto.randomUUID();
+        const answer = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            wslLists.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          wslLists.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('wsl-list', { id }));
+        });
+        if (answer.error) { void vscode.window.showErrorMessage('WSL: ' + answer.error); return; }
+        const distro = await vscode.window.showQuickPick(answer.distros, { placeHolder: 'Select a WSL distro' });
+        if (!distro) return;
+        const folder = (await vscode.window.showInputBox({
+          prompt: 'Linux folder in ' + distro,
+          placeHolder: '/home/me/project',
+          validateInput: value => value && !value.startsWith('/') ? 'Use an absolute Linux path' : undefined
+        }))?.trim();
+        if (!folder) return;
+        channel.postMessage(message('open-wsl', { distro, folder }));
+      }));
       channel.onmessage = ({ data }) => {
+        if (matches(data, 'wsl-list-result')) {
+          wslLists.get(data.id)?.({ distros: Array.isArray(data.distros) ? data.distros : [], error: data.error });
+          wslLists.delete(data.id);
+          return;
+        }
         if (matches(data, 'wait')) {
           if (typeof data.id === 'string' && data.id.length < 128) {
             const paths = Array.isArray(data.paths) ? data.paths.map(String) : [];
@@ -195,7 +224,8 @@
           if (matches(data, 'request') || matches(data, 'ready') || matches(data, 'dispose') ||
               matches(data, 'reveal') || matches(data, 'update-download') ||
               matches(data, 'update-check') || matches(data, 'update-apply') ||
-              matches(data, 'wait-done') || matches(data, 'roots')) parent.postMessage(data, origin);
+              matches(data, 'wait-done') || matches(data, 'roots') ||
+              matches(data, 'wsl-list') || matches(data, 'open-wsl')) parent.postMessage(data, origin);
         };
       }
     };
@@ -205,7 +235,7 @@
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
             matches(event.data, 'update') || matches(event.data, 'update-progress') ||
-            matches(event.data, 'wait'))) return;
+            matches(event.data, 'wait') || matches(event.data, 'wsl-list-result'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
@@ -403,13 +433,30 @@
     }
   }
 
-  globalThis.__nativeSaveFile = options => new Promise((resolve, reject) => {
+  // A remote (WSL) window opens Linux folders, which a Windows picker cannot
+  // name: there the patched dialog seam falls back to the Workbench's own
+  // remote-aware pickers. The check is lazy because the page config may not
+  // be parsed yet when this script runs.
+  const localDialogs = () => {
+    try {
+      const tag = document.getElementById('vscode-workbench-web-configuration');
+      const settings = tag && JSON.parse(tag.getAttribute('data-settings'));
+      const host = new URL(origin).host;
+      return !settings || !settings.remoteAuthority || settings.remoteAuthority === host;
+    } catch { return true; }
+  };
+  const nativeDialog = (name, impl) => Object.defineProperty(globalThis, name, {
+    configurable: true,
+    get: () => (localDialogs() ? impl : undefined)
+  });
+
+  nativeDialog('__nativeSaveFile', options => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     // A native modal picker has no renderer-side deadline; the page owns cancellation.
     large.set(id, { reply: (resource, error) => error ? reject(new Error(error)) : resolve(resource), timer: 0 });
     try { webview.postMessage(JSON.stringify(message('native-io-save-file', { id, defaultUri: options?.defaultUri, title: options?.title, filters: options?.filters }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
-  });
+  }));
 
   globalThis.__nativeUpdateDownload = () => {
     try { webview.postMessage(JSON.stringify(message('native-io-update-download'))); }
@@ -431,7 +478,7 @@
     catch { /* Revealing is best effort. */ }
   };
 
-  globalThis.__nativeOpenFolder = options => new Promise((resolve, reject) => {
+  nativeDialog('__nativeOpenFolder', options => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     const fields = typeof options === 'object' && options
       ? { defaultUri: options.defaultUri, title: options.title }
@@ -450,9 +497,9 @@
     }, timer: 0 });
     try { webview.postMessage(JSON.stringify(message('native-io-open-folder', { id, ...fields }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
-  });
+  }));
 
-  globalThis.__nativeOpenFiles = options => new Promise((resolve, reject) => {
+  nativeDialog('__nativeOpenFiles', options => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     const multiple = typeof options === 'boolean' ? options : options?.canSelectMany ?? false;
     const fields = typeof options === 'object' && options
@@ -462,7 +509,7 @@
     large.set(id, { reply: (resources, error) => error ? reject(new Error(error)) : resolve(resources?.length ? resources : undefined), timer: 0 });
     try { webview.postMessage(JSON.stringify(message('native-io-open-files', { id, multiple, ...fields }))); }
     catch (error) { takeLarge(id)?.(undefined, String(error)); }
-  });
+  }));
 
   const secretRequest = (kind, fields) => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
@@ -610,6 +657,25 @@
     if (matches(data, 'update-apply')) return () => globalThis.__nativeUpdateApply?.();
     if (matches(data, 'reveal')) return () => globalThis.__nativeReveal(data.path);
     if (matches(data, 'roots')) return () => applyRoots(data.roots);
+    if (matches(data, 'wsl-list')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = result => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('wsl-list-result', { id: data.id, distros: result.distros, error: result.error }),
+            frame.target);
+        }
+      };
+      // The host owns wsl.exe; its protocol pool answers off the UI thread.
+      request('wsl-list', '').then(
+        value => answer({ distros: value?.distros }),
+        error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'open-wsl')) return () => {
+      if (typeof data.distro === 'string' && typeof data.folder === 'string') {
+        webview.postMessage(JSON.stringify(message('native-io-open-wsl', { distro: data.distro, folder: data.folder })));
+      }
+    };
     if (matches(data, 'wait-done')) return () => {
       if (typeof data.id === 'string' && data.id.length < 128) {
         webview.postMessage(JSON.stringify(message('native-io-wait-done', { id: data.id })));

@@ -568,6 +568,34 @@ impl App {
     }
 
     fn on_open_folder(&mut self, id: WindowId, request: String, options: serde_json::Value) {
+        // `Open Folder in WSL` already picked the distro and the Linux folder
+        // in the Workbench, so no Windows dialog runs: the request only names
+        // the remote target for a new window.
+        if let (Some(distro), Some(folder)) =
+            (options["wslDistro"].as_str(), options["wslFolder"].as_str())
+        {
+            let remote = match cli::RemoteTarget::parse(&format!("wsl+{distro}")) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    eprintln!("open WSL folder: {error}");
+                    return;
+                }
+            };
+            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
+                eprintln!("open WSL folder: {error}");
+                return;
+            }
+            let url = wsl_workbench_url(
+                &self.backend.url,
+                &remote,
+                Some(Path::new(folder)),
+                &self.backend.wsl,
+            );
+            if let Err(error) = self.events.send_event(AppEvent::Open(url)) {
+                eprintln!("queue WSL window: {error}");
+            }
+            return;
+        }
         self.open_folder(id, &request, &options);
     }
 

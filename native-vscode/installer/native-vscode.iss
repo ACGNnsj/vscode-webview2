@@ -38,7 +38,9 @@ Name: "prettier"; Description: "Install the pinned Prettier extension now (needs
 
 [Files]
 ; The portable tree itself; per-machine state a dev run left behind stays out.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*"
+; The prebuild exclusions mirror package-release.cjs: this installer is
+; win32-x64 only, and Inno's "*" also matches path separators.
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,*win32-arm64*,*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
 
 [Icons]
 Name: "{group}\native-vscode"; Filename: "{app}\native-vscode.exe"
@@ -114,8 +116,10 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  // Only remove the Explorer registration this installation added.
+  // Only remove the Explorer registration this installation added, and keep
+  // the marker when that fails so a later uninstall retries it.
   if FileExists(ExpandConstant('{app}\.shell-registered')) then
-    Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
-      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      DeleteFile(ExpandConstant('{app}\.shell-registered'));
 end;

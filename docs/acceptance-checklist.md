@@ -65,6 +65,7 @@
 - [ ] 集成终端运行在 WSL 里（`ps -ef` 能看到 WSL 内的 ptyHost 与 bash/zsh），扩展宿主进程也在 WSL 内
 - [ ] 关闭窗口后 WSL 内的 `vscode-server` 随宿主退出；再次启动复用已安装的 server
 - [ ] `native-vscode.exe --remote wsl+<发行版>`（不带路径）、`--wait`、`--goto` 与 `--remote` 组合都被明确拒绝
+- [ ] 命令面板 `Open Folder in WSL`：选中发行版并输入 Linux 绝对路径后以新窗口打开；WSL 窗口里的 Open Folder 走 Workbench 自带选择器而不是 Windows 弹窗
 
 ## 7. 发布产物
 

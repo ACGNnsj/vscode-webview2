@@ -114,10 +114,8 @@ pub fn wsl_query(query: &str) -> Option<(String, Option<String>)> {
             continue;
         };
         match key {
-            "wsl" if distro.is_none() => distro = crate::workbench_http::percent_decode(value),
-            "wslFolder" if folder.is_none() => {
-                folder = crate::workbench_http::percent_decode(value)
-            }
+            "wsl" if distro.is_none() => distro = percent_decode(value),
+            "wslFolder" if folder.is_none() => folder = percent_decode(value),
             _ => {}
         }
     }
@@ -131,8 +129,32 @@ pub fn query_param(query: &str, name: &str) -> Option<String> {
         if key != name {
             return None;
         }
-        crate::workbench_http::percent_decode(value)
+        percent_decode(value)
     })
+}
+
+/// Percent-decode a URI component; `+` stays literal, as in a path.
+/// (workbench_http has the same helper, but wsl.rs is also compiled alone by
+/// several integration tests.)
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = input.get(i + 1..i + 3)?;
+            // from_str_radix would also accept a leading '+' ('%+F').
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The `wsl=` target of a full Workbench URL.

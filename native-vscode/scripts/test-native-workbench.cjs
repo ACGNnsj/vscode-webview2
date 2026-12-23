@@ -292,7 +292,7 @@ async function main() {
       // The native picker is a Windows modal, so stub the bridge and assert the command opens the file.
       await page.evaluate(() => {
         const root = JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri;
-        globalThis.__nativeOpenFiles = async () => [{ ...root, path: root.path + '/test.js' }];
+        Object.defineProperty(globalThis, '__nativeOpenFiles', { configurable: true, value: async () => [{ ...root, path: root.path + '/test.js' }] });
       });
       await page.keyboard.press('Escape');
       await page.keyboard.press('Control+Shift+p');
@@ -473,7 +473,7 @@ async function main() {
       };
       const sameFolder = (settings, uri) => (settings?.folderUri?.path || '').toLowerCase() === uri.path.toLowerCase();
       assert(sameFolder(await settingsOf(page), current), 'the host did not start on the first folder');
-      await page.evaluate(uri => { globalThis.__nativeOpenFolder = async () => uri; }, nextUri);
+      await page.evaluate(uri => { Object.defineProperty(globalThis, '__nativeOpenFolder', { configurable: true, value: async () => uri }); }, nextUri);
       await page.keyboard.press('Escape');
       await page.keyboard.press('Control+Shift+p');
       await page.keyboard.type('Open Folder', { delay: 40 });
@@ -520,7 +520,7 @@ async function main() {
       }
       // Cancelling must leave the new workspace untouched.
       switched.setDefaultTimeout(30000);
-      await switched.evaluate(() => { globalThis.__nativeOpenFolder = async () => undefined; });
+      await switched.evaluate(() => { Object.defineProperty(globalThis, '__nativeOpenFolder', { configurable: true, value: async () => undefined }); });
       await switched.keyboard.press('Escape');
       await switched.keyboard.press('Control+Shift+p');
       await switched.keyboard.type('Open Folder', { delay: 40 });

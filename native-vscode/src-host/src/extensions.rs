@@ -31,6 +31,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         }, {
             "command": "native-vscode.checkForUpdate",
             "title": "Check for native-vscode Update"
+        }, {
+            "command": "native-vscode.openWslFolder",
+            "title": "Open Folder in WSL"
         }]),
     );
     contributes.insert(
