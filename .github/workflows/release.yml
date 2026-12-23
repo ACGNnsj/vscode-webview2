@@ -10,9 +10,6 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -46,6 +43,8 @@ jobs:
     needs: wsl-server
     runs-on: windows-latest
     timeout-minutes: 240
+    permissions:
+      contents: write
     defaults:
       run:
         shell: pwsh
@@ -83,7 +82,13 @@ jobs:
             Remove-Item $pfx -Force -ErrorAction SilentlyContinue
           }
       - name: Pack the release archive
-        run: node native-vscode/scripts/package-release.cjs
+        run: |
+          # The WSL payload descriptor comes from the ubuntu job; the packager
+          # merges it into the manifest through the environment.
+          $wslServer = Get-ChildItem native-vscode/release/wsl-server.json -ErrorAction SilentlyContinue
+          if ($wslServer) { $env:WSL_SERVER_MANIFEST = Get-Content $wslServer.FullName -Raw }
+          node native-vscode/scripts/package-release.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
       - name: Build the installer

@@ -33,7 +33,7 @@ function allowedHost(hostname, options) {
 }
 
 function parseArgs(argv) {
-  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', out: '' };
+  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', upstreamCommit: '', out: '' };
   for (let index = 1; index < argv.length; index++) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -41,6 +41,7 @@ function parseArgs(argv) {
     if (flag === '--repo') { options.repo = value; index++; }
     else if (flag === '--api-base') { options.api = value; index++; }
     else if (flag === '--current') { options.current = value; index++; }
+    else if (flag === '--upstream-commit') { options.upstreamCommit = value; index++; }
     else if (flag === '--out') { options.out = value; index++; }
     else throw new Error('unknown option: ' + flag);
   }
@@ -224,6 +225,12 @@ async function wslServer(options) {
   if (!meta || !/^[0-9a-f]{64}$/.test(String(meta.sha256)) ||
       !Number.isSafeInteger(meta.bytes) || meta.bytes <= 0 || typeof meta.file !== 'string') {
     throw new Error('this release carries no WSL server payload; set VSCODE_WSL_SERVER_TAR');
+  }
+  // The Linux server must be the same build as the host's bundled one: an
+  // older host downloading the latest release would install a mismatched
+  // server under its own commit path.
+  if (!options.upstreamCommit || manifest.upstream?.commit !== options.upstreamCommit) {
+    throw new Error('the latest release bundles a different vscode commit; set VSCODE_WSL_SERVER_TAR');
   }
   const asset = (release.assets || []).find(item => item.name === meta.file);
   if (!asset) throw new Error('release has no ' + meta.file);

@@ -66,7 +66,7 @@
 - [ ] 关闭窗口后 WSL 内的 `vscode-server` 随宿主退出；再次启动复用已安装的 server
 - [ ] `native-vscode.exe --remote wsl+<发行版>`（不带路径）、`--wait`、`--goto` 与 `--remote` 组合都被明确拒绝
 - [ ] 命令面板 `Open Folder in WSL`：选中发行版并输入 Linux 绝对路径后以新窗口打开；WSL 窗口里的 Open Folder 走 Workbench 自带选择器而不是 Windows 弹窗
-- [ ] 不设 `VSCODE_WSL_SERVER_TAR`：首次连接从 Release 下载 `wslServer` 载荷并校验，随后正常装进 WSL；载荷缺失或哈希不符时窗口给出明确错误
+- [ ] 不设 `VSCODE_WSL_SERVER_TAR`（先关掉该发行版的 WSL 会话并删掉 `~/.native-vscode-server/bin/<commit>`，保证干净状态）：首次连接从 Release 下载 `wslServer` 载荷并校验，随后正常装进 WSL；载荷缺失或哈希不符时窗口给出明确错误；每个失败用例前都重置该状态
 
 ## 7. 发布产物
 

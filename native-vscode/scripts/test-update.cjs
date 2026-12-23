@@ -150,17 +150,25 @@ async function main() {
     assert.equal(fs.existsSync(path.join(directory, '..', 'escape.zip')), false, 'nothing is written outside');
 
     // The WSL server payload rides the same release as a second entry.
+    const upstream = 'e'.repeat(40);
     manifest = {
       version: good.version,
       artifact: good.artifact,
+      upstream: { version: '1.151.1', commit: upstream },
       wslServer: { file: wslFile, bytes: wslPayload.length, sha256: wslDigest }
     };
-    const wsl = await run(['wsl-server', '--repo', repo, '--api-base', base, '--out', 'wsl.tar.gz'], directory);
+    const wsl = await run(['wsl-server', '--repo', repo, '--api-base', base, '--upstream-commit', upstream, '--out', 'wsl.tar.gz'], directory);
     assert.equal(wsl.status, 0, wsl.stderr);
-    assert.deepEqual(fs.readFileSync(path.join(directory, 'wsl.tar.gz')), wslPayload);
+    const wslAnswer = JSON.parse(wsl.stdout);
+    assert.equal(wslAnswer.sha256, wslDigest);
+    assert.equal(wslAnswer.bytes, wslPayload.length);
     fs.rmSync(path.join(directory, 'wsl.tar.gz'), { force: true });
+    // A release built from another upstream commit would install a mismatched server.
+    const mismatch = await run(['wsl-server', '--repo', repo, '--api-base', base, '--upstream-commit', 'f'.repeat(40), '--out', 'wsl.tar.gz'], directory);
+    assert.notEqual(mismatch.status, 0, 'a different upstream commit fails');
+    assert.match(mismatch.stderr, /different vscode commit/);
     manifest = { version: good.version, artifact: good.artifact };
-    const missing = await run(['wsl-server', '--repo', repo, '--api-base', base, '--out', 'wsl.tar.gz'], directory);
+    const missing = await run(['wsl-server', '--repo', repo, '--api-base', base, '--upstream-commit', upstream, '--out', 'wsl.tar.gz'], directory);
     assert.notEqual(missing.status, 0, 'a release without the WSL payload fails');
     assert.match(missing.stderr, /VSCODE_WSL_SERVER_TAR/);
   } finally {

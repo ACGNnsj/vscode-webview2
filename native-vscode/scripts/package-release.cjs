@@ -72,13 +72,19 @@ async function packageRelease(options = {}) {
   assert.equal(listed.status, 0, 'the staged archive is not readable: ' + listed.stderr);
   const sha256 = await build.sha256File(stage);
   const { size } = await fs.stat(stage);
-  // The ubuntu job builds the WSL Linux server and drops its descriptor here;
-  // without it (a local package) the manifest just has no WSL payload.
-  const wslServer = await fs
-    .readFile(path.join(out, 'wsl-server.json'), 'utf8')
-    .then(JSON.parse)
-    .then(entry => ({ file: entry.file, bytes: entry.bytes, sha256: entry.sha256 }))
-    .catch(() => null);
+  // The release workflow exports the ubuntu job's WSL server descriptor
+  // (wsl-server.json) through the environment; without it (a local package)
+  // the manifest just has no WSL payload.
+  let wslServer = null;
+  if (process.env.WSL_SERVER_MANIFEST) {
+    try {
+      const entry = JSON.parse(process.env.WSL_SERVER_MANIFEST);
+      if (typeof entry.file === 'string' && Number.isSafeInteger(entry.bytes) &&
+          entry.bytes > 0 && /^[0-9a-f]{64}$/.test(String(entry.sha256))) {
+        wslServer = { file: entry.file, bytes: entry.bytes, sha256: entry.sha256 };
+      }
+    } catch { /* a malformed descriptor leaves the payload out */ }
+  }
   const manifest = {
     name: 'native-vscode',
     version,

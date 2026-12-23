@@ -81,9 +81,10 @@ pub struct WslManager {
     /// and the server it reaches always agree, even across a restart.
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<WslSession>>>,
-    /// Serializes `ensure_session` so two page loads cannot start two servers
-    /// for the same distro (the loser would kill the winner's server on drop).
-    ensure: tokio::sync::Mutex<()>,
+    /// One initialization lock per distro: two page loads for the same distro
+    /// must not start two servers (the loser would kill the winner's), while
+    /// a slow download in one distro must not stall another window.
+    ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Distro names are passed as `wsl.exe` arguments and then spliced into shell
@@ -222,7 +223,7 @@ impl WslManager {
             key: random_token(),
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            ensure: tokio::sync::Mutex::new(()),
+            ensure: Mutex::new(HashMap::new()),
         }
     }
 
@@ -253,7 +254,14 @@ impl WslManager {
         {
             return Err("bundled server commit is missing or invalid".to_owned());
         }
-        let _ensure = self.ensure.lock().await;
+        let ensure = self
+            .ensure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(distro.to_owned())
+            .or_default()
+            .clone();
+        let _ensure = ensure.lock().await;
         if let Some(existing) = self.live_session(distro) {
             return Ok(existing.endpoint.clone());
         }
@@ -313,6 +321,7 @@ impl WslManager {
             &self.scripts,
             &directory,
             env!("CARGO_PKG_VERSION"),
+            &self.commit,
         )
         .await?
         .ok_or_else(|| {

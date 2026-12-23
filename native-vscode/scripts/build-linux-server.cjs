@@ -14,16 +14,12 @@ const { VERSION, COMMIT, fetchSource } = require('./build-native.cjs');
 const PNPM_VERSION = '12.26.0';
 const SERVER_FOLDER = 'vscode-reh-linux-x64';
 
-function run(command, args, cwd, env) {
-  execFileSync(command, args, {
-    cwd,
-    env: { ...process.env, ...env },
-    stdio: 'inherit'
-  });
+function run(command, args, cwd) {
+  execFileSync(command, args, { cwd, stdio: 'inherit' });
 }
 
-function pnpm(args, cwd, env) {
-  run('npx', ['--yes', `pnpm@${PNPM_VERSION}`, ...args], cwd, env);
+function pnpm(args, cwd) {
+  run('npx', ['--yes', `pnpm@${PNPM_VERSION}`, ...args], cwd);
 }
 
 function applyPatches(source, native) {
@@ -78,7 +74,11 @@ async function main() {
   pnpm([...install, '--ignore-scripts'], source);
   pnpm([...install, '--ignore-scripts'], path.join(source, 'build'));
   pnpm(install, path.join(source, 'remote'));
-  pnpm(['run', 'gulp', 'vscode-reh-linux-x64'], source, { VSCODE_OSS_BUILD: '1' });
+  // The OSS build skips the metadata-only product patching (rcedit and the
+  // Authenticode steps); the env var only matters for the gulp task.
+  process.env.VSCODE_OSS_BUILD = '1';
+  pnpm(['run', 'gulp', 'vscode-reh-linux-x64'], source);
+  delete process.env.VSCODE_OSS_BUILD;
 
   const server = path.join(work, SERVER_FOLDER);
   fs.accessSync(path.join(server, 'product.json'));

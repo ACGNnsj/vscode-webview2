@@ -134,6 +134,7 @@ pub async fn download_wsl_server(
     scripts: &Path,
     directory: &Path,
     current: &str,
+    upstream: &str,
 ) -> Result<Option<PathBuf>, String> {
     let node = vendor.join("vscode-server").join("node.exe");
     let script = scripts.join("update.cjs");
@@ -146,6 +147,8 @@ pub async fn download_wsl_server(
         .arg("wsl-server")
         .arg("--current")
         .arg(current)
+        .arg("--upstream-commit")
+        .arg(upstream)
         .current_dir(directory)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
