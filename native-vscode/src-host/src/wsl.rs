@@ -85,6 +85,9 @@ pub struct WslManager {
     /// must not start two servers (the loser would kill the winner's), while
     /// a slow download in one distro must not stall another window.
     ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes the cache probe and download so two distros started at once
+    /// transfer the payload only once.
+    download: tokio::sync::Mutex<()>,
 }
 
 /// Distro names are passed as `wsl.exe` arguments and then spliced into shell
@@ -224,6 +227,7 @@ impl WslManager {
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ensure: Mutex::new(HashMap::new()),
+            download: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -310,13 +314,31 @@ impl WslManager {
         install_server(distro, &self.commit, &tarball).await
     }
 
-    /// Downloads the Linux server payload of this release into the data root.
+    /// Downloads the Linux server payload of this release into the data root,
+    /// reusing a verified download from an earlier distro when possible.
     async fn download_server(&self) -> Result<std::path::PathBuf, String> {
+        // Two distros started together must not both miss the cache and write
+        // the same payload; the second one finds the first one's sidecar.
+        let _download = self.download.lock().await;
         let directory = crate::update::download_directory(&self.state);
+        let (_, sidecar) = crate::update::wsl_server_paths(&directory, &self.commit);
+        let probe = {
+            let directory = directory.clone();
+            let commit = self.commit.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::update::cached_wsl_server(&directory, &commit)
+            })
+        };
+        if let Some(cached) = probe
+            .await
+            .map_err(|error| format!("WSL server cache check: {error}"))?
+        {
+            return Ok(cached);
+        }
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|error| format!("create {}: {error}", directory.display()))?;
-        crate::update::download_wsl_server(
+        let updated = crate::update::download_wsl_server(
             &self.vendor,
             &self.scripts,
             &directory,
@@ -328,7 +350,21 @@ impl WslManager {
             "the WSL server download produced no usable file; \
              set VSCODE_WSL_SERVER_TAR to a matching vscode-reh-linux-x64.tar.gz"
                 .to_owned()
-        })
+        })?;
+        // Pin the verified payload, so the next distro can reuse it. A cache
+        // that cannot be pinned is not a reason to refuse the install.
+        let entry = serde_json::json!({
+            "file": updated.file.file_name().map(|name| name.to_string_lossy().into_owned()),
+            "bytes": updated.update.bytes,
+            "sha256": updated.update.sha256,
+        });
+        if let Err(error) = crate::data_root::write_atomic(&sidecar, &entry.to_string()) {
+            eprintln!("WSL server cache: {error}");
+        }
+        // One payload per pinned commit is useful; older releases only take
+        // space.
+        crate::update::prune_wsl_server_cache(&directory, &self.commit);
+        Ok(updated.file)
     }
 
     /// Kill every distro server and proxy. Called before the process exits so

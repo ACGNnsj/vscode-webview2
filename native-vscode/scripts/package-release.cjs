@@ -80,10 +80,19 @@ async function packageRelease(options = {}) {
     try {
       const entry = JSON.parse(process.env.WSL_SERVER_MANIFEST);
       if (typeof entry.file === 'string' && Number.isSafeInteger(entry.bytes) &&
-          entry.bytes > 0 && /^[0-9a-f]{64}$/.test(String(entry.sha256))) {
+          entry.bytes > 0 && typeof entry.sha256 === 'string' &&
+          /^[0-9a-f]{64}$/.test(entry.sha256)) {
         wslServer = { file: entry.file, bytes: entry.bytes, sha256: entry.sha256 };
       }
-    } catch { /* a malformed descriptor leaves the payload out */ }
+    } catch (error) {
+      // In CI a malformed descriptor would silently drop the WSL payload
+      // from the release; locally it only means "no payload".
+      if (process.env.CI) throw new Error('invalid WSL_SERVER_MANIFEST: ' + error.message);
+    }
+    // A parsed but incomplete descriptor is the same silent loss.
+    if (!wslServer && process.env.CI) {
+      throw new Error('invalid WSL_SERVER_MANIFEST: the descriptor is incomplete');
+    }
   }
   const manifest = {
     name: 'native-vscode',
