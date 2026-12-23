@@ -18,6 +18,16 @@ function run(command, args, cwd) {
   execFileSync(command, args, { cwd, stdio: 'inherit' });
 }
 
+// Runs a probe command whose failure is an answer, not an error.
+function tryRun(command, args, cwd) {
+  try {
+    run(command, args, cwd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function pnpm(args, cwd) {
   run('npx', ['--yes', `pnpm@${PNPM_VERSION}`, ...args], cwd);
 }
@@ -27,11 +37,8 @@ function applyPatches(source, native) {
   const names = fs.readdirSync(directory).filter(name => name.endsWith('.patch')).sort();
   for (const name of names) {
     const patch = path.join(directory, name);
-    try {
-      // A reused checkout may already carry the patch.
-      execFileSync('git', ['apply', '--reverse', '--check', patch], { cwd: source, stdio: 'ignore' });
-      continue;
-    } catch { /* not applied yet */ }
+    // A reused checkout may already carry the patch.
+    if (tryRun('git', ['apply', '--reverse', '--check', patch], source)) continue;
     run('git', ['apply', patch], source);
   }
 }
