@@ -1433,11 +1433,10 @@ impl App {
         if let Err(error) = native_vscode_host::permissions::install(&webview, origin) {
             eprintln!("answer WebView2 permission requests: {error}");
         }
-        if let Err(error) = native_vscode_host::native_io::disable_browser_accelerators(&webview) {
-            eprintln!("configure WebView2 accelerators: {error}");
-        }
-        if let Err(error) = native_vscode_host::native_io::enable_non_client_region(&webview) {
-            eprintln!("configure WebView2 non-client region: {error}");
+        if let Err(error) = native_vscode_host::native_io::disable_browser_accelerators(&webview)
+            .and_then(|()| native_vscode_host::native_io::enable_non_client_region(&webview))
+        {
+            eprintln!("configure WebView2: {error}");
         }
         {
             // A beforeunload veto cancels the about:blank navigation; without
