@@ -34,6 +34,7 @@ RestartApplications=no
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Name: "shellcontext"; Description: "Add Explorer context menu entries (current user)"; Flags: unchecked
+Name: "addtopath"; Description: "Add native-vscode to PATH (current user)"; Flags: unchecked
 Name: "prettier"; Description: "Install the pinned Prettier extension now (needs network)"; Flags: unchecked
 
 [Files]
@@ -43,8 +44,10 @@ Name: "prettier"; Description: "Install the pinned Prettier extension now (needs
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,*win32-arm64*,*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
 
 [Icons]
-Name: "{group}\native-vscode"; Filename: "{app}\native-vscode.exe"
-Name: "{autodesktop}\native-vscode"; Filename: "{app}\native-vscode.exe"; Tasks: desktopicon
+; The AppUserModelID matches jump_list::APP_USER_MODEL_ID, so a pinned
+; shortcut and the running process share one taskbar identity.
+Name: "{group}\native-vscode"; Filename: "{app}\native-vscode.exe"; AppUserModelID: "NativeVSCode.Desktop"
+Name: "{autodesktop}\native-vscode"; Filename: "{app}\native-vscode.exe"; Tasks: desktopicon; AppUserModelID: "NativeVSCode.Desktop"
 
 [Run]
 Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runhidden waituntilterminated; Tasks: shellcontext
@@ -100,6 +103,19 @@ var
 begin
   if CurStep <> ssPostInstall then
     exit;
+  if WizardIsTaskSelected('addtopath') then begin
+    // The marker records ownership, so it is written only when this run
+    // actually added the entry: exit code 0 means added, 3 means it was
+    // already on PATH (not ours to remove on uninstall).
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--register-path', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+      if ResultCode = 0 then
+        SaveStringToFile(ExpandConstant('{app}\.path-registered'), '', False)
+      else if ResultCode <> 3 then
+        SuppressibleMsgBox('native-vscode could not be added to PATH.', mbError, MB_OK, IDOK);
+    end else
+      SuppressibleMsgBox('native-vscode could not be added to PATH.', mbError, MB_OK, IDOK);
+  end;
   if not WizardIsTaskSelected('prettier') then
     exit;
   // Mirrors launch.cmd's first-run preparation; without network the editor
@@ -110,16 +126,38 @@ begin
     SuppressibleMsgBox('The pinned Prettier extension could not be prepared. native-vscode still runs without it.', mbInformation, MB_OK, IDOK);
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+// Removes one registration this installation owns, identified by its marker.
+// A marker cannot make a later retry possible (the uninstaller deletes the
+// executable afterwards), so a failure is reported to the user instead.
+procedure UnregisterOwned(Flag, Marker, Description: String);
 var
-  ResultCode: Integer;
+  Attempt, ResultCode: Integer;
+  Removed: Boolean;
+begin
+  if not FileExists(ExpandConstant('{app}\' + Marker)) then
+    exit;
+  Removed := False;
+  for Attempt := 1 to 3 do begin
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), Flag, '', SW_HIDE,
+        ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then begin
+      Removed := True;
+      break;
+    end;
+    Sleep(500);
+  end;
+  if Removed then
+    DeleteFile(ExpandConstant('{app}\' + Marker))
+  else
+    SuppressibleMsgBox('The ' + Description + ' added by this installation could not be removed. ' +
+      'Remove it manually if it is still present.', mbError, MB_OK, IDOK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  // Only remove the Explorer registration this installation added, and keep
-  // the marker when that fails so a later uninstall retries it.
-  if FileExists(ExpandConstant('{app}\.shell-registered')) then
-    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
-        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-      DeleteFile(ExpandConstant('{app}\.shell-registered'));
+  // Only remove what this installation added: the markers are written only
+  // when the install actually created the registration.
+  UnregisterOwned('--unregister-shell', '.shell-registered', 'Explorer context menu');
+  UnregisterOwned('--unregister-path', '.path-registered', 'PATH entry');
 end;

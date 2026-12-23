@@ -1,5 +1,15 @@
 use std::path::{Path, PathBuf};
 
+/// Cap of the recent-workspace list the taskbar jump list shows.
+pub const RECENT_LIMIT: usize = 10;
+
+/// One workspace the user opened, locally or in a WSL distro.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecentEntry {
+    Local { path: PathBuf },
+    Wsl { distro: String, path: String },
+}
+
 pub fn path(vendor: &Path) -> PathBuf {
     crate::data_root::state(vendor).join("workspace-state.json")
 }
@@ -14,14 +24,166 @@ pub fn load(vendor: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(workspace))
 }
 
-pub fn save(vendor: &Path, workspace: &Path) {
-    let Some(text) = workspace.to_str() else {
-        return;
-    };
-    let json = serde_json::json!({ "workspace": text });
-    if let Err(error) = crate::data_root::write_atomic(&path(vendor), &json.to_string()) {
+/// The launcher and the receiving instance both rewrite the state file, so a
+/// named mutex serializes the whole read-modify-write across processes.
+struct StateLock {
+    #[cfg(windows)]
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl StateLock {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::FromRawHandle;
+            use windows_sys::Win32::System::Threading::{
+                CreateMutexW, WaitForSingleObject, INFINITE,
+            };
+            let name: Vec<u16> = "Local\\native-vscode-workspace-state"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: the name lives for the call; a null result is checked,
+            // and a returned handle is owned by the guard.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Self { handle: None };
+            }
+            // SAFETY: waits on the mutex just created; the critical section
+            // is a single small file write.
+            let _ = unsafe { WaitForSingleObject(handle, INFINITE) };
+            Self {
+                handle: Some(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(handle) = &self.handle {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the mutex was acquired in acquire(); OwnedHandle closes
+            // the handle afterwards.
+            let _ = unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(handle.as_raw_handle())
+            };
+        }
+    }
+}
+
+fn write_state(vendor: &Path, workspace: Option<PathBuf>, recent: &[RecentEntry]) {
+    let workspace = workspace.and_then(|path| path.to_str().map(str::to_owned));
+    let mut json = serde_json::Map::new();
+    if let Some(workspace) = workspace {
+        json.insert("workspace".into(), serde_json::Value::from(workspace));
+    }
+    json.insert(
+        "recent".into(),
+        serde_json::Value::Array(recent_json(recent)),
+    );
+    if let Err(error) =
+        crate::data_root::write_atomic(&path(vendor), &serde_json::Value::Object(json).to_string())
+    {
         eprintln!("save workspace state: {error}");
     }
+}
+
+pub fn save(vendor: &Path, workspace: &Path) {
+    let _lock = StateLock::acquire();
+    // The recent list shares the file; a plain save must not drop it.
+    write_state(vendor, Some(workspace.to_path_buf()), &load_recent(vendor));
+}
+
+/// Drops every recent entry `keep` rejects and returns what remains. The whole
+/// read-modify-write runs under the cross-process lock: a concurrent record
+/// between the read and the write would otherwise be lost.
+pub fn retain_recent(vendor: &Path, keep: impl Fn(&RecentEntry) -> bool) -> Vec<RecentEntry> {
+    let _lock = StateLock::acquire();
+    let recent = load_recent(vendor);
+    let kept: Vec<RecentEntry> = recent.iter().filter(|entry| keep(entry)).cloned().collect();
+    if kept.len() != recent.len() {
+        write_state(vendor, load(vendor), &kept);
+    }
+    kept
+}
+
+/// The recent workspaces, newest first. A missing or broken file is an empty
+/// list: the jump list is optional information.
+pub fn load_recent(vendor: &Path) -> Vec<RecentEntry> {
+    let Ok(text) = std::fs::read_to_string(path(vendor)) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("recent")
+        .and_then(|recent| recent.as_array())
+        .map(|recent| {
+            recent
+                .iter()
+                .filter_map(recent_from_json)
+                .take(RECENT_LIMIT)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn recent_from_json(value: &serde_json::Value) -> Option<RecentEntry> {
+    let path = value.get("path")?.as_str()?;
+    if let Some(distro) = value.get("wsl").and_then(|distro| distro.as_str()) {
+        if distro.is_empty() || !path.starts_with('/') {
+            return None;
+        }
+        return Some(RecentEntry::Wsl {
+            distro: distro.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    if path.is_empty() {
+        return None;
+    }
+    Some(RecentEntry::Local {
+        path: PathBuf::from(path),
+    })
+}
+
+fn recent_json(recent: &[RecentEntry]) -> Vec<serde_json::Value> {
+    recent
+        .iter()
+        .map(|entry| match entry {
+            RecentEntry::Local { path } => {
+                serde_json::json!({ "path": path.to_string_lossy() })
+            }
+            RecentEntry::Wsl { distro, path } => {
+                serde_json::json!({ "wsl": distro, "path": path })
+            }
+        })
+        .collect()
+}
+
+/// Records a workspace at the front of the recent list (deduplicated, capped)
+/// and returns the updated list. A local entry that no longer exists is not
+/// recorded.
+pub fn record_recent(vendor: &Path, entry: RecentEntry) -> Vec<RecentEntry> {
+    let _lock = StateLock::acquire();
+    let mut recent = load_recent(vendor);
+    if let RecentEntry::Local { path } = &entry {
+        if !path.exists() {
+            return recent;
+        }
+    }
+    recent.retain(|existing| existing != &entry);
+    recent.insert(0, entry);
+    recent.truncate(RECENT_LIMIT);
+    write_state(vendor, load(vendor), &recent);
+    recent
 }
 
 /// First existing folder wins; callers order candidates by priority.
@@ -60,6 +222,89 @@ mod tests {
         let workspace = base.join("last-workspace");
         save(&vendor, &workspace);
         assert_eq!(load(&vendor), Some(workspace));
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn recent_entries_dedupe_cap_and_keep_the_workspace() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let folder = base.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        save(&vendor, &folder);
+        let first = RecentEntry::Local {
+            path: folder.clone(),
+        };
+        let second = RecentEntry::Wsl {
+            distro: "Ubuntu".into(),
+            path: "/home/me".into(),
+        };
+        assert_eq!(record_recent(&vendor, second.clone()), vec![second.clone()]);
+        assert_eq!(
+            record_recent(&vendor, first.clone()),
+            vec![first.clone(), second.clone()]
+        );
+        // A repeat moves to the front instead of duplicating.
+        assert_eq!(
+            record_recent(&vendor, second.clone()),
+            vec![second.clone(), first.clone()]
+        );
+        for index in 0..11 {
+            let path = base.join(format!("folder-{index}"));
+            std::fs::create_dir(&path).unwrap();
+            record_recent(&vendor, RecentEntry::Local { path });
+        }
+        let recent = load_recent(&vendor);
+        assert_eq!(recent.len(), RECENT_LIMIT);
+        assert_eq!(
+            recent[0],
+            RecentEntry::Local {
+                path: base.join("folder-10")
+            }
+        );
+        // A local entry that no longer exists is skipped.
+        assert_eq!(
+            record_recent(
+                &vendor,
+                RecentEntry::Local {
+                    path: base.join("missing")
+                }
+            ),
+            recent
+        );
+        // The last workspace and the recent list share the file without
+        // clobbering each other.
+        assert_eq!(load(&vendor), Some(folder));
+        save(&vendor, &base.join("other"));
+        assert_eq!(load_recent(&vendor), recent);
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn retaining_recent_keeps_the_last_workspace() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let folder = base.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        save(&vendor, &folder);
+        let local = RecentEntry::Local {
+            path: folder.clone(),
+        };
+        let wsl = RecentEntry::Wsl {
+            distro: "Ubuntu".into(),
+            path: "/home/me".into(),
+        };
+        record_recent(&vendor, local.clone());
+        record_recent(&vendor, wsl);
+        retain_recent(&vendor, |entry| *entry == local);
+        assert_eq!(load_recent(&vendor), vec![local]);
+        assert_eq!(load(&vendor), Some(folder));
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }

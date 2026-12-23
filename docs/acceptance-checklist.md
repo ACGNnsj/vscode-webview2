@@ -56,6 +56,9 @@
 - [ ] 非管理员 HKCU 下 `native-vscode.exe --register-shell`,资源管理器右键菜单出现;`--unregister-shell` 后注册表项与 `vscode` 协议完全清理
 - [ ] `vscode://file/<path>:<line>:<col>` 在已运行实例中打开到指定位置
 - [ ] `cargo test shell_integration`(随第 0 节)
+- [ ] `native-vscode.exe --register-path` 后新开终端能运行 `native-vscode --help`；`--unregister-path` 后 PATH 恢复且不留空项
+- [ ] 无人认领 `.code-workspace` 时双击用本应用打开；已装官方 VS Code 关联时不被抢占
+- [ ] 固定到任务栏后 Jump List 显示最近本地/WSL 工作区与 New Window；手动移除的条目刷新后不回来
 
 ## 6. WSL 远程窗口
 
