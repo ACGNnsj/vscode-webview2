@@ -58,21 +58,15 @@ static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn sync_async(exe: PathBuf, vendor: PathBuf, data_root: PathBuf) {
     std::thread::spawn(move || {
         let _guard = SYNC.lock().unwrap_or_else(|error| error.into_inner());
-        // Read under the lock, so a queued refresh never commits an older
-        // snapshot than the one before it.
-        let recent = crate::workspace_state::load_recent(&vendor);
-        if let Err(error) = sync(&exe, &data_root, &vendor, &recent) {
+        // The stored list is read under the state lock inside, so a queued
+        // refresh never commits an older snapshot than the one before it.
+        if let Err(error) = sync(&exe, &data_root, &vendor) {
             eprintln!("update taskbar jump list: {error}");
         }
     });
 }
 
-fn sync(
-    exe: &Path,
-    data_root: &Path,
-    vendor: &Path,
-    recent: &[RecentEntry],
-) -> windows::core::Result<()> {
+fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()> {
     // SAFETY: this dedicated thread initializes an STA COM apartment and
     // releases it exactly once on every exit path.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
@@ -96,22 +90,16 @@ fn sync(
 
     // Entries the user removed from the taskbar list by hand also leave the
     // stored history: a successful commit clears the shell's removed list, so
-    // a later refresh would otherwise add them back.
-    let kept: Vec<RecentEntry> = recent
-        .iter()
-        .filter(|item| {
-            let (_, _, args) = format_item(item, data_root);
-            !removed_by_user(
-                &removed_args,
-                &args,
-                matches!(item, RecentEntry::Wsl { .. }),
-            )
-        })
-        .cloned()
-        .collect();
-    if kept.len() != recent.len() {
-        crate::workspace_state::replace_recent(vendor, &kept);
-    }
+    // a later refresh would otherwise add them back. The filter runs under the
+    // state lock, so it never overwrites an entry recorded meanwhile.
+    let kept = crate::workspace_state::retain_recent(vendor, |item| {
+        let (_, _, args) = format_item(item, data_root);
+        !removed_by_user(
+            &removed_args,
+            &args,
+            matches!(item, RecentEntry::Wsl { .. }),
+        )
+    });
 
     let recent_collection: IObjectCollection =
         unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };

@@ -100,10 +100,17 @@ pub fn save(vendor: &Path, workspace: &Path) {
     write_state(vendor, Some(workspace.to_path_buf()), &load_recent(vendor));
 }
 
-/// Replaces the recent list, keeping the last workspace.
-pub fn replace_recent(vendor: &Path, recent: &[RecentEntry]) {
+/// Drops every recent entry `keep` rejects and returns what remains. The whole
+/// read-modify-write runs under the cross-process lock: a concurrent record
+/// between the read and the write would otherwise be lost.
+pub fn retain_recent(vendor: &Path, keep: impl Fn(&RecentEntry) -> bool) -> Vec<RecentEntry> {
     let _lock = StateLock::acquire();
-    write_state(vendor, load(vendor), recent);
+    let recent = load_recent(vendor);
+    let kept: Vec<RecentEntry> = recent.iter().filter(|entry| keep(entry)).cloned().collect();
+    if kept.len() != recent.len() {
+        write_state(vendor, load(vendor), &kept);
+    }
+    kept
 }
 
 /// The recent workspaces, newest first. A missing or broken file is an empty
@@ -273,6 +280,31 @@ mod tests {
         assert_eq!(load(&vendor), Some(folder));
         save(&vendor, &base.join("other"));
         assert_eq!(load_recent(&vendor), recent);
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn retaining_recent_keeps_the_last_workspace() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let folder = base.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        save(&vendor, &folder);
+        let local = RecentEntry::Local {
+            path: folder.clone(),
+        };
+        let wsl = RecentEntry::Wsl {
+            distro: "Ubuntu".into(),
+            path: "/home/me".into(),
+        };
+        record_recent(&vendor, local.clone());
+        record_recent(&vendor, wsl);
+        retain_recent(&vendor, |entry| *entry == local);
+        assert_eq!(load_recent(&vendor), vec![local]);
+        assert_eq!(load(&vendor), Some(folder));
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }
