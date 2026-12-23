@@ -34,6 +34,7 @@ RestartApplications=no
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Name: "shellcontext"; Description: "Add Explorer context menu entries (current user)"; Flags: unchecked
+Name: "addtopath"; Description: "Add native-vscode to PATH (current user)"; Flags: unchecked
 Name: "prettier"; Description: "Install the pinned Prettier extension now (needs network)"; Flags: unchecked
 
 [Files]
@@ -43,14 +44,20 @@ Name: "prettier"; Description: "Install the pinned Prettier extension now (needs
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,*win32-arm64*,*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
 
 [Icons]
-Name: "{group}\native-vscode"; Filename: "{app}\native-vscode.exe"
-Name: "{autodesktop}\native-vscode"; Filename: "{app}\native-vscode.exe"; Tasks: desktopicon
+; The AppUserModelID matches jump_list::APP_USER_MODEL_ID, so a pinned
+; shortcut and the running process share one taskbar identity.
+Name: "{group}\native-vscode"; Filename: "{app}\native-vscode.exe"; AppUserModelID: "NativeVSCode.Desktop"
+Name: "{autodesktop}\native-vscode"; Filename: "{app}\native-vscode.exe"; Tasks: desktopicon; AppUserModelID: "NativeVSCode.Desktop"
 
 [Run]
 Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runhidden waituntilterminated; Tasks: shellcontext
 ; Marks the registration as owned by this installation, so its uninstall
 ; only removes what it added.
 Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
+Filename: "{app}\native-vscode.exe"; Parameters: "--register-path"; Flags: runhidden waituntilterminated; Tasks: addtopath
+; The PATH entry is a separate opt-in with its own marker, so uninstall
+; removes exactly what it added.
+Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.path-registered"""; Flags: runhidden; Tasks: addtopath
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -122,4 +129,9 @@ begin
     if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
         SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
       DeleteFile(ExpandConstant('{app}\.shell-registered'));
+  // Same contract for the PATH entry: keep the marker when removal fails.
+  if FileExists(ExpandConstant('{app}\.path-registered')) then
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-path', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      DeleteFile(ExpandConstant('{app}\.path-registered'));
 end;

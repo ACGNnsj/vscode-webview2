@@ -10,7 +10,8 @@ use std::{io, path::Path};
 use windows_sys::Win32::{
     System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ,
+        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WRITE, REG_EXPAND_SZ, REG_SZ,
     },
     UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST},
 };
@@ -59,15 +60,22 @@ fn close(key: HKEY) {
 }
 
 fn set(key: HKEY, name: &str, value: &str) -> io::Result<()> {
+    set_typed(key, name, REG_SZ, value)
+}
+
+/// Writes a string value with its original registry type: a `REG_EXPAND_SZ`
+/// PATH downgraded to `REG_SZ` would stop expanding `%USERPROFILE%` and the
+/// like for every program the user starts.
+fn set_typed(key: HKEY, name: &str, kind: u32, value: &str) -> io::Result<()> {
     let name = wide(name);
     let data = wide(value);
-    // SAFETY: both buffers live for the call; REG_SZ takes a byte length.
+    // SAFETY: both buffers live for the call; a string type takes a byte length.
     let status = unsafe {
         RegSetValueExW(
             key,
             name.as_ptr(),
             0,
-            REG_SZ,
+            kind,
             data.as_ptr().cast(),
             (data.len() * 2) as u32,
         )
@@ -78,6 +86,178 @@ fn set(key: HKEY, name: &str, value: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads a string value together with its registry type.
+fn query_string(root: HKEY, subkey: &str, name: &str) -> io::Result<Option<(u32, String)>> {
+    let subkey = wide(subkey);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: subkey is a live NUL-terminated string; the opened handle is
+    // closed below.
+    let status = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if status == 2 || status == 3 {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let result = query_open_string(key, name);
+    close(key);
+    result
+}
+
+fn query_open_string(key: HKEY, name: &str) -> io::Result<Option<(u32, String)>> {
+    let name = wide(name);
+    let mut kind: u32 = 0;
+    let mut bytes: u32 = 0;
+    // SAFETY: name is live; a null buffer and length zero asks for the size.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status == 2 {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: buffer has room for the reported byte count.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    buffer.truncate(bytes as usize / 2);
+    while buffer.last() == Some(&0) {
+        buffer.pop();
+    }
+    Ok(Some((kind, String::from_utf16_lossy(&buffer))))
+}
+
+/// One PATH entry in the form used for comparisons: trimmed, unquoted, without
+/// a trailing separator and case-folded (Windows paths are case-insensitive).
+fn normalize_path_entry(entry: &str) -> String {
+    entry
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+/// Appends `dir` to a `;`-separated PATH unless an equivalent entry exists.
+pub fn add_path_entry(current: &str, dir: &str) -> Option<String> {
+    let target = normalize_path_entry(dir);
+    if target.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<&str> = current
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .collect();
+    if entries
+        .iter()
+        .any(|entry| normalize_path_entry(entry) == target)
+    {
+        return None;
+    }
+    entries.push(dir);
+    Some(entries.join(";"))
+}
+
+/// Removes the matching PATH entry; `None` when nothing changed.
+pub fn remove_path_entry(current: &str, dir: &str) -> Option<String> {
+    let target = normalize_path_entry(dir);
+    let mut changed = false;
+    let kept: Vec<&str> = current
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .filter(|entry| {
+            let matches = normalize_path_entry(entry) == target;
+            changed |= matches;
+            !matches
+        })
+        .collect();
+    changed.then(|| kept.join(";"))
+}
+
+/// New shells only pick up a PATH change when the environment is re-broadcast.
+fn broadcast_environment_change() {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        },
+    };
+    let environment = wide("Environment");
+    let mut result = 0usize;
+    // SAFETY: the string lives for the call; the timeout keeps a hung window
+    // from blocking us.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(environment.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            5000,
+            Some(&mut result),
+        );
+    }
+}
+
+/// Adds the CLI shim directory to the user's PATH (a separate opt-in from the
+/// Explorer menu registration).
+pub fn register_path(bin_dir: &Path) -> io::Result<()> {
+    let bin_dir = std::path::absolute(bin_dir)?;
+    let dir = bin_dir.to_string_lossy();
+    let (kind, current) = query_string(HKEY_CURRENT_USER, "Environment", "Path")?
+        .unwrap_or((REG_EXPAND_SZ, String::new()));
+    let Some(updated) = add_path_entry(&current, &dir) else {
+        return Ok(());
+    };
+    write_path(kind, &updated)?;
+    broadcast_environment_change();
+    Ok(())
+}
+
+/// Removes the CLI shim directory from the user's PATH again.
+pub fn unregister_path(bin_dir: &Path) -> io::Result<()> {
+    let bin_dir = std::path::absolute(bin_dir)?;
+    let dir = bin_dir.to_string_lossy();
+    let Some((kind, current)) = query_string(HKEY_CURRENT_USER, "Environment", "Path")? else {
+        return Ok(());
+    };
+    let Some(updated) = remove_path_entry(&current, &dir) else {
+        return Ok(());
+    };
+    write_path(kind, &updated)?;
+    broadcast_environment_change();
+    Ok(())
+}
+
+fn write_path(kind: u32, value: &str) -> io::Result<()> {
+    let key = open(HKEY_CURRENT_USER, "Environment")?;
+    let result = set_typed(key, "Path", kind, value);
+    close(key);
+    result
+}
+
 fn command(parent: HKEY, command_line: &str) -> io::Result<()> {
     let key = open(parent, "command")?;
     let result = set(key, "", command_line);
@@ -85,18 +265,24 @@ fn command(parent: HKEY, command_line: &str) -> io::Result<()> {
     result
 }
 
-fn menu(path: &str, label: &str, command_line: &str) -> io::Result<()> {
+fn menu(path: &str, label: &str, command_line: &str, icon: &str) -> io::Result<()> {
     let key = open(HKEY_CURRENT_USER, path)?;
-    let result = set(key, "", label).and_then(|()| command(key, command_line));
+    let result = set(key, "", label)
+        .and_then(|()| set(key, "Icon", icon))
+        .and_then(|()| command(key, command_line));
     close(key);
     result
 }
 
-fn progid(name: &str, label: &str, command_line: &str) -> io::Result<()> {
+fn progid(name: &str, label: &str, command_line: &str, icon: &str) -> io::Result<()> {
     // A ProgID's handler lives at shell\open\command.
     let root = open(HKEY_CURRENT_USER, &format!("Software\\Classes\\{name}"))?;
     let result = (|| {
         set(root, "", label)?;
+        let icon_key = open(root, "DefaultIcon")?;
+        let icon_result = set(icon_key, "", icon);
+        close(icon_key);
+        icon_result?;
         let shell = open(root, "shell")?;
         let open_key = open(shell, "open");
         close(shell);
@@ -164,32 +350,68 @@ pub fn register(executable: &Path, data_root: &Path) -> io::Result<()> {
     // A doubled trailing backslash survives the CRT parsing of a drive root
     // (`"D:\"` would parse as `D:"`); a normal directory just gains one.
     let folder = command_line(executable, &data_root, "\"%V\\\\\"");
+    let icon = format!("{},0", quote(executable));
     menu(
         &format!("Software\\Classes\\*\\shell\\{MENU}"),
         "Open with Native VS Code",
         &file,
+        &icon,
     )?;
     menu(
         &format!("Software\\Classes\\Directory\\shell\\{MENU}"),
         "Open with Native VS Code",
         &folder,
+        &icon,
     )?;
     menu(
         &format!("Software\\Classes\\Directory\\Background\\shell\\{MENU}"),
         "Open in Native VS Code",
         &folder,
+        &icon,
     )?;
-    progid(FILE_PROGID, "Native VS Code", &file)?;
-    progid(WORKSPACE_PROGID, "Native VS Code Workspace", &file)?;
+    progid(FILE_PROGID, "Native VS Code", &file, &icon)?;
+    progid(WORKSPACE_PROGID, "Native VS Code Workspace", &file, &icon)?;
     for extension in EXTENSIONS {
         open_with(extension, FILE_PROGID)?;
     }
     open_with(".code-workspace", WORKSPACE_PROGID)?;
+    // Offer the .code-workspace default only when nobody claims it yet: an
+    // official VS Code install keeps its association.
+    let claimed = |root| {
+        query_string(root, r"Software\Classes\.code-workspace", "")
+            .ok()
+            .flatten()
+            .is_some_and(|(_, value)| !value.trim().is_empty())
+    };
+    if !claimed(HKEY_CURRENT_USER) && !claimed(HKEY_LOCAL_MACHINE) {
+        let key = open(HKEY_CURRENT_USER, r"Software\Classes\.code-workspace")?;
+        let result = set(key, "", WORKSPACE_PROGID);
+        close(key);
+        result?;
+    }
     notify();
     Ok(())
 }
 
 pub fn unregister() -> io::Result<()> {
+    // Only clear the .code-workspace default when this installation set it.
+    let ours = query_string(HKEY_CURRENT_USER, r"Software\Classes\.code-workspace", "")
+        .ok()
+        .flatten()
+        .is_some_and(|(_, value)| value == WORKSPACE_PROGID);
+    if ours {
+        let mut key: HKEY = std::ptr::null_mut();
+        let path = wide(r"Software\Classes\.code-workspace");
+        // SAFETY: path is live; the handle is closed below.
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_WRITE, &mut key) };
+        if status == 0 {
+            let name = wide("");
+            // SAFETY: the key is open and the value name is live.
+            unsafe { RegDeleteValueW(key, name.as_ptr()) };
+            close(key);
+        }
+    }
     for path in [
         format!("Software\\Classes\\*\\shell\\{MENU}"),
         format!("Software\\Classes\\Directory\\shell\\{MENU}"),
@@ -235,8 +457,32 @@ pub fn unregister() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_line, EXTENSIONS};
+    use super::{add_path_entry, command_line, remove_path_entry, EXTENSIONS};
     use std::path::Path;
+
+    #[test]
+    fn path_entries_are_added_and_removed_without_duplicates() {
+        let dir = r"C:\Apps\Native VS Code\bin";
+        assert_eq!(
+            add_path_entry(r"C:\Windows;C:\Tools", dir),
+            Some(r"C:\Windows;C:\Tools;C:\Apps\Native VS Code\bin".to_owned())
+        );
+        // Already present in any spelling: untouched.
+        for current in [
+            r"c:\apps\native vs code\bin",
+            r"C:\Apps\Native VS Code\bin\",
+            r#" "C:\Apps\Native VS Code\bin" ; C:\Windows"#,
+        ] {
+            assert_eq!(add_path_entry(current, dir), None, "{current}");
+        }
+        assert_eq!(
+            remove_path_entry(r"C:\Windows;C:\Apps\Native VS Code\bin;", dir),
+            Some(r"C:\Windows".to_owned())
+        );
+        assert_eq!(remove_path_entry(r"C:\Windows", dir), None);
+        // An empty PATH still gets the entry, without stray separators.
+        assert_eq!(add_path_entry(";;", dir), Some(dir.to_owned()));
+    }
 
     #[test]
     fn command_lines_quote_both_paths_and_the_operand() {

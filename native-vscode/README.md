@@ -46,6 +46,12 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 宿主使用无边框窗口，初始按主显示器逻辑尺寸的 80%（宽）与 85%（高）居中打开（最小 960x640，最大 1920x1200）；默认在顶部显示常规菜单栏，在 Workbench 原有标题栏右侧提供最小化、最大化/还原和关闭按钮。标题栏空白处可拖动，双击切换最大化；四边与四角提供 5px 缩放区域，最大化时隐藏。关闭按钮与系统关闭均先交给 WebView2 执行 Workbench 卸载检查，允许取消关闭。窗口的大小、位置与最大化状态保存在数据目录，下次启动恢复；保存的位置不在任何已连接显示器上时回退为居中打开。无参数启动时还会恢复上次打开的工作区（命令行文件夹 > VSCODE_WORKSPACE > 上次工作区 > 内置 demo），路径已失效则回退到下一项。
 
+## PATH 与任务栏
+
+- `--register-path` / `--unregister-path` 把 `<安装目录>\bin` 加进/移出用户 PATH（只改 `HKCU\Environment`，保留原值的 `REG_SZ`/`REG_EXPAND_SZ` 类型并向新终端广播环境变更）；安装包里有独立勾选项。`bin/native-vscode.cmd` 只是转发到同级的 `native-vscode.exe`，不会把安装目录整个暴露到 PATH。
+- `--register-shell` 在 `.code-workspace` 还没有默认关联（HKCU 与 HKLM 都为空）时才把默认值设为本应用，卸载只清自己写的那一份；右键菜单与 ProgID 都带程序图标。
+- 任务栏 Jump List 显示最近打开的工作区（本地文件夹、`.code-workspace`、WSL 目录）和 New Window 任务；进程使用固定 `AppUserModelID`（`NativeVSCode.Desktop`），与安装包快捷方式一致，手动从列表移除的条目刷新后不会回来。
+
 ## WSL 远程窗口
 
 `native-vscode.exe --remote wsl+<发行版> /home/me/project` 把工作区放进 WSL 发行版：宿主在该发行版里安装并启动一份 Linux `vscode-server`，再起一个仅回环的代理端口转发 WebSocket 与 `/vscode-remote-resource`。Workbench 页面仍由本机端口提供（同一 Origin：主题、密钥与 WebView2 profile 不变），左下角显示 `WSL: <发行版>`；本地 native-io 的 roots 为空，文件、终端与扩展宿主都由 WSL 内的 server 提供。

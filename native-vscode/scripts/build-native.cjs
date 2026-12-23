@@ -46,6 +46,7 @@ const REQUIRED_FILES = [
   'ThirdPartyNotices.txt',
   'runtime-manifest.json',
   'launch.cmd',
+  'bin/native-vscode.cmd',
   'scripts/terminal-host.cjs',
   'scripts/vsda-stdio.cjs',
   'scripts/jupyter-zeromq.cjs',
@@ -355,6 +356,14 @@ async function main() {
   for (const item of ['runtime-manifest.json', 'launch.cmd']) {
     await copy(path.join(native, item), path.join(next, item));
   }
+  // The CLI shim `--register-path` puts on PATH: a thin launcher next to the
+  // host instead of the install root itself (which would also expose
+  // launch.cmd, the uninstaller and the payload directories).
+  await fs.mkdir(path.join(next, 'bin'), { recursive: true });
+  await fs.writeFile(
+    path.join(next, 'bin/native-vscode.cmd'),
+    '@echo off\r\n"%~dp0..\\native-vscode.exe" %*\r\n'
+  );
   await copy(path.join(native, 'demo-workspace'), path.join(next, 'demo-workspace'));
   await copy(path.join(cargoTargetDir, CARGO_TARGET, 'release/native-vscode-host.exe'), path.join(next, 'native-vscode.exe'));
   await assertLayout(next);

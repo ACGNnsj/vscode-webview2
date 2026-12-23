@@ -943,6 +943,17 @@ impl App {
             .trim_end_matches(char::from(47));
         let granted = grant_request_files(&self.backend.native_io, &request, authority);
         let url = if let Some(remote) = &request.remote {
+            let cli::RemoteTarget::Wsl { distro } = remote;
+            if let Some(folder) = request.folders.first() {
+                record_recent(
+                    &self.vendor,
+                    &self.backend.data_root,
+                    native_vscode_host::workspace_state::RecentEntry::Wsl {
+                        distro: distro.clone(),
+                        path: folder.to_string_lossy().into_owned(),
+                    },
+                );
+            }
             let url = wsl_workbench_url(
                 &self.backend.url,
                 remote,
@@ -1767,6 +1778,13 @@ impl App {
         self.backend = backend;
         self.workspace = workspace.clone();
         native_vscode_host::workspace_state::save(&self.vendor, &workspace);
+        record_recent(
+            &self.vendor,
+            &self.backend.data_root,
+            native_vscode_host::workspace_state::RecentEntry::Local {
+                path: workspace.clone(),
+            },
+        );
         // Only the requested folder may reopen its own URL. A fallback backend
         // serving a different workspace must not load the requested folder's
         // `?folder=` URL, which would ask for the same switch again and loop.
@@ -2319,32 +2337,45 @@ fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
 fn run_shell_registration(
     args: &mut Vec<OsString>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    const FLAGS: [&str; 4] = [
+        "--register-shell",
+        "--unregister-shell",
+        "--register-path",
+        "--unregister-path",
+    ];
     let Some(index) = args
         .iter()
-        .position(|arg| arg == "--register-shell" || arg == "--unregister-shell")
+        .position(|arg| FLAGS.iter().any(|flag| arg == flag))
     else {
         return Ok(false);
     };
-    let register = args[index] == "--register-shell";
+    let flag = args[index].to_string_lossy().into_owned();
     args.remove(index);
     if !args.is_empty() {
-        eprintln!("--register-shell takes no other arguments\n{}", cli::USAGE);
+        eprintln!("{flag} takes no other arguments\n{}", cli::USAGE);
         std::process::exit(2);
     }
-    let result = if register {
-        let runtime = runtime_root()?;
-        let install = install_root()?;
-        if std::env::var_os(DATA_ROOT_ENV).is_none() {
-            std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
+    let result = match flag.as_str() {
+        "--register-shell" => {
+            let runtime = runtime_root()?;
+            let install = install_root()?;
+            if std::env::var_os(DATA_ROOT_ENV).is_none() {
+                std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
+            }
+            let vendor = std::env::var_os("VSCODE_VENDOR")
+                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+                .canonicalize()?;
+            let data_root = native_vscode_host::data_root::root(&vendor);
+            native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
         }
-        let vendor = std::env::var_os("VSCODE_VENDOR")
-            .map_or_else(|| runtime.join("vendor"), PathBuf::from)
-            .canonicalize()?;
-        let data_root = native_vscode_host::data_root::root(&vendor);
-        native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
-    } else {
+        "--register-path" => {
+            native_vscode_host::shell_integration::register_path(&install_root()?.join("bin"))
+        }
+        "--unregister-path" => {
+            native_vscode_host::shell_integration::unregister_path(&install_root()?.join("bin"))
+        }
         // Unregistration must work even when the runtime payload is gone.
-        native_vscode_host::shell_integration::unregister()
+        _ => native_vscode_host::shell_integration::unregister(),
     };
     if let Err(error) = result {
         eprintln!("shell integration: {error}");
@@ -2516,6 +2547,18 @@ fn initial_workbench_url(
     cli::with_payload(&base, payload.as_deref())
 }
 
+/// Records an opened workspace and refreshes the taskbar jump list.
+fn record_recent(
+    vendor: &Path,
+    data_root: &Path,
+    entry: native_vscode_host::workspace_state::RecentEntry,
+) {
+    let recent = native_vscode_host::workspace_state::record_recent(vendor, entry);
+    if let Ok(exe) = std::env::current_exe() {
+        native_vscode_host::jump_list::sync_async(exe, data_root.to_path_buf(), recent);
+    }
+}
+
 /// The Workbench URL for a WSL window. The page stays on this host's origin;
 /// the query tells the page handler which distro to connect and which Linux
 /// folder to open (`wslFolder`, since the Workbench bootstrap owns `folder`
@@ -2577,6 +2620,8 @@ fn launch_request(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // The taskbar identity must exist before the first window.
+    native_vscode_host::jump_list::set_app_id();
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The detached updater copy only swaps the install tree and relaunches:
     // no window, instance lock or runtime setup.
@@ -2658,6 +2703,23 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     if let Some(saved_target) = saved_target {
         native_vscode_host::workspace_state::save(&state_vendor, &saved_target);
+        record_recent(
+            &state_vendor,
+            &data_root,
+            native_vscode_host::workspace_state::RecentEntry::Local { path: saved_target },
+        );
+    }
+    if let Some(cli::RemoteTarget::Wsl { distro }) = req.remote.as_ref() {
+        if let Some(folder) = req.folders.first() {
+            record_recent(
+                &state_vendor,
+                &data_root,
+                native_vscode_host::workspace_state::RecentEntry::Wsl {
+                    distro: distro.clone(),
+                    path: folder.to_string_lossy().into_owned(),
+                },
+            );
+        }
     }
     // Files outside the workspace need an explicit grant before the file service
     // will serve them; only the requested files are granted.
