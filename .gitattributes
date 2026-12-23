@@ -1,2 +1,4 @@
 # git apply matches the patch bytes against the pinned checkout, which is LF.
 native-vscode/patches/vscode/*.patch text eol=lf
+# Batch shims must keep CRLF on every checkout: cmd.exe parses them.
+*.cmd text eol=crlf

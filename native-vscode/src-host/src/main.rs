@@ -942,17 +942,14 @@ impl App {
             .trim_start_matches("http://")
             .trim_end_matches(char::from(47));
         let granted = grant_request_files(&self.backend.native_io, &request, authority);
+        let mut opened_wsl = None;
         let url = if let Some(remote) = &request.remote {
             let cli::RemoteTarget::Wsl { distro } = remote;
             if let Some(folder) = request.folders.first() {
-                record_recent(
-                    &self.vendor,
-                    &self.backend.data_root,
-                    native_vscode_host::workspace_state::RecentEntry::Wsl {
-                        distro: distro.clone(),
-                        path: folder.to_string_lossy().into_owned(),
-                    },
-                );
+                opened_wsl = Some(native_vscode_host::workspace_state::RecentEntry::Wsl {
+                    distro: distro.clone(),
+                    path: folder.to_string_lossy().into_owned(),
+                });
             }
             let url = wsl_workbench_url(
                 &self.backend.url,
@@ -980,6 +977,25 @@ impl App {
         } else {
             self.open(event_loop, &url)
         };
+        // Only an open that succeeded changes the workspace history: a WSL
+        // target records its distro and Linux folder, an in-place local open
+        // its workspace file or folder.
+        if opened {
+            let entry = opened_wsl.or_else(|| {
+                (request.remote.is_none())
+                    .then(|| {
+                        request
+                            .workspace_file
+                            .clone()
+                            .or_else(|| request.folders.first().cloned())
+                    })
+                    .flatten()
+                    .map(|path| native_vscode_host::workspace_state::RecentEntry::Local { path })
+            });
+            if let Some(entry) = entry {
+                record_recent(&self.vendor, &self.backend.data_root, entry);
+            }
+        }
         let answer = if !opened || (wait_id.is_some() && !granted) {
             if let Some(id) = &wait_id {
                 self.abandon_wait(id);
@@ -1095,7 +1111,19 @@ impl App {
             }
             OpenIntent::Missing(folder) => Self::report_missing_folder(&folder),
             OpenIntent::InPlace => {
-                self.open(event_loop, &url);
+                if self.open(event_loop, &url) {
+                    if let Some((distro, Some(folder))) = native_vscode_host::wsl::wsl_target(&url)
+                    {
+                        record_recent(
+                            &self.vendor,
+                            &self.backend.data_root,
+                            native_vscode_host::workspace_state::RecentEntry::Wsl {
+                                distro,
+                                path: folder,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
@@ -1778,12 +1806,18 @@ impl App {
         self.backend = backend;
         self.workspace = workspace.clone();
         native_vscode_host::workspace_state::save(&self.vendor, &workspace);
+        // The history records what actually opens: a workspace file stays a
+        // file, and a fallback backend records its own folder.
+        let recorded = pending
+            .handoff
+            .as_ref()
+            .and_then(|handoff| handoff.workspace_file.clone())
+            .or_else(|| pending.workspace_file.clone())
+            .unwrap_or_else(|| workspace.clone());
         record_recent(
             &self.vendor,
             &self.backend.data_root,
-            native_vscode_host::workspace_state::RecentEntry::Local {
-                path: workspace.clone(),
-            },
+            native_vscode_host::workspace_state::RecentEntry::Local { path: recorded },
         );
         // Only the requested folder may reopen its own URL. A fallback backend
         // serving a different workspace must not load the requested folder's
@@ -2334,6 +2368,13 @@ fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
 
 /// Runs `--register-shell` / `--unregister-shell`; true means the process is
 /// done and the caller must return.
+/// The CLI shim directory next to the running executable: the PATH flags must
+/// not depend on the runtime payload layout.
+fn cli_bin_dir() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(exe.parent().unwrap_or_else(|| Path::new(".")).join("bin"))
+}
+
 fn run_shell_registration(
     args: &mut Vec<OsString>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
@@ -2369,10 +2410,16 @@ fn run_shell_registration(
             native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
         }
         "--register-path" => {
-            native_vscode_host::shell_integration::register_path(&install_root()?.join("bin"))
+            let added = native_vscode_host::shell_integration::register_path(&cli_bin_dir()?)?;
+            if !added {
+                // Already on PATH: a distinct code keeps the installer from
+                // claiming an entry it did not create.
+                std::process::exit(3);
+            }
+            Ok(())
         }
         "--unregister-path" => {
-            native_vscode_host::shell_integration::unregister_path(&install_root()?.join("bin"))
+            native_vscode_host::shell_integration::unregister_path(&cli_bin_dir()?)
         }
         // Unregistration must work even when the runtime payload is gone.
         _ => native_vscode_host::shell_integration::unregister(),
@@ -2553,9 +2600,14 @@ fn record_recent(
     data_root: &Path,
     entry: native_vscode_host::workspace_state::RecentEntry,
 ) {
-    let recent = native_vscode_host::workspace_state::record_recent(vendor, entry);
+    let _ = native_vscode_host::workspace_state::record_recent(vendor, entry);
     if let Ok(exe) = std::env::current_exe() {
-        native_vscode_host::jump_list::sync_async(exe, data_root.to_path_buf(), recent);
+        // The jump list re-reads the stored list under its own lock.
+        native_vscode_host::jump_list::sync_async(
+            exe,
+            vendor.to_path_buf(),
+            data_root.to_path_buf(),
+        );
     }
 }
 

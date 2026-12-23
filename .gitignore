@@ -47,3 +47,35 @@ wayfinder-bodies/
 *.tmp
 # JetBrains IDEs
 .idea/
+
+# Verity — machine-local state. Everything in .verity/ is ignored. The Standard
+# is held by the Verity service (verity standard pull writes it here), and the
+# knowledge graph under .verity/memory/ is rebuilt from it. Committing either
+# puts generated files in every diff and pull request.
+.verity/*
+.claude/settings.local.json
+
+# local exploration leftovers: probe scripts, dumps, copied runtimes
+native-vscode/bridge/
+native-vscode/PersistMe/
+native-vscode/scripts/dump-eh.cjs
+native-vscode/scripts/spike-eh.cjs
+.serena/
+.agents/worktrees/
+/b.exe
+/b2\[1\]-a\[1\])
+/CON
+/armbin
+/macbin
+/jscode
+/mapjson
+/nodebin
+/node24-root.exe
+/pdbx64
+/pdbarm
+/srv
+/zzq/
+/page-dump.html
+/bridge-page*.html
+/console.log*
+/{console.log*

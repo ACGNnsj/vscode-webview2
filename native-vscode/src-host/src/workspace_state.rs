@@ -24,18 +24,86 @@ pub fn load(vendor: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(workspace))
 }
 
-pub fn save(vendor: &Path, workspace: &Path) {
-    let Some(text) = workspace.to_str() else {
-        return;
-    };
-    // The recent list shares the file; a plain save must not drop it.
-    let json = serde_json::json!({
-        "workspace": text,
-        "recent": recent_json(&load_recent(vendor)),
-    });
-    if let Err(error) = crate::data_root::write_atomic(&path(vendor), &json.to_string()) {
+/// The launcher and the receiving instance both rewrite the state file, so a
+/// named mutex serializes the whole read-modify-write across processes.
+struct StateLock {
+    #[cfg(windows)]
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl StateLock {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::FromRawHandle;
+            use windows_sys::Win32::System::Threading::{
+                CreateMutexW, WaitForSingleObject, INFINITE,
+            };
+            let name: Vec<u16> = "Local\\native-vscode-workspace-state"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: the name lives for the call; a null result is checked,
+            // and a returned handle is owned by the guard.
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Self { handle: None };
+            }
+            // SAFETY: waits on the mutex just created; the critical section
+            // is a single small file write.
+            let _ = unsafe { WaitForSingleObject(handle, INFINITE) };
+            Self {
+                handle: Some(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(handle) = &self.handle {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the mutex was acquired in acquire(); OwnedHandle closes
+            // the handle afterwards.
+            let _ = unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(handle.as_raw_handle())
+            };
+        }
+    }
+}
+
+fn write_state(vendor: &Path, workspace: Option<PathBuf>, recent: &[RecentEntry]) {
+    let workspace = workspace.and_then(|path| path.to_str().map(str::to_owned));
+    let mut json = serde_json::Map::new();
+    if let Some(workspace) = workspace {
+        json.insert("workspace".into(), serde_json::Value::from(workspace));
+    }
+    json.insert(
+        "recent".into(),
+        serde_json::Value::Array(recent_json(recent)),
+    );
+    if let Err(error) =
+        crate::data_root::write_atomic(&path(vendor), &serde_json::Value::Object(json).to_string())
+    {
         eprintln!("save workspace state: {error}");
     }
+}
+
+pub fn save(vendor: &Path, workspace: &Path) {
+    let _lock = StateLock::acquire();
+    // The recent list shares the file; a plain save must not drop it.
+    write_state(vendor, Some(workspace.to_path_buf()), &load_recent(vendor));
+}
+
+/// Replaces the recent list, keeping the last workspace.
+pub fn replace_recent(vendor: &Path, recent: &[RecentEntry]) {
+    let _lock = StateLock::acquire();
+    write_state(vendor, load(vendor), recent);
 }
 
 /// The recent workspaces, newest first. A missing or broken file is an empty
@@ -97,6 +165,7 @@ fn recent_json(recent: &[RecentEntry]) -> Vec<serde_json::Value> {
 /// and returns the updated list. A local entry that no longer exists is not
 /// recorded.
 pub fn record_recent(vendor: &Path, entry: RecentEntry) -> Vec<RecentEntry> {
+    let _lock = StateLock::acquire();
     let mut recent = load_recent(vendor);
     if let RecentEntry::Local { path } = &entry {
         if !path.exists() {
@@ -106,20 +175,7 @@ pub fn record_recent(vendor: &Path, entry: RecentEntry) -> Vec<RecentEntry> {
     recent.retain(|existing| existing != &entry);
     recent.insert(0, entry);
     recent.truncate(RECENT_LIMIT);
-    let workspace = load(vendor).and_then(|path| path.to_str().map(str::to_owned));
-    let mut json = serde_json::Map::new();
-    if let Some(workspace) = workspace {
-        json.insert("workspace".into(), serde_json::Value::from(workspace));
-    }
-    json.insert(
-        "recent".into(),
-        serde_json::Value::Array(recent_json(&recent)),
-    );
-    if let Err(error) =
-        crate::data_root::write_atomic(&path(vendor), &serde_json::Value::Object(json).to_string())
-    {
-        eprintln!("save recent workspaces: {error}");
-    }
+    write_state(vendor, load(vendor), &recent);
     recent
 }
 

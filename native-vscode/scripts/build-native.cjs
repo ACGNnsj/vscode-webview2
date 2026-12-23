@@ -360,10 +360,7 @@ async function main() {
   // host instead of the install root itself (which would also expose
   // launch.cmd, the uninstaller and the payload directories).
   await fs.mkdir(path.join(next, 'bin'), { recursive: true });
-  await fs.writeFile(
-    path.join(next, 'bin/native-vscode.cmd'),
-    '@echo off\r\n"%~dp0..\\native-vscode.exe" %*\r\n'
-  );
+  await copy(path.join(native, 'bin/native-vscode.cmd'), path.join(next, 'bin/native-vscode.cmd'));
   await copy(path.join(native, 'demo-workspace'), path.join(next, 'demo-workspace'));
   await copy(path.join(cargoTargetDir, CARGO_TARGET, 'release/native-vscode-host.exe'), path.join(next, 'native-vscode.exe'));
   await assertLayout(next);

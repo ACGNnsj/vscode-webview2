@@ -54,10 +54,6 @@ Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runh
 ; Marks the registration as owned by this installation, so its uninstall
 ; only removes what it added.
 Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
-Filename: "{app}\native-vscode.exe"; Parameters: "--register-path"; Flags: runhidden waituntilterminated; Tasks: addtopath
-; The PATH entry is a separate opt-in with its own marker, so uninstall
-; removes exactly what it added.
-Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.path-registered"""; Flags: runhidden; Tasks: addtopath
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -107,6 +103,19 @@ var
 begin
   if CurStep <> ssPostInstall then
     exit;
+  if WizardIsTaskSelected('addtopath') then begin
+    // The marker records ownership, so it is written only when this run
+    // actually added the entry: exit code 0 means added, 3 means it was
+    // already on PATH (not ours to remove on uninstall).
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--register-path', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+      if ResultCode = 0 then
+        SaveStringToFile(ExpandConstant('{app}\.path-registered'), '', False)
+      else if ResultCode <> 3 then
+        SuppressibleMsgBox('native-vscode could not be added to PATH.', mbError, MB_OK, IDOK);
+    end else
+      SuppressibleMsgBox('native-vscode could not be added to PATH.', mbError, MB_OK, IDOK);
+  end;
   if not WizardIsTaskSelected('prettier') then
     exit;
   // Mirrors launch.cmd's first-run preparation; without network the editor
@@ -117,21 +126,38 @@ begin
     SuppressibleMsgBox('The pinned Prettier extension could not be prepared. native-vscode still runs without it.', mbInformation, MB_OK, IDOK);
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+// Removes one registration this installation owns, identified by its marker.
+// A marker cannot make a later retry possible (the uninstaller deletes the
+// executable afterwards), so a failure is reported to the user instead.
+procedure UnregisterOwned(Flag, Marker, Description: String);
 var
-  ResultCode: Integer;
+  Attempt, ResultCode: Integer;
+  Removed: Boolean;
+begin
+  if not FileExists(ExpandConstant('{app}\' + Marker)) then
+    exit;
+  Removed := False;
+  for Attempt := 1 to 3 do begin
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), Flag, '', SW_HIDE,
+        ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then begin
+      Removed := True;
+      break;
+    end;
+    Sleep(500);
+  end;
+  if Removed then
+    DeleteFile(ExpandConstant('{app}\' + Marker))
+  else
+    SuppressibleMsgBox('The ' + Description + ' added by this installation could not be removed. ' +
+      'Remove it manually if it is still present.', mbError, MB_OK, IDOK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  // Only remove the Explorer registration this installation added, and keep
-  // the marker when that fails so a later uninstall retries it.
-  if FileExists(ExpandConstant('{app}\.shell-registered')) then
-    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-shell', '',
-        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-      DeleteFile(ExpandConstant('{app}\.shell-registered'));
-  // Same contract for the PATH entry: keep the marker when removal fails.
-  if FileExists(ExpandConstant('{app}\.path-registered')) then
-    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--unregister-path', '',
-        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-      DeleteFile(ExpandConstant('{app}\.path-registered'));
+  // Only remove what this installation added: the markers are written only
+  // when the install actually created the registration.
+  UnregisterOwned('--unregister-shell', '.shell-registered', 'Explorer context menu');
+  UnregisterOwned('--unregister-path', '.path-registered', 'PATH entry');
 end;

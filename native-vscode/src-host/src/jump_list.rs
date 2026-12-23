@@ -50,16 +50,29 @@ pub fn set_app_id() {
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr())) };
 }
 
-/// Refreshes the jump list in the background.
-pub fn sync_async(exe: PathBuf, data_root: PathBuf, recent: Vec<RecentEntry>) {
+/// One refresh at a time: two commits of the same AppUserModelID could land
+/// out of order and drop the newer entry.
+static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Refreshes the jump list in the background from the latest stored state.
+pub fn sync_async(exe: PathBuf, vendor: PathBuf, data_root: PathBuf) {
     std::thread::spawn(move || {
-        if let Err(error) = sync(&exe, &data_root, &recent) {
+        let _guard = SYNC.lock().unwrap_or_else(|error| error.into_inner());
+        // Read under the lock, so a queued refresh never commits an older
+        // snapshot than the one before it.
+        let recent = crate::workspace_state::load_recent(&vendor);
+        if let Err(error) = sync(&exe, &data_root, &vendor, &recent) {
             eprintln!("update taskbar jump list: {error}");
         }
     });
 }
 
-fn sync(exe: &Path, data_root: &Path, recent: &[RecentEntry]) -> windows::core::Result<()> {
+fn sync(
+    exe: &Path,
+    data_root: &Path,
+    vendor: &Path,
+    recent: &[RecentEntry],
+) -> windows::core::Result<()> {
     // SAFETY: this dedicated thread initializes an STA COM apartment and
     // releases it exactly once on every exit path.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
@@ -81,23 +94,34 @@ fn sync(exe: &Path, data_root: &Path, recent: &[RecentEntry]) -> windows::core::
     let removed: IObjectArray = unsafe { list.BeginList(&mut min_slots)? };
     let removed_args = collect_removed_args(&removed);
 
+    // Entries the user removed from the taskbar list by hand also leave the
+    // stored history: a successful commit clears the shell's removed list, so
+    // a later refresh would otherwise add them back.
+    let kept: Vec<RecentEntry> = recent
+        .iter()
+        .filter(|item| {
+            let (_, _, args) = format_item(item, data_root);
+            !removed_by_user(
+                &removed_args,
+                &args,
+                matches!(item, RecentEntry::Wsl { .. }),
+            )
+        })
+        .cloned()
+        .collect();
+    if kept.len() != recent.len() {
+        crate::workspace_state::replace_recent(vendor, &kept);
+    }
+
     let recent_collection: IObjectCollection =
         unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };
     let limit = (min_slots as usize).min(RECENT_LIMIT);
     let mut added = 0usize;
-    for item in recent {
+    for item in &kept {
         if added >= limit {
             break;
         }
         let (title, tooltip, args) = format_item(item, data_root);
-        // The user removed this entry from the taskbar list by hand; putting
-        // it back on every refresh would ignore that.
-        if removed_args
-            .iter()
-            .any(|removed| removed.eq_ignore_ascii_case(&args))
-        {
-            continue;
-        }
         let link = build_shell_link(exe, &args, &title, &tooltip)?;
         unsafe { recent_collection.AddObject(&link)? };
         added += 1;
@@ -105,7 +129,14 @@ fn sync(exe: &Path, data_root: &Path, recent: &[RecentEntry]) -> windows::core::
     if added > 0 {
         let array: IObjectArray = recent_collection.cast()?;
         let category = HSTRING::from("Recent");
-        unsafe { list.AppendCategory(PCWSTR(category.as_ptr()), &array)? };
+        // Privacy settings can turn recent-item tracking off; the tasks below
+        // are still committed then.
+        let appended = unsafe { list.AppendCategory(PCWSTR(category.as_ptr()), &array) };
+        if let Err(error) = appended {
+            if error.code() != windows::Win32::Foundation::E_ACCESSDENIED {
+                return Err(error);
+            }
+        }
     }
 
     let tasks: IObjectCollection =
@@ -179,6 +210,19 @@ fn string_prop_variant(text: &str) -> PROPVARIANT {
     }
 }
 
+/// Whether the user removed this entry. Linux folder arguments compare
+/// exactly (Linux paths are case-sensitive); Windows paths compare
+/// case-insensitively.
+fn removed_by_user(removed: &[String], args: &str, exact: bool) -> bool {
+    removed.iter().any(|entry| {
+        if exact {
+            entry == args
+        } else {
+            entry.eq_ignore_ascii_case(args)
+        }
+    })
+}
+
 /// The argument lines the user removed from the jump list, so a refresh does
 /// not resurrect them.
 fn collect_removed_args(removed: &IObjectArray) -> Vec<String> {
@@ -188,8 +232,9 @@ fn collect_removed_args(removed: &IObjectArray) -> Vec<String> {
         let Ok(link) = (unsafe { removed.GetAt::<IShellLinkW>(index) }) else {
             continue;
         };
-        // GetArguments fills a NUL-terminated UTF-16 buffer.
-        let mut buffer = vec![0u16; 1024];
+        // GetArguments fills a NUL-terminated UTF-16 buffer; 32767 is the
+        // Windows command-line limit, so a valid argument string always fits.
+        let mut buffer = vec![0u16; 32768];
         if unsafe { link.GetArguments(&mut buffer) }.is_err() {
             continue;
         }
@@ -232,20 +277,39 @@ pub fn format_item(item: &RecentEntry, data_root: &Path) -> (String, String, Str
     }
 }
 
+/// Quotes one argument the way the Windows command line parses it back:
+/// backslashes are literal except before a quote, where they must be doubled.
 fn quote(path: &Path) -> String {
     let value = path.to_string_lossy();
-    let trailing = value.chars().rev().take_while(|c| *c == '\\').count();
-    let mut quoted = String::with_capacity(value.len() + trailing + 2);
+    let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
-    quoted.push_str(&value);
-    quoted.extend(std::iter::repeat_n('\\', trailing));
+    let mut backslashes = 0usize;
+    for character in value.chars() {
+        match character {
+            '\\' => {
+                backslashes += 1;
+                quoted.push('\\');
+            }
+            '"' => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                backslashes = 0;
+                quoted.push(character);
+            }
+        }
+    }
+    // The closing quote needs every pending backslash doubled.
+    quoted.extend(std::iter::repeat_n('\\', backslashes));
     quoted.push('"');
     quoted
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_item, quote, RecentEntry};
+    use super::{format_item, quote, removed_by_user, RecentEntry};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -280,5 +344,22 @@ mod tests {
     fn quoting_keeps_a_trailing_backslash_escaped() {
         assert_eq!(quote(Path::new(r"D:\")), r#""D:\\""#);
         assert_eq!(quote(Path::new(r"D:\work")), r#""D:\work""#);
+        // An embedded quote gets a backslash, and the run before it doubles.
+        assert_eq!(quote(Path::new(r#"D:\a\"b"#)), r#""D:\a\\\"b""#);
+    }
+
+    #[test]
+    fn removed_entries_compare_by_target() {
+        assert!(removed_by_user(
+            &[r#"--data-root "D:\data" "D:\Work""#.into()],
+            r#"--data-root "D:\data" "D:\work""#,
+            false
+        ));
+        // Linux folders are case-sensitive.
+        assert!(!removed_by_user(
+            &[r#"--remote wsl+Ubuntu "/home/me/App""#.into()],
+            r#"--remote wsl+Ubuntu "/home/me/app""#,
+            true
+        ));
     }
 }

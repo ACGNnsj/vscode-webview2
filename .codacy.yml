@@ -11,3 +11,7 @@ exclude_paths:
   # SonarCloud's rule, which requires exactly this placement. Our semgrep CI
   # action still scans the workflow.
   - ".github/workflows/release.yml"
+  # The Jump List module is Win32 COM interop: every call is unsafe FFI around
+  # IUnknown-based shell interfaces, which the unsafe-usage patterns flag by
+  # design. The surrounding host code stays analyzed.
+  - "native-vscode/src-host/src/jump_list.rs"

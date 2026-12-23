@@ -126,7 +126,9 @@ fn query_open_string(key: HKEY, name: &str) -> io::Result<Option<(u32, String)>>
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     if kind != REG_SZ && kind != REG_EXPAND_SZ {
-        return Ok(None);
+        // The caller decides whether an unsupported type is an error (PATH)
+        // or just an unclaimed value (the .code-workspace default).
+        return Ok(Some((kind, String::new())));
     }
     let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
     // SAFETY: buffer has room for the reported byte count.
@@ -157,7 +159,9 @@ fn normalize_path_entry(entry: &str) -> String {
         .trim()
         .trim_matches('"')
         .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase()
+        // Unicode folding, not ASCII: Windows path comparison ignores the
+        // case of non-ASCII letters too.
+        .to_lowercase()
 }
 
 /// Appends `dir` to a `;`-separated PATH unless an equivalent entry exists.
@@ -222,18 +226,28 @@ fn broadcast_environment_change() {
 }
 
 /// Adds the CLI shim directory to the user's PATH (a separate opt-in from the
-/// Explorer menu registration).
-pub fn register_path(bin_dir: &Path) -> io::Result<()> {
+/// Explorer menu registration). Returns whether this call added the entry, so
+/// the installer only claims ownership of what it created.
+pub fn register_path(bin_dir: &Path) -> io::Result<bool> {
     let bin_dir = std::path::absolute(bin_dir)?;
     let dir = bin_dir.to_string_lossy();
-    let (kind, current) = query_string(HKEY_CURRENT_USER, "Environment", "Path")?
-        .unwrap_or((REG_EXPAND_SZ, String::new()));
+    let (kind, current) = match query_string(HKEY_CURRENT_USER, "Environment", "Path")? {
+        Some((kind, value)) if kind == REG_SZ || kind == REG_EXPAND_SZ => (kind, value),
+        // Never replace a value of another type with just our entry.
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported PATH registry type",
+            ))
+        }
+        None => (REG_EXPAND_SZ, String::new()),
+    };
     let Some(updated) = add_path_entry(&current, &dir) else {
-        return Ok(());
+        return Ok(false);
     };
     write_path(kind, &updated)?;
     broadcast_environment_change();
-    Ok(())
+    Ok(true)
 }
 
 /// Removes the CLI shim directory from the user's PATH again.
@@ -243,6 +257,9 @@ pub fn unregister_path(bin_dir: &Path) -> io::Result<()> {
     let Some((kind, current)) = query_string(HKEY_CURRENT_USER, "Environment", "Path")? else {
         return Ok(());
     };
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        return Ok(());
+    }
     let Some(updated) = remove_path_entry(&current, &dir) else {
         return Ok(());
     };
@@ -377,11 +394,11 @@ pub fn register(executable: &Path, data_root: &Path) -> io::Result<()> {
     open_with(".code-workspace", WORKSPACE_PROGID)?;
     // Offer the .code-workspace default only when nobody claims it yet: an
     // official VS Code install keeps its association.
-    let claimed = |root| {
-        query_string(root, r"Software\Classes\.code-workspace", "")
-            .ok()
-            .flatten()
-            .is_some_and(|(_, value)| !value.trim().is_empty())
+    let claimed = |root| match query_string(root, r"Software\Classes\.code-workspace", "") {
+        Ok(Some((_, value))) => !value.trim().is_empty(),
+        Ok(None) => false,
+        // Unreadable: assume someone else owns it rather than overwrite.
+        Err(_) => true,
     };
     if !claimed(HKEY_CURRENT_USER) && !claimed(HKEY_LOCAL_MACHINE) {
         let key = open(HKEY_CURRENT_USER, r"Software\Classes\.code-workspace")?;
@@ -395,21 +412,30 @@ pub fn register(executable: &Path, data_root: &Path) -> io::Result<()> {
 
 pub fn unregister() -> io::Result<()> {
     // Only clear the .code-workspace default when this installation set it.
-    let ours = query_string(HKEY_CURRENT_USER, r"Software\Classes\.code-workspace", "")
-        .ok()
-        .flatten()
-        .is_some_and(|(_, value)| value == WORKSPACE_PROGID);
+    let ours = match query_string(HKEY_CURRENT_USER, r"Software\Classes\.code-workspace", "") {
+        Ok(Some((_, value))) => value == WORKSPACE_PROGID,
+        Ok(None) => false,
+        Err(error) => return Err(error),
+    };
     if ours {
         let mut key: HKEY = std::ptr::null_mut();
         let path = wide(r"Software\Classes\.code-workspace");
         // SAFETY: path is live; the handle is closed below.
         let status =
             unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_WRITE, &mut key) };
+        // Already gone is fine; anything else must not leave the default behind
+        // silently.
+        if status != 0 && status != 2 && status != 3 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
         if status == 0 {
             let name = wide("");
             // SAFETY: the key is open and the value name is live.
-            unsafe { RegDeleteValueW(key, name.as_ptr()) };
+            let deleted = unsafe { RegDeleteValueW(key, name.as_ptr()) };
             close(key);
+            if deleted != 0 && deleted != 2 {
+                return Err(io::Error::from_raw_os_error(deleted as i32));
+            }
         }
     }
     for path in [
