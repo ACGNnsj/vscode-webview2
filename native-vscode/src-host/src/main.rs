@@ -6,7 +6,7 @@ use native_vscode_host::{
     window_state::{self, WindowState},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -99,6 +99,11 @@ struct Page {
     window: Window,
     webview: WebView,
     native_io: Registration,
+    /// This window's file service: its own roots, watches and read sessions.
+    service: NativeIo,
+    /// The URL the host last pointed this window at: a navigation to it is a
+    /// reload, not a workspace switch to intercept again.
+    current_url: std::sync::Arc<std::sync::Mutex<String>>,
     /// WSL distro this window was created for; its initialization script
     /// bakes in that target's connection token.
     wsl: Option<String>,
@@ -140,13 +145,13 @@ enum AppEvent {
     /// The Workbench's folder list changed; the native jail follows it.
     ClosedPage(WindowId),
     CloseCancelled(WindowId),
-    FolderSwitchTimeout(u64),
     CliHandoff(
         cli::HandoffMode,
         cli::OpenRequest,
         std::sync::mpsc::Sender<cli::ControlReply>,
     ),
-    Open(String),
+    /// The page asked to load `url`; `reuse` keeps the same window.
+    Open(WindowId, String, bool),
     /// A recent entry or CLI open named a folder that is no longer on disk.
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),
@@ -299,31 +304,11 @@ fn allow_auxiliary_popup(url: &str) -> bool {
     url == "about:blank"
 }
 
-struct PendingSwitch {
-    olds: HashSet<WindowId>,
-    folder: PathBuf,
-    fallbacks: Vec<PathBuf>,
-    request: Option<String>,
-    id: Option<WindowId>,
-    open_url: Option<String>,
-    /// Files a second instance named with the folder; granted and opened
-    /// once the replacement backend and window are up.
-    handoff: Option<cli::OpenRequest>,
-    /// Wait marker the launcher is blocked on, released when the editor closes.
-    wait_id: Option<String>,
-    /// Workspace file named by `open_url`, kept when companion files arrive.
-    workspace_file: Option<PathBuf>,
-    gen: u64,
-}
-
 struct App {
     pages: HashMap<WindowId, Page>,
     backend: Desktop,
-    workspace: PathBuf,
     vendor: PathBuf,
-    reference: PathBuf,
     install: PathBuf,
-    pending_switch: Option<PendingSwitch>,
     /// Blocked `--wait` launchers, keyed by the marker in the opened URL.
     /// Each carries the success flag and the acknowledgement of its answer.
     waiters: HashMap<String, std::sync::mpsc::Sender<(bool, std::sync::mpsc::Sender<()>)>>,
@@ -331,7 +316,6 @@ struct App {
     wait_windows: HashMap<String, WindowId>,
     /// The window the last `open`/`open_with` used.
     last_opened_window: Option<WindowId>,
-    switch_seq: u64,
     events: EventLoopProxy<AppEvent>,
     initial_url: String,
     active_window: Option<WindowId>,
@@ -346,17 +330,6 @@ struct App {
     update_vendor: PathBuf,
     update_scripts: PathBuf,
     monitors: Vec<window_state::Rect>,
-}
-
-/// What an open request means for this window.
-#[derive(Debug, PartialEq)]
-enum OpenIntent {
-    /// Load the URL here: no workspace, or the one already open.
-    InPlace,
-    /// A different folder that exists: switch the backend to it.
-    Switch(PathBuf),
-    /// A different folder that is gone: refuse instead of navigating to it.
-    Missing(PathBuf),
 }
 
 impl App {
@@ -591,7 +564,7 @@ impl App {
                 Some(Path::new(folder)),
                 &self.backend.wsl,
             );
-            if let Err(error) = self.events.send_event(AppEvent::Open(url)) {
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, false)) {
                 eprintln!("queue WSL window: {error}");
             }
             return;
@@ -649,41 +622,6 @@ impl App {
         }
     }
 
-    fn on_folder_switch_timeout(&mut self, gen: u64) {
-        // ponytail: 60s covers a save dialog; the old backend keeps
-        // running, so answering here leaves a consistent state.
-        if self
-            .pending_switch
-            .as_ref()
-            .is_some_and(|pending| pending.gen == gen)
-        {
-            if let Some(pending) = self.pending_switch.take() {
-                eprintln!("folder switch aborted: a window stayed open");
-                if let Some(wait_id) = pending.wait_id.as_deref() {
-                    // Dropping the sender tells the launcher the open
-                    // failed, so `--wait` exits with an error instead
-                    // of reporting success.
-                    self.abandon_wait(wait_id);
-                }
-                // A CLI-initiated switch has no dialog to answer and
-                // its launcher already exited; tell the user here.
-                if pending.handoff.is_some() {
-                    let folder = pending.folder.clone();
-                    Self::notify_switch_aborted(&folder);
-                }
-                if let (Some(request), Some(id)) = (pending.request, pending.id) {
-                    if let Some(page) = self.pages.get(&id) {
-                        let _ = page.native_io.answer_folder(
-                            &request,
-                            None,
-                            Some("a window stayed open; folder switch aborted"),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     fn on_cli_handoff(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -691,19 +629,30 @@ impl App {
         request: cli::OpenRequest,
         reply: std::sync::mpsc::Sender<cli::ControlReply>,
     ) {
-        // One backend serves one workspace. A folder named by a
-        // second instance therefore runs the same two-phase switch
-        // an in-window open does; rejecting it would make the
-        // launcher start its own backend on this data root, whose
-        // WebView2 profile this instance already holds, so the
-        // second window would never appear.
         // A cold start rejects a missing workspace file with status 2;
-        // the handoff must not acknowledge it and switch anyway.
+        // the handoff must not acknowledge it and open anyway.
         if request
             .workspace_file
             .as_ref()
             .is_some_and(|file| !file.is_file())
         {
+            let _ = reply.send(cli::ControlReply::Reject);
+            return;
+        }
+        if let Some(missing) = request
+            .workspace_file
+            .as_ref()
+            .and_then(|file| file.parent())
+            .filter(|folder| !folder.is_dir())
+            .or_else(|| {
+                request
+                    .folders
+                    .first()
+                    .map(PathBuf::as_path)
+                    .filter(|folder| !folder.is_dir())
+            })
+        {
+            eprintln!("workspace does not exist: {}", missing.display());
             let _ = reply.send(cli::ControlReply::Reject);
             return;
         }
@@ -717,256 +666,15 @@ impl App {
                     .join(", ")
             );
         }
-        // A remote window never moves this backend: its folder is a Linux
-        // path and its page talks to the distro proxy, so it skips the
-        // folder-switch path entirely.
-        if request.remote.is_some() {
-            if self.pending_switch.is_some() {
-                let _ = reply.send(cli::ControlReply::Reject);
-            } else {
-                self.handoff_open(event_loop, mode, request, reply);
-            }
-            return;
-        }
-        // A blocked --wait launcher owns this switch: merging another
-        // request would change the documents it waits for.
-        if self
-            .pending_switch
-            .as_ref()
-            .is_some_and(|pending| pending.wait_id.is_some())
-        {
-            let _ = reply.send(cli::ControlReply::Reject);
-            return;
-        }
-        // A queued switch already opens one workspace: a different
-        // one must not replace it after the earlier launcher was
-        // told the request was accepted.
-        if let Some(incoming) = &request.workspace_file {
-            let queued = self.pending_switch.as_ref().and_then(|pending| {
-                pending
-                    .handoff
-                    .as_ref()
-                    .and_then(|handoff| handoff.workspace_file.as_ref())
-                    .or(pending.workspace_file.as_ref())
-            });
-            if queued.is_some_and(|queued| !Self::same_path(queued, incoming)) {
-                let _ = reply.send(cli::ControlReply::Reject);
-                return;
-            }
-        }
-        // A workspace file switches the backend to its directory;
-        // this is the same precedence a cold start uses.
-        let named = request
-            .workspace_file
-            .as_ref()
-            .and_then(|file| file.parent())
-            .map(Path::to_path_buf)
-            .or_else(|| request.folders.first().cloned());
-        let switch_folder = named
-            .as_ref()
-            .filter(|folder| !Self::same_workspace(folder, &self.workspace))
-            .cloned();
-        if named.as_ref().is_some_and(|folder| !folder.is_dir()) {
-            let _ = reply.send(cli::ControlReply::Reject);
-        } else if let Some(folder) = switch_folder {
-            self.handoff_switch(folder, request, reply);
-        } else if self.pending_switch.is_some() {
-            self.handoff_queue(request, reply);
-        } else {
-            self.handoff_open(event_loop, mode, request, reply);
-        }
-    }
-
-    /// Switches to the requested folder, carrying a queued handoff along.
-    fn handoff_switch(
-        &mut self,
-        folder: PathBuf,
-        request: cli::OpenRequest,
-        reply: std::sync::mpsc::Sender<cli::ControlReply>,
-    ) {
-        // A different folder is already switching: refuse instead
-        // of overwriting its pending target. Fail closed so the
-        // launcher reports failure rather than a false success.
-        let busy_elsewhere = self
-            .pending_switch
-            .as_ref()
-            .is_some_and(|pending| !Self::same_workspace(&pending.folder, &folder));
-        if busy_elsewhere {
-            eprintln!(
-                "folder switch already in progress; refusing {}",
-                folder.display()
-            );
-            let _ = reply.send(cli::ControlReply::Reject);
-        } else {
-            // Files a queued handoff already named ride along into
-            // the replacement switch.
-            let wait_id = Self::wait_marker(&request);
-            let carried = self.pending_switch.take();
-            let carried_wait = carried.as_ref().and_then(|pending| pending.wait_id.clone());
-            let carried_workspace = carried
-                .as_ref()
-                .and_then(|pending| pending.workspace_file.clone());
-            let carried = carried.and_then(|pending| pending.handoff);
-            self.start_folder_switch(folder, None);
-            let mut queued_wait = None;
-            if let Some(pending) = &mut self.pending_switch {
-                let mut merged = request.clone();
-                if let Some(mut carried) = carried {
-                    carried.files.extend(merged.files);
-                    merged.files = carried.files;
-                    if merged.goto.is_none() {
-                        merged.goto = carried.goto.take();
-                    }
-                    if merged.diff.is_none() {
-                        merged.diff = carried.diff.take();
-                    }
-                    if merged.profile.is_none() {
-                        merged.profile = carried.profile.take();
-                    }
-                    if merged.workspace_file.is_none() {
-                        merged.workspace_file = carried.workspace_file.take();
-                    }
-                }
-                pending.handoff = Some(merged);
-                if pending.workspace_file.is_none() {
-                    pending.workspace_file = carried_workspace;
-                }
-                // A wait already blocked on the older switch
-                // keeps its own registered sender.
-                if pending.wait_id.is_none() {
-                    pending.wait_id = carried_wait;
-                }
-                if pending.wait_id.is_none() {
-                    pending.wait_id.clone_from(&wait_id);
-                    queued_wait = wait_id;
-                }
-            }
-            // Acknowledge at queue time: the launcher ack budget
-            // (5s) is far shorter than a vetoed switch, and the
-            // timeout path tells the user if the switch aborts.
-            let answer = match &queued_wait {
-                Some(id) => self.register_wait(id),
-                None if request.wait => cli::ControlReply::Reject,
-                None => cli::ControlReply::Accept,
-            };
-            let _ = reply.send(answer);
-        }
-    }
-
-    /// Queues the request behind the switch that is already closing windows.
-    fn handoff_queue(
-        &mut self,
-        request: cli::OpenRequest,
-        reply: std::sync::mpsc::Sender<cli::ControlReply>,
-    ) {
-        // A switch is already closing the old windows: queue the
-        // files for the replacement instead of opening them on
-        // the backend that is about to stop.
-        if let Some(file) = &request.workspace_file {
-            let conflict = self.pending_switch.as_ref().is_some_and(|pending| {
-                match pending
-                    .handoff
-                    .as_ref()
-                    .and_then(|handoff| handoff.workspace_file.as_ref())
-                {
-                    Some(queued) => !Self::same_path(queued, file),
-                    // The replacement opens the pending folder, so a
-                    // workspace from another directory cannot ride along.
-                    None => file
-                        .parent()
-                        .is_none_or(|parent| !Self::same_workspace(parent, &pending.folder)),
-                }
-            });
-            if conflict {
-                let _ = reply.send(cli::ControlReply::Reject);
-                return;
-            }
-        }
-        let wait_id = Self::wait_marker(&request);
-        let mut queued_wait = None;
-        if let Some(pending) = &mut self.pending_switch {
-            let pending_workspace = pending.workspace_file.clone();
-            let slot = pending.handoff.get_or_insert_with(|| cli::OpenRequest {
-                folders: vec![],
-                workspace_file: None,
-                files: vec![],
-                goto: None,
-                diff: None,
-                profile: None,
-                remote: None,
-                wait: false,
-                new_window: false,
-                reuse_window: false,
-            });
-            slot.files.extend(request.files.iter().cloned());
-            if slot.goto.is_none() {
-                slot.goto.clone_from(&request.goto);
-            }
-            if slot.diff.is_none() {
-                slot.diff.clone_from(&request.diff);
-            }
-            if slot.profile.is_none() {
-                slot.profile.clone_from(&request.profile);
-            }
-            if slot.workspace_file.is_none() {
-                slot.workspace_file.clone_from(&request.workspace_file);
-            }
-            if slot.workspace_file.is_none() {
-                slot.workspace_file = pending_workspace;
-            }
-            if pending.wait_id.is_none() {
-                pending.wait_id = wait_id;
-                queued_wait.clone_from(&pending.wait_id);
-            }
-        }
-        let answer = match &queued_wait {
-            Some(id) => self.register_wait(id),
-            None if request.wait => cli::ControlReply::Reject,
-            None => cli::ControlReply::Accept,
-        };
-        let _ = reply.send(answer);
-    }
-
-    /// Opens the request in this window and acknowledges the launcher.
-    fn handoff_open(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        mode: cli::HandoffMode,
-        request: cli::OpenRequest,
-        reply: std::sync::mpsc::Sender<cli::ControlReply>,
-    ) {
-        // The receiver owns the file service, so it must grant
-        // the files the launcher asked for.
+        // The receiver owns the file service, so it must grant the files the
+        // launcher asked for. The external-file map is shared by every
+        // window, so the grant works before the target window exists.
         let base = self.backend.url.clone();
         let authority = base
             .trim_start_matches("http://")
             .trim_end_matches(char::from(47));
         let granted = grant_request_files(&self.backend.native_io, &request, authority);
-        let mut opened_wsl = None;
-        let url = if let Some(remote) = &request.remote {
-            let cli::RemoteTarget::Wsl { distro } = remote;
-            if let Some(folder) = request.folders.first() {
-                opened_wsl = Some(native_vscode_host::workspace_state::RecentEntry::Wsl {
-                    distro: distro.clone(),
-                    path: folder.to_string_lossy().into_owned(),
-                });
-            }
-            let url = wsl_workbench_url(
-                &self.backend.url,
-                remote,
-                request.folders.first().map(PathBuf::as_path),
-                &self.backend.wsl,
-            );
-            let payload = cli::launch_payload(authority, &request);
-            cli::with_payload(&url, payload.as_deref())
-        } else {
-            let payload = cli::launch_payload(authority, &request);
-            let base = match &request.workspace_file {
-                Some(file) => cli::workspace_url(&base, authority, file),
-                None => base,
-            };
-            cli::with_payload(&base, payload.as_deref())
-        };
+        let url = request_url(&base, authority, &request, &self.backend.wsl);
         let wait_id = Self::wait_marker(&request);
         let url = match &wait_id {
             Some(id) => cli::with_wait(url, &request, id),
@@ -977,22 +685,9 @@ impl App {
         } else {
             self.open(event_loop, &url)
         };
-        // Only an open that succeeded changes the workspace history: a WSL
-        // target records its distro and Linux folder, an in-place local open
-        // its workspace file or folder.
+        // Only an open that succeeded changes the workspace history.
         if opened {
-            let entry = opened_wsl.or_else(|| {
-                (request.remote.is_none())
-                    .then(|| {
-                        request
-                            .workspace_file
-                            .clone()
-                            .or_else(|| request.folders.first().cloned())
-                    })
-                    .flatten()
-                    .map(|path| native_vscode_host::workspace_state::RecentEntry::Local { path })
-            });
-            if let Some(entry) = entry {
+            if let Some(entry) = recent_entry(&request) {
                 record_recent(&self.vendor, &self.backend.data_root, entry);
             }
         }
@@ -1070,60 +765,38 @@ impl App {
         if self.active_window == Some(id) {
             self.active_window = self.pages.keys().next().copied();
         }
-        // A folder switch commits only after every old window is gone;
-        // a vetoed window keeps the old backend alive instead.
-        if let Some(mut pending) = self.pending_switch.take() {
-            if pending.olds.remove(&id) && pending.olds.is_empty() {
-                self.execute_switch(event_loop, pending);
-                return;
-            }
-            self.pending_switch = Some(pending);
-        }
         if self.pages.is_empty() {
             event_loop.exit();
         }
     }
 
-    fn on_open(&mut self, event_loop: &ActiveEventLoop, url: String) {
-        // Only an explicit workspace open moves the backend: a plain
-        // window URL opens where it is, while a folder or workspace
-        // URL switches first. Pickers alone never reach this path
-        // with a workspace, so extensions cannot move the backend
-        // unless they really open one.
-        match Self::open_intent(&url, &self.backend.url, &self.workspace) {
-            OpenIntent::Switch(folder) => {
-                // A switch is already closing the old windows; starting
-                // another would overwrite it and strand its target.
-                // ponytail: refuse instead of queueing; the user can
-                // repeat the open once the switch settles.
-                let same_or = self
-                    .pending_switch
-                    .as_ref()
-                    .is_none_or(|pending| Self::same_workspace(&pending.folder, &folder));
-                if same_or {
-                    self.start_folder_switch(folder, Some(url));
-                } else {
-                    eprintln!(
-                        "folder switch already in progress; ignoring {} until it settles",
-                        folder.display()
-                    );
-                }
-            }
-            OpenIntent::Missing(folder) => Self::report_missing_folder(&folder),
-            OpenIntent::InPlace => {
-                if self.open(event_loop, &url) {
-                    if let Some((distro, Some(folder))) = native_vscode_host::wsl::wsl_target(&url)
-                    {
-                        record_recent(
-                            &self.vendor,
-                            &self.backend.data_root,
-                            native_vscode_host::workspace_state::RecentEntry::Wsl {
-                                distro,
-                                path: folder,
-                            },
-                        );
-                    }
-                }
+    fn on_open(&mut self, event_loop: &ActiveEventLoop, id: WindowId, url: String, reuse: bool) {
+        if let Some(folder) = Self::missing_target(&url, &self.backend.url) {
+            Self::report_missing_folder(&folder);
+            return;
+        }
+        // The workspace file is edited in a tab outside every folder root.
+        if let Some(file) = Self::workspace_from_open_url(&url, &self.backend.url) {
+            let authority = self
+                .backend
+                .url
+                .trim_start_matches("http://")
+                .trim_end_matches(char::from(47));
+            let _ = self
+                .backend
+                .native_io
+                .register_external_file(&file, authority);
+        }
+        // A window navigation stays in its window; a Workbench "open"
+        // message gets a window of its own.
+        let opened = if reuse {
+            self.reuse_window(id, &url) || self.open(event_loop, &url)
+        } else {
+            self.open(event_loop, &url)
+        };
+        if opened {
+            if let Some(entry) = Self::recent_entry_for_url(&url, &self.backend.url) {
+                record_recent(&self.vendor, &self.backend.data_root, entry);
             }
         }
     }
@@ -1302,6 +975,10 @@ impl App {
     }
     /// Answers a root list the roots worker finished with.
     fn answer_roots(&mut self, id: WindowId, request: String, ok: bool) {
+        if request.is_empty() {
+            // A host-initiated root swap: no page request waits on it.
+            return;
+        }
         if let Some(page) = self.pages.get(&id) {
             if let Err(error) = page.native_io.answer_roots(&request, ok) {
                 eprintln!("answer roots request: {error}");
@@ -1329,22 +1006,71 @@ impl App {
                 .filter(|id| self.pages.contains_key(id))
                 .or_else(|| self.pages.keys().next().copied());
             if let Some(id) = target {
-                if let Some(page) = self.pages.get(&id) {
-                    // The WebView's initialization script baked in the
-                    // connection token of its first URL, so another backend
-                    // target (local <-> WSL, or another distro) must not
-                    // reuse this window: it would sign with the wrong token.
-                    if Self::reusable_for(page.wsl.as_deref(), url) {
-                        if let Err(error) = page.webview.load_url(url) {
-                            eprintln!("reuse window: {error}");
-                            return false;
-                        }
-                        self.last_opened_window = Some(id);
-                        return true;
-                    }
+                if self.reuse_window(id, url) {
+                    return true;
                 }
             }
         }
+        self.open_new(event_loop, url)
+    }
+
+    /// Loads `url` into an existing window, pointing its file service at the
+    /// URL's target first. False when that window cannot show the URL: its
+    /// initialization script bakes in another target's connection token.
+    fn reuse_window(&mut self, id: WindowId, url: &str) -> bool {
+        let events = self.events.clone();
+        let backend_url = self.backend.url.clone();
+        let Some(page) = self.pages.get(&id) else {
+            return false;
+        };
+        if !Self::reusable_for(page.wsl.as_deref(), url) {
+            return false;
+        }
+        let roots = match Self::roots_for_url(url, &backend_url) {
+            Some(Ok(roots)) => Some(roots),
+            Some(Err(error)) => {
+                eprintln!("read window workspace: {error}");
+                return false;
+            }
+            None => None,
+        };
+        // Authorize before loading, so a refusal leaves the window unchanged.
+        if let Some(roots) = &roots {
+            if let Err(error) = page.service.allow_roots(roots) {
+                eprintln!("allow window roots: {error}");
+                return false;
+            }
+        }
+        // The navigation this load starts must read as a reload, or the
+        // handler would intercept it as another switch forever.
+        let previous = page
+            .current_url
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        *page
+            .current_url
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = url.to_owned();
+        if let Err(error) = page.webview.load_url(url) {
+            // The page still shows the old target: record that one again.
+            *page
+                .current_url
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = previous;
+            eprintln!("reuse window: {error}");
+            return false;
+        }
+        // Swap the roots only after the load started: a failed load must
+        // leave the old workspace served.
+        if let Some(roots) = roots {
+            queue_roots_update(page.service.clone(), events, id, String::new(), roots);
+        }
+        self.last_opened_window = Some(id);
+        true
+    }
+
+    fn open_new(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
         if !url.starts_with(&self.backend.url) {
             eprintln!("ignore new window request outside the Workbench: {url}");
             return false;
@@ -1400,7 +1126,8 @@ impl App {
                 .unwrap_or("")
         );
         let nav_events = self.events.clone();
-        let nav_workspace = self.workspace.clone();
+        let current_url = std::sync::Arc::new(std::sync::Mutex::new(url.to_owned()));
+        let nav_current_url = current_url.clone();
         // The WebView2 profile lives in the data root, so a portable install keeps
         // its localStorage and browser profile across upgrades.
         let profile = self.backend.data_root.join("webview2");
@@ -1460,18 +1187,28 @@ impl App {
                 {
                     return false;
                 }
-                match Self::open_intent(&target, &nav_authority, &nav_workspace) {
-                    OpenIntent::Switch(_) => {
-                        let _ = nav_events.send_event(AppEvent::Open(target));
-                        false
-                    }
-                    // Navigate nowhere: the backend cannot serve that folder.
-                    OpenIntent::Missing(folder) => {
-                        let _ = nav_events.send_event(AppEvent::MissingFolder(folder));
-                        false
-                    }
-                    OpenIntent::InPlace => true,
+                // The host already pointed this window here; a reload is not
+                // another workspace switch.
+                if nav_current_url
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_str()
+                    == target
+                {
+                    return true;
                 }
+                if let Some(folder) = Self::missing_target(&target, &nav_authority) {
+                    // Navigate nowhere: the file service cannot serve that folder.
+                    let _ = nav_events.send_event(AppEvent::MissingFolder(folder));
+                    return false;
+                }
+                if Self::switches_workspace(&target) {
+                    // A workspace switch reloads this window with its own
+                    // roots; the page handler renders it from the URL.
+                    let _ = nav_events.send_event(AppEvent::Open(id, target, true));
+                    return false;
+                }
+                true
             })
             .with_new_window_req_handler(|url, _features| {
                 if allow_auxiliary_popup(&url) {
@@ -1490,7 +1227,7 @@ impl App {
                 }
                 let body = request.body();
                 if let Some(target) = body.strip_prefix("window:open ") {
-                    let _ = ipc_events.send_event(AppEvent::Open(target.to_owned()));
+                    let _ = ipc_events.send_event(AppEvent::Open(id, target.to_owned(), false));
                 } else if let Some(target) = body.strip_prefix("window:open-external ") {
                     match NativeIo::open_external(target) {
                         Ok(()) => eprintln!("open-external: {target}"),
@@ -1528,7 +1265,23 @@ impl App {
             }
         }
         perf_mark("P4 build-start");
-        let webview = match self.backend.native_io.register(builder).build(&window) {
+        // Each window gets its own file service over the process channel.
+        let roots = match Self::roots_for_url(url, &self.backend.url) {
+            Some(Ok(roots)) => roots,
+            Some(Err(error)) => {
+                eprintln!("read window workspace: {error}");
+                return false;
+            }
+            None => Vec::new(),
+        };
+        let service = match self.backend.native_io.window(roots) {
+            Ok(service) => service,
+            Err(error) => {
+                eprintln!("native file service: {error}");
+                return false;
+            }
+        };
+        let webview = match service.register(builder).build(&window) {
             Ok(webview) => webview,
             Err(error) => {
                 eprintln!("create WebView2: {error}");
@@ -1566,7 +1319,7 @@ impl App {
                 eprintln!("watch Workbench navigation: {error}");
             }
         }
-        let native_io = match self.backend.native_io.attach(
+        let native_io = match service.attach(
             &webview,
             {
                 let events = self.events.clone();
@@ -1608,7 +1361,7 @@ impl App {
                 }
             },
             {
-                let native_io = self.backend.native_io.clone();
+                let native_io = service.clone();
                 let events = self.events.clone();
                 move |request, roots| {
                     queue_roots_update(native_io.clone(), events.clone(), id, request, roots);
@@ -1651,6 +1404,8 @@ impl App {
                 window,
                 webview,
                 native_io,
+                service,
+                current_url,
                 wsl: wsl_page.map(|(distro, _)| distro),
                 closing: false,
                 maximized: false,
@@ -1718,167 +1473,18 @@ impl App {
         // the folder, and only that open request switches the workspace, so
         // extension pickers and Add Folder never move the backend.
         if let Some(page) = self.pages.get(&id) {
-            let path = folder.to_string_lossy().into_owned();
-            let _ = page.native_io.answer_folder(request, Some(&path), None);
-        }
-    }
-
-    /// Starts the two-phase workspace switch behind an explicit open request:
-    /// every old window closes first, and the backend stops only after the
-    /// last one reports back, so a vetoed window keeps its file service.
-    fn start_folder_switch(&mut self, folder: PathBuf, open_url: Option<String>) {
-        // ponytail: one backend per process; the previous workspace stays on
-        // disk until its replacement starts, so a failed start never persists
-        // a workspace the backend cannot serve.
-        let mut fallbacks = Vec::new();
-        if let Some(previous) =
-            native_vscode_host::workspace_state::load(&self.vendor).filter(|path| path.is_dir())
-        {
-            fallbacks.push(previous);
-        }
-        fallbacks.push(self.install.join("demo-workspace"));
-        let olds: HashSet<WindowId> = self.pages.keys().copied().collect();
-        self.switch_seq += 1;
-        let workspace_file = open_url
-            .as_deref()
-            .and_then(|url| Self::workspace_from_open_url(url, &self.backend.url));
-        // A switch replacing another one discards its pending work: release a
-        // launcher blocked on it instead of leaving it waiting forever.
-        if let Some(wait_id) = self
-            .pending_switch
-            .as_ref()
-            .and_then(|pending| pending.wait_id.clone())
-        {
-            self.abandon_wait(&wait_id);
-        }
-        let pending = PendingSwitch {
-            olds,
-            folder,
-            fallbacks,
-            request: None,
-            id: None,
-            open_url,
-            handoff: None,
-            wait_id: None,
-            workspace_file,
-            gen: self.switch_seq,
-        };
-        // The window cap is rechecked when the replacement opens; closing
-        // every old window leaves room unless new ones open mid-flight.
-        let olds: Vec<WindowId> = pending.olds.iter().copied().collect();
-        self.pending_switch = Some(pending);
-        for old in olds {
-            self.close(old);
-        }
-        let proxy = self.events.clone();
-        let gen = self.switch_seq;
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            let _ = proxy.send_event(AppEvent::FolderSwitchTimeout(gen));
-        });
-    }
-
-    /// Commits the pending switch once every old window reported back: the old
-    /// backend stops only here, so a vetoed window keeps its file service.
-    fn execute_switch(&mut self, event_loop: &ActiveEventLoop, pending: PendingSwitch) {
-        self.backend.stop();
-        let requested = pending.folder.clone();
-        let mut chain = vec![pending.folder];
-        chain.extend(pending.fallbacks.into_iter().filter(|path| path.is_dir()));
-        let mut started: Option<(PathBuf, Desktop)> = None;
-        for path in chain {
-            match Desktop::start(self.vendor.clone(), path.clone(), self.reference.clone()) {
-                Ok(backend) => {
-                    started = Some((path, backend));
-                    break;
+            // The user picked this folder: it may now enter the window's jail.
+            match page.service.allow_roots(std::slice::from_ref(&folder)) {
+                Ok(()) => {
+                    let path = folder.to_string_lossy().into_owned();
+                    let _ = page.native_io.answer_folder(request, Some(&path), None);
                 }
-                Err(error) => eprintln!("restart backend: {error}"),
+                Err(error) => {
+                    let _ = page
+                        .native_io
+                        .answer_folder(request, None, Some(&error.to_string()));
+                }
             }
-        }
-        let Some((workspace, backend)) = started else {
-            if let Some(wait_id) = pending.wait_id.as_deref() {
-                self.abandon_wait(wait_id);
-            }
-            eprintln!("folder switch failed: no working backend; exiting");
-            event_loop.exit();
-            return;
-        };
-        self.backend = backend;
-        self.workspace = workspace.clone();
-        native_vscode_host::workspace_state::save(&self.vendor, &workspace);
-        // The history records what actually opens: a workspace file stays a
-        // file, and a fallback backend records its own folder.
-        let recorded = pending
-            .handoff
-            .as_ref()
-            .and_then(|handoff| handoff.workspace_file.clone())
-            .or_else(|| pending.workspace_file.clone())
-            .unwrap_or_else(|| workspace.clone());
-        record_recent(
-            &self.vendor,
-            &self.backend.data_root,
-            native_vscode_host::workspace_state::RecentEntry::Local { path: recorded },
-        );
-        // Only the requested folder may reopen its own URL. A fallback backend
-        // serving a different workspace must not load the requested folder's
-        // `?folder=` URL, which would ask for the same switch again and loop.
-        let url = if Self::same_workspace(&workspace, &requested) {
-            // A CLI handoff that switched the backend also named files (or
-            // a goto): grant them against the new backend and open them
-            // with the replacement window, like a first-instance launch.
-            if let Some(handoff) = &pending.handoff {
-                let authority = self
-                    .backend
-                    .url
-                    .trim_start_matches("http://")
-                    .trim_end_matches(char::from(47));
-                grant_request_files(&self.backend.native_io, handoff, authority);
-                let payload = cli::launch_payload(authority, handoff);
-                // A pending workspace navigation stays the target when the
-                // handoff only adds companion files.
-                let workspace_file = handoff
-                    .workspace_file
-                    .clone()
-                    .or_else(|| pending.workspace_file.clone());
-                let base = match &workspace_file {
-                    Some(file) => cli::workspace_url(&self.backend.url, authority, file),
-                    None => self.backend.url.clone(),
-                };
-                cli::with_payload(&base, payload.as_deref())
-            } else {
-                pending
-                    .open_url
-                    .clone()
-                    .unwrap_or_else(|| self.backend.url.clone())
-            }
-        } else {
-            if pending.handoff.is_some() {
-                eprintln!("folder switch fell back; handed-off files not opened");
-            }
-            if let Some(wait_id) = pending.wait_id.as_deref() {
-                // The fallback backend never opens the requested folder, so
-                // release the launcher with a failure instead of hanging.
-                self.abandon_wait(wait_id);
-            }
-            self.backend.url.clone()
-        };
-        // The marker goes on whichever URL actually opens, with or without a
-        // handed-off file.
-        let url = match &pending.wait_id {
-            Some(id) if Self::same_workspace(&workspace, &requested) => {
-                let request = pending.handoff.clone().unwrap_or_default();
-                cli::with_wait(url, &request, id)
-            }
-            _ => url,
-        };
-        if !self.open(event_loop, &url) {
-            if let Some(wait_id) = pending.wait_id.as_deref() {
-                self.abandon_wait(wait_id);
-            }
-            eprintln!("folder switch failed: no window for the new workspace; exiting");
-            event_loop.exit();
-        } else if let Some(wait_id) = pending.wait_id.as_deref() {
-            self.map_wait_window(wait_id);
         }
     }
 
@@ -1910,21 +1516,10 @@ impl App {
             .any(|pair| matches!(pair.split('=').next(), Some("folder" | "workspace")))
     }
 
-    /// Classifies an open request once, so navigation and IPC agree on it.
-    /// A recent entry whose folder was deleted is the case that matters: the
-    /// backend cannot serve it, and navigating there leaves a half-broken window.
-    fn open_intent(url: &str, backend_url: &str, workspace: &Path) -> OpenIntent {
-        let Some(folder) = Self::folder_from_open_url(url, backend_url) else {
-            return OpenIntent::InPlace;
-        };
-        if Self::same_workspace(&folder, workspace) {
-            return OpenIntent::InPlace;
-        }
-        if folder.is_dir() {
-            OpenIntent::Switch(folder)
-        } else {
-            OpenIntent::Missing(folder)
-        }
+    /// A workspace URL whose folder is gone: navigating there would load a
+    /// workspace the file service cannot serve.
+    fn missing_target(url: &str, backend_url: &str) -> Option<PathBuf> {
+        Self::folder_from_open_url(url, backend_url).filter(|folder| !folder.is_dir())
     }
 
     /// Blocking dialog on the UI thread; every caller is a user gesture,
@@ -1948,18 +1543,6 @@ impl App {
             "Open Folder",
             &format!(
                 "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
-                folder.display()
-            ),
-        );
-    }
-
-    /// A CLI folder switch held open by a vetoed window is over; the
-    /// second instance already exited, so only a dialog tells its user.
-    fn notify_switch_aborted(folder: &Path) {
-        Self::show_message(
-            "Open Folder",
-            &format!(
-                "{}\n\nThe folder switch was aborted because a window stayed open. The current workspace is unchanged.",
                 folder.display()
             ),
         );
@@ -2024,6 +1607,34 @@ impl App {
         workspace.then_some(path)
     }
 
+    /// The Windows roots a window URL serves, when it names a target: none for
+    /// a remote window, the workspace file's folders, or the one folder. A
+    /// workspace file that cannot be read is an error, not an empty jail.
+    fn roots_for_url(url: &str, backend_url: &str) -> Option<std::io::Result<Vec<PathBuf>>> {
+        if native_vscode_host::wsl::wsl_target(url).is_some() {
+            return Some(Ok(Vec::new()));
+        }
+        if let Some(file) = Self::workspace_from_open_url(url, backend_url) {
+            return Some(native_vscode_host::workspace::folders(&file));
+        }
+        Self::folder_from_open_url(url, backend_url).map(|folder| Ok(vec![folder]))
+    }
+
+    /// The history entry a window URL opens, once it opened.
+    fn recent_entry_for_url(
+        url: &str,
+        backend_url: &str,
+    ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
+        if let Some((distro, folder)) = native_vscode_host::wsl::wsl_target(url) {
+            return folder.map(
+                |path| native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path },
+            );
+        }
+        let path = Self::workspace_from_open_url(url, backend_url)
+            .or_else(|| Self::folder_from_open_url(url, backend_url))?;
+        Some(native_vscode_host::workspace_state::RecentEntry::Local { path })
+    }
+
     /// Percent-decodes one query value; invalid escapes decline the switch.
     fn percent_decode(value: &str) -> Option<String> {
         let bytes = value.as_bytes();
@@ -2046,6 +1657,7 @@ impl App {
     /// Spelling used when a path cannot be canonicalized: slashes unified,
     /// drive letter lowercased, trailing slash dropped — enough to tell
     /// the same folder written two ways.
+    #[cfg(test)]
     fn normalize_path(path: &Path) -> String {
         let text = path.to_string_lossy().replace('\\', "/");
         let text = text.trim_end_matches('/');
@@ -2058,16 +1670,8 @@ impl App {
         }
     }
 
-    /// Compares two files by canonical form; when either cannot be resolved,
-    /// the normalized spelling decides so two failures never look equal.
-    fn same_path(left: &Path, right: &Path) -> bool {
-        match (left.canonicalize(), right.canonicalize()) {
-            (Ok(left), Ok(right)) => left == right,
-            _ => Self::normalize_path(left) == Self::normalize_path(right),
-        }
-    }
-
     /// Compares workspace paths by their canonical form, so /d:/ and D:\ match.
+    #[cfg(test)]
     fn same_workspace(left: &Path, right: &Path) -> bool {
         match (left.canonicalize(), right.canonicalize()) {
             (Ok(left), Ok(right)) => left == right,
@@ -2091,14 +1695,13 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::RootsDone(id, request, ok) => self.answer_roots(id, request, ok),
             AppEvent::WaitDone(window, id) => self.on_wait_done(window, id),
-            AppEvent::FolderSwitchTimeout(gen) => self.on_folder_switch_timeout(gen),
             AppEvent::CliHandoff(mode, request, reply) => {
                 self.on_cli_handoff(event_loop, mode, request, reply)
             }
             AppEvent::FilesChanged(id, changes, ack) => self.on_files_changed(id, changes, ack),
             AppEvent::CloseCancelled(id) => self.on_close_cancelled(id),
             AppEvent::ClosedPage(id) => self.on_closed_page(event_loop, id),
-            AppEvent::Open(url) => self.on_open(event_loop, url),
+            AppEvent::Open(id, url, reuse) => self.on_open(event_loop, id, url, reuse),
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Update(update) => self.on_update(update),
@@ -2566,12 +2169,12 @@ fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path) {
     }
 }
 
-/// The URL the first window opens: the workspace file or backend URL plus the
-/// CLI payload.
+/// The URL the first window opens: the resolved target plus the CLI payload.
 fn initial_workbench_url(
     authority: &str,
     backend: &str,
     req: &cli::OpenRequest,
+    target: Option<&native_vscode_host::workspace::WorkspaceTarget>,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
     if let Some(remote) = &req.remote {
@@ -2587,11 +2190,63 @@ fn initial_workbench_url(
         return cli::with_payload(&url, payload.as_deref());
     }
     let payload = cli::launch_payload(authority, req);
-    let base = match &req.workspace_file {
-        Some(file) => cli::workspace_url(backend, authority, file),
+    let base = match target {
+        Some(native_vscode_host::workspace::WorkspaceTarget::File { file, .. }) => {
+            cli::workspace_url(backend, authority, file)
+        }
+        Some(native_vscode_host::workspace::WorkspaceTarget::Folder(folder)) => {
+            cli::folder_url(backend, authority, folder)
+        }
         None => backend.to_owned(),
     };
     cli::with_payload(&base, payload.as_deref())
+}
+
+/// The URL one handoff request opens: its target plus the CLI payload.
+fn request_url(
+    base: &str,
+    authority: &str,
+    request: &cli::OpenRequest,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    if let Some(remote) = &request.remote {
+        let url = wsl_workbench_url(
+            base,
+            remote,
+            request.folders.first().map(PathBuf::as_path),
+            wsl,
+        );
+        let payload = cli::launch_payload(authority, request);
+        return cli::with_payload(&url, payload.as_deref());
+    }
+    let base = match &request.workspace_file {
+        Some(file) => cli::workspace_url(base, authority, file),
+        None => match request.folders.first() {
+            Some(folder) => cli::folder_url(base, authority, folder),
+            None => base.to_owned(),
+        },
+    };
+    let payload = cli::launch_payload(authority, request);
+    cli::with_payload(&base, payload.as_deref())
+}
+
+/// The history entry one accepted request records.
+fn recent_entry(
+    request: &cli::OpenRequest,
+) -> Option<native_vscode_host::workspace_state::RecentEntry> {
+    if let Some(cli::RemoteTarget::Wsl { distro }) = &request.remote {
+        return request.folders.first().map(|folder| {
+            native_vscode_host::workspace_state::RecentEntry::Wsl {
+                distro: distro.clone(),
+                path: folder.to_string_lossy().into_owned(),
+            }
+        });
+    }
+    request
+        .workspace_file
+        .clone()
+        .or_else(|| request.folders.first().cloned())
+        .map(|path| native_vscode_host::workspace_state::RecentEntry::Local { path })
 }
 
 /// Records an opened workspace and refreshes the taskbar jump list.
@@ -2733,26 +2388,15 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         Some(resolve_workspace_target(&req, &vendor, &install)?)
     };
-    let workspace = match &workspace_target {
-        Some(target) => target.root().to_path_buf(),
-        None => req.folders.first().cloned().unwrap_or_default(),
-    };
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
-    let app_reference = reference.clone();
     perf_mark("P2 start-desktop");
     let saved_target = workspace_target.as_ref().map(|target| {
         target
             .workspace_file()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace.clone())
+            .map_or_else(|| target.root().to_path_buf(), Path::to_path_buf)
     });
-    let backend = match &workspace_target {
-        Some(target) => {
-            Desktop::start_with_roots(vendor, workspace.clone(), target.roots(), reference)?
-        }
-        None => Desktop::start_remote(vendor, reference)?,
-    };
+    let backend = Desktop::start(vendor, reference)?;
     if let Some(saved_target) = saved_target {
         native_vscode_host::workspace_state::save(&state_vendor, &saved_target);
         record_recent(
@@ -2796,7 +2440,13 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let port = listener.local_addr().ok()?.port();
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
-    let initial_url = initial_workbench_url(authority, &backend.url, &req, &backend.wsl);
+    let initial_url = initial_workbench_url(
+        authority,
+        &backend.url,
+        &req,
+        workspace_target.as_ref(),
+        &backend.wsl,
+    );
     eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -2817,12 +2467,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         wait_windows: HashMap::new(),
         last_opened_window: None,
         backend,
-        workspace: workspace.clone(),
         install: install.clone(),
         vendor: state_vendor.clone(),
-        reference: app_reference,
-        pending_switch: None,
-        switch_seq: 0,
         events: event_loop.create_proxy(),
         initial_url,
         active_window: None,
@@ -2923,44 +2569,27 @@ mod tests {
     #[test]
     fn a_recent_entry_whose_folder_is_gone_does_not_navigate() {
         // The Workbench keeps a recent list in localStorage, so an entry can
-        // outlive its folder. Navigating there used to load a workspace the
-        // backend cannot serve; the intent must be Missing, not InPlace.
+        // outlive its folder. Navigating there would load a workspace the
+        // file service cannot serve, so the target is reported as missing.
         let backend = "http://localhost:51789";
+        let uri = |path: &Path| {
+            format!(
+                "{backend}/?folder={}",
+                crate::cli::url_encode(&format!(
+                    "vscode-remote://localhost:51789/{}",
+                    path.to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                ))
+            )
+        };
         let gone = std::env::temp_dir().join("native-open-intent-gone");
         let _ = std::fs::remove_dir_all(&gone);
-        let url = format!(
-            "{backend}/?folder={}",
-            crate::cli::url_encode(&format!(
-                "vscode-remote://localhost:51789/{}",
-                gone.to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_start_matches('/')
-            ))
-        );
-        let here = Path::new("D:/work/current");
-        assert_eq!(
-            App::open_intent(&url, backend, here),
-            OpenIntent::Missing(gone.clone())
-        );
-        // The folder that is already open stays put even if it later vanishes.
-        let current = format!(
-            "{backend}/?folder={}",
-            crate::cli::url_encode(&format!(
-                "vscode-remote://localhost:51789/{}",
-                here.to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_start_matches('/')
-            ))
-        );
-        assert_eq!(
-            App::open_intent(&current, backend, here),
-            OpenIntent::InPlace
-        );
-        // A plain window URL never moves the backend.
-        assert_eq!(
-            App::open_intent(backend, backend, here),
-            OpenIntent::InPlace
-        );
+        assert_eq!(App::missing_target(&uri(&gone), backend), Some(gone));
+        // An existing folder and a plain window URL are not missing.
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(App::missing_target(&uri(here), backend), None);
+        assert_eq!(App::missing_target(backend, backend), None);
     }
 
     #[test]

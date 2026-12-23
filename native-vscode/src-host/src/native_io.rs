@@ -90,6 +90,10 @@ struct HostCallbacks<'a> {
 #[derive(Clone)]
 pub struct NativeIo {
     roots: Arc<std::sync::RwLock<Vec<Arc<Root>>>>,
+    /// Folders this window may serve: its target, a folder the user picked in
+    /// a native dialog, or a folder it navigated to. The page's root list is
+    /// accepted only for these.
+    allowed_roots: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     /// One watcher per window and root, restarted when either list changes.
     watches: Arc<std::sync::Mutex<Vec<native_watch::Watch>>>,
     /// Serializes root swaps, watcher restarts and window registration changes.
@@ -128,6 +132,8 @@ fn uri_path(path: &Path) -> String {
 fn open_roots(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Vec<Arc<Root>>> {
     let mut opened: Vec<Arc<Root>> = Vec::new();
     for path in paths {
+        // The page names roots as URI paths; validate before touching disk.
+        let path = host_root(&path)?;
         let handle = open_dir(&path)?;
         let path = final_path(&handle)?;
         let dirs = LockedPath::directory(&path, false)?;
@@ -375,6 +381,28 @@ impl NativeIo {
     /// Opens several workspace roots. Every root gets its own proven path and
     /// handle chain; requests address one by index.
     pub fn with_roots(roots: impl IntoIterator<Item = PathBuf>, origin: &str) -> io::Result<Self> {
+        Self::with_shared_roots(roots, origin, None, None)
+    }
+
+    /// A second file service for one window. It owns its roots, watches and
+    /// read sessions, while sharing the process channel (one extension-host
+    /// script is served to every window) and the external-file grants (one
+    /// Workbench tree serves them all).
+    pub fn window(&self, roots: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
+        Self::with_shared_roots(
+            roots,
+            &self.origin,
+            Some(self.channel.clone()),
+            Some(self.external.clone()),
+        )
+    }
+
+    fn with_shared_roots(
+        roots: impl IntoIterator<Item = PathBuf>,
+        origin: &str,
+        channel: Option<String>,
+        external: Option<ExternalFiles>,
+    ) -> io::Result<Self> {
         let uri: wry::http::Uri = origin.parse().map_err(io::Error::other)?;
         if uri.scheme_str() != Some("http")
             || uri.host() != Some("localhost")
@@ -386,13 +414,16 @@ impl NativeIo {
         }
         let origin = format!("http://localhost:{}", uri.port_u16().unwrap());
         let opened: Vec<Arc<Root>> = open_roots(roots)?;
-        let channel = format!("native-io-{:032x}", rand::random::<u128>());
+        let channel =
+            channel.unwrap_or_else(|| format!("native-io-{:032x}", rand::random::<u128>()));
         let script = SCRIPT
             .replace("__NATIVE_IO_CHANNEL__", &channel)
             .replace("__NATIVE_IO_ORIGIN__", &origin)
             .replace("__NATIVE_IO_ROOTS__", &roots_json(&opened));
+        let allowed_roots = opened.iter().map(|root| root.path.clone()).collect();
         Ok(Self {
             roots: Arc::new(std::sync::RwLock::new(opened)),
+            allowed_roots: Arc::new(std::sync::Mutex::new(allowed_roots)),
             watches: Arc::new(std::sync::Mutex::new(Vec::new())),
             update: Arc::new(std::sync::Mutex::new(())),
             watch_changes: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -401,7 +432,7 @@ impl NativeIo {
             channel,
             script,
             transfers: Limiter::new(16),
-            external: ExternalFiles::default(),
+            external: external.unwrap_or_default(),
         })
     }
 
@@ -419,6 +450,21 @@ impl NativeIo {
             .ok_or_else(|| denied("unknown workspace root"))
     }
 
+    /// Records folders this window may serve. Only the window target, a folder
+    /// the user picked in a native dialog, and a folder the window navigated to
+    /// reach this.
+    pub fn allow_roots(&self, paths: &[PathBuf]) -> io::Result<()> {
+        let mut allowed = self
+            .allowed_roots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for path in paths {
+            let path = host_root(path)?;
+            allowed.insert(path.canonicalize()?);
+        }
+        Ok(())
+    }
+
     /// Replaces the served roots (the Workbench added or removed folders).
     /// Every root is opened and proven before the old list is swapped out, so
     /// a bad entry leaves the previous handles in place.
@@ -429,12 +475,23 @@ impl NativeIo {
                 "native I/O root count out of bounds",
             ));
         }
-        let opened = open_roots(
-            paths
-                .iter()
-                .map(|path| host_root(path))
-                .collect::<io::Result<Vec<_>>>()?,
-        )?;
+        // The page can name any path; only folders this window was allowed to
+        // serve may enter the jail. One unauthorized entry rejects the list.
+        {
+            let allowed = self
+                .allowed_roots
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for path in paths {
+                let canonical = host_root(path)
+                    .and_then(|path| path.canonicalize())
+                    .map_err(|_| denied("workspace root is not authorized"))?;
+                if !allowed.contains(&canonical) {
+                    return Err(denied("workspace root is not authorized"));
+                }
+            }
+        }
+        let opened = open_roots(paths.iter().cloned())?;
         // The swap and the watcher restart are one step: a concurrent window
         // attach or drop must not interleave with them.
         let _update = self
@@ -2578,6 +2635,51 @@ mod tests {
         assert!(io.read("missing.txt", 16).is_err());
         drop(io);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn root_updates_stay_within_allowed_roots() {
+        let base = scratch_root(&format!("native-allowed-{}", rand::random::<u64>()));
+        let allowed = base.join("allowed");
+        let other = base.join("other");
+        fs::create_dir(&allowed).unwrap();
+        fs::create_dir(&other).unwrap();
+        let io = NativeIo::with_roots([allowed.clone()], "http://localhost:12345/").unwrap();
+        io.set_roots(&[allowed]).unwrap();
+        // The page cannot point the jail somewhere it was not given.
+        let error = io.set_roots(std::slice::from_ref(&other)).unwrap_err();
+        assert_eq!(error.to_string(), "workspace root is not authorized");
+        // A folder the user picked is authorized explicitly.
+        io.allow_roots(std::slice::from_ref(&other)).unwrap();
+        io.set_roots(&[other]).unwrap();
+        drop(io);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn windows_keep_separate_roots() {
+        let base = scratch_root(&format!("native-windows-{}", rand::random::<u64>()));
+        let (first, second) = (base.join("first"), base.join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("a.txt"), b"first").unwrap();
+        fs::write(second.join("b.txt"), b"second").unwrap();
+        // One process service, two windows, each with its own jail.
+        let backend = NativeIo::with_roots([], "http://localhost:12345/").unwrap();
+        let one = backend.window([first]).unwrap();
+        let two = backend.window([second]).unwrap();
+        assert_eq!(
+            one.read("a.txt", 16).unwrap().as_deref(),
+            Some(&b"first"[..])
+        );
+        // The other window's folder is outside this window's jail.
+        assert!(one.read("../second/b.txt", 16).is_err());
+        assert_eq!(
+            two.read("b.txt", 16).unwrap().as_deref(),
+            Some(&b"second"[..])
+        );
+        drop((one, two, backend));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -61,7 +61,6 @@ pub async fn serve(io: TcpStream, authority: &str) -> Result<(), ErrorBox> {
         None,
         None,
         None,
-        None,
         |_| async {},
     )
     .await
@@ -72,7 +71,6 @@ pub async fn serve_with_upgrade<F, Fut>(
     io: TcpStream,
     authority: &str,
     product: Option<&serde_json::Value>,
-    workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
     gallery: Option<&crate::gallery::Gallery>,
     assets: Option<&crate::static_assets::Assets<'_>>,
@@ -109,7 +107,6 @@ where
                         req,
                         authority,
                         product,
-                        workspace,
                         resource_root,
                         gallery,
                         assets,
@@ -138,7 +135,6 @@ async fn proxy(
     req: Request<Incoming>,
     authority: &str,
     product: Option<&serde_json::Value>,
-    workspace: Option<&std::path::Path>,
     resource_root: Option<&Path>,
     gallery: Option<&crate::gallery::Gallery>,
     assets: Option<&crate::static_assets::Assets<'_>>,
@@ -185,26 +181,23 @@ async fn proxy(
                     let reference = assets.reference.to_path_buf();
                     let authority = authority.to_owned();
                     let product = product.cloned();
-                    // A remote window's folder lives on the remote backend;
-                    // the local workspace only describes this Windows host.
-                    let workspace = if remote.is_some() {
-                        None
+                    // The page is rendered purely from its URL: a remote
+                    // target, a workspace file or one local folder.
+                    let (workspace_uri, folder_uri) = if remote.is_some() {
+                        (None, None)
                     } else {
-                        workspace.map(Path::to_path_buf)
-                    };
-                    let workspace_uri = if remote.is_some() {
-                        None
-                    } else {
-                        req.uri()
-                            .query()
-                            .and_then(|query| workspace_query_path(query, &authority))
+                        let query = req.uri().query();
+                        (
+                            query.and_then(|query| workspace_query_path(query, &authority)),
+                            query.and_then(|query| folder_query_path(query, &authority)),
+                        )
                     };
                     let page = tokio::task::spawn_blocking(move || {
                         crate::static_assets::workbench_page(
                             &reference,
                             &authority,
                             product.as_ref(),
-                            workspace.as_deref(),
+                            folder_uri.as_deref(),
                             workspace_uri.as_deref(),
                             remote.as_ref(),
                         )
@@ -921,8 +914,8 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{
-        etag_matches, is_remote_resource_path, patched_bundle, resource_relative_path,
-        rewrite_fs_manifest, workspace_query_path,
+        etag_matches, folder_query_path, is_remote_resource_path, patched_bundle,
+        resource_relative_path, rewrite_fs_manifest, workspace_query_path,
     };
     use hyper::header;
     use std::path::{Path, PathBuf};
@@ -959,6 +952,18 @@ mod tests {
             Some("/d:/app.code-workspace")
         );
         assert_eq!(workspace_query_path(query, "localhost:1"), None);
+    }
+
+    #[test]
+    fn folder_query_paths_keep_the_uri_leading_slash() {
+        let query = "folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fwork";
+        assert_eq!(
+            folder_query_path(query, "localhost:51789").as_deref(),
+            Some("/d:/work")
+        );
+        assert_eq!(folder_query_path(query, "localhost:1"), None);
+        // The two keys never read each other's value.
+        assert_eq!(folder_query_path("workspace=x", "localhost:51789"), None);
     }
 
     #[test]
@@ -1056,11 +1061,20 @@ fn query_path(query: &str) -> Option<String> {
 /// The `?workspace=` URI path a page URL carries, decoded twice (the query
 /// value and then the URI path) and restricted to this authority.
 fn workspace_query_path(query: &str, authority: &str) -> Option<String> {
+    remote_query_path(query, authority, "workspace")
+}
+
+/// The `?folder=` URI path, the single-folder counterpart of `?workspace=`.
+fn folder_query_path(query: &str, authority: &str) -> Option<String> {
+    remote_query_path(query, authority, "folder")
+}
+
+fn remote_query_path(query: &str, authority: &str, wanted: &str) -> Option<String> {
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        if key != "workspace" {
+        if key != wanted {
             continue;
         }
         let Some(decoded) = percent_decode(value) else {

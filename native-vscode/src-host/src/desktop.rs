@@ -1,6 +1,6 @@
 use std::{
     io,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::Duration,
@@ -90,43 +90,9 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn start(vendor: PathBuf, workspace: PathBuf, reference: PathBuf) -> Result<Self> {
-        let roots = vec![workspace.clone()];
-        Self::start_with_roots(vendor, workspace, roots, reference)
-    }
-
-    /// Starts the backend rooted at `workspace`, while the native file service
-    /// may serve every directory in `roots` (a multi-root workspace).
-    pub fn start_with_roots(
-        vendor: PathBuf,
-        workspace: PathBuf,
-        roots: Vec<PathBuf>,
-        reference: PathBuf,
-    ) -> Result<Self> {
-        Self::start_inner(vendor, Some(workspace), roots, reference)
-    }
-
-    /// Starts a backend that serves no Windows workspace: remote (WSL)
-    /// windows use it, and every file goes through the remote server.
-    pub fn start_remote(vendor: PathBuf, reference: PathBuf) -> Result<Self> {
-        Self::start_inner(vendor, None, Vec::new(), reference)
-    }
-
-    fn start_inner(
-        vendor: PathBuf,
-        workspace: Option<PathBuf>,
-        roots: Vec<PathBuf>,
-        reference: PathBuf,
-    ) -> Result<Self> {
-        let workspace = match workspace {
-            Some(workspace) => {
-                reject_unc_workspace(&workspace)?;
-                let workspace = workspace.canonicalize()?;
-                reject_unc_workspace(&workspace)?;
-                Some(workspace)
-            }
-            None => None,
-        };
+    /// Starts the one backend of this process. It serves every window:
+    /// each page gets its workspace from its own URL.
+    pub fn start(vendor: PathBuf, reference: PathBuf) -> Result<Self> {
         let scripts = runtime_root()?.join("scripts");
         let connection_token =
             std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
@@ -163,7 +129,10 @@ impl Desktop {
                     };
                 let authority = format!("localhost:{}", listener.local_addr()?.port());
                 let url = format!("http://{authority}/");
-                let native_io = crate::native_io::NativeIo::with_roots(roots, &url)?;
+                // The backend-level service has no roots of its own: it owns
+                // the process channel and the external-file grants that the
+                // per-window services share.
+                let native_io = crate::native_io::NativeIo::with_roots([], &url)?;
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
                 let wsl = std::sync::Arc::new(crate::wsl::WslManager::new(
@@ -185,7 +154,6 @@ impl Desktop {
                     reference,
                     scripts.join("vsda-stdio.cjs"),
                     Some(extension),
-                    workspace,
                     external,
                     wsl,
                     stopped,
@@ -235,19 +203,6 @@ impl Desktop {
             }
         }
     }
-}
-
-fn reject_unc_workspace(workspace: &Path) -> io::Result<()> {
-    // ponytail: UNC needs a URI round trip through the renderer and Node extension host.
-    if matches!(workspace.components().next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "UNC workspaces are not supported",
-        ));
-    }
-    Ok(())
 }
 
 impl Drop for Desktop {
