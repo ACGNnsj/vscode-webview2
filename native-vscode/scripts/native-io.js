@@ -667,13 +667,7 @@
         }
       };
       // The host owns wsl.exe; its protocol pool answers off the UI thread.
-      fetch('http://nativeio.localhost/io/' + channelName, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ op: 'wsl-list' }), signal: AbortSignal.timeout(timeout)
-      }).then(async response => {
-        if (response.ok) return response.json();
-        throw new Error((await response.text()) || 'native I/O error ' + response.status);
-      }).then(
+      request('wsl-list', '').then(
         value => answer({ distros: value?.distros }),
         error => answer({ error: String(error) }));
     };
