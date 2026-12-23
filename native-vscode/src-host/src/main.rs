@@ -1026,24 +1026,45 @@ impl App {
         if !Self::reusable_for(page.wsl.as_deref(), url) {
             return false;
         }
-        if let Some(roots) = Self::roots_for_url(url, &backend_url) {
-            // The window may switch to this target: authorize it, then point
-            // the file service at it before the page loads.
-            if let Err(error) = page.service.allow_roots(&roots) {
+        let roots = match Self::roots_for_url(url, &backend_url) {
+            Some(Ok(roots)) => Some(roots),
+            Some(Err(error)) => {
+                eprintln!("read window workspace: {error}");
+                return false;
+            }
+            None => None,
+        };
+        // Authorize before loading, so a refusal leaves the window unchanged.
+        if let Some(roots) = &roots {
+            if let Err(error) = page.service.allow_roots(roots) {
                 eprintln!("allow window roots: {error}");
                 return false;
             }
-            queue_roots_update(page.service.clone(), events, id, String::new(), roots);
         }
         // The navigation this load starts must read as a reload, or the
         // handler would intercept it as another switch forever.
+        let previous = page
+            .current_url
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         *page
             .current_url
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = url.to_owned();
         if let Err(error) = page.webview.load_url(url) {
+            // The page still shows the old target: record that one again.
+            *page
+                .current_url
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = previous;
             eprintln!("reuse window: {error}");
             return false;
+        }
+        // Swap the roots only after the load started: a failed load must
+        // leave the old workspace served.
+        if let Some(roots) = roots {
+            queue_roots_update(page.service.clone(), events, id, String::new(), roots);
         }
         self.last_opened_window = Some(id);
         true
@@ -1245,7 +1266,14 @@ impl App {
         }
         perf_mark("P4 build-start");
         // Each window gets its own file service over the process channel.
-        let roots = Self::roots_for_url(url, &self.backend.url).unwrap_or_default();
+        let roots = match Self::roots_for_url(url, &self.backend.url) {
+            Some(Ok(roots)) => roots,
+            Some(Err(error)) => {
+                eprintln!("read window workspace: {error}");
+                return false;
+            }
+            None => Vec::new(),
+        };
         let service = match self.backend.native_io.window(roots) {
             Ok(service) => service,
             Err(error) => {
@@ -1580,15 +1608,16 @@ impl App {
     }
 
     /// The Windows roots a window URL serves, when it names a target: none for
-    /// a remote window, the workspace file's folders, or the one folder.
-    fn roots_for_url(url: &str, backend_url: &str) -> Option<Vec<PathBuf>> {
+    /// a remote window, the workspace file's folders, or the one folder. A
+    /// workspace file that cannot be read is an error, not an empty jail.
+    fn roots_for_url(url: &str, backend_url: &str) -> Option<std::io::Result<Vec<PathBuf>>> {
         if native_vscode_host::wsl::wsl_target(url).is_some() {
-            return Some(Vec::new());
+            return Some(Ok(Vec::new()));
         }
         if let Some(file) = Self::workspace_from_open_url(url, backend_url) {
-            return Some(native_vscode_host::workspace::folders(&file).unwrap_or_default());
+            return Some(native_vscode_host::workspace::folders(&file));
         }
-        Self::folder_from_open_url(url, backend_url).map(|folder| vec![folder])
+        Self::folder_from_open_url(url, backend_url).map(|folder| Ok(vec![folder]))
     }
 
     /// The history entry a window URL opens, once it opened.
