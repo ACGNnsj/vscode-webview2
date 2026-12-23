@@ -99,6 +99,9 @@ struct Page {
     window: Window,
     webview: WebView,
     native_io: Registration,
+    /// WSL distro this window was created for; its initialization script
+    /// bakes in that target's connection token.
+    wsl: Option<String>,
     closing: bool,
     maximized: bool,
     geometry: WindowGeometry,
@@ -686,6 +689,17 @@ impl App {
                     .join(", ")
             );
         }
+        // A remote window never moves this backend: its folder is a Linux
+        // path and its page talks to the distro proxy, so it skips the
+        // folder-switch path entirely.
+        if request.remote.is_some() {
+            if self.pending_switch.is_some() {
+                let _ = reply.send(cli::ControlReply::Reject);
+            } else {
+                self.handoff_open(event_loop, mode, request, reply);
+            }
+            return;
+        }
         // A blocked --wait launcher owns this switch: merging another
         // request would change the documents it waits for.
         if self
@@ -851,6 +865,7 @@ impl App {
                 goto: None,
                 diff: None,
                 profile: None,
+                remote: None,
                 wait: false,
                 new_window: false,
                 reuse_window: false,
@@ -899,12 +914,23 @@ impl App {
             .trim_start_matches("http://")
             .trim_end_matches(char::from(47));
         let granted = grant_request_files(&self.backend.native_io, &request, authority);
-        let payload = cli::launch_payload(authority, &request);
-        let base = match &request.workspace_file {
-            Some(file) => cli::workspace_url(&base, authority, file),
-            None => base,
+        let url = if let Some(remote) = &request.remote {
+            let url = wsl_workbench_url(
+                &self.backend.url,
+                remote,
+                request.folders.first().map(PathBuf::as_path),
+                &self.backend.wsl,
+            );
+            let payload = cli::launch_payload(authority, &request);
+            cli::with_payload(&url, payload.as_deref())
+        } else {
+            let payload = cli::launch_payload(authority, &request);
+            let base = match &request.workspace_file {
+                Some(file) => cli::workspace_url(&base, authority, file),
+                None => base,
+            };
+            cli::with_payload(&base, payload.as_deref())
         };
-        let url = cli::with_payload(&base, payload.as_deref());
         let wait_id = Self::wait_marker(&request);
         let url = match &wait_id {
             Some(id) => cli::with_wait(url, &request, id),
@@ -1237,12 +1263,18 @@ impl App {
                 .or_else(|| self.pages.keys().next().copied());
             if let Some(id) = target {
                 if let Some(page) = self.pages.get(&id) {
-                    if let Err(error) = page.webview.load_url(url) {
-                        eprintln!("reuse window: {error}");
-                        return false;
+                    // The WebView's initialization script baked in the
+                    // connection token of its first URL, so another backend
+                    // target (local <-> WSL, or another distro) must not
+                    // reuse this window: it would sign with the wrong token.
+                    if Self::reusable_for(page.wsl.as_deref(), url) {
+                        if let Err(error) = page.webview.load_url(url) {
+                            eprintln!("reuse window: {error}");
+                            return false;
+                        }
+                        self.last_opened_window = Some(id);
+                        return true;
                     }
-                    self.last_opened_window = Some(id);
-                    return true;
                 }
             }
         }
@@ -1310,12 +1342,19 @@ impl App {
             return false;
         }
         let mut context = wry::WebContext::new(Some(profile));
+        // A WSL window must sign with the Linux server's token, not this
+        // host's; the page origin is the same either way.
+        let wsl_page = native_vscode_host::wsl::wsl_target(url);
+        let native_token = wsl_page.as_ref().map_or_else(
+            || self.backend.connection_token.to_string(),
+            |(distro, _)| self.backend.wsl.token_for(distro),
+        );
+        let nav_wsl = wsl_page.is_some();
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
             .with_devtools(true)
             .with_initialization_script(format!(
-                "if(location.origin==={origin:?})globalThis.__nativeConnectionToken='{}';",
-                self.backend.connection_token
+                "if(location.origin==={origin:?})globalThis.__nativeConnectionToken='{native_token}';"
             ))
             .with_initialization_script(
                 include_str!("../../scripts/window-chrome.js")
@@ -1343,6 +1382,16 @@ impl App {
                     // Closing a page navigates it to about:blank. Every other
                     // foreign target (file:, data:, ...) must stay out.
                     return target == "about:blank";
+                }
+                // A WSL window keeps its remote target: the folder-switch URL
+                // carries no `wsl=` and would reload the page against the
+                // local backend, so it is refused until remote switching
+                // exists.
+                if nav_wsl
+                    && native_vscode_host::wsl::wsl_target(&target).is_none()
+                    && Self::switches_workspace(&target)
+                {
+                    return false;
                 }
                 match Self::open_intent(&target, &nav_authority, &nav_workspace) {
                     OpenIntent::Switch(_) => {
@@ -1535,6 +1584,7 @@ impl App {
                 window,
                 webview,
                 native_io,
+                wsl: wsl_page.map(|(distro, _)| distro),
                 closing: false,
                 maximized: false,
                 geometry,
@@ -1757,6 +1807,27 @@ impl App {
     /// mistaken for the local Workbench.
     fn same_window_origin(target: &wry::http::Uri, source: &wry::http::Uri) -> bool {
         target.scheme() == source.scheme() && target.authority() == source.authority()
+    }
+
+    /// Whether a window created for `page_wsl` can show `url`. The WebView's
+    /// initialization script is fixed at creation and carries the connection
+    /// token of that first target, so only the same remote target may reuse it.
+    fn reusable_for(page_wsl: Option<&str>, url: &str) -> bool {
+        page_wsl
+            == native_vscode_host::wsl::wsl_target(url)
+                .as_ref()
+                .map(|(distro, _)| distro.as_str())
+    }
+
+    /// Whether a Workbench URL asks to switch the opened folder or workspace.
+    fn switches_workspace(url: &str) -> bool {
+        let Some((_, query)) = url.split_once('?') else {
+            return false;
+        };
+        let query = query.split('#').next().unwrap_or(query);
+        query
+            .split('&')
+            .any(|pair| matches!(pair.split('=').next(), Some("folder" | "workspace")))
     }
 
     /// Classifies an open request once, so navigation and IPC agree on it.
@@ -2391,13 +2462,55 @@ fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path) {
 
 /// The URL the first window opens: the workspace file or backend URL plus the
 /// CLI payload.
-fn initial_workbench_url(authority: &str, backend: &str, req: &cli::OpenRequest) -> String {
+fn initial_workbench_url(
+    authority: &str,
+    backend: &str,
+    req: &cli::OpenRequest,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    if let Some(remote) = &req.remote {
+        let url = wsl_workbench_url(
+            backend,
+            remote,
+            req.folders.first().map(PathBuf::as_path),
+            wsl,
+        );
+        // Only the profile can survive here: files, goto and diffs are
+        // refused together with --remote.
+        let payload = cli::launch_payload(authority, req);
+        return cli::with_payload(&url, payload.as_deref());
+    }
     let payload = cli::launch_payload(authority, req);
     let base = match &req.workspace_file {
         Some(file) => cli::workspace_url(backend, authority, file),
         None => backend.to_owned(),
     };
     cli::with_payload(&base, payload.as_deref())
+}
+
+/// The Workbench URL for a WSL window. The page stays on this host's origin;
+/// the query tells the page handler which distro to connect and which Linux
+/// folder to open (`wslFolder`, since the Workbench bootstrap owns `folder`
+/// and expects a full URI there). `wslKey` proves the URL came from this host.
+fn wsl_workbench_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    folder: Option<&Path>,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    let cli::RemoteTarget::Wsl { distro } = remote;
+    let mut url = format!(
+        "{backend}?wsl={}&wslKey={}",
+        cli::url_encode(distro),
+        cli::url_encode(wsl.key())
+    );
+    if let Some(folder) = folder {
+        url.push_str(&format!(
+            "&wslFolder={}",
+            cli::url_encode(&folder.to_string_lossy())
+        ));
+    }
+    url
 }
 
 /// Handles the hidden updater entry; true means the process is done.
@@ -2431,7 +2544,7 @@ fn launch_request(
             println!("{}", cli::USAGE);
             Ok(None)
         }
-        LaunchArgs::Open(req) => Ok(Some(req)),
+        LaunchArgs::Open(req) => Ok(Some(*req)),
     }
 }
 
@@ -2470,7 +2583,10 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
     let update_state = native_vscode_host::data_root::state(&vendor);
-    restore_recent_workspace(&mut req, &vendor);
+    // Recent Windows workspaces never reopen a remote request.
+    if req.remote.is_none() {
+        restore_recent_workspace(&mut req, &vendor);
+    }
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
     let update_vendor = vendor.clone();
@@ -2485,23 +2601,36 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // exited through the handoff above and must not wipe an in-flight update.
     native_vscode_host::update::cleanup_updater(&update_state, &install);
     register_vscode_protocol(&data_root);
-    let workspace_target = resolve_workspace_target(&req, &vendor, &install)?;
-    let workspace = workspace_target.root().to_path_buf();
+    // A remote window has no Windows workspace: the Linux folder is opened by
+    // the WSL server, and the native file service starts with no roots.
+    let workspace_target = if req.remote.is_some() {
+        None
+    } else {
+        Some(resolve_workspace_target(&req, &vendor, &install)?)
+    };
+    let workspace = match &workspace_target {
+        Some(target) => target.root().to_path_buf(),
+        None => req.folders.first().cloned().unwrap_or_default(),
+    };
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
     let app_reference = reference.clone();
     perf_mark("P2 start-desktop");
-    let backend = Desktop::start_with_roots(
-        vendor,
-        workspace.clone(),
-        workspace_target.roots(),
-        reference,
-    )?;
-    let saved_target = workspace_target
-        .workspace_file()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.clone());
-    native_vscode_host::workspace_state::save(&state_vendor, &saved_target);
+    let saved_target = workspace_target.as_ref().map(|target| {
+        target
+            .workspace_file()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workspace.clone())
+    });
+    let backend = match &workspace_target {
+        Some(target) => {
+            Desktop::start_with_roots(vendor, workspace.clone(), target.roots(), reference)?
+        }
+        None => Desktop::start_remote(vendor, reference)?,
+    };
+    if let Some(saved_target) = saved_target {
+        native_vscode_host::workspace_state::save(&state_vendor, &saved_target);
+    }
     // Files outside the workspace need an explicit grant before the file service
     // will serve them; only the requested files are granted.
     let authority = backend
@@ -2525,7 +2654,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let port = listener.local_addr().ok()?.port();
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
-    let initial_url = initial_workbench_url(authority, &backend.url, &req);
+    let initial_url = initial_workbench_url(authority, &backend.url, &req, &backend.wsl);
     eprintln!("native Workbench: {}", initial_url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -2574,6 +2703,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         monitors: Vec::new(),
     };
     event_loop.run_app(&mut app)?;
+    // Kill WSL servers and proxies while their tokio runtime is still alive.
+    app.backend.wsl.shutdown_all();
     // Every window is closed: start the detached updater now, so it waits on
     // this process exit instead of racing it.
     if let Some(plan) = app.pending_apply.take() {
@@ -2602,6 +2733,29 @@ mod tests {
         // A root ending in a separator must not turn its quote into an escape.
         assert_eq!(quote_arg(r"D:\portable data\"), r#""D:\portable data\\""#);
         assert_eq!(quote_arg(r"D:\"), r#""D:\\""#);
+    }
+
+    #[test]
+    fn window_reuse_requires_the_same_remote_target() {
+        // The WebView's initialization script bakes in its first URL's
+        // connection token, so a window may only be reused for that target.
+        assert!(App::reusable_for(None, "http://localhost:51789/"));
+        assert!(!App::reusable_for(
+            None,
+            "http://localhost:51789/?wsl=Ubuntu"
+        ));
+        assert!(App::reusable_for(
+            Some("Ubuntu"),
+            "http://localhost:51789/?wsl=Ubuntu&wslFolder=%2Fhome"
+        ));
+        assert!(!App::reusable_for(
+            Some("Ubuntu"),
+            "http://localhost:51789/?wsl=Debian"
+        ));
+        assert!(!App::reusable_for(
+            Some("Ubuntu"),
+            "http://localhost:51789/"
+        ));
     }
 
     #[test]
@@ -2714,6 +2868,7 @@ mod tests {
             goto: Some(format!("{}:3:1", neighbor.display())),
             diff: None,
             profile: None,
+            remote: None,
             wait: false,
             new_window: false,
             reuse_window: false,

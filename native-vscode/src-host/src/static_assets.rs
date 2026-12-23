@@ -85,6 +85,7 @@ pub fn workbench_page(
     product: Option<&serde_json::Value>,
     workspace: Option<&Path>,
     workspace_uri: Option<&str>,
+    remote: Option<&crate::workbench_html::RemoteOverride>,
 ) -> io::Result<String> {
     let template = fs::read_to_string(reference.join("views/workbench-esm.html"))?;
     let main = fs::read_to_string(reference.join("out/browser/esm/main.js"))?;
@@ -110,7 +111,14 @@ pub fn workbench_page(
             ),
         },
     });
-    crate::workbench_html::configure(&mut config, authority, product, workspace, workspace_uri);
+    crate::workbench_html::configure(
+        &mut config,
+        authority,
+        product,
+        workspace,
+        workspace_uri,
+        remote,
+    );
     let config = html_attribute_encode(&serde_json::to_string(&config).map_err(invalid)?);
     let base_url = html_attribute_encode(&base_url);
     let main = crate::workbench_html::rewrite_native_main(&main, &base_url);
@@ -223,6 +231,7 @@ mod tests {
             "localhost:1234",
             None,
             Some(Path::new("D:/{{WORKBENCH_MAIN}}")),
+            None,
             None,
         )
         .unwrap();

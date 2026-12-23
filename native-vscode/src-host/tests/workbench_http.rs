@@ -15,6 +15,8 @@ mod vsix;
 mod workbench_html;
 #[path = "../src/workbench_http.rs"]
 mod workbench_http;
+#[path = "../src/wsl.rs"]
+mod wsl;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -36,6 +38,7 @@ async fn upgrades_only_the_workbench_origin() {
                 None,
                 None,
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 |_| async {},
@@ -86,6 +89,7 @@ async fn accepts_only_local_worker_asset_hosts() {
                 None,
                 None,
                 Some(&assets),
+                None,
                 None,
                 |_| async {},
             )
@@ -171,6 +175,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 |_| async {},
@@ -374,6 +379,7 @@ async fn serves_local_gallery() {
                 Some(shared.as_ref()),
                 None,
                 None,
+                None,
                 |_| async {},
             )
             .await
@@ -501,6 +507,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 None,
                 Some(&assets),
                 Some("native script"),
+                None,
                 |_| async {},
             )
             .await

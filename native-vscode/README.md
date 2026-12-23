@@ -46,6 +46,15 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 宿主使用无边框窗口，初始按主显示器逻辑尺寸的 80%（宽）与 85%（高）居中打开（最小 960x640，最大 1920x1200）；默认在顶部显示常规菜单栏，在 Workbench 原有标题栏右侧提供最小化、最大化/还原和关闭按钮。标题栏空白处可拖动，双击切换最大化；四边与四角提供 5px 缩放区域，最大化时隐藏。关闭按钮与系统关闭均先交给 WebView2 执行 Workbench 卸载检查，允许取消关闭。窗口的大小、位置与最大化状态保存在数据目录，下次启动恢复；保存的位置不在任何已连接显示器上时回退为居中打开。无参数启动时还会恢复上次打开的工作区（命令行文件夹 > VSCODE_WORKSPACE > 上次工作区 > 内置 demo），路径已失效则回退到下一项。
 
+## WSL 远程窗口
+
+`native-vscode.exe --remote wsl+<发行版> /home/me/project` 把工作区放进 WSL 发行版：宿主在该发行版里安装并启动一份 Linux `vscode-server`，再起一个仅回环的代理端口转发 WebSocket 与 `/vscode-remote-resource`。Workbench 页面仍由本机端口提供（同一 Origin：主题、密钥与 WebView2 profile 不变），左下角显示 `WSL: <发行版>`；本地 native-io 的 roots 为空，文件、终端与扩展宿主都由 WSL 内的 server 提供。
+
+- 需要同 commit 的 Linux server：`$HOME/.native-vscode-server/bin/<commit>/bin/code-server`；缺失时从 `VSCODE_WSL_SERVER_TAR` 指向的 `vscode-reh-linux-x64.tar.gz` 经 stdin 流式解压安装（WSL 内不需要联网）。
+- 连接 token 由宿主随机生成，经 stdin 写入 `$HOME/.native-vscode-server/tokens/`（权限 0600），不出现在 `ps` 命令行里。
+- 同一发行版的多个窗口复用同一份 server 与代理端口；宿主退出时一并关闭。
+- 已知限制：这一阶段只打开一个文件夹（`--goto`、`--diff`、文件参数、`--wait` 与 `--remote` 互斥）；窗口内切换文件夹暂不生效。
+
 ## 数据目录
 
 宿主把可写状态集中在一个数据根里，runtime（vendor 与脚本）保持只读：

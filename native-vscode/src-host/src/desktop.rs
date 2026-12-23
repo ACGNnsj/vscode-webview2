@@ -83,6 +83,8 @@ pub struct Desktop {
     pub native_io: crate::native_io::NativeIo,
     pub connection_token: std::sync::Arc<str>,
     pub data_root: PathBuf,
+    /// Per-distro WSL servers and proxies; empty until a remote window asks.
+    pub wsl: std::sync::Arc<crate::wsl::WslManager>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -101,9 +103,30 @@ impl Desktop {
         roots: Vec<PathBuf>,
         reference: PathBuf,
     ) -> Result<Self> {
-        reject_unc_workspace(&workspace)?;
-        let workspace = workspace.canonicalize()?;
-        reject_unc_workspace(&workspace)?;
+        Self::start_inner(vendor, Some(workspace), roots, reference)
+    }
+
+    /// Starts a backend that serves no Windows workspace: remote (WSL)
+    /// windows use it, and every file goes through the remote server.
+    pub fn start_remote(vendor: PathBuf, reference: PathBuf) -> Result<Self> {
+        Self::start_inner(vendor, None, Vec::new(), reference)
+    }
+
+    fn start_inner(
+        vendor: PathBuf,
+        workspace: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        reference: PathBuf,
+    ) -> Result<Self> {
+        let workspace = match workspace {
+            Some(workspace) => {
+                reject_unc_workspace(&workspace)?;
+                let workspace = workspace.canonicalize()?;
+                reject_unc_workspace(&workspace)?;
+                Some(workspace)
+            }
+            None => None,
+        };
         let scripts = runtime_root()?.join("scripts");
         let connection_token =
             std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
@@ -134,9 +157,21 @@ impl Desktop {
                 let native_io = crate::native_io::NativeIo::with_roots(roots, &url)?;
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
+                // The Linux server in WSL must be the same build as the
+                // bundled Windows one, so the Workbench/server handshake
+                // accepts it; the commit names its install directory too.
+                let server_commit = std::fs::read(vendor.join("vscode-server/product.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|product| product["commit"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let wsl = std::sync::Arc::new(crate::wsl::WslManager::new(
+                    server_commit,
+                    format!("http://{authority}"),
+                ));
                 perf_mark("P3 bridge-ready");
                 ready
-                    .send(Ok((url, native_io)))
+                    .send(Ok((url, native_io, wsl.clone())))
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
                 let result = crate::bridge::run(
                     listener,
@@ -146,8 +181,9 @@ impl Desktop {
                     reference,
                     scripts.join("vsda-stdio.cjs"),
                     Some(extension),
-                    Some(workspace),
+                    workspace,
                     external,
+                    wsl,
                     stopped,
                 )
                 .await;
@@ -160,11 +196,12 @@ impl Desktop {
             result
         });
         match received.recv_timeout(Duration::from_secs(12)) {
-            Ok(Ok((url, native_io))) => Ok(Self {
+            Ok(Ok((url, native_io, wsl))) => Ok(Self {
                 url,
                 native_io,
                 connection_token,
                 data_root,
+                wsl,
                 shutdown: Some(shutdown),
                 thread: Some(thread),
             }),

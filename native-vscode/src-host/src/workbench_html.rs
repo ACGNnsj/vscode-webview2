@@ -54,7 +54,7 @@ pub fn rewrite_native(
     let mut config: serde_json::Value =
         serde_json::from_str(&decoded.replace(upstream, authority))?;
     config.as_object_mut().ok_or_else(invalid)?;
-    configure(&mut config, authority, product, workspace, None);
+    configure(&mut config, authority, product, workspace, None, None);
     let escaped = serde_json::to_string(&config)?
         .replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -62,6 +62,18 @@ pub fn rewrite_native(
         .replace('>', "&gt;");
     let rebuilt = format!("{}{escaped}{}", &html[..start], &html[start + raw.len()..]);
     Ok(inject_secret_provider(rebuilt))
+}
+
+/// A remote backend (currently WSL) that takes over the Workbench's remote
+/// connection while the page keeps this host's origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteOverride {
+    /// Loopback proxy authority the Workbench connects to (`localhost:<port>`).
+    pub authority: String,
+    pub connection_token: String,
+    pub distro: String,
+    /// Linux folder opened in the remote window.
+    pub folder: Option<String>,
 }
 
 /// Configuration overrides shared by the proxied Workbench page and the one
@@ -72,8 +84,18 @@ pub fn configure(
     product: Option<&serde_json::Value>,
     workspace: Option<&std::path::Path>,
     workspace_uri: Option<&str>,
+    remote: Option<&RemoteOverride>,
 ) {
-    config["remoteAuthority"] = authority.into();
+    config["remoteAuthority"] = remote
+        .map_or(authority, |remote| remote.authority.as_str())
+        .into();
+    if let Some(remote) = remote {
+        config["connectionToken"] = remote.connection_token.as_str().into();
+        config["windowIndicator"] = serde_json::json!({
+            "label": format!("$(remote) WSL: {}", remote.distro),
+            "tooltip": format!("Editing in WSL: {}", remote.distro),
+        });
+    }
     if let Some(product) = product {
         let product_config = &mut config["productConfiguration"];
         product_config["extensionsGallery"] = gallery_config(product, authority);
@@ -101,7 +123,17 @@ pub fn configure(
             }
         }
     }
-    if let Some(workspace_uri) = workspace_uri {
+    if let Some(remote) = remote {
+        if let Some(folder) = &remote.folder {
+            // The remote folder is already a Linux path: no drive-letter
+            // normalization, and the authority is the proxy, not this host.
+            config["folderUri"] = serde_json::json!({
+                "scheme": "vscode-remote",
+                "authority": remote.authority,
+                "path": folder,
+            });
+        }
+    } else if let Some(workspace_uri) = workspace_uri {
         // A multi-root window opens the workspace file itself; the folders
         // come from the file, not from a single folder URI.
         config["workspaceUri"] = serde_json::json!({
@@ -120,7 +152,7 @@ pub fn configure(
         config["folderUri"] =
             serde_json::json!({"scheme":"vscode-remote","authority":authority,"path":path});
     }
-    if workspace.is_some() {
+    if workspace.is_some() || remote.is_some() {
         config["configurationDefaults"]["window.menuBarVisibility"] = "visible".into();
         config["configurationDefaults"]["chat.disableAIFeatures"] = true.into();
         config["configurationDefaults"]["workbench.editorLargeFileConfirmation"] = 64.into();
