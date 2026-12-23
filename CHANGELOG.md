@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Root-table rebuilds for the native file service run on a serialized worker instead of the WebView2 message thread, and `user_event` plus the CLI handoff were split into smaller handlers (#189).
 - The README quick start now leads with the Release download instead of a source build, and `launch.cmd` keeps its console open with a hint when the first-run runtime preparation fails.
 - The Workbench bundle is read and validated on a blocking worker, so the marker check never runs on the async runtime.
+- The titlebar is a native caption when the WebView2 runtime supports it (`app-region: drag` plus non-client region support), so the OS can drag, snap and maximize; the JS path remains as fallback.
 
 ## [0.3.27] - 2026-12-15
 

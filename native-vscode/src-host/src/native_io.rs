@@ -2099,6 +2099,20 @@ pub fn disable_browser_accelerators(webview: &WebView) -> windows::core::Result<
     unsafe { settings.SetAreBrowserAcceleratorKeysEnabled(false) }
 }
 
+/// Lets the page's `app-region: drag` regions act as the native window caption
+/// (drag, snap layouts, double-click maximize). Older WebView2 runtimes lack
+/// the setting, so a failed cast is not an error.
+pub fn enable_non_client_region(webview: &WebView) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let settings = unsafe { core.Settings()? };
+    if let Ok(settings) = settings.cast::<ICoreWebView2Settings9>() {
+        // SAFETY: the settings object is owned by the live core webview.
+        unsafe { settings.SetIsNonClientRegionSupportEnabled(true) }?;
+    }
+    Ok(())
+}
+
 /// Reports a cancelled navigation (for example a beforeunload veto), so the
 /// caller can undo the closing state it set before navigating to about:blank.
 pub fn watch_navigation_completed(
