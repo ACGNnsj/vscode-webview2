@@ -342,6 +342,38 @@ mod tests {
     }
 
     #[test]
+    fn handoff_checks_only_local_targets_on_this_filesystem() {
+        let linux_folder = PathBuf::from("/home/me/project");
+        let mut request = cli::OpenRequest {
+            remote: Some(cli::RemoteTarget::Wsl {
+                distro: "Ubuntu".into(),
+            }),
+            folders: vec![linux_folder.clone()],
+            ..cli::OpenRequest::default()
+        };
+        // The distro validates its Linux folder; this Windows host must not
+        // reject a WSL handoff by testing the path with its own filesystem.
+        assert_eq!(App::missing_handoff_target(&request), None);
+        request.remote = None;
+        assert_eq!(App::missing_handoff_target(&request), Some(linux_folder));
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-vscode-handoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut local = cli::OpenRequest {
+            folders: vec![dir.clone()],
+            ..cli::OpenRequest::default()
+        };
+        assert_eq!(App::missing_handoff_target(&local), None);
+        local.folders.clear();
+        let missing_workspace = dir.join("absent.code-workspace");
+        local.workspace_file = Some(missing_workspace.clone());
+        assert_eq!(App::missing_handoff_target(&local), Some(missing_workspace));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn command_line_selects_the_workspace_folder() {
         assert!(matches!(parse_command(&[]), Ok(LaunchArgs::Open(_))));
         assert!(matches!(
