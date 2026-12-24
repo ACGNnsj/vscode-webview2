@@ -132,10 +132,11 @@ impl App {
         }
     }
     pub(crate) fn on_restore_settled(&mut self) {
-        if !self.restoring_session {
+        if !self.restoring_session && !self.session_save_failed {
             return;
         }
-        // Bounded fallback for a restored page that never reports PageReady.
+        // Bounded fallback for a restored page that never reports PageReady,
+        // or a retry of a session save that failed before settlement.
         self.restoring_session = false;
         self.restore_ready_remaining = 0;
         self.save_session();
@@ -554,8 +555,8 @@ impl App {
             })
             .collect();
         sort_session_windows(&mut windows);
-        session_state::save(&self.vendor, &windows);
-        self.geometry_dirty = false;
+        self.session_save_failed = !session_state::save(&self.vendor, &windows);
+        self.geometry_dirty = self.session_save_failed;
     }
     /// Shows the native folder picker for one window and answers the page.
     /// The picked folder is authorized in that window's file service. The

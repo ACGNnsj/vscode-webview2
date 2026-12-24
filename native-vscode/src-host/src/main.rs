@@ -225,6 +225,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         restoring_session: false,
         restore_ready_remaining: 0,
         geometry_dirty: false,
+        session_save_failed: false,
         active_window: None,
         update: initial_pending.as_ref().map(|pending| Update {
             version: pending.version.clone(),
