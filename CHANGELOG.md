@@ -5,12 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-24
 
 ### Changed
 
 - One backend now serves every window. The Workbench page is rendered purely from its own URL (`?folder=`, `?workspace=` or `?wsl=`), each window owns a native file service with its own roots, watchers and read sessions, and opening another project no longer closes the windows that are already open. The two-phase backend switch is gone: a window changes workspace by reloading itself, and second-instance opens create (or, with `--reuse-window`, reload) a window instead of restarting the backend.
 - A window's `native-io-roots` update is accepted only for folders it was allowed to serve (its target, a folder picked in a native dialog, or a folder it navigated to), so a page cannot widen the native file jail.
+
+### Fixed
+
+- A relaunch that names only a file (`native-vscode file.txt`) keeps the shown workspace of the window it reuses, while a folder request switches that window to the folder. A cold start with no explicit folder or workspace target restores the saved recent workspace.
+- A WSL remote request handed to an already-running instance is no longer rejected by Windows `is_dir` checks on the Linux folder; the distro validates its own path, while missing local folders and workspace files are still refused before the handoff is acknowledged.
 
 ## [0.3.29] - 2026-12-23
 

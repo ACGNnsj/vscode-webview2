@@ -56,6 +56,29 @@ impl App {
             self.finish_wait(&id);
         }
     }
+    /// First target of a local handoff that is missing on this Windows
+    /// filesystem. A WSL request names a Linux folder, which only the distro
+    /// can check; testing it here with `is_dir` always rejects it.
+    pub(crate) fn missing_handoff_target(request: &cli::OpenRequest) -> Option<PathBuf> {
+        if request.remote.is_some() {
+            return None;
+        }
+        // A cold start rejects a missing workspace file with status 2;
+        // the handoff must not acknowledge it and open anyway.
+        if let Some(file) = &request.workspace_file {
+            if !file.is_file() {
+                return Some(file.clone());
+            }
+            if let Some(folder) = file.parent().filter(|folder| !folder.is_dir()) {
+                return Some(folder.to_path_buf());
+            }
+        }
+        request
+            .folders
+            .first()
+            .filter(|folder| !folder.is_dir())
+            .cloned()
+    }
     pub(crate) fn on_cli_handoff(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -63,29 +86,7 @@ impl App {
         request: cli::OpenRequest,
         reply: std::sync::mpsc::Sender<cli::ControlReply>,
     ) {
-        // A cold start rejects a missing workspace file with status 2;
-        // the handoff must not acknowledge it and open anyway.
-        if request
-            .workspace_file
-            .as_ref()
-            .is_some_and(|file| !file.is_file())
-        {
-            let _ = reply.send(cli::ControlReply::Reject);
-            return;
-        }
-        if let Some(missing) = request
-            .workspace_file
-            .as_ref()
-            .and_then(|file| file.parent())
-            .filter(|folder| !folder.is_dir())
-            .or_else(|| {
-                request
-                    .folders
-                    .first()
-                    .map(PathBuf::as_path)
-                    .filter(|folder| !folder.is_dir())
-            })
-        {
+        if let Some(missing) = Self::missing_handoff_target(&request) {
             eprintln!("workspace does not exist: {}", missing.display());
             let _ = reply.send(cli::ControlReply::Reject);
             return;
