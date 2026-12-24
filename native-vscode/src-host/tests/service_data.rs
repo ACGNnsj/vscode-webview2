@@ -16,6 +16,10 @@ mod management;
 mod native_io;
 #[path = "../src/process_tree.rs"]
 mod process_tree;
+#[path = "../src/remote_proxy.rs"]
+mod remote_proxy;
+#[path = "../src/remote_server.rs"]
+mod remote_server;
 #[path = "../src/service_data.rs"]
 mod service_data;
 #[path = "../src/update.rs"]

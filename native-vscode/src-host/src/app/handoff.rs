@@ -159,7 +159,7 @@ impl App {
         // live distro, so a reused proxy port can never open its Linux path in
         // another distro; a local source may open any currently live session.
         let source = self.pages.get(&id);
-        let source_wsl = source.and_then(|page| page.wsl.clone());
+        let source_remote = source.and_then(|page| page.remote.clone());
         let source_signed = source
             .and_then(|page| {
                 let current = page
@@ -174,11 +174,11 @@ impl App {
         let url = match translate_remote_open_url(
             &url,
             &self.backend.url,
-            source_wsl.as_deref(),
+            source_remote.as_ref(),
             source_signed,
             &self.backend.wsl,
         ) {
-            Ok(Some((is_workspace, distro, linux_path))) => {
+            Ok(Some((is_workspace, cli::RemoteTarget::Wsl { distro }, linux_path))) => {
                 let remote = cli::RemoteTarget::Wsl { distro };
                 let path = Path::new(&linux_path);
                 if is_workspace {
@@ -250,7 +250,7 @@ impl App {
         let Some(page) = self.pages.get(&id) else {
             return false;
         };
-        if !Self::reusable_for(page.wsl.as_deref(), url) {
+        if !Self::reusable_for(page.remote.as_ref(), url) {
             return false;
         }
         let previous = page
@@ -311,11 +311,10 @@ impl App {
     /// Whether a window created for `page_wsl` can show `url`. The WebView's
     /// initialization script is fixed at creation and carries the connection
     /// token of that first target, so only the same remote target may reuse it.
-    pub(crate) fn reusable_for(page_wsl: Option<&str>, url: &str) -> bool {
-        page_wsl
-            == native_vscode_host::wsl::wsl_target(url)
-                .as_ref()
-                .map(|(distro, _)| distro.as_str())
+    pub(crate) fn reusable_for(page_remote: Option<&cli::RemoteTarget>, url: &str) -> bool {
+        let target_remote = native_vscode_host::wsl::wsl_target(url)
+            .map(|(distro, _)| cli::RemoteTarget::Wsl { distro });
+        page_remote == target_remote.as_ref()
     }
     /// Whether a Workbench URL asks to switch the opened folder or workspace.
     pub(crate) fn switches_workspace(url: &str) -> bool {
@@ -635,63 +634,67 @@ fn bare_linux_open_url_target(url: &str) -> Result<Option<(bool, String)>, ()> {
     Ok(None)
 }
 
-/// Resolves which distro may open a remote proxy URL. A signed WSL source may
-/// only switch within its own live distro; a local source may open any active
-/// session. An unknown authority is stale, and a different active distro is a
-/// refused cross-distro switch (the proxy port may have been reused).
+/// Resolves which remote target may open a proxy URL. A signed remote source
+/// may only switch within its own live target; a local source may open any
+/// active session. An unknown authority is stale, and a different active
+/// target is a refused cross-remote switch (the proxy port may have been reused).
 pub(crate) fn translation_distro(
-    source_wsl: Option<&str>,
+    source_remote: Option<&cli::RemoteTarget>,
     source_signed: bool,
-    active_distro: Option<&str>,
-) -> Result<String, RemoteTranslationError> {
-    if let Some(source_distro) = source_wsl {
+    active_remote: Option<&cli::RemoteTarget>,
+) -> Result<cli::RemoteTarget, RemoteTranslationError> {
+    if let Some(source) = source_remote {
         if !source_signed {
             return Err(RemoteTranslationError::UnsignedSource);
         }
-        match active_distro {
-            Some(active) if active == source_distro => Ok(source_distro.to_owned()),
+        match active_remote {
+            Some(active) if active == source => Ok(source.clone()),
             Some(_) => Err(RemoteTranslationError::CrossDistro),
             None => Err(RemoteTranslationError::StaleAuthority),
         }
     } else {
-        active_distro
-            .map(ToOwned::to_owned)
+        active_remote
+            .cloned()
             .ok_or(RemoteTranslationError::StaleAuthority)
     }
 }
 
 /// Translates a Workbench `?folder=`/`?workspace=` navigation to a host-signed
-/// WSL URL when the target belongs to the source window's signed remote
-/// session or to an active local-session proxy. Returns `(is_workspace, distro,
-/// linux_path)`. A WSL source may only switch within its own live distro: an
-/// ephemeral proxy port can be reused by another distro after restart, so
-/// binding the target to the source's distro prevents opening Ubuntu's Linux
-/// path in Debian.
+/// remote URL when the target belongs to the source window's signed remote
+/// session or to an active local-session proxy. Returns `(is_workspace, remote,
+/// linux_path)`. A signed source may only switch within its own live remote:
+/// an ephemeral proxy port can be reused by another backend after restart, so
+/// binding the target to the source's remote prevents opening one backend's
+/// Linux path in another.
 pub(crate) fn translate_remote_open_url(
     url: &str,
     backend_url: &str,
-    source_wsl: Option<&str>,
+    source_remote: Option<&cli::RemoteTarget>,
     source_signed: bool,
     wsl: &native_vscode_host::wsl::WslManager,
-) -> Result<Option<(bool, String, String)>, RemoteTranslationError> {
+) -> Result<Option<(bool, cli::RemoteTarget, String)>, RemoteTranslationError> {
     let remote = App::remote_open_url_target(url, backend_url)
         .map_err(|_| RemoteTranslationError::Malformed)?;
     if let Some((is_workspace, authority, linux_path)) = remote {
-        let active_distro = wsl.distro_for_authority(&authority);
-        let distro = translation_distro(source_wsl, source_signed, active_distro.as_deref())?;
+        let active = wsl
+            .distro_for_authority(&authority)
+            .map(|distro| cli::RemoteTarget::Wsl { distro });
+        let target = translation_distro(source_remote, source_signed, active.as_ref())?;
         if native_vscode_host::wsl::validate_linux_path(&linux_path).is_err() {
             return Err(RemoteTranslationError::Malformed);
         }
-        return Ok(Some((is_workspace, distro, linux_path)));
+        return Ok(Some((is_workspace, target, linux_path)));
     }
-    if let (Some(source_distro), true) = (source_wsl, source_signed) {
-        if let Some((is_workspace, linux_path)) =
-            bare_linux_open_url_target(url).map_err(|_| RemoteTranslationError::Malformed)?
-        {
-            if native_vscode_host::wsl::validate_linux_path(&linux_path).is_err() {
-                return Err(RemoteTranslationError::Malformed);
+    if source_signed {
+        if let Some(source) = source_remote {
+            if let Some((is_workspace, linux_path)) =
+                bare_linux_open_url_target(url).map_err(|_| RemoteTranslationError::Malformed)?
+            {
+                if native_vscode_host::wsl::validate_linux_path(&linux_path).is_err() {
+                    return Err(RemoteTranslationError::Malformed);
+                }
+                return Ok(Some((is_workspace, source.clone(), linux_path)));
             }
-            return Ok(Some((is_workspace, source_distro.to_owned(), linux_path)));
         }
     }
     Ok(None)

@@ -5,6 +5,8 @@
 //! the folder URI) point at the proxy, so themes, secrets, the window chrome
 //! and the WebView2 profile keep working unchanged.
 
+use crate::{remote_proxy, remote_server::LinuxServerCache};
+use rand::RngCore;
 use std::{
     collections::HashMap,
     path::Path,
@@ -12,26 +14,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-use http_body_util::{BodyExt, Full};
-use hyper::{
-    body::{Bytes, Incoming},
-    header::{self, HeaderValue},
-    service::service_fn,
-    Method, Request, Response, StatusCode,
-};
-use hyper_util::rt::{TokioIo, TokioTimer};
-use rand::RngCore;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
     process::{Child, Command},
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTEN_PREFIX: &str = "Extension host agent listening on ";
-
-type ProxyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
 
 /// Where the Workbench should send its remote traffic for one distro.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,11 +58,8 @@ pub struct WslManager {
     /// it or the Workbench/server handshake refuses the connection.
     commit: String,
     allowed_origin: String,
-    /// The payload and helper that can download the Linux server when the
-    /// user did not point `VSCODE_WSL_SERVER_TAR` at one.
-    vendor: std::path::PathBuf,
-    scripts: std::path::PathBuf,
-    state: std::path::PathBuf,
+    /// Shared commit-pinned Linux server download/cache.
+    server_cache: LinuxServerCache,
     /// Unguessable marker the host puts in every WSL page URL: a web page
     /// cannot start a WSL server by framing the fixed loopback port.
     key: String,
@@ -85,9 +71,6 @@ pub struct WslManager {
     /// must not start two servers (the loser would kill the winner's), while
     /// a slow download in one distro must not stall another window.
     ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Serializes the cache probe and download so two distros started at once
-    /// transfer the payload only once.
-    download: tokio::sync::Mutex<()>,
 }
 
 /// Distro names are passed as `wsl.exe` arguments and then spliced into shell
@@ -272,14 +255,11 @@ impl WslManager {
         Self {
             commit,
             allowed_origin,
-            vendor,
-            scripts,
-            state,
+            server_cache: LinuxServerCache::new(state, vendor, scripts),
             key: random_token(),
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ensure: Mutex::new(HashMap::new()),
-            download: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -325,7 +305,7 @@ impl WslManager {
         let token = self.token_for(distro);
         let (mut child, wsl_port) = start_wsl_server(distro, &self.commit, &token).await?;
         let (proxy_port, proxy_task) =
-            match start_wsl_proxy(wsl_port, self.allowed_origin.clone()).await {
+            match remote_proxy::start(wsl_port, self.allowed_origin.clone()).await {
                 Ok(pair) => pair,
                 Err(error) => {
                     let _ = child.start_kill();
@@ -358,65 +338,8 @@ impl WslManager {
         if server_installed(distro, &self.commit).await {
             return Ok(());
         }
-        let tarball = match std::env::var_os("VSCODE_WSL_SERVER_TAR").map(std::path::PathBuf::from)
-        {
-            Some(path) => path,
-            None => self.download_server().await?,
-        };
+        let tarball = self.server_cache.ensure(&self.commit).await?;
         install_server(distro, &self.commit, &tarball).await
-    }
-
-    /// Downloads the Linux server payload of this release into the data root,
-    /// reusing a verified download from an earlier distro when possible.
-    async fn download_server(&self) -> Result<std::path::PathBuf, String> {
-        // Two distros started together must not both miss the cache and write
-        // the same payload; the second one finds the first one's sidecar.
-        let _download = self.download.lock().await;
-        let directory = crate::update::download_directory(&self.state);
-        let (_, sidecar) = crate::update::wsl_server_paths(&directory, &self.commit);
-        let probe = {
-            let directory = directory.clone();
-            let commit = self.commit.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::update::cached_wsl_server(&directory, &commit)
-            })
-        };
-        if let Some(cached) = probe
-            .await
-            .map_err(|error| format!("WSL server cache check: {error}"))?
-        {
-            return Ok(cached);
-        }
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(|error| format!("create {}: {error}", directory.display()))?;
-        let updated = crate::update::download_wsl_server(
-            &self.vendor,
-            &self.scripts,
-            &directory,
-            env!("CARGO_PKG_VERSION"),
-            &self.commit,
-        )
-        .await?
-        .ok_or_else(|| {
-            "the WSL server download produced no usable file; \
-             set VSCODE_WSL_SERVER_TAR to a matching vscode-reh-linux-x64.tar.gz"
-                .to_owned()
-        })?;
-        // Pin the verified payload, so the next distro can reuse it. A cache
-        // that cannot be pinned is not a reason to refuse the install.
-        let entry = serde_json::json!({
-            "file": updated.file.file_name().map(|name| name.to_string_lossy().into_owned()),
-            "bytes": updated.update.bytes,
-            "sha256": updated.update.sha256,
-        });
-        if let Err(error) = crate::data_root::write_atomic(&sidecar, &entry.to_string()) {
-            eprintln!("WSL server cache: {error}");
-        }
-        // One payload per pinned commit is useful; older releases only take
-        // space.
-        crate::update::prune_wsl_server_cache(&directory, &self.commit);
-        Ok(updated.file)
     }
 
     /// Kill every distro server and proxy. Called before the process exits so
@@ -474,37 +397,6 @@ impl WslManager {
 
 /// Drains a child's stderr into a bounded shared log: the tail is what
 /// explains a failure, and an undrained pipe can deadlock the child.
-fn drain_stderr(
-    stderr: tokio::process::ChildStderr,
-    log: Arc<Mutex<String>>,
-    cap: usize,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-            log.push_str(&line);
-            log.push('\n');
-            if log.len() > cap {
-                // Drain at a char boundary: cutting a multibyte character
-                // would make String::drain panic.
-                let mut cut = log.len() - cap;
-                while !log.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                log.drain(..cut);
-            }
-        }
-    })
-}
-
-fn log_tail(log: &Arc<Mutex<String>>) -> String {
-    log.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .trim()
-        .to_owned()
-}
-
 /// `wsl.exe -d <distro> -e <args>`. The caller validates the distro name.
 ///
 /// `-e` (not `--`) keeps argument boundaries: `--` joins every argument into
@@ -522,7 +414,7 @@ async fn server_installed(distro: &str, commit: &str) -> bool {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    hide_window_tokio(&mut cmd);
+    remote_proxy::hide_window_tokio(&mut cmd);
     cmd.status().await.is_ok_and(|status| status.success())
 }
 
@@ -540,7 +432,7 @@ async fn install_server(distro: &str, commit: &str, tarball: &Path) -> Result<()
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    hide_window_tokio(&mut cmd);
+    remote_proxy::hide_window_tokio(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn wsl tar install: {e}"))?;
@@ -550,7 +442,7 @@ async fn install_server(distro: &str, commit: &str, tarball: &Path) -> Result<()
     let reader = child
         .stderr
         .take()
-        .map(|stderr| drain_stderr(stderr, install_log.clone(), 8192));
+        .map(|stderr| remote_proxy::drain_stderr(stderr, install_log.clone(), 8192));
     let mut file = tokio::fs::File::open(tarball)
         .await
         .map_err(|e| format!("read {}: {e}", tarball.display()))?;
@@ -575,7 +467,7 @@ async fn install_server(distro: &str, commit: &str, tarball: &Path) -> Result<()
         return Err(format!(
             "install server in WSL failed ({:?}): {}",
             output.status.code(),
-            log_tail(&install_log)
+            remote_proxy::log_tail(&install_log)
         ));
     }
     copied.map_err(|e| format!("stream server tarball to WSL: {e}"))?;
@@ -596,7 +488,7 @@ async fn start_wsl_server(distro: &str, commit: &str, token: &str) -> Result<(Ch
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    hide_window_tokio(&mut cmd);
+    remote_proxy::hide_window_tokio(&mut cmd);
     let mut writer = cmd.spawn().map_err(|e| format!("write WSL token: {e}"))?;
     if let Some(mut stdin) = writer.stdin.take() {
         stdin
@@ -623,16 +515,16 @@ async fn start_wsl_server(distro: &str, commit: &str, token: &str) -> Result<(Ch
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    hide_window_tokio(&mut cmd);
+    remote_proxy::hide_window_tokio(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("spawn WSL server: {e}"))?;
     // Keep the server's stderr: a startup failure (missing library, bad token
     // file, wrong CPU build) is otherwise only a generic timeout.
     let server_log = Arc::new(Mutex::new(String::new()));
     if let Some(stderr) = child.stderr.take() {
-        drain_stderr(stderr, server_log.clone(), 4096);
+        remote_proxy::drain_stderr(stderr, server_log.clone(), 4096);
     }
     let failure = |reason: &str| {
-        let log = log_tail(&server_log);
+        let log = remote_proxy::log_tail(&server_log);
         if log.is_empty() {
             reason.to_owned()
         } else {
@@ -663,139 +555,6 @@ async fn start_wsl_server(distro: &str, commit: &str, token: &str) -> Result<(Ch
     Ok((child, port))
 }
 
-/// Loopback proxy in front of the WSL server: tunnels WebSocket upgrades and
-/// answers plain HTTP (remote resources) with CORS for the Workbench origin.
-async fn start_wsl_proxy(
-    wsl_port: u16,
-    allowed_origin: String,
-) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| format!("bind WSL proxy: {e}"))?;
-    let proxy_port = listener
-        .local_addr()
-        .map_err(|e| format!("proxy local_addr: {e}"))?
-        .port();
-    let allowed = Arc::new(allowed_origin);
-    let task = tokio::spawn(async move {
-        loop {
-            let (stream, _) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    // The session check sees this finished task and restarts
-                    // both the server and the proxy on the next request.
-                    eprintln!("WSL proxy accept: {error}");
-                    break;
-                }
-            };
-            let allowed = allowed.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |req| proxy_request(req, wsl_port, allowed.clone()));
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(5))
-                    .serve_connection(TokioIo::new(stream), service)
-                    .with_upgrades()
-                    .await;
-            });
-        }
-    });
-    Ok((proxy_port, task))
-}
-
-async fn proxy_request(
-    mut req: Request<Incoming>,
-    wsl_port: u16,
-    allowed_origin: Arc<String>,
-) -> Result<Response<ProxyBody>, hyper::Error> {
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        if origin != allowed_origin.as_str() {
-            return Ok(plain_response(StatusCode::FORBIDDEN, "forbidden origin"));
-        }
-    }
-    if req.method() == Method::OPTIONS {
-        let mut response = plain_response(StatusCode::NO_CONTENT, "");
-        let headers = response.headers_mut();
-        if let Ok(value) = HeaderValue::from_str(&allowed_origin) {
-            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-        }
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
-        );
-        if let Some(requested) = req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
-            headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, requested.clone());
-        }
-        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-        return Ok(response);
-    }
-
-    let is_upgrade = req.headers().contains_key(header::UPGRADE);
-    let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
-    let Ok(stream) = TcpStream::connect(("127.0.0.1", wsl_port)).await else {
-        return Ok(plain_response(
-            StatusCode::BAD_GATEWAY,
-            "WSL server unreachable",
-        ));
-    };
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return Ok(plain_response(
-            StatusCode::BAD_GATEWAY,
-            "WSL handshake failed",
-        ));
-    };
-    tokio::spawn(async move {
-        let _ = conn.with_upgrades().await;
-    });
-    if let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{wsl_port}")) {
-        req.headers_mut().insert(header::HOST, host);
-    }
-    req.headers_mut().remove("proxy-connection");
-    let Ok(mut upstream) = sender.send_request(req).await else {
-        return Ok(plain_response(
-            StatusCode::BAD_GATEWAY,
-            "WSL upstream error",
-        ));
-    };
-
-    if upstream.status() == StatusCode::SWITCHING_PROTOCOLS {
-        if let Some(client) = client_upgrade {
-            let server = hyper::upgrade::on(&mut upstream);
-            tokio::spawn(async move {
-                if let (Ok(client), Ok(server)) = tokio::join!(client, server) {
-                    let mut client = TokioIo::new(client);
-                    let mut server = TokioIo::new(server);
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
-                }
-            });
-        }
-    } else if let Ok(value) = HeaderValue::from_str(&allowed_origin) {
-        upstream
-            .headers_mut()
-            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-        upstream
-            .headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Origin"));
-    }
-    Ok(upstream.map(|body| body.boxed()))
-}
-
-fn plain_response(status: StatusCode, text: &'static str) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .body(
-            Full::new(Bytes::from_static(text.as_bytes()))
-                .map_err(|never| match never {})
-                .boxed(),
-        )
-        .expect("static proxy response")
-}
-
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -812,15 +571,6 @@ fn hide_window_std(cmd: &mut std::process::Command) {
 #[cfg(not(windows))]
 fn hide_window_std(_cmd: &mut std::process::Command) {}
 
-#[cfg(windows)]
-fn hide_window_tokio(cmd: &mut Command) {
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn hide_window_tokio(_cmd: &mut Command) {}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -828,8 +578,8 @@ mod tests {
         wsl_target, wsl_workspace_target, MalformedWslQuery, WslEndpoint, WslManager, WslQuery,
         WslSession,
     };
+    use crate::remote_proxy;
     use std::sync::Arc;
-    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn decodes_utf16le_and_utf8_distro_lists() {
@@ -863,85 +613,6 @@ mod tests {
         wire
     }
 
-    /// Plain HTTP is forwarded to the upstream and carries the Workbench
-    /// origin in CORS.
-    #[tokio::test]
-    async fn forwards_plain_http_with_cors() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = upstream.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = upstream.accept().await.unwrap();
-            let mut buffer = [0u8; 1024];
-            let _read = stream.read(&mut buffer).await.unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
-                .await
-                .unwrap();
-        });
-        let (proxy_port, proxy) =
-            super::start_wsl_proxy(upstream_port, "http://localhost:51789".to_owned())
-                .await
-                .unwrap();
-        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
-        client
-            .write_all(
-                b"GET / HTTP/1.1\r\nHost: localhost:51789\r\nOrigin: http://localhost:51789\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut response = String::new();
-        client.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(
-            response
-                .to_ascii_lowercase()
-                .contains("access-control-allow-origin: http://localhost:51789"),
-            "{response}"
-        );
-        server.await.unwrap();
-        proxy.abort();
-    }
-
-    /// A WebSocket upgrade is tunneled to the upstream byte for byte.
-    #[tokio::test]
-    async fn tunnels_websocket_upgrades() {
-        use futures_util::{SinkExt, StreamExt};
-
-        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let upstream_port = upstream.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (stream, _) = upstream.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = ws.next().await {
-                let reply = tokio_tungstenite::tungstenite::Message::Binary(message.into_data());
-                if ws.send(reply).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let (proxy_port, proxy) =
-            super::start_wsl_proxy(upstream_port, "http://localhost:51789".to_owned())
-                .await
-                .unwrap();
-        let url = format!(
-            "ws://127.0.0.1:{proxy_port}/?reconnectionToken=t&reconnection=false&skipWebSocketFrames=false"
-        );
-        let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        client
-            .send(tokio_tungstenite::tungstenite::Message::Binary(
-                control("{\"type\":\"auth\"}").into(),
-            ))
-            .await
-            .unwrap();
-        let echoed = client.next().await.unwrap().unwrap();
-        assert_eq!(echoed.into_data().first(), Some(&2));
-        drop(client);
-        proxy.abort();
-        server.abort();
-    }
-
     /// End-to-end proxy check against a live Linux `code-server` in WSL:
     /// plain HTTP gets the Workbench CORS origin, and a WebSocket handshake
     /// tunnels through to the server's auth handshake.
@@ -964,7 +635,7 @@ mod tests {
         };
         let port: u16 = port.parse().unwrap();
         let origin = "http://localhost:51789".to_owned();
-        let (proxy_port, proxy) = super::start_wsl_proxy(port, origin.clone()).await.unwrap();
+        let (proxy_port, proxy) = remote_proxy::start(port, origin.clone()).await.unwrap();
 
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
             .await
@@ -1102,7 +773,7 @@ mod tests {
                 cmd.args(["/c", "ping", "-n", "30", "127.0.0.1"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
-                super::hide_window_tokio(&mut cmd);
+                remote_proxy::hide_window_tokio(&mut cmd);
                 let child = cmd.spawn().unwrap();
                 let session = Arc::new(WslSession {
                     endpoint: WslEndpoint {

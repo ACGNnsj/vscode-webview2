@@ -129,9 +129,9 @@ pub(crate) struct Page {
     /// The URL the host last pointed this window at: a navigation to it is a
     /// reload, not a workspace switch to intercept again.
     pub(crate) current_url: std::sync::Arc<std::sync::Mutex<String>>,
-    /// WSL distro this window was created for; its initialization script
+    /// Remote target this window was created for; its initialization script
     /// bakes in that target's connection token.
-    pub(crate) wsl: Option<String>,
+    pub(crate) remote: Option<cli::RemoteTarget>,
     pub(crate) closing: bool,
     pub(crate) maximized: bool,
     pub(crate) geometry: WindowGeometry,
