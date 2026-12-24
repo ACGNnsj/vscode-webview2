@@ -441,9 +441,18 @@ pub(crate) async fn wsl_remote(
     let (Some(manager), Some(query)) = (wsl, query) else {
         return Ok(None);
     };
-    let Some((distro, folder)) = crate::wsl::wsl_query(query) else {
-        return Ok(None);
+    let crate::wsl::WslQuery {
+        distro,
+        folder,
+        workspace,
+    } = match crate::wsl::wsl_query_full(query) {
+        Ok(Some(target)) => target,
+        // A malformed `wsl=`, `wslFolder=` or `wslWorkspace=` must be
+        // refused, not quietly rendered as a local or targetless window.
+        Err(_) => return Err(WslPageError::Refused),
+        Ok(None) => return Ok(None),
     };
+    crate::wsl::validate_distro(&distro).map_err(|_| WslPageError::Refused)?;
     // Only URLs this host generated may start a distro server: without the
     // key, any web page could frame the fixed loopback port and open a folder.
     if crate::wsl::query_param(query, "wslKey").as_deref() != Some(manager.key()) {
@@ -451,6 +460,9 @@ pub(crate) async fn wsl_remote(
     }
     if let Some(folder) = &folder {
         crate::wsl::validate_linux_path(folder).map_err(|_| WslPageError::Refused)?;
+    }
+    if let Some(workspace) = &workspace {
+        crate::wsl::validate_linux_path(workspace).map_err(|_| WslPageError::Refused)?;
     }
     let endpoint = manager
         .ensure_session(&distro)
@@ -461,6 +473,7 @@ pub(crate) async fn wsl_remote(
         signing_key: endpoint.signing_key,
         distro: endpoint.distro,
         folder,
+        workspace,
     }))
 }
 

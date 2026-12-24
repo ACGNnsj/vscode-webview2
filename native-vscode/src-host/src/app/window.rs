@@ -200,7 +200,6 @@ impl App {
             || self.backend.connection_token.to_string(),
             |(distro, _)| self.backend.wsl.token_for(distro),
         );
-        let nav_wsl = wsl_page.is_some();
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
             .with_devtools(true)
@@ -233,16 +232,6 @@ impl App {
                     // Closing a page navigates it to about:blank. Every other
                     // foreign target (file:, data:, ...) must stay out.
                     return target == "about:blank";
-                }
-                // A WSL window keeps its remote target: the folder-switch URL
-                // carries no `wsl=` and would reload the page against the
-                // local backend, so it is refused until remote switching
-                // exists.
-                if nav_wsl
-                    && native_vscode_host::wsl::wsl_target(&target).is_none()
-                    && Self::switches_workspace(&target)
-                {
-                    return false;
                 }
                 // The host already pointed this window here; a reload is not
                 // another workspace switch.

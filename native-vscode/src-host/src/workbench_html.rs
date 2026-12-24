@@ -82,6 +82,8 @@ pub struct RemoteOverride {
     pub distro: String,
     /// Linux folder opened in the remote window.
     pub folder: Option<String>,
+    /// Linux `.code-workspace` file opened in the remote window.
+    pub workspace: Option<String>,
 }
 
 /// Configuration overrides shared by the proxied Workbench page and the one
@@ -132,7 +134,13 @@ pub fn configure(
         }
     }
     if let Some(remote) = remote {
-        if let Some(folder) = &remote.folder {
+        if let Some(workspace) = &remote.workspace {
+            config["workspaceUri"] = serde_json::json!({
+                "scheme": "vscode-remote",
+                "authority": remote.authority,
+                "path": workspace,
+            });
+        } else if let Some(folder) = &remote.folder {
             // The remote folder is already a Linux path: no drive-letter
             // normalization, and the authority is the proxy, not this host.
             config["folderUri"] = serde_json::json!({

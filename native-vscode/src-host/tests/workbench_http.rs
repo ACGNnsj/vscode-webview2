@@ -726,4 +726,21 @@ async fn wsl_page_requests_need_the_host_key() {
         .await
         .unwrap()
         .is_none());
+    // Even with a valid key, a malformed WSL parameter or relative Linux path
+    // must be refused rather than render a local window or start wsl.exe.
+    for query in [
+        format!("wsl=%FF&wslKey={}&wslFolder=%2Fhome", wsl.key()),
+        format!("wsl=Ubuntu-26.04&wslKey={}&wslFolder=%FF", wsl.key()),
+        format!("wsl=Ubuntu-26.04&wslKey={}&wslWorkspace=%ZZ", wsl.key()),
+        format!("wsl=Ubuntu-26.04&wslKey={}&wslFolder", wsl.key()),
+        format!(
+            "wsl=Ubuntu-26.04&wslKey={}&wslWorkspace=relative.code-workspace",
+            wsl.key()
+        ),
+    ] {
+        match workbench_http::wsl_remote(Some(&wsl), Some(&query)).await {
+            Err(workbench_http::WslPageError::Refused) => {}
+            other => panic!("expected a refusal for {query}: {other:?}"),
+        }
+    }
 }

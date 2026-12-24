@@ -301,7 +301,13 @@ impl ApplicationHandler<AppEvent> for App {
 mod tests {
     use super::*;
     use crate::app::{
-        allow_auxiliary_popup, grant_request_files, handoff::carry_window_target,
+        allow_auxiliary_popup,
+        cli_setup::wsl_workbench_workspace_url,
+        grant_request_files,
+        handoff::{
+            carry_window_target, translate_remote_open_url, translation_distro,
+            RemoteTranslationError,
+        },
         initial_window_size, parse_command, quote_arg,
     };
     use native_vscode_host::{launch::LaunchArgs, native_io::NativeIo};
@@ -339,6 +345,41 @@ mod tests {
             Some("Ubuntu"),
             "http://localhost:51789/"
         ));
+    }
+
+    #[test]
+    fn remote_translation_preserves_window_token_routing() {
+        let backend = "http://localhost:51789/";
+        let ubuntu =
+            "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=key&wslFolder=%2Fhome%2Fme%2FprojB";
+        assert!(App::reusable_for(Some("Ubuntu-26.04"), ubuntu));
+        assert!(!App::reusable_for(Some("Debian"), ubuntu));
+        assert!(!App::reusable_for(None, ubuntu));
+        assert!(!App::reusable_for(
+            Some("Ubuntu-26.04"),
+            "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fwork"
+        ));
+        let manager = native_vscode_host::wsl::WslManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let remote = cli::RemoteTarget::Wsl {
+            distro: "Ubuntu-26.04".into(),
+        };
+        let workspace = Path::new("/home/me/my project.code-workspace");
+        let signed = wsl_workbench_workspace_url(backend, &remote, workspace, &manager);
+        assert_eq!(
+            native_vscode_host::wsl::wsl_workspace_target(&signed),
+            Some((
+                "Ubuntu-26.04".into(),
+                Some("/home/me/my project.code-workspace".into())
+            ))
+        );
+        assert!(App::reusable_for(Some("Ubuntu-26.04"), &signed));
+        assert_eq!(App::recent_entry_for_url(&signed, backend), None);
     }
 
     #[test]
@@ -547,6 +588,143 @@ mod tests {
             App::folder_from_open_url(rooted, backend).ok().flatten(),
             Some(PathBuf::from("d:/work/app"))
         );
+    }
+
+    #[test]
+    fn remote_open_urls_extract_only_nonlocal_targets() {
+        let backend = "http://localhost:51789/";
+        let folder = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fme%2FprojB";
+        assert_eq!(
+            App::remote_open_url_target(folder, backend),
+            Ok(Some((
+                false,
+                "localhost:5290".into(),
+                "/home/me/projB".into()
+            )))
+        );
+        // The URI path is percent-encoded a second time inside the query.
+        let workspace = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fme%2Fmy%2520folder%2Fapp.code-workspace";
+        assert_eq!(
+            App::remote_open_url_target(workspace, backend),
+            Ok(Some((
+                true,
+                "localhost:5290".into(),
+                "/home/me/my folder/app.code-workspace".into()
+            )))
+        );
+        let local = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fwork%2Fapp";
+        assert_eq!(App::remote_open_url_target(local, backend), Ok(None));
+        assert_eq!(App::remote_open_url_target(backend, backend), Ok(None));
+        for malformed in [
+            "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290",
+            "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fa%254",
+            "http://localhost:51789/?folder=%",
+        ] {
+            assert_eq!(
+                App::remote_open_url_target(malformed, backend),
+                Err(()),
+                "expected malformed remote target: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_translation_requires_a_live_session_and_signed_source() {
+        let backend = "http://localhost:51789/";
+        let manager = native_vscode_host::wsl::WslManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let remote = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fme%2FprojB";
+        assert_eq!(
+            translate_remote_open_url(remote, backend, None, true, &manager),
+            Err(RemoteTranslationError::StaleAuthority)
+        );
+        assert_eq!(
+            translate_remote_open_url(remote, backend, Some("Ubuntu-26.04"), true, &manager),
+            Err(RemoteTranslationError::StaleAuthority)
+        );
+        assert_eq!(
+            translate_remote_open_url(remote, backend, Some("Ubuntu-26.04"), false, &manager),
+            Err(RemoteTranslationError::UnsignedSource)
+        );
+        // A bare rooted Linux path is only a Linux target in a host-signed
+        // WSL window; Windows drive paths stay local.
+        let linux = "http://localhost:51789/?folder=%2Fhome%2Fme%2FprojB";
+        assert_eq!(
+            translate_remote_open_url(linux, backend, Some("Ubuntu-26.04"), true, &manager),
+            Ok(Some((
+                false,
+                "Ubuntu-26.04".into(),
+                "/home/me/projB".into()
+            )))
+        );
+        assert_eq!(
+            translate_remote_open_url(linux, backend, Some("Ubuntu-26.04"), false, &manager),
+            Ok(None)
+        );
+        let windows = "http://localhost:51789/?folder=/d:/work/app";
+        assert_eq!(
+            translate_remote_open_url(windows, backend, Some("Ubuntu-26.04"), true, &manager),
+            Ok(None)
+        );
+        assert_eq!(
+            translate_remote_open_url(
+                "http://localhost:51789/?folder=%",
+                backend,
+                Some("Ubuntu-26.04"),
+                true,
+                &manager
+            ),
+            Err(RemoteTranslationError::Malformed)
+        );
+    }
+
+    #[test]
+    fn translation_distro_binds_wsl_source_to_its_live_distro() {
+        assert_eq!(
+            translation_distro(Some("Ubuntu-26.04"), true, Some("Ubuntu-26.04")),
+            Ok("Ubuntu-26.04".into())
+        );
+        assert_eq!(
+            translation_distro(Some("Ubuntu-26.04"), true, Some("Debian")),
+            Err(RemoteTranslationError::CrossDistro)
+        );
+        assert_eq!(
+            translation_distro(Some("Ubuntu-26.04"), true, None),
+            Err(RemoteTranslationError::StaleAuthority)
+        );
+        assert_eq!(
+            translation_distro(Some("Ubuntu-26.04"), false, Some("Ubuntu-26.04")),
+            Err(RemoteTranslationError::UnsignedSource)
+        );
+        // A local window may open any active WSL session, but not a dead port.
+        assert_eq!(
+            translation_distro(None, false, Some("Debian")),
+            Ok("Debian".into())
+        );
+        assert_eq!(
+            translation_distro(None, false, None),
+            Err(RemoteTranslationError::StaleAuthority)
+        );
+    }
+
+    #[test]
+    fn signed_wsl_folder_url_records_a_wsl_recent_entry() {
+        let backend = "http://localhost:51789/";
+        let signed =
+            "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=k&wslFolder=%2Fhome%2Fme%2FprojB";
+        assert_eq!(
+            App::recent_entry_for_url(signed, backend),
+            Some(native_vscode_host::workspace_state::RecentEntry::Wsl {
+                distro: "Ubuntu-26.04".into(),
+                path: "/home/me/projB".into(),
+            })
+        );
+        assert!(App::reusable_for(Some("Ubuntu-26.04"), signed));
     }
 
     #[test]

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Workbench `Open Folder` and `Open Recent` navigation in a WSL window now translates the distro's loopback proxy authority back into a host-signed WSL URL. Opening another folder in the same distro reloads that window, local and WSL recent entries from either side open in a new window of the correct kind, and a remote `.code-workspace` file renders through the same proxy. Switching to another WSL distro from inside a remote window is refused with a message; malformed `wsl`/`wslFolder`/`wslWorkspace` values are refused, and a proxy port left over from an earlier host run is reported as stale instead of opening an empty local window. A `beforeunload` veto during a switch keeps the same behavior as local folder switches and does not roll back the host's pending target.
+
 ## [0.4.0] - 2026-12-24
 
 ### Changed
