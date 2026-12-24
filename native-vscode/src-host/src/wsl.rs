@@ -112,23 +112,66 @@ pub fn validate_linux_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A parsed `wsl=` page target, including optional Linux folder and workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WslQuery {
+    pub distro: String,
+    pub folder: Option<String>,
+    pub workspace: Option<String>,
+}
+
+/// A WSL query parameter was present but malformed (bad percent-encoding or
+/// missing value).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MalformedWslQuery;
+
 /// The `wsl=` target carried by a Workbench query: the distro and the
 /// optional Linux folder (`wslFolder`, because the Workbench bootstrap owns
 /// the plain `folder` parameter and requires a full URI there).
 pub fn wsl_query(query: &str) -> Option<(String, Option<String>)> {
+    wsl_query_full(query)
+        .ok()
+        .flatten()
+        .map(|target| (target.distro, target.folder))
+}
+
+/// The `wsl=` target including an optional Linux `.code-workspace` file
+/// (`wslWorkspace`), which the Workbench sends with `?workspace=` instead of
+/// `?folder=`. `Ok(None)` means there are no WSL parameters at all; `Err`
+/// means a WSL parameter is malformed (including a key with no value), so the
+/// caller must refuse the page rather than render a targetless window.
+pub fn wsl_query_full(query: &str) -> Result<Option<WslQuery>, MalformedWslQuery> {
     let mut distro = None;
     let mut folder = None;
+    let mut workspace = None;
+    let mut has_wsl_param = false;
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
+            if matches!(pair, "wsl" | "wslFolder" | "wslWorkspace") {
+                return Err(MalformedWslQuery);
+            }
             continue;
         };
+        if !matches!(key, "wsl" | "wslFolder" | "wslWorkspace") {
+            continue;
+        }
+        has_wsl_param = true;
+        let decoded = percent_decode(value).ok_or(MalformedWslQuery)?;
         match key {
-            "wsl" if distro.is_none() => distro = percent_decode(value),
-            "wslFolder" if folder.is_none() => folder = percent_decode(value),
+            "wsl" if distro.is_none() => distro = Some(decoded),
+            "wslFolder" if folder.is_none() => folder = Some(decoded),
+            "wslWorkspace" if workspace.is_none() => workspace = Some(decoded),
             _ => {}
         }
     }
-    Some((distro?, folder))
+    if !has_wsl_param {
+        return Ok(None);
+    }
+    Ok(Some(WslQuery {
+        distro: distro.ok_or(MalformedWslQuery)?,
+        folder,
+        workspace,
+    }))
 }
 
 /// One percent-decoded query parameter (the first occurrence).
@@ -170,6 +213,15 @@ fn percent_decode(input: &str) -> Option<String> {
 pub fn wsl_target(url: &str) -> Option<(String, Option<String>)> {
     let query = url.split_once('?')?.1.split('#').next()?;
     wsl_query(query)
+}
+
+/// The `wsl=` workspace target of a full Workbench URL, if any.
+pub fn wsl_workspace_target(url: &str) -> Option<(String, Option<String>)> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    wsl_query_full(query)
+        .ok()
+        .flatten()
+        .map(|target| (target.distro, target.workspace))
 }
 
 /// Lists the installed WSL distributions (UTF-16LE by default, UTF-8 when
@@ -377,24 +429,46 @@ impl WslManager {
         drop(sessions);
     }
 
+    /// Resolves an active proxy authority (`localhost:<port>`) back to its
+    /// distro. The sessions lock only traverses the in-memory map and calls
+    /// non-blocking `try_wait`, so the UI thread can use it safely.
+    pub fn distro_for_authority(&self, authority: &str) -> Option<String> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dead = Vec::new();
+        let distro = sessions.iter().find_map(|(distro, session)| {
+            if !Self::session_alive(session) {
+                dead.push(distro.clone());
+                return None;
+            }
+            (session.endpoint.proxy_authority() == authority).then(|| distro.clone())
+        });
+        for distro in dead {
+            sessions.remove(&distro);
+        }
+        distro
+    }
+
     fn live_session(&self, distro: &str) -> Option<Arc<WslSession>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions.get(distro)?.clone();
         // A finished proxy task means the port is gone even if wsl.exe lives:
         // treat the session as dead so the next request restarts both.
-        let alive = !session.proxy_task.is_finished()
-            && session
-                .child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.try_wait().ok())
-                .is_some_and(|status| status.is_none());
-        if alive {
+        if Self::session_alive(&session) {
             Some(session)
         } else {
             sessions.remove(distro);
             None
         }
+    }
+
+    fn session_alive(session: &WslSession) -> bool {
+        !session.proxy_task.is_finished()
+            && session
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut child| child.try_wait().ok())
+                .is_some_and(|status| status.is_none())
     }
 }
 
@@ -749,7 +823,12 @@ fn hide_window_tokio(_cmd: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_wsl_output, validate_distro, validate_linux_path, wsl_query, wsl_target};
+    use super::{
+        decode_wsl_output, validate_distro, validate_linux_path, wsl_query, wsl_query_full,
+        wsl_target, wsl_workspace_target, MalformedWslQuery, WslEndpoint, WslManager, WslQuery,
+        WslSession,
+    };
+    use std::sync::Arc;
     use tokio::net::{TcpListener, TcpStream};
 
     #[test]
@@ -941,5 +1020,109 @@ mod tests {
             Some(("Ubuntu".to_owned(), Some("/home/u".to_owned())))
         );
         assert_eq!(wsl_target("http://localhost:51789/"), None);
+    }
+
+    #[test]
+    fn parses_wsl_workspace_targets_from_queries() {
+        assert_eq!(
+            wsl_query_full(
+                "wsl=Ubuntu&wslWorkspace=%2Fhome%2Fme%2Fmy%20app.code-workspace&wslKey=k"
+            ),
+            Ok(Some(WslQuery {
+                distro: "Ubuntu".to_owned(),
+                folder: None,
+                workspace: Some("/home/me/my app.code-workspace".to_owned()),
+            }))
+        );
+        for malformed in [
+            "wsl=Ubuntu&wslFolder=%FF",
+            "wsl=Ubuntu&wslWorkspace=%ZZ",
+            "wsl=Ubuntu&wslFolder",
+            "wslFolder=%2Fhome",
+        ] {
+            assert_eq!(
+                wsl_query_full(malformed),
+                Err(MalformedWslQuery),
+                "{malformed}"
+            );
+            assert_eq!(wsl_query(malformed), None, "{malformed}");
+        }
+        assert_eq!(wsl_query_full("folder=%2Ftmp"), Ok(None));
+        assert_eq!(
+            wsl_query("wsl=Ubuntu&wslWorkspace=%2Fhome%2Fme%2Fapp.code-workspace"),
+            Some(("Ubuntu".to_owned(), None))
+        );
+        assert_eq!(
+            wsl_workspace_target(
+                "http://localhost:51789/?wsl=Ubuntu&wslWorkspace=%2Fhome%2Fme%2Fapp.code-workspace"
+            ),
+            Some((
+                "Ubuntu".to_owned(),
+                Some("/home/me/app.code-workspace".to_owned())
+            ))
+        );
+        assert_eq!(wsl_workspace_target("http://localhost:51789/"), None);
+    }
+
+    #[test]
+    fn unknown_proxy_authority_has_no_distro() {
+        let endpoint = WslEndpoint {
+            distro: "Ubuntu".to_owned(),
+            proxy_port: 5290,
+            signing_key: "token".to_owned(),
+        };
+        assert_eq!(endpoint.proxy_authority(), "localhost:5290");
+        let manager = WslManager::new(
+            String::new(),
+            String::new(),
+            std::path::PathBuf::new(),
+            std::path::PathBuf::new(),
+            std::path::PathBuf::new(),
+        );
+        assert_eq!(manager.distro_for_authority("localhost:5290"), None);
+    }
+
+    #[test]
+    fn resolves_live_proxy_authority_to_its_distro() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let manager = WslManager::new(
+                    String::new(),
+                    String::new(),
+                    std::path::PathBuf::new(),
+                    std::path::PathBuf::new(),
+                    std::path::PathBuf::new(),
+                );
+                // A harmless supervised child keeps the synthetic session
+                // alive long enough to verify the authority lookup.
+                let mut cmd = tokio::process::Command::new("cmd.exe");
+                cmd.args(["/c", "ping", "-n", "30", "127.0.0.1"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                super::hide_window_tokio(&mut cmd);
+                let child = cmd.spawn().unwrap();
+                let session = Arc::new(WslSession {
+                    endpoint: WslEndpoint {
+                        distro: "Ubuntu-26.04".into(),
+                        proxy_port: 5290,
+                        signing_key: "token".into(),
+                    },
+                    child: std::sync::Mutex::new(child),
+                    proxy_task: tokio::spawn(async { std::future::pending::<()>().await }),
+                });
+                manager
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .insert("Ubuntu-26.04".into(), session);
+                assert_eq!(
+                    manager.distro_for_authority("localhost:5290"),
+                    Some("Ubuntu-26.04".into())
+                );
+                assert_eq!(manager.distro_for_authority("localhost:5291"), None);
+            });
     }
 }

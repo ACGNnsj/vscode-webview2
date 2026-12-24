@@ -2,7 +2,7 @@
 //! target a URL names, authorize its roots, and decide whether an existing
 //! window can show it or a new one is needed.
 
-use super::cli_setup::{record_recent, wsl_workbench_url};
+use super::cli_setup::{record_recent, wsl_workbench_url, wsl_workbench_workspace_url};
 use super::workers::queue_roots_update;
 use super::*;
 use native_vscode_host::launch::{self as cli};
@@ -150,6 +150,67 @@ impl App {
         url: String,
         reuse: bool,
     ) {
+        // VS Code Web drops `wsl=` and `wslKey=` when the Workbench opens a
+        // folder or workspace from a remote window: it navigates to
+        // `?folder=vscode-remote://localhost:<proxy_port>/<linux_path>` using
+        // the remote authority this host put in the page configuration.
+        // Translate a host-signed window's proxy authority back into a signed
+        // WSL URL before routing. A WSL source may only switch within its own
+        // live distro, so a reused proxy port can never open its Linux path in
+        // another distro; a local source may open any currently live session.
+        let source = self.pages.get(&id);
+        let source_wsl = source.and_then(|page| page.wsl.clone());
+        let source_signed = source
+            .and_then(|page| {
+                let current = page
+                    .current_url
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let query = current.split_once('?')?.1.split('#').next()?;
+                native_vscode_host::wsl::query_param(query, "wslKey")
+            })
+            .as_deref()
+            == Some(self.backend.wsl.key());
+        let url = match translate_remote_open_url(
+            &url,
+            &self.backend.url,
+            source_wsl.as_deref(),
+            source_signed,
+            &self.backend.wsl,
+        ) {
+            Ok(Some((is_workspace, distro, linux_path))) => {
+                let remote = cli::RemoteTarget::Wsl { distro };
+                let path = Path::new(&linux_path);
+                if is_workspace {
+                    wsl_workbench_workspace_url(&self.backend.url, &remote, path, &self.backend.wsl)
+                } else {
+                    wsl_workbench_url(&self.backend.url, &remote, Some(path), &self.backend.wsl)
+                }
+            }
+            Ok(None) => url,
+            Err(RemoteTranslationError::Malformed) => {
+                Self::report_missing_folder(Path::new(""));
+                return;
+            }
+            Err(RemoteTranslationError::StaleAuthority) => {
+                Self::show_message(
+                    "Open Folder",
+                    "This remote workspace belongs to an earlier session. Reopen it from Open Folder in WSL or the taskbar Jump List.",
+                );
+                return;
+            }
+            Err(RemoteTranslationError::CrossDistro) => {
+                Self::show_message(
+                    "Open Folder",
+                    "Open folders in another WSL distribution from the taskbar Jump List or the command line.",
+                );
+                return;
+            }
+            Err(RemoteTranslationError::UnsignedSource) => {
+                Self::report_missing_folder(Path::new(""));
+                return;
+            }
+        };
         if let Some(folder) = Self::missing_target(&url, &self.backend.url) {
             Self::report_missing_folder(&folder);
             return;
@@ -305,6 +366,48 @@ impl App {
         };
         Self::show_message("Open Folder", &message);
     }
+    /// Extracts a remote `vscode-remote://<host>/<path>` target from `?folder=`
+    /// or `?workspace=` when `<host>` is not this local host's authority.
+    /// Returns `Err(())` for malformed percent-encoding or a missing URI path.
+    /// `Ok(None)` means the URL is local or names no folder/workspace.
+    pub(crate) fn remote_open_url_target(
+        url: &str,
+        backend_url: &str,
+    ) -> Result<Option<(bool, String, String)>, ()> {
+        let local_authority = backend_url
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let Some(query) = url
+            .split_once('?')
+            .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        else {
+            return Ok(None);
+        };
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if key != "folder" && key != "workspace" {
+                continue;
+            }
+            let decoded = Self::percent_decode(value).ok_or(())?;
+            let Some(("vscode-remote", rest)) = decoded.split_once("://") else {
+                continue;
+            };
+            let (host, raw_path) = rest.split_once('/').ok_or(())?;
+            if host == local_authority {
+                continue;
+            }
+            let decoded_path = Self::percent_decode(raw_path).ok_or(())?;
+            let linux_path = if decoded_path.starts_with('/') {
+                decoded_path
+            } else {
+                format!("/{decoded_path}")
+            };
+            return Ok(Some((key == "workspace", host.to_owned(), linux_path)));
+        }
+        Ok(None)
+    }
     /// The target a window URL opens: `(is_workspace, path)`. Folder and
     /// workspace URLs carry it percent-encoded in the query, plain window
     /// URLs carry none. `Err(())` means a `folder=`/`workspace=` key is
@@ -427,6 +530,14 @@ impl App {
         backend_url: &str,
     ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
         if let Some((distro, folder)) = native_vscode_host::wsl::wsl_target(url) {
+            // A remote `.code-workspace` file has no CLI/Jump List entry yet;
+            // recording its file path as a folder would reopen it as one.
+            if native_vscode_host::wsl::wsl_workspace_target(url)
+                .and_then(|(_, workspace)| workspace)
+                .is_some()
+            {
+                return None;
+            }
             return folder.map(
                 |path| native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path },
             );
@@ -482,6 +593,109 @@ impl App {
         }
     }
 }
+/// Why a Workbench folder/workspace URL could not be translated to a signed
+/// WSL target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteTranslationError {
+    Malformed,
+    UnsignedSource,
+    StaleAuthority,
+    CrossDistro,
+}
+
+/// Folder/workspace URLs in a WSL window sometimes carry a bare rooted Linux
+/// path instead of a full `vscode-remote://` URI. Only a host-signed WSL
+/// window may interpret those as Linux paths; Windows drive paths are left to
+/// the local handler.
+fn bare_linux_open_url_target(url: &str) -> Result<Option<(bool, String)>, ()> {
+    let Some(query) = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+    else {
+        return Ok(None);
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "folder" && key != "workspace" {
+            continue;
+        }
+        let decoded = App::percent_decode(value).ok_or(())?;
+        let bytes = decoded.as_bytes();
+        if !decoded.starts_with('/')
+            || decoded.starts_with("//")
+            || (bytes.get(1).is_some_and(u8::is_ascii_alphabetic) && bytes.get(2) == Some(&b':'))
+        {
+            continue;
+        }
+        return Ok(Some((key == "workspace", decoded)));
+    }
+    Ok(None)
+}
+
+/// Resolves which distro may open a remote proxy URL. A signed WSL source may
+/// only switch within its own live distro; a local source may open any active
+/// session. An unknown authority is stale, and a different active distro is a
+/// refused cross-distro switch (the proxy port may have been reused).
+pub(crate) fn translation_distro(
+    source_wsl: Option<&str>,
+    source_signed: bool,
+    active_distro: Option<&str>,
+) -> Result<String, RemoteTranslationError> {
+    if let Some(source_distro) = source_wsl {
+        if !source_signed {
+            return Err(RemoteTranslationError::UnsignedSource);
+        }
+        match active_distro {
+            Some(active) if active == source_distro => Ok(source_distro.to_owned()),
+            Some(_) => Err(RemoteTranslationError::CrossDistro),
+            None => Err(RemoteTranslationError::StaleAuthority),
+        }
+    } else {
+        active_distro
+            .map(ToOwned::to_owned)
+            .ok_or(RemoteTranslationError::StaleAuthority)
+    }
+}
+
+/// Translates a Workbench `?folder=`/`?workspace=` navigation to a host-signed
+/// WSL URL when the target belongs to the source window's signed remote
+/// session or to an active local-session proxy. Returns `(is_workspace, distro,
+/// linux_path)`. A WSL source may only switch within its own live distro: an
+/// ephemeral proxy port can be reused by another distro after restart, so
+/// binding the target to the source's distro prevents opening Ubuntu's Linux
+/// path in Debian.
+pub(crate) fn translate_remote_open_url(
+    url: &str,
+    backend_url: &str,
+    source_wsl: Option<&str>,
+    source_signed: bool,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> Result<Option<(bool, String, String)>, RemoteTranslationError> {
+    let remote = App::remote_open_url_target(url, backend_url)
+        .map_err(|_| RemoteTranslationError::Malformed)?;
+    if let Some((is_workspace, authority, linux_path)) = remote {
+        let active_distro = wsl.distro_for_authority(&authority);
+        let distro = translation_distro(source_wsl, source_signed, active_distro.as_deref())?;
+        if native_vscode_host::wsl::validate_linux_path(&linux_path).is_err() {
+            return Err(RemoteTranslationError::Malformed);
+        }
+        return Ok(Some((is_workspace, distro, linux_path)));
+    }
+    if let (Some(source_distro), true) = (source_wsl, source_signed) {
+        if let Some((is_workspace, linux_path)) =
+            bare_linux_open_url_target(url).map_err(|_| RemoteTranslationError::Malformed)?
+        {
+            if native_vscode_host::wsl::validate_linux_path(&linux_path).is_err() {
+                return Err(RemoteTranslationError::Malformed);
+            }
+            return Ok(Some((is_workspace, source_distro.to_owned(), linux_path)));
+        }
+    }
+    Ok(None)
+}
+
 /// Keeps the workspace a window already shows when `incoming` names none:
 /// a relaunch that only carries files, a goto/diff position, a profile or no
 /// arguments opens them inside that workspace instead of reloading the window

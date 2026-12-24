@@ -44,8 +44,9 @@ impl App {
         options: serde_json::Value,
     ) {
         // `Open Folder in WSL` already picked the distro and the Linux folder
-        // in the Workbench, so no Windows dialog runs: the request only names
-        // the remote target for a new window.
+        // in the Workbench, so no Windows dialog runs: the signed URL reuses
+        // the window when it belongs to the same distro and opens a new one
+        // when switching distro or leaving a local window.
         if let (Some(distro), Some(folder)) =
             (options["wslDistro"].as_str(), options["wslFolder"].as_str())
         {
@@ -66,7 +67,7 @@ impl App {
                 Some(Path::new(folder)),
                 &self.backend.wsl,
             );
-            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, false)) {
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
                 eprintln!("queue WSL window: {error}");
             }
             return;

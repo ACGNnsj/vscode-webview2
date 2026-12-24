@@ -183,6 +183,7 @@ fn a_remote_override_owns_the_remote_connection() {
         signing_key: "token-1".into(),
         distro: "Ubuntu-26.04".into(),
         folder: Some("/home/me/app".into()),
+        workspace: None,
     };
     let mut config = serde_json::json!({});
     workbench_html::configure(
@@ -204,4 +205,32 @@ fn a_remote_override_owns_the_remote_connection() {
     // The local Windows workspace must not leak into a remote window.
     assert!(config.get("workspaceUri").is_none());
     assert_ne!(config["folderUri"]["path"], "/d:/local");
+}
+
+#[test]
+fn a_remote_workspace_override_owns_the_remote_connection() {
+    let remote = workbench_html::RemoteOverride {
+        authority: "localhost:4321".into(),
+        signing_key: "token-1".into(),
+        distro: "Ubuntu-26.04".into(),
+        folder: None,
+        workspace: Some("/home/me/app.code-workspace".into()),
+    };
+    let mut config = serde_json::json!({});
+    workbench_html::configure(
+        &mut config,
+        "localhost:1234",
+        None,
+        Some("/d:/local"),
+        None,
+        Some(&remote),
+    );
+    assert_eq!(config["remoteAuthority"], "localhost:4321");
+    assert_eq!(config["connectionToken"], "token-1");
+    assert_eq!(config["workspaceUri"]["authority"], "localhost:4321");
+    assert_eq!(
+        config["workspaceUri"]["path"],
+        "/home/me/app.code-workspace"
+    );
+    assert!(config.get("folderUri").is_none());
 }

@@ -452,6 +452,24 @@ pub(crate) fn wsl_workbench_url(
     folder: Option<&Path>,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
+    wsl_workbench_target_url(backend, remote, folder, None, wsl)
+}
+/// The Workbench URL for a WSL `.code-workspace` file.
+pub(crate) fn wsl_workbench_workspace_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    workspace: &Path,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    wsl_workbench_target_url(backend, remote, None, Some(workspace), wsl)
+}
+fn wsl_workbench_target_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    folder: Option<&Path>,
+    workspace: Option<&Path>,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
     let cli::RemoteTarget::Wsl { distro } = remote;
     let mut url = format!(
         "{backend}?wsl={}&wslKey={}",
@@ -462,6 +480,11 @@ pub(crate) fn wsl_workbench_url(
         url.push_str(&format!(
             "&wslFolder={}",
             cli::url_encode(&folder.to_string_lossy())
+        ));
+    } else if let Some(workspace) = workspace {
+        url.push_str(&format!(
+            "&wslWorkspace={}",
+            cli::url_encode(&workspace.to_string_lossy())
         ));
     }
     url
