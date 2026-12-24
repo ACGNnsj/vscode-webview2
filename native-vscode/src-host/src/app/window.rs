@@ -132,6 +132,9 @@ impl App {
         }
     }
     pub(crate) fn on_restore_settled(&mut self) {
+        if !self.restoring_session {
+            return;
+        }
         // Bounded fallback for a restored page that never reports PageReady.
         self.restoring_session = false;
         self.restore_ready_remaining = 0;
