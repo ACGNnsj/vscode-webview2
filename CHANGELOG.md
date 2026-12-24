@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Multi-window session restore: a separate `session-state.json` snapshot records every window's target (local folder, local workspace, WSL folder/workspace or empty), geometry and active flag. A cold start with no explicit folder/workspace restores those windows in order with the active window last, skips entries whose folder disappeared, attaches CLI file/goto/diff payloads to the restored active window, and falls back to the existing single-window chain when nothing valid remains. Geometry writes are deferred to blur, explicit window closes remove only that window from the snapshot, and `Restart to Update` freezes the full snapshot before closing windows.
+- Multi-window session restore: a separate `session-state.json` snapshot records every window's target (local folder, local workspace, WSL folder/workspace or empty), geometry and active flag. A cold start with no explicit folder/workspace restores those windows in order with the active window last, skips entries whose folder disappeared, attaches CLI file/goto/diff payloads to the restored active window (or the last remaining window if that entry was stale), and falls back to the existing single-window chain when nothing valid remains. Geometry writes are deferred to blur, explicit window closes remove only that window from the snapshot, and `Restart to Update` freezes the full snapshot before closing windows.
 
 ### Fixed
 

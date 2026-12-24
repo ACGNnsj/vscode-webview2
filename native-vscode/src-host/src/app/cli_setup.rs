@@ -406,7 +406,8 @@ pub(crate) fn should_restore_session(req: &cli::OpenRequest) -> bool {
 /// Turns a saved session snapshot into cold-start windows, skipping entries
 /// whose local target disappeared or whose WSL fields are invalid. If the
 /// command line carried file/goto/diff arguments without a workspace, their
-/// payload attaches to the last (formerly active) window only.
+/// payload attaches to the entry marked active in the snapshot, or to the
+/// last valid window when that active entry was skipped.
 pub(crate) fn resolve_session_windows(
     req: &cli::OpenRequest,
     backend_url: &str,
@@ -416,7 +417,10 @@ pub(crate) fn resolve_session_windows(
     register_external: impl Fn(&Path, &str),
 ) -> Vec<InitialWindow> {
     let mut resolved = Vec::new();
+    let mut active_index = None;
     for entry in windows {
+        let was_active = entry.active;
+        let geometry = entry.geometry;
         let url = match entry.target {
             session_state::SessionTarget::LocalFolder { path } => {
                 if !path.is_dir() || path.to_string_lossy().starts_with(r"\\") {
@@ -456,14 +460,18 @@ pub(crate) fn resolve_session_windows(
             }
             session_state::SessionTarget::Empty => backend_url.to_owned(),
         };
+        if was_active {
+            active_index = Some(resolved.len());
+        }
         resolved.push(InitialWindow {
             url,
-            geometry: Some(entry.geometry),
+            geometry: Some(geometry),
         });
     }
-    if let Some(last) = resolved.last_mut() {
-        if let Some(payload) = cli::launch_payload(authority, req) {
-            last.url = cli::with_payload(&last.url, Some(&payload));
+    if let Some(payload) = cli::launch_payload(authority, req) {
+        let index = active_index.or_else(|| resolved.len().checked_sub(1));
+        if let Some(window) = index.and_then(|index| resolved.get_mut(index)) {
+            window.url = cli::with_payload(&window.url, Some(&payload));
         }
     }
     resolved

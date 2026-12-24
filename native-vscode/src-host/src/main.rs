@@ -1178,4 +1178,62 @@ mod tests {
         assert!(!should_restore_session(&cli::OpenRequest::default()));
         std::env::remove_var("VSCODE_WORKSPACE");
     }
+
+    #[test]
+    fn session_payload_targets_active_entry_and_falls_back_when_active_is_stale() {
+        let dir = std::env::temp_dir().join(format!("nv-session-payload-{}", std::process::id()));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let gone = dir.join("gone");
+        let manager = native_vscode_host::wsl::WslManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let req = cli::OpenRequest {
+            goto: Some("d:/work/a.rs:12".into()),
+            ..cli::OpenRequest::default()
+        };
+        let backend = "http://localhost:51789/";
+        let authority = "localhost:51789";
+        let entry =
+            |path: PathBuf, active| snapshot_window(SessionTarget::LocalFolder { path }, 0, active);
+        // Active entry in the middle must receive the payload, not the last one.
+        let resolved = resolve_session_windows(
+            &req,
+            backend,
+            authority,
+            &manager,
+            vec![
+                entry(a.clone(), false),
+                entry(b.clone(), true),
+                entry(gone.clone(), false),
+            ],
+            |_, _| {},
+        );
+        assert_eq!(resolved.len(), 2);
+        assert!(!resolved[0].url.contains("payload="));
+        assert!(resolved[1].url.contains("payload="));
+        // If the active entry was dropped, fall back to the last valid window.
+        let resolved = resolve_session_windows(
+            &req,
+            backend,
+            authority,
+            &manager,
+            vec![
+                entry(a.clone(), false),
+                entry(b.clone(), false),
+                entry(gone, true),
+            ],
+            |_, _| {},
+        );
+        assert_eq!(resolved.len(), 2);
+        assert!(!resolved[0].url.contains("payload="));
+        assert!(resolved[1].url.contains("payload="));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
