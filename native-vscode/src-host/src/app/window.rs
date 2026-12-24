@@ -131,6 +131,12 @@ impl App {
             }
         }
     }
+    pub(crate) fn on_restore_settled(&mut self) {
+        // Bounded fallback for a restored page that never reports PageReady.
+        self.restoring_session = false;
+        self.restore_ready_remaining = 0;
+        self.save_session();
+    }
     pub(crate) fn on_close_cancelled(&mut self, id: WindowId) {
         if let Some(page) = self.pages.get_mut(&id) {
             // The vetoed navigation is gone; a confirmed close starts over.
@@ -199,7 +205,6 @@ impl App {
             }
         };
         let id = window.id();
-        self.last_opened_window = Some(id);
         // Capture the normal rectangle before maximizing; winit reports the maximized
         // rectangle through inner_size() once the state change settles.
         let geometry = WindowGeometry {
@@ -491,6 +496,7 @@ impl App {
             }
         };
         self.active_window = Some(id);
+        self.last_opened_window = Some(id);
         self.pages.insert(
             id,
             Page {

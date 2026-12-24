@@ -262,6 +262,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+/// Extracts the already percent-encoded `payload=` value from a Workbench URL.
 fn payload_from_url(url: &str) -> Option<String> {
     let (_, query) = url.split_once('?')?;
     let query = query.split('#').next().unwrap_or(query);
@@ -270,6 +271,19 @@ fn payload_from_url(url: &str) -> Option<String> {
         .find_map(|pair| pair.strip_prefix("payload="))
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Appends an already encoded payload without encoding it a second time.
+fn append_encoded_payload(url: &str, encoded: &str) -> String {
+    let (head, fragment) = match url.split_once('#') {
+        Some((head, fragment)) => (head, format!("#{fragment}")),
+        None => (url, String::new()),
+    };
+    if head.contains('?') {
+        format!("{head}&payload={encoded}{fragment}")
+    } else {
+        format!("{head}?payload={encoded}{fragment}")
+    }
 }
 
 impl ApplicationHandler<AppEvent> for App {
@@ -301,6 +315,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.on_page_ready(id);
                 self.on_restore_ready();
             }
+            AppEvent::RestoreSettled => self.on_restore_settled(),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),
         }
@@ -343,25 +358,31 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
                 let mut reattached = false;
-                if let Some(payload) = failed_payload {
-                    if let Some(id) = self.last_opened_window {
-                        if let Some(page) = self.pages.get_mut(&id) {
-                            let current = page
+                let target = self
+                    .active_window
+                    .filter(|id| self.pages.contains_key(id))
+                    .or_else(|| {
+                        self.last_opened_window
+                            .filter(|id| self.pages.contains_key(id))
+                    })
+                    .or_else(|| self.pages.keys().copied().next());
+                if let (Some(payload), Some(id)) = (failed_payload, target) {
+                    if let Some(page) = self.pages.get_mut(&id) {
+                        let current = page
+                            .current_url
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clone();
+                        if !current.contains("payload=") {
+                            let url = append_encoded_payload(&current, &payload);
+                            *page
                                 .current_url
                                 .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .clone();
-                            if !current.contains("payload=") {
-                                let url = cli::with_payload(&current, Some(&payload));
-                                *page
-                                    .current_url
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner()) = url.clone();
-                                if let Err(error) = page.webview.load_url(&url) {
-                                    eprintln!("reattach launch payload: {error}");
-                                } else {
-                                    reattached = true;
-                                }
+                                .unwrap_or_else(|error| error.into_inner()) = url.clone();
+                            if let Err(error) = page.webview.load_url(&url) {
+                                eprintln!("reattach launch payload: {error}");
+                            } else {
+                                reattached = true;
                             }
                         }
                     }
@@ -369,8 +390,14 @@ impl ApplicationHandler<AppEvent> for App {
                 // Synthetic WebView2 focus events from window creation are
                 // ignored until every restored page reports PageReady, or until
                 // real user input, a close, or an update restart ends the quiet
-                // period early. No fixed timer: slow cold starts stay protected.
+                // period early. A 30s fallback prevents a stalled page from
+                // holding the gate forever.
                 self.restore_ready_remaining = self.pages.len() + usize::from(reattached);
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let _ = events.send_event(AppEvent::RestoreSettled);
+                });
             } else {
                 let url = windows
                     .into_iter()
@@ -1282,5 +1309,20 @@ mod tests {
         assert!(!resolved[0].url.contains("payload="));
         assert!(resolved[1].url.contains("payload="));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reattached_payload_preserves_existing_encoding() {
+        let encoded = "%5B%5B%22openFile%22%2C%22vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fa%20b.txt%22%5D%5D";
+        let failed = format!(
+            "http://localhost:51789/?wsl=Ubuntu&wslKey=k&wslFolder=%2Fhome&payload={encoded}#frag"
+        );
+        let payload = payload_from_url(&failed).unwrap();
+        assert_eq!(payload, encoded);
+        let target =
+            "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp";
+        let reattached = append_encoded_payload(target, &payload);
+        assert_eq!(reattached, format!("{target}&payload={encoded}"));
+        assert!(!reattached.contains("%255B"));
     }
 }
