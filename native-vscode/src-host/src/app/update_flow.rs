@@ -210,6 +210,7 @@ impl App {
                 // Freeze the full multi-window snapshot before closing any
                 // window; on_closed_page must not erode it one window at a time.
                 self.restoring_session = false;
+                self.restore_ready_remaining = 0;
                 self.save_session();
                 self.pending_apply = Some(plan);
                 let ids: Vec<WindowId> = self.pages.keys().copied().collect();

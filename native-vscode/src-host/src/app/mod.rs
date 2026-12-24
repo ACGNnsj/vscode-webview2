@@ -184,8 +184,6 @@ pub(crate) enum AppEvent {
     /// The downloaded update finished staging, or failed with a reason.
     UpdateStaged(Result<PathBuf, String>),
     PageReady(WindowId),
-    /// Ends the brief synthetic-focus quiet period after session restore.
-    RestoreSettled,
 }
 pub(crate) struct App {
     pub(crate) pages: HashMap<WindowId, Page>,
@@ -204,6 +202,8 @@ pub(crate) struct App {
     pub(crate) initial_windows: Vec<InitialWindow>,
     /// Suppresses per-window snapshot writes during the synchronous restore loop.
     pub(crate) restoring_session: bool,
+    /// Number of restored pages still awaiting PageReady before focus is trusted.
+    pub(crate) restore_ready_remaining: usize,
     /// Geometry changed since the last session snapshot; saved on blur.
     pub(crate) geometry_dirty: bool,
     pub(crate) active_window: Option<WindowId>,

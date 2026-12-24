@@ -122,18 +122,37 @@ mod tests {
         }
     }
 
-    fn vendor() -> PathBuf {
+    struct EnvGuard(Option<std::ffi::OsString>);
+
+    impl EnvGuard {
+        fn set(root: &Path) -> Self {
+            let previous = std::env::var_os("VSCODE_DATA");
+            std::env::set_var("VSCODE_DATA", root);
+            Self(previous)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("VSCODE_DATA", value),
+                None => std::env::remove_var("VSCODE_DATA"),
+            }
+        }
+    }
+
+    /// Isolates both the vendor path and VSCODE_DATA under one parent, so an
+    /// inherited VSCODE_DATA can never redirect a test onto real user state.
+    fn test_env() -> (PathBuf, EnvGuard) {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // data_root::default_root(vendor) uses vendor.parent()/.srv-data, so
-        // each test needs its own parent directory, not just its own vendor dir.
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
             .join(format!("nv-session-state-{}-{id}", std::process::id()));
         let vendor = base.join("vendor");
-        std::fs::create_dir_all(&vendor).unwrap();
-        std::fs::create_dir_all(data_root::state(&vendor)).unwrap();
-        vendor
+        std::fs::create_dir_all(base.join("rust-host")).unwrap();
+        let env = EnvGuard::set(&base);
+        (vendor, env)
     }
 
     fn cleanup(vendor: &Path) {
@@ -180,7 +199,7 @@ mod tests {
             ),
             window(SessionTarget::Empty, 400, true),
         ];
-        let base = vendor();
+        let (base, _env) = test_env();
         save(&base, &windows);
         assert_eq!(load(&base), windows);
         cleanup(&base);
@@ -189,7 +208,7 @@ mod tests {
     #[test]
     fn tolerates_missing_corrupt_and_unknown_version_files() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let base = vendor();
+        let (base, _env) = test_env();
         assert_eq!(load(&base), Vec::<SessionWindow>::new());
         std::fs::write(path(&base), "{broken").unwrap();
         assert_eq!(load(&base), Vec::<SessionWindow>::new());
@@ -201,7 +220,7 @@ mod tests {
     #[test]
     fn skips_bad_entries_and_caps_window_count() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let base = vendor();
+        let (base, _env) = test_env();
         let good = window(SessionTarget::Empty, 7, false);
         let mut too_many = vec![good.clone(); crate::bridge::MAX_WINDOWS + 4];
         too_many.insert(

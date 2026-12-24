@@ -223,6 +223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         events: event_loop.create_proxy(),
         initial_windows,
         restoring_session: false,
+        restore_ready_remaining: 0,
         geometry_dirty: false,
         active_window: None,
         update: initial_pending.as_ref().map(|pending| Update {
@@ -261,6 +262,16 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+fn payload_from_url(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("payload="))
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
@@ -286,8 +297,10 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Update(update) => self.on_update(update),
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
             AppEvent::UpdateStaged(result) => self.on_update_staged(result),
-            AppEvent::PageReady(id) => self.on_page_ready(id),
-            AppEvent::RestoreSettled => self.on_restore_settled(),
+            AppEvent::PageReady(id) => {
+                self.on_page_ready(id);
+                self.on_restore_ready();
+            }
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),
         }
@@ -302,9 +315,13 @@ impl ApplicationHandler<AppEvent> for App {
                 // Open in snapshot order (active last so it lands on top).
                 // A single broken entry must not stop the other windows.
                 self.restoring_session = true;
+                let mut failed_payload = None;
                 for window in &windows {
                     if !self.open_new_with_geometry(event_loop, &window.url, window.geometry) {
                         eprintln!("restore window failed: {}", window.url);
+                        if let Some(payload) = payload_from_url(&window.url) {
+                            failed_payload = Some(payload);
+                        }
                     }
                 }
                 if self.pages.is_empty() {
@@ -325,14 +342,35 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                 }
+                let mut reattached = false;
+                if let Some(payload) = failed_payload {
+                    if let Some(id) = self.last_opened_window {
+                        if let Some(page) = self.pages.get_mut(&id) {
+                            let current = page
+                                .current_url
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .clone();
+                            if !current.contains("payload=") {
+                                let url = cli::with_payload(&current, Some(&payload));
+                                *page
+                                    .current_url
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner()) = url.clone();
+                                if let Err(error) = page.webview.load_url(&url) {
+                                    eprintln!("reattach launch payload: {error}");
+                                } else {
+                                    reattached = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 // Synthetic WebView2 focus events from window creation are
-                // ignored until RestoreSettled, or until real user input, a
-                // close, or an update restart ends the quiet period early.
-                let events = self.events.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(3));
-                    let _ = events.send_event(AppEvent::RestoreSettled);
-                });
+                // ignored until every restored page reports PageReady, or until
+                // real user input, a close, or an update restart ends the quiet
+                // period early. No fixed timer: slow cold starts stay protected.
+                self.restore_ready_remaining = self.pages.len() + usize::from(reattached);
             } else {
                 let url = windows
                     .into_iter()
@@ -361,6 +399,7 @@ impl ApplicationHandler<AppEvent> for App {
             )
         {
             self.restoring_session = false;
+            self.restore_ready_remaining = 0;
             self.active_window = Some(id);
             self.save_session();
         }

@@ -80,6 +80,7 @@ impl App {
             // A close is always an explicit user action; end the synthetic
             // focus quiet period so the resulting snapshot is persisted.
             self.restoring_session = false;
+            self.restore_ready_remaining = 0;
             // Pick the successor before snapshotting when other windows
             // remain, so a saved window is marked active rather than the one
             // being closed. For the final window keep active=true in the
@@ -121,10 +122,14 @@ impl App {
             event_loop.exit();
         }
     }
-    pub(crate) fn on_restore_settled(&mut self) {
-        self.restoring_session = false;
-        // Flush entries that were skipped because they no longer exist.
-        self.save_session();
+    pub(crate) fn on_restore_ready(&mut self) {
+        if self.restoring_session {
+            self.restore_ready_remaining = self.restore_ready_remaining.saturating_sub(1);
+            if self.restore_ready_remaining == 0 {
+                self.restoring_session = false;
+                self.save_session();
+            }
+        }
     }
     pub(crate) fn on_close_cancelled(&mut self, id: WindowId) {
         if let Some(page) = self.pages.get_mut(&id) {
@@ -516,7 +521,7 @@ impl App {
     /// Persists the live window list, with the active window last so it sits on
     /// top when restored in order.
     pub(crate) fn save_session(&mut self) {
-        if self.restoring_session {
+        if self.restoring_session || self.pending_apply.is_some() {
             return;
         }
         let mut windows: Vec<session_state::SessionWindow> = self
