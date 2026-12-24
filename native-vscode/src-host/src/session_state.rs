@@ -127,8 +127,9 @@ mod tests {
         let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // data_root::default_root(vendor) uses vendor.parent()/.srv-data, so
         // each test needs its own parent directory, not just its own vendor dir.
-        let base =
-            std::env::temp_dir().join(format!("nv-session-state-{}-{id}", std::process::id()));
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nv-session-state-{}-{id}", std::process::id()));
         let vendor = base.join("vendor");
         std::fs::create_dir_all(&vendor).unwrap();
         std::fs::create_dir_all(data_root::state(&vendor)).unwrap();

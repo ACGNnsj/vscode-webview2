@@ -379,7 +379,9 @@ impl ApplicationHandler<AppEvent> for App {
                 // WebView2 can emit synthetic Focused(true) for a window that
                 // is not actually in the foreground during creation. Only the
                 // real foreground window becomes active.
-                let foreground = unsafe { GetForegroundWindow().0 as isize };
+                // SAFETY: GetForegroundWindow is a read-only Win32 query with
+                // no pointer arguments or preconditions.
+                let foreground = unsafe { GetForegroundWindow().0 as isize }; // NOSONAR
                 let hwnd = self
                     .pages
                     .get(&id)
@@ -962,7 +964,9 @@ mod tests {
 
     #[test]
     fn resolve_session_windows_skips_bad_targets_and_payload_lands_on_last() {
-        let dir = std::env::temp_dir().join(format!("nv-session-resolve-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nv-session-resolve-{}", std::process::id()));
         let existing = dir.join("existing");
         std::fs::create_dir_all(&existing).unwrap();
         let workspace = dir.join("test.code-workspace");
@@ -1181,7 +1185,9 @@ mod tests {
 
     #[test]
     fn session_payload_targets_active_entry_and_falls_back_when_active_is_stale() {
-        let dir = std::env::temp_dir().join(format!("nv-session-payload-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nv-session-payload-{}", std::process::id()));
         let a = dir.join("a");
         let b = dir.join("b");
         std::fs::create_dir_all(&a).unwrap();
