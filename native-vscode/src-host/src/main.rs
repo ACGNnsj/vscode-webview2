@@ -4,15 +4,17 @@ mod app;
 use app::{
     cli_setup::{
         grant_request_files, handoff_to_running, initial_workbench_url, launch_request,
-        record_recent, register_vscode_protocol, report_startup_error, resolve_workspace_target,
-        restore_recent_workspace, run_shell_registration, spawn_control_listener, DATA_ROOT_ENV,
+        record_recent, register_vscode_protocol, report_startup_error, resolve_session_windows,
+        resolve_workspace_target, restore_recent_workspace, run_shell_registration,
+        should_restore_session, spawn_control_listener, DATA_ROOT_ENV,
     },
     update_flow::{apply_update_request, spawn_update_check},
-    App, AppEvent, Chrome,
+    App, AppEvent, Chrome, InitialWindow,
 };
 use native_vscode_host::{
     desktop::{default_reference, install_root, perf_init, perf_mark, runtime_root, Desktop},
     launch::{self as cli},
+    session_state,
     update::Update,
     window_state,
 };
@@ -82,11 +84,11 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if handoff_to_running(&data_root, &vendor, &req) {
         return Ok(());
     }
-    // Only a cold start reopens the saved workspace file as a workspace:
-    // a request handed to a running window keeps that window's shown
-    // workspace, so the saved one must not enter the handoff URL.
-    // Recent Windows workspaces never reopen a remote request.
-    if req.remote.is_none() {
+    // Only a cold start with no explicit target restores the multi-window
+    // session (or the single saved workspace file as fallback). A request
+    // handed to a running window keeps that window's shown workspace.
+    let restore_session = should_restore_session(&req);
+    if !restore_session && req.remote.is_none() {
         restore_recent_workspace(&mut req, &vendor);
     }
     // A previous self-update may have left its updater copy or a half-swapped
@@ -96,7 +98,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     register_vscode_protocol(&data_root);
     // A remote window has no Windows workspace: the Linux folder is opened by
     // the WSL server, and the native file service starts with no roots.
-    let workspace_target = if req.remote.is_some() {
+    let workspace_target = if restore_session || req.remote.is_some() {
         None
     } else {
         Some(resolve_workspace_target(&req, &vendor, &install)?)
@@ -104,12 +106,59 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let reference = path("VSCODE_REFERENCE", default_reference(&install)).canonicalize()?;
     let state_vendor = vendor.clone();
     perf_mark("P2 start-desktop");
+    let backend = Desktop::start(vendor, reference)?;
+    let authority = backend
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches(char::from(47));
+    let mut workspace_target = workspace_target;
+    let initial_windows = if restore_session {
+        let saved = session_state::load(&state_vendor);
+        let resolved = resolve_session_windows(
+            &req,
+            &backend.url,
+            authority,
+            &backend.wsl,
+            saved,
+            |file, authority| {
+                let _ = backend.native_io.register_external_file(file, authority);
+            },
+        );
+        if resolved.is_empty() {
+            // First launch, corrupt snapshot or every saved folder gone:
+            // fall back to the existing single-window workspace chain.
+            restore_recent_workspace(&mut req, &state_vendor);
+            workspace_target = Some(resolve_workspace_target(&req, &state_vendor, &install)?);
+            vec![InitialWindow {
+                url: initial_workbench_url(
+                    authority,
+                    &backend.url,
+                    &req,
+                    workspace_target.as_ref(),
+                    &backend.wsl,
+                ),
+                geometry: None,
+            }]
+        } else {
+            resolved
+        }
+    } else {
+        vec![InitialWindow {
+            url: initial_workbench_url(
+                authority,
+                &backend.url,
+                &req,
+                workspace_target.as_ref(),
+                &backend.wsl,
+            ),
+            geometry: None,
+        }]
+    };
     let saved_target = workspace_target.as_ref().map(|target| {
         target
             .workspace_file()
             .map_or_else(|| target.root().to_path_buf(), Path::to_path_buf)
     });
-    let backend = Desktop::start(vendor, reference)?;
     if let Some(saved_target) = saved_target {
         native_vscode_host::workspace_state::save(&state_vendor, &saved_target);
         record_recent(
@@ -132,10 +181,6 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // Files outside the workspace need an explicit grant before the file service
     // will serve them; only the requested files are granted.
-    let authority = backend
-        .url
-        .trim_start_matches("http://")
-        .trim_end_matches(char::from(47));
     grant_request_files(&backend.native_io, &req, authority);
     let control_token = std::sync::Arc::<str>::from(format!("{:032x}", rand::random::<u128>()));
     // Bind the control listener before publishing the endpoint and token, so a
@@ -153,14 +198,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let port = listener.local_addr().ok()?.port();
         cli::Rendezvous::publish(&data_root, port, &control_token, &backend.url).ok()
     });
-    let initial_url = initial_workbench_url(
-        authority,
-        &backend.url,
-        &req,
-        workspace_target.as_ref(),
-        &backend.wsl,
-    );
-    eprintln!("native Workbench: {}", initial_url);
+    eprintln!("native Workbench: {}", initial_windows[0].url);
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
@@ -183,7 +221,10 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         install: install.clone(),
         vendor: state_vendor.clone(),
         events: event_loop.create_proxy(),
-        initial_url,
+        initial_windows,
+        restoring_session: false,
+        restore_ready_remaining: 0,
+        geometry_dirty: false,
         active_window: None,
         update: initial_pending.as_ref().map(|pending| Update {
             version: pending.version.clone(),
@@ -221,6 +262,30 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+/// Extracts the already percent-encoded `payload=` value from a Workbench URL.
+fn payload_from_url(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("payload="))
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Appends an already encoded payload without encoding it a second time.
+fn append_encoded_payload(url: &str, encoded: &str) -> String {
+    let (head, fragment) = match url.split_once('#') {
+        Some((head, fragment)) => (head, format!("#{fragment}")),
+        None => (url, String::new()),
+    };
+    if head.contains('?') {
+        format!("{head}&payload={encoded}{fragment}")
+    } else {
+        format!("{head}?payload={encoded}{fragment}")
+    }
+}
+
 impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
@@ -246,7 +311,11 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Update(update) => self.on_update(update),
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
             AppEvent::UpdateStaged(result) => self.on_update_staged(result),
-            AppEvent::PageReady(id) => self.on_page_ready(id),
+            AppEvent::PageReady(id) => {
+                self.on_page_ready(id);
+                self.on_restore_ready();
+            }
+            AppEvent::RestoreSettled => self.on_restore_settled(),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),
         }
@@ -255,22 +324,119 @@ impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.refresh_monitors(event_loop);
         if self.pages.is_empty() {
-            let url = self.initial_url.clone();
-            // The failure already showed its dialog; without a window the
-            // event loop would idle forever, so leave instead.
-            if !self.open(event_loop, &url) {
-                event_loop.exit();
+            let windows = std::mem::take(&mut self.initial_windows);
+            let restoring = windows.iter().any(|window| window.geometry.is_some());
+            if restoring {
+                // Open in snapshot order (active last so it lands on top).
+                // A single broken entry must not stop the other windows.
+                self.restoring_session = true;
+                let mut failed_payload = None;
+                for window in &windows {
+                    if !self.open_new_with_geometry(event_loop, &window.url, window.geometry) {
+                        eprintln!("restore window failed: {}", window.url);
+                        if let Some(payload) = payload_from_url(&window.url) {
+                            failed_payload = Some(payload);
+                        }
+                    }
+                }
+                if self.pages.is_empty() {
+                    let authority = self
+                        .backend
+                        .url
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/');
+                    let demo = cli::folder_url(
+                        &self.backend.url,
+                        authority,
+                        &self.install.join("demo-workspace"),
+                    );
+                    if !self.open(event_loop, &demo) {
+                        // The failure already showed its dialog; without a
+                        // window the event loop would idle forever.
+                        event_loop.exit();
+                        return;
+                    }
+                }
+                let mut reattached = false;
+                let target = self
+                    .active_window
+                    .filter(|id| self.pages.contains_key(id))
+                    .or_else(|| {
+                        self.last_opened_window
+                            .filter(|id| self.pages.contains_key(id))
+                    })
+                    .or_else(|| self.pages.keys().copied().next());
+                if let (Some(payload), Some(id)) = (failed_payload, target) {
+                    if let Some(page) = self.pages.get_mut(&id) {
+                        let current = page
+                            .current_url
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clone();
+                        if !current.contains("payload=") {
+                            let url = append_encoded_payload(&current, &payload);
+                            *page
+                                .current_url
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = url.clone();
+                            if let Err(error) = page.webview.load_url(&url) {
+                                eprintln!("reattach launch payload: {error}");
+                            } else {
+                                reattached = true;
+                            }
+                        }
+                    }
+                }
+                // Synthetic WebView2 focus events from window creation are
+                // ignored until every restored page reports PageReady, or until
+                // real user input, a close, or an update restart ends the quiet
+                // period early. A 30s fallback prevents a stalled page from
+                // holding the gate forever.
+                self.restore_ready_remaining = self.pages.len() + usize::from(reattached);
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let _ = events.send_event(AppEvent::RestoreSettled);
+                });
+            } else {
+                let url = windows
+                    .into_iter()
+                    .next()
+                    .map(|window| window.url)
+                    .unwrap_or_else(|| self.backend.url.clone());
+                // The failure already showed its dialog; without a window the
+                // event loop would idle forever, so leave instead.
+                if !self.open(event_loop, &url) {
+                    event_loop.exit();
+                }
             }
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // A real click or key press means the user has chosen a window, so end
+        // the synthetic-focus quiet period immediately and record that choice.
+        if self.restoring_session
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: winit::event::ElementState::Pressed,
+                    ..
+                } | WindowEvent::KeyboardInput { .. }
+            )
+        {
+            self.restoring_session = false;
+            self.restore_ready_remaining = 0;
+            self.active_window = Some(id);
+            self.save_session();
+        }
         match event {
             WindowEvent::CloseRequested => self.close(id),
             WindowEvent::Resized(size) => {
                 self.refresh_monitors(event_loop);
                 self.sync_chrome(id, false);
                 if let Some(page) = self.pages.get_mut(&id) {
+                    self.geometry_dirty = true;
                     if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
                         page.geometry.size = size;
                         if let Ok(position) = page.window.outer_position() {
@@ -288,10 +454,18 @@ impl ApplicationHandler<AppEvent> for App {
                         && window_state::on_screen(&self.monitors, position.x, position.y)
                     {
                         page.geometry.position = position;
+                        self.geometry_dirty = true;
                     }
                 }
             }
-            WindowEvent::Focused(true) => self.active_window = Some(id),
+            WindowEvent::Focused(_) if self.restoring_session => (),
+            WindowEvent::Focused(true) => {
+                if self.active_window != Some(id) {
+                    self.active_window = Some(id);
+                    self.save_session();
+                }
+            }
+            WindowEvent::Focused(false) if self.geometry_dirty => self.save_session(),
             _ => (),
         }
     }
@@ -302,15 +476,21 @@ mod tests {
     use super::*;
     use crate::app::{
         allow_auxiliary_popup,
-        cli_setup::wsl_workbench_workspace_url,
+        cli_setup::{resolve_session_windows, should_restore_session, wsl_workbench_workspace_url},
         grant_request_files,
         handoff::{
             carry_window_target, translate_remote_open_url, translation_distro,
             RemoteTranslationError,
         },
-        initial_window_size, parse_command, quote_arg,
+        initial_window_size, parse_command, quote_arg, session_target_from_url,
+        sort_session_windows,
     };
-    use native_vscode_host::{launch::LaunchArgs, native_io::NativeIo};
+    use native_vscode_host::{
+        launch::LaunchArgs,
+        native_io::NativeIo,
+        session_state::{SessionTarget, SessionWindow},
+        window_state::WindowState,
+    };
     use winit::dpi::PhysicalSize;
 
     #[test]
@@ -834,5 +1014,315 @@ mod tests {
             &dir,
             Path::new("definitely-not-this-workspace")
         ));
+    }
+
+    fn snapshot_window(target: SessionTarget, x: i32, active: bool) -> SessionWindow {
+        SessionWindow {
+            target,
+            geometry: WindowState {
+                width: 960,
+                height: 640,
+                x,
+                y: 40,
+                maximized: false,
+            },
+            active,
+        }
+    }
+
+    #[test]
+    fn resolve_session_windows_skips_bad_targets_and_payload_lands_on_last() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nv-session-resolve-{}", std::process::id()));
+        let existing = dir.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        let workspace = dir.join("test.code-workspace");
+        std::fs::write(&workspace, r#"{"folders":[{"path":"."}]}"#).unwrap();
+        let gone = dir.join("gone");
+        let manager = native_vscode_host::wsl::WslManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let windows = vec![
+            snapshot_window(SessionTarget::LocalFolder { path: gone.clone() }, 0, false),
+            snapshot_window(
+                SessionTarget::LocalFolder {
+                    path: existing.clone(),
+                },
+                100,
+                false,
+            ),
+            snapshot_window(
+                SessionTarget::LocalWorkspace {
+                    path: workspace.clone(),
+                },
+                200,
+                false,
+            ),
+            snapshot_window(
+                SessionTarget::Wsl {
+                    distro: "Ubuntu-26.04".into(),
+                    folder: Some("/home/me/app".into()),
+                    workspace: None,
+                },
+                300,
+                true,
+            ),
+        ];
+        let req = cli::OpenRequest {
+            goto: Some("d:/work/a.rs:12".into()),
+            ..cli::OpenRequest::default()
+        };
+        let backend = "http://localhost:51789/";
+        let authority = "localhost:51789";
+        let registered = std::cell::RefCell::new(Vec::new());
+        let resolved =
+            resolve_session_windows(&req, backend, authority, &manager, windows, |path, _| {
+                registered.borrow_mut().push(path.to_path_buf())
+            });
+        assert_eq!(resolved.len(), 3);
+        assert!(resolved[0].url.contains("folder="));
+        assert!(resolved[0].url.contains("existing"));
+        assert!(resolved[1].url.contains("workspace="));
+        assert!(resolved[2].url.contains("wsl=Ubuntu-26.04"));
+        assert!(resolved[2].url.contains("wslFolder=%2Fhome%2Fme%2Fapp"));
+        assert_eq!(registered.into_inner(), vec![workspace.clone()]);
+        assert_eq!(resolved[1].geometry.unwrap().x, 200);
+        assert!(resolved[2].url.contains("payload="));
+        assert!(!resolved[0].url.contains("payload="));
+        assert!(!resolved[1].url.contains("payload="));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_session_windows_returns_empty_when_every_target_is_gone() {
+        let manager = native_vscode_host::wsl::WslManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let windows = vec![
+            snapshot_window(
+                SessionTarget::LocalFolder {
+                    path: PathBuf::from("D:\\definitely-not-here-nv"),
+                },
+                0,
+                false,
+            ),
+            snapshot_window(
+                SessionTarget::Wsl {
+                    distro: "bad distro".into(),
+                    folder: Some("/home/me/app".into()),
+                    workspace: None,
+                },
+                100,
+                true,
+            ),
+            snapshot_window(
+                SessionTarget::Wsl {
+                    distro: "Ubuntu".into(),
+                    folder: Some("relative/path".into()),
+                    workspace: None,
+                },
+                200,
+                false,
+            ),
+        ];
+        let resolved = resolve_session_windows(
+            &cli::OpenRequest::default(),
+            "http://localhost:51789/",
+            "localhost:51789",
+            &manager,
+            windows,
+            |_, _| panic!("no external file should be registered"),
+        );
+        assert!(resolved.is_empty());
+    }
+
+    #[test]
+    fn sort_session_windows_places_active_last() {
+        let mut windows = vec![
+            snapshot_window(SessionTarget::Empty, 0, true),
+            snapshot_window(
+                SessionTarget::LocalFolder {
+                    path: PathBuf::from("d:/b"),
+                },
+                100,
+                false,
+            ),
+            snapshot_window(
+                SessionTarget::LocalFolder {
+                    path: PathBuf::from("d:/a"),
+                },
+                200,
+                false,
+            ),
+        ];
+        sort_session_windows(&mut windows);
+        assert!(!windows[0].active);
+        assert!(!windows[1].active);
+        assert!(windows[2].active);
+        assert_eq!(windows[0].target.sort_key(), "d:/a".to_owned());
+    }
+
+    #[test]
+    fn session_target_classifies_every_window_url() {
+        let backend = "http://localhost:51789/";
+        let authority = "localhost:51789";
+        assert_eq!(
+            session_target_from_url(
+                &cli::folder_url(backend, authority, Path::new("d:/work/app")),
+                backend
+            ),
+            SessionTarget::LocalFolder {
+                path: PathBuf::from("d:/work/app")
+            }
+        );
+        assert_eq!(
+            session_target_from_url(
+                &cli::workspace_url(backend, authority, Path::new("d:/work/app.code-workspace")),
+                backend
+            ),
+            SessionTarget::LocalWorkspace {
+                path: PathBuf::from("d:/work/app.code-workspace")
+            }
+        );
+        assert_eq!(
+            session_target_from_url(
+                "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=k&wslFolder=%2Fhome%2Fme%2Fapp",
+                backend
+            ),
+            SessionTarget::Wsl {
+                distro: "Ubuntu-26.04".into(),
+                folder: Some("/home/me/app".into()),
+                workspace: None,
+            }
+        );
+        assert_eq!(
+            session_target_from_url(
+                "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=k&wslWorkspace=%2Fhome%2Fme%2Fapp.code-workspace",
+                backend
+            ),
+            SessionTarget::Wsl {
+                distro: "Ubuntu-26.04".into(),
+                folder: None,
+                workspace: Some("/home/me/app.code-workspace".into()),
+            }
+        );
+        assert_eq!(
+            session_target_from_url(backend, backend),
+            SessionTarget::Empty
+        );
+    }
+
+    #[test]
+    fn explicit_launch_bypasses_session_restore() {
+        std::env::remove_var("VSCODE_WORKSPACE");
+        assert!(should_restore_session(&cli::OpenRequest::default()));
+        let explicit = |req: cli::OpenRequest| {
+            assert!(!should_restore_session(&req));
+        };
+        explicit(cli::OpenRequest {
+            folders: vec![PathBuf::from("d:/other")],
+            ..cli::OpenRequest::default()
+        });
+        explicit(cli::OpenRequest {
+            workspace_file: Some(PathBuf::from("d:/other.code-workspace")),
+            ..cli::OpenRequest::default()
+        });
+        explicit(cli::OpenRequest {
+            remote: Some(cli::RemoteTarget::Wsl {
+                distro: "Ubuntu-26.04".into(),
+            }),
+            ..cli::OpenRequest::default()
+        });
+        explicit(cli::OpenRequest {
+            new_window: true,
+            ..cli::OpenRequest::default()
+        });
+        std::env::set_var("VSCODE_WORKSPACE", "d:/from-env");
+        assert!(!should_restore_session(&cli::OpenRequest::default()));
+        std::env::remove_var("VSCODE_WORKSPACE");
+    }
+
+    #[test]
+    fn session_payload_targets_active_entry_and_falls_back_when_active_is_stale() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nv-session-payload-{}", std::process::id()));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let gone = dir.join("gone");
+        let manager = native_vscode_host::wsl::WslManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let req = cli::OpenRequest {
+            goto: Some("d:/work/a.rs:12".into()),
+            ..cli::OpenRequest::default()
+        };
+        let backend = "http://localhost:51789/";
+        let authority = "localhost:51789";
+        let entry =
+            |path: PathBuf, active| snapshot_window(SessionTarget::LocalFolder { path }, 0, active);
+        // Active entry in the middle must receive the payload, not the last one.
+        let resolved = resolve_session_windows(
+            &req,
+            backend,
+            authority,
+            &manager,
+            vec![
+                entry(a.clone(), false),
+                entry(b.clone(), true),
+                entry(gone.clone(), false),
+            ],
+            |_, _| {},
+        );
+        assert_eq!(resolved.len(), 2);
+        assert!(!resolved[0].url.contains("payload="));
+        assert!(resolved[1].url.contains("payload="));
+        // If the active entry was dropped, fall back to the last valid window.
+        let resolved = resolve_session_windows(
+            &req,
+            backend,
+            authority,
+            &manager,
+            vec![
+                entry(a.clone(), false),
+                entry(b.clone(), false),
+                entry(gone, true),
+            ],
+            |_, _| {},
+        );
+        assert_eq!(resolved.len(), 2);
+        assert!(!resolved[0].url.contains("payload="));
+        assert!(resolved[1].url.contains("payload="));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reattached_payload_preserves_existing_encoding() {
+        let encoded = "%5B%5B%22openFile%22%2C%22vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fa%20b.txt%22%5D%5D";
+        let failed = format!(
+            "http://localhost:51789/?wsl=Ubuntu&wslKey=k&wslFolder=%2Fhome&payload={encoded}#frag"
+        );
+        let payload = payload_from_url(&failed).unwrap();
+        assert_eq!(payload, encoded);
+        let target =
+            "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp";
+        let reattached = append_encoded_payload(target, &payload);
+        assert_eq!(reattached, format!("{target}&payload={encoded}"));
+        assert!(!reattached.contains("%255B"));
     }
 }

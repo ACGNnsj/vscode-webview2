@@ -394,6 +394,88 @@ pub(crate) fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path
         }
     }
 }
+/// Whether a cold start may restore the saved multi-window session: only an
+/// unqualified launch with no explicit target and no `--new-window`.
+pub(crate) fn should_restore_session(req: &cli::OpenRequest) -> bool {
+    req.remote.is_none()
+        && req.workspace_file.is_none()
+        && req.folders.is_empty()
+        && std::env::var_os("VSCODE_WORKSPACE").is_none()
+        && !req.new_window
+}
+/// Turns a saved session snapshot into cold-start windows, skipping entries
+/// whose local target disappeared or whose WSL fields are invalid. If the
+/// command line carried file/goto/diff arguments without a workspace, their
+/// payload attaches to the entry marked active in the snapshot, or to the
+/// last valid window when that active entry was skipped.
+pub(crate) fn resolve_session_windows(
+    req: &cli::OpenRequest,
+    backend_url: &str,
+    authority: &str,
+    wsl: &native_vscode_host::wsl::WslManager,
+    windows: Vec<session_state::SessionWindow>,
+    register_external: impl Fn(&Path, &str),
+) -> Vec<InitialWindow> {
+    let mut resolved = Vec::new();
+    let mut active_index = None;
+    for entry in windows {
+        let was_active = entry.active;
+        let geometry = entry.geometry;
+        let url = match entry.target {
+            session_state::SessionTarget::LocalFolder { path } => {
+                if !path.is_dir() || path.to_string_lossy().starts_with(r"\\") {
+                    continue;
+                }
+                cli::folder_url(backend_url, authority, &path)
+            }
+            session_state::SessionTarget::LocalWorkspace { path } => {
+                if !path.is_file() || native_vscode_host::workspace::folders(&path).is_err() {
+                    continue;
+                }
+                register_external(&path, authority);
+                cli::workspace_url(backend_url, authority, &path)
+            }
+            session_state::SessionTarget::Wsl {
+                distro,
+                folder,
+                workspace,
+            } => {
+                if native_vscode_host::wsl::validate_distro(&distro).is_err() {
+                    continue;
+                }
+                let remote = cli::RemoteTarget::Wsl { distro };
+                if let Some(workspace) = workspace {
+                    if native_vscode_host::wsl::validate_linux_path(&workspace).is_err() {
+                        continue;
+                    }
+                    wsl_workbench_workspace_url(backend_url, &remote, Path::new(&workspace), wsl)
+                } else if let Some(folder) = folder {
+                    if native_vscode_host::wsl::validate_linux_path(&folder).is_err() {
+                        continue;
+                    }
+                    wsl_workbench_url(backend_url, &remote, Some(Path::new(&folder)), wsl)
+                } else {
+                    wsl_workbench_url(backend_url, &remote, None, wsl)
+                }
+            }
+            session_state::SessionTarget::Empty => backend_url.to_owned(),
+        };
+        if was_active {
+            active_index = Some(resolved.len());
+        }
+        resolved.push(InitialWindow {
+            url,
+            geometry: Some(geometry),
+        });
+    }
+    if let Some(payload) = cli::launch_payload(authority, req) {
+        let index = active_index.or_else(|| resolved.len().checked_sub(1));
+        if let Some(window) = index.and_then(|index| resolved.get_mut(index)) {
+            window.url = cli::with_payload(&window.url, Some(&payload));
+        }
+    }
+    resolved
+}
 /// The URL the first window opens: the resolved target plus the CLI payload.
 pub(crate) fn initial_workbench_url(
     authority: &str,

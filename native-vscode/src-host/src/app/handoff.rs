@@ -202,7 +202,7 @@ impl App {
             Err(RemoteTranslationError::CrossDistro) => {
                 Self::show_message(
                     "Open Folder",
-                    "Open folders in another WSL distribution from the taskbar Jump List or the command line.",
+                    "Open folders in another WSL distribution from Open Folder in WSL, the taskbar Jump List, or the command line.",
                 );
                 return;
             }
@@ -299,6 +299,7 @@ impl App {
             queue_roots_update(page.service.clone(), events, id, String::new(), roots);
         }
         self.last_opened_window = Some(id);
+        self.save_session();
         true
     }
     /// Whether a navigation target belongs to the Workbench window at `source`:
