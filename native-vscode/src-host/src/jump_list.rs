@@ -97,7 +97,7 @@ fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()
         !removed_by_user(
             &removed_args,
             &args,
-            matches!(item, RecentEntry::Wsl { .. }),
+            matches!(item, RecentEntry::Wsl { .. } | RecentEntry::Ssh { .. }),
         )
     });
 
@@ -264,6 +264,21 @@ pub fn format_item(item: &RecentEntry, data_root: &Path) -> (String, String, Str
             );
             (title, tooltip, args)
         }
+        RecentEntry::Ssh { host, path } => {
+            let base = path
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(path);
+            let title = format!("{base} [SSH: {host}]");
+            let tooltip = format!("SSH ({host}): {path}");
+            let args = format!(
+                "--data-root {} --remote ssh-remote+{} {}",
+                quote(data_root),
+                host,
+                quote(Path::new(path))
+            );
+            (title, tooltip, args)
+        }
     }
 }
 
@@ -327,6 +342,20 @@ mod tests {
         assert_eq!(
             args,
             r#"--data-root "D:\data" --remote wsl+Ubuntu-26.04 "/home/me/project""#
+        );
+
+        let (title, tooltip, args) = format_item(
+            &RecentEntry::Ssh {
+                host: "user@example.com".into(),
+                path: "/home/me/project".into(),
+            },
+            root,
+        );
+        assert_eq!(title, "project [SSH: user@example.com]");
+        assert_eq!(tooltip, "SSH (user@example.com): /home/me/project");
+        assert_eq!(
+            args,
+            r#"--data-root "D:\data" --remote ssh-remote+user@example.com "/home/me/project""#
         );
     }
 

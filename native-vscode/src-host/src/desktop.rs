@@ -85,6 +85,8 @@ pub struct Desktop {
     pub data_root: PathBuf,
     /// Per-distro WSL servers and proxies; empty until a remote window asks.
     pub wsl: std::sync::Arc<crate::wsl::WslManager>,
+    /// Per-host SSH servers, forwards and proxies; empty until an SSH window asks.
+    pub ssh: std::sync::Arc<crate::ssh::SshManager>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -136,15 +138,22 @@ impl Desktop {
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
                 let wsl = std::sync::Arc::new(crate::wsl::WslManager::new(
-                    server_commit,
+                    server_commit.clone(),
                     format!("http://{authority}"),
                     vendor.clone(),
                     scripts.clone(),
                     crate::data_root::state(&vendor),
                 ));
+                let ssh = std::sync::Arc::new(crate::ssh::SshManager::new(
+                    server_commit.clone(),
+                    format!("http://{authority}"),
+                    crate::data_root::state(&vendor),
+                    vendor.clone(),
+                    scripts.clone(),
+                ));
                 perf_mark("P3 bridge-ready");
                 ready
-                    .send(Ok((url, native_io, wsl.clone())))
+                    .send(Ok((url, native_io, wsl.clone(), ssh.clone())))
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
                 let result = crate::bridge::run(
                     listener,
@@ -156,6 +165,7 @@ impl Desktop {
                     Some(extension),
                     external,
                     wsl,
+                    ssh,
                     stopped,
                 )
                 .await;
@@ -168,12 +178,13 @@ impl Desktop {
             result
         });
         match received.recv_timeout(Duration::from_secs(12)) {
-            Ok(Ok((url, native_io, wsl))) => Ok(Self {
+            Ok(Ok((url, native_io, wsl, ssh))) => Ok(Self {
                 url,
                 native_io,
                 connection_token,
                 data_root,
                 wsl,
+                ssh,
                 shutdown: Some(shutdown),
                 thread: Some(thread),
             }),

@@ -61,6 +61,7 @@ pub async fn serve(io: TcpStream, authority: &str) -> Result<(), ErrorBox> {
         None,
         None,
         None,
+        None,
         |_| async {},
     )
     .await
@@ -76,6 +77,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     assets: Option<&crate::static_assets::Assets<'_>>,
     extension: Option<&str>,
     wsl: Option<&crate::wsl::WslManager>,
+    ssh: Option<&crate::ssh::SshManager>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -112,6 +114,7 @@ where
                         assets,
                         extension,
                         wsl,
+                        ssh,
                     )
                     .await
                     {
@@ -140,6 +143,7 @@ async fn proxy(
     assets: Option<&crate::static_assets::Assets<'_>>,
     extension: Option<&str>,
     wsl: Option<&crate::wsl::WslManager>,
+    ssh: Option<&crate::ssh::SshManager>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -163,16 +167,16 @@ async fn proxy(
             let head = *req.method() == Method::HEAD;
             match path {
                 "/" => {
-                    let remote = match wsl_remote(wsl, req.uri().query()).await {
+                    let remote = match remote_override(wsl, ssh, req.uri().query()).await {
                         Ok(remote) => remote,
                         Err(WslPageError::Refused) => {
-                            return Ok(reply(StatusCode::FORBIDDEN, "WSL page request refused"));
+                            return Ok(reply(StatusCode::FORBIDDEN, "remote page request refused"));
                         }
                         Err(WslPageError::Server(error)) => {
-                            eprintln!("WSL server: {error}");
+                            eprintln!("remote server: {error}");
                             return Ok(reply_text(
                                 StatusCode::BAD_GATEWAY,
-                                format!("WSL server unavailable: {error}"),
+                                format!("remote server unavailable: {error}"),
                             ));
                         }
                     };
@@ -432,50 +436,89 @@ pub(crate) enum WslPageError {
     Server(String),
 }
 
-/// The remote override a page request asks for (`?wsl=<distro>`), starting the
-/// distro's Linux server when needed. `None` is an ordinary local window.
+/// Resolves the remote override a page request asks for (`?wsl=...` or
+/// `?ssh=...`), starting the backend's Linux server when needed. `None` is an
+/// ordinary local window. WSL and SSH keys are checked separately so a page
+/// signed for one transport cannot start a session on the other.
+pub(crate) async fn remote_override(
+    wsl: Option<&crate::wsl::WslManager>,
+    ssh: Option<&crate::ssh::SshManager>,
+    query: Option<&str>,
+) -> Result<Option<crate::workbench_html::RemoteOverride>, WslPageError> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    if let (Some(manager), Ok(Some(target))) = (ssh, crate::ssh::ssh_query_full(query)) {
+        let crate::ssh::SshHosts {
+            distro: host,
+            folder,
+            workspace,
+        } = target;
+        crate::ssh::validate_ssh_host(&host).map_err(|_| WslPageError::Refused)?;
+        if crate::ssh::query_param(query, "sshKey").as_deref() != Some(manager.key()) {
+            return Err(WslPageError::Refused);
+        }
+        if let Some(path) = folder.as_deref().or(workspace.as_deref()) {
+            crate::wsl::validate_linux_path(path).map_err(|_| WslPageError::Refused)?;
+        }
+        let endpoint = manager
+            .ensure_session(&host)
+            .await
+            .map_err(WslPageError::Server)?;
+        return Ok(Some(crate::workbench_html::RemoteOverride {
+            authority: endpoint.proxy_authority(),
+            signing_key: endpoint.signing_key,
+            label: format!("$(remote) SSH: {host}"),
+            tooltip: format!("Editing over SSH: {host}"),
+            folder,
+            workspace,
+        }));
+    }
+    if let (
+        Some(manager),
+        Ok(Some(crate::wsl::WslQuery {
+            distro,
+            folder,
+            workspace,
+        })),
+    ) = (wsl, crate::wsl::wsl_query_full(query))
+    {
+        crate::wsl::validate_distro(&distro).map_err(|_| WslPageError::Refused)?;
+        if crate::wsl::query_param(query, "wslKey").as_deref() != Some(manager.key()) {
+            return Err(WslPageError::Refused);
+        }
+        if let Some(path) = folder.as_deref().or(workspace.as_deref()) {
+            crate::wsl::validate_linux_path(path).map_err(|_| WslPageError::Refused)?;
+        }
+        let endpoint = manager
+            .ensure_session(&distro)
+            .await
+            .map_err(WslPageError::Server)?;
+        return Ok(Some(crate::workbench_html::RemoteOverride {
+            authority: endpoint.proxy_authority(),
+            signing_key: endpoint.signing_key,
+            label: format!("$(remote) WSL: {}", endpoint.distro),
+            tooltip: format!("Editing in WSL: {}", endpoint.distro),
+            folder,
+            workspace,
+        }));
+    }
+    if crate::ssh::ssh_query_full(query).is_err()
+        || crate::ssh::query_param(query, "sshKey").is_some()
+        || crate::wsl::wsl_query_full(query).is_err()
+        || crate::wsl::query_param(query, "wslKey").is_some()
+    {
+        return Err(WslPageError::Refused);
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 pub(crate) async fn wsl_remote(
     wsl: Option<&crate::wsl::WslManager>,
     query: Option<&str>,
 ) -> Result<Option<crate::workbench_html::RemoteOverride>, WslPageError> {
-    let (Some(manager), Some(query)) = (wsl, query) else {
-        return Ok(None);
-    };
-    let crate::wsl::WslQuery {
-        distro,
-        folder,
-        workspace,
-    } = match crate::wsl::wsl_query_full(query) {
-        Ok(Some(target)) => target,
-        // A malformed `wsl=`, `wslFolder=` or `wslWorkspace=` must be
-        // refused, not quietly rendered as a local or targetless window.
-        Err(_) => return Err(WslPageError::Refused),
-        Ok(None) => return Ok(None),
-    };
-    crate::wsl::validate_distro(&distro).map_err(|_| WslPageError::Refused)?;
-    // Only URLs this host generated may start a distro server: without the
-    // key, any web page could frame the fixed loopback port and open a folder.
-    if crate::wsl::query_param(query, "wslKey").as_deref() != Some(manager.key()) {
-        return Err(WslPageError::Refused);
-    }
-    if let Some(folder) = &folder {
-        crate::wsl::validate_linux_path(folder).map_err(|_| WslPageError::Refused)?;
-    }
-    if let Some(workspace) = &workspace {
-        crate::wsl::validate_linux_path(workspace).map_err(|_| WslPageError::Refused)?;
-    }
-    let endpoint = manager
-        .ensure_session(&distro)
-        .await
-        .map_err(WslPageError::Server)?;
-    Ok(Some(crate::workbench_html::RemoteOverride {
-        authority: endpoint.proxy_authority(),
-        signing_key: endpoint.signing_key,
-        label: format!("$(remote) WSL: {}", endpoint.distro),
-        tooltip: format!("Editing in WSL: {}", endpoint.distro),
-        folder,
-        workspace,
-    }))
+    remote_override(wsl, None, query).await
 }
 
 /// A response the Rust host generated itself, carrying the headers the

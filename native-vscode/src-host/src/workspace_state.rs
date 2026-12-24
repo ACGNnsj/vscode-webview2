@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 /// Cap of the recent-workspace list the taskbar jump list shows.
 pub const RECENT_LIMIT: usize = 10;
 
-/// One workspace the user opened, locally or in a WSL distro.
+/// One workspace the user opened, locally, in a WSL distro or over SSH.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecentEntry {
     Local { path: PathBuf },
     Wsl { distro: String, path: String },
+    Ssh { host: String, path: String },
 }
 
 pub fn path(vendor: &Path) -> PathBuf {
@@ -137,6 +138,15 @@ pub fn load_recent(vendor: &Path) -> Vec<RecentEntry> {
 
 fn recent_from_json(value: &serde_json::Value) -> Option<RecentEntry> {
     let path = value.get("path")?.as_str()?;
+    if let Some(host) = value.get("ssh").and_then(|host| host.as_str()) {
+        if crate::ssh::validate_ssh_host(host).is_err() || !path.starts_with('/') {
+            return None;
+        }
+        return Some(RecentEntry::Ssh {
+            host: host.to_owned(),
+            path: path.to_owned(),
+        });
+    }
     if let Some(distro) = value.get("wsl").and_then(|distro| distro.as_str()) {
         if distro.is_empty() || !path.starts_with('/') {
             return None;
@@ -163,6 +173,9 @@ fn recent_json(recent: &[RecentEntry]) -> Vec<serde_json::Value> {
             }
             RecentEntry::Wsl { distro, path } => {
                 serde_json::json!({ "wsl": distro, "path": path })
+            }
+            RecentEntry::Ssh { host, path } => {
+                serde_json::json!({ "ssh": host, "path": path })
             }
         })
         .collect()
@@ -305,6 +318,22 @@ mod tests {
         retain_recent(&vendor, |entry| *entry == local);
         assert_eq!(load_recent(&vendor), vec![local]);
         assert_eq!(load(&vendor), Some(folder));
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn ssh_recent_entry_round_trips() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let ssh = RecentEntry::Ssh {
+            host: "user@example.com".into(),
+            path: "/home/me/app".into(),
+        };
+        assert_eq!(record_recent(&vendor, ssh.clone()), vec![ssh.clone()]);
+        assert_eq!(load_recent(&vendor), vec![ssh]);
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }

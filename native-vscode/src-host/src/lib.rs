@@ -34,6 +34,8 @@ pub mod secrets;
 pub mod service_data;
 pub mod session_state;
 pub mod shell_integration;
+#[cfg(windows)]
+pub mod ssh;
 pub mod static_assets;
 #[cfg(windows)]
 pub mod terminal;

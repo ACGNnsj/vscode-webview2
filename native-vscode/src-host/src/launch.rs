@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder inside a WSL distro\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder inside a WSL distro\n  --remote ssh-remote+<host> open a Linux folder over Windows OpenSSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -34,30 +34,39 @@ pub struct OpenRequest {
     pub reuse_window: bool,
 }
 
-/// The backend a request targets; currently only WSL.
+/// The backend a request targets: WSL distro or SSH host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTarget {
     Wsl { distro: String },
+    Ssh { host: String },
 }
 
 impl RemoteTarget {
-    /// Parse the official `--remote` authority syntax (`wsl+<distro>`).
+    /// Parse the official `--remote` authority syntax (`wsl+<distro>` or
+    /// `ssh-remote+<host>`).
     pub fn parse(spec: &str) -> Result<Self, String> {
-        let Some(distro) = spec.strip_prefix("wsl+") else {
-            return Err(format!(
-                "unsupported remote authority: {spec} (only wsl+<distro> is supported)"
-            ));
-        };
-        crate::wsl::validate_distro(distro)?;
-        Ok(Self::Wsl {
-            distro: distro.to_owned(),
-        })
+        if let Some(distro) = spec.strip_prefix("wsl+") {
+            crate::wsl::validate_distro(distro)?;
+            return Ok(Self::Wsl {
+                distro: distro.to_owned(),
+            });
+        }
+        if let Some(host) = spec.strip_prefix("ssh-remote+") {
+            crate::ssh::validate_ssh_host(host)?;
+            return Ok(Self::Ssh {
+                host: host.to_owned(),
+            });
+        }
+        Err(format!(
+            "unsupported remote authority: {spec} (only wsl+<distro> and ssh-remote+<host> are supported)"
+        ))
     }
 
     /// The authority spelling used on the command line and the control channel.
     pub fn spec(&self) -> String {
         match self {
             Self::Wsl { distro } => format!("wsl+{distro}"),
+            Self::Ssh { host } => format!("ssh-remote+{host}"),
         }
     }
 }
@@ -896,9 +905,10 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
             ))
         }),
         profile: v["profile"].as_str().map(|s| s.to_owned()),
-        remote: v["remote"]
-            .as_str()
-            .and_then(|spec| RemoteTarget::parse(spec).ok()),
+        remote: match v["remote"].as_str() {
+            Some(spec) => Some(RemoteTarget::parse(spec).ok()?),
+            None => None,
+        },
         wait: v["wait"].as_bool().unwrap_or(false),
         new_window: v["new_window"].as_bool().unwrap_or(false),
         reuse_window: v["reuse_window"].as_bool().unwrap_or(false),
@@ -1445,5 +1455,30 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn parses_ssh_remote_authority_and_rejects_option_injection() {
+        let remote = RemoteTarget::parse("ssh-remote+user@example.com").unwrap();
+        assert_eq!(
+            remote,
+            RemoteTarget::Ssh {
+                host: "user@example.com".into()
+            }
+        );
+        assert_eq!(remote.spec(), "ssh-remote+user@example.com");
+        assert!(RemoteTarget::parse("ssh-remote+-oProxyCommand=calc").is_err());
+        assert!(RemoteTarget::parse("ssh+example.com").is_err());
+        assert_eq!(
+            decode_request(
+                r#"{"remote":"ssh-remote+user@example.com","folders":["/home/me/app"]}"#
+            ),
+            Some(OpenRequest {
+                remote: Some(remote),
+                folders: vec![PathBuf::from("/home/me/app")],
+                ..OpenRequest::default()
+            })
+        );
+        assert_eq!(decode_request(r#"{"remote":"ssh-remote+-oBad=1"}"#), None);
     }
 }

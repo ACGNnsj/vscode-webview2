@@ -291,11 +291,14 @@ pub(crate) fn handoff_to_running(data_root: &Path, vendor: &Path, req: &cli::Ope
     };
     match cli::try_handoff(data_root, &cli::encode_request(req), mode, req.wait) {
         cli::HandoffOutcome::Accepted => {
-            // A handed-off target still becomes the next startup's workspace.
-            if let Some(workspace) = &req.workspace_file {
-                native_vscode_host::workspace_state::save(vendor, workspace);
-            } else if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
-                native_vscode_host::workspace_state::save(vendor, folder);
+            // A handed-off local target still becomes the next startup's
+            // workspace. Remote Linux paths must never be saved as local paths.
+            if req.remote.is_none() {
+                if let Some(workspace) = &req.workspace_file {
+                    native_vscode_host::workspace_state::save(vendor, workspace);
+                } else if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
+                    native_vscode_host::workspace_state::save(vendor, folder);
+                }
             }
             true
         }
@@ -413,6 +416,7 @@ pub(crate) fn resolve_session_windows(
     backend_url: &str,
     authority: &str,
     wsl: &native_vscode_host::wsl::WslManager,
+    ssh: &native_vscode_host::ssh::SshManager,
     windows: Vec<session_state::SessionWindow>,
     register_external: impl Fn(&Path, &str),
 ) -> Vec<InitialWindow> {
@@ -458,6 +462,29 @@ pub(crate) fn resolve_session_windows(
                     wsl_workbench_url(backend_url, &remote, None, wsl)
                 }
             }
+            session_state::SessionTarget::Ssh {
+                host,
+                folder,
+                workspace,
+            } => {
+                if native_vscode_host::ssh::validate_ssh_host(&host).is_err() {
+                    continue;
+                }
+                let remote = cli::RemoteTarget::Ssh { host };
+                if let Some(workspace) = workspace {
+                    if native_vscode_host::wsl::validate_linux_path(&workspace).is_err() {
+                        continue;
+                    }
+                    ssh_workbench_workspace_url(backend_url, &remote, Path::new(&workspace), ssh)
+                } else if let Some(folder) = folder {
+                    if native_vscode_host::wsl::validate_linux_path(&folder).is_err() {
+                        continue;
+                    }
+                    ssh_workbench_url(backend_url, &remote, Some(Path::new(&folder)), ssh)
+                } else {
+                    ssh_workbench_url(backend_url, &remote, None, ssh)
+                }
+            }
             session_state::SessionTarget::Empty => backend_url.to_owned(),
         };
         if was_active {
@@ -483,13 +510,15 @@ pub(crate) fn initial_workbench_url(
     req: &cli::OpenRequest,
     target: Option<&native_vscode_host::workspace::WorkspaceTarget>,
     wsl: &native_vscode_host::wsl::WslManager,
+    ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
     if let Some(remote) = &req.remote {
-        let url = wsl_workbench_url(
+        let url = remote_workbench_url(
             backend,
             remote,
             req.folders.first().map(PathBuf::as_path),
             wsl,
+            ssh,
         );
         // Only the profile can survive here: files, goto and diffs are
         // refused together with --remote.
@@ -524,17 +553,33 @@ pub(crate) fn record_recent(
         );
     }
 }
-/// The Workbench URL for a WSL window. The page stays on this host's origin;
-/// the query tells the page handler which distro to connect and which Linux
-/// folder to open (`wslFolder`, since the Workbench bootstrap owns `folder`
-/// and expects a full URI there). `wslKey` proves the URL came from this host.
+/// The Workbench URL for any remote target, dispatching on its transport.
+pub(crate) fn remote_workbench_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    folder: Option<&Path>,
+    wsl: &native_vscode_host::wsl::WslManager,
+    ssh: &native_vscode_host::ssh::SshManager,
+) -> String {
+    remote_workbench_target_url(backend, remote, folder, None, Some(wsl), Some(ssh))
+}
+pub(crate) fn remote_workbench_workspace_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    workspace: &Path,
+    wsl: &native_vscode_host::wsl::WslManager,
+    ssh: &native_vscode_host::ssh::SshManager,
+) -> String {
+    remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), Some(ssh))
+}
+/// The Workbench URL for a WSL window (`?wsl=&wslKey=`).
 pub(crate) fn wsl_workbench_url(
     backend: &str,
     remote: &cli::RemoteTarget,
     folder: Option<&Path>,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
-    wsl_workbench_target_url(backend, remote, folder, None, wsl)
+    remote_workbench_target_url(backend, remote, folder, None, Some(wsl), None)
 }
 /// The Workbench URL for a WSL `.code-workspace` file.
 pub(crate) fn wsl_workbench_workspace_url(
@@ -543,29 +588,59 @@ pub(crate) fn wsl_workbench_workspace_url(
     workspace: &Path,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
-    wsl_workbench_target_url(backend, remote, None, Some(workspace), wsl)
+    remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), None)
 }
-fn wsl_workbench_target_url(
+/// The Workbench URL for an SSH window (`?ssh=&sshKey=`).
+pub(crate) fn ssh_workbench_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    folder: Option<&Path>,
+    ssh: &native_vscode_host::ssh::SshManager,
+) -> String {
+    remote_workbench_target_url(backend, remote, folder, None, None, Some(ssh))
+}
+pub(crate) fn ssh_workbench_workspace_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    workspace: &Path,
+    ssh: &native_vscode_host::ssh::SshManager,
+) -> String {
+    remote_workbench_target_url(backend, remote, None, Some(workspace), None, Some(ssh))
+}
+fn remote_workbench_target_url(
     backend: &str,
     remote: &cli::RemoteTarget,
     folder: Option<&Path>,
     workspace: Option<&Path>,
-    wsl: &native_vscode_host::wsl::WslManager,
+    wsl: Option<&native_vscode_host::wsl::WslManager>,
+    ssh: Option<&native_vscode_host::ssh::SshManager>,
 ) -> String {
-    let cli::RemoteTarget::Wsl { distro } = remote;
-    let mut url = format!(
-        "{backend}?wsl={}&wslKey={}",
-        cli::url_encode(distro),
-        cli::url_encode(wsl.key())
-    );
+    let (param, value, key_param, key, key_name) = match remote {
+        cli::RemoteTarget::Wsl { distro } => (
+            "wsl",
+            cli::url_encode(distro),
+            "wslKey",
+            cli::url_encode(wsl.expect("WSL manager required").key()),
+            "WSL",
+        ),
+        cli::RemoteTarget::Ssh { host } => (
+            "ssh",
+            cli::url_encode(host),
+            "sshKey",
+            cli::url_encode(ssh.expect("SSH manager required").key()),
+            "SSH",
+        ),
+    };
+    let _ = key_name;
+    let mut url = format!("{backend}?{param}={value}&{key_param}={key}");
     if let Some(folder) = folder {
         url.push_str(&format!(
-            "&wslFolder={}",
+            "&{param}Folder={}",
             cli::url_encode(&folder.to_string_lossy())
         ));
     } else if let Some(workspace) = workspace {
         url.push_str(&format!(
-            "&wslWorkspace={}",
+            "&{param}Workspace={}",
             cli::url_encode(&workspace.to_string_lossy())
         ));
     }

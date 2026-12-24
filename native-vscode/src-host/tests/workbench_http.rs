@@ -13,6 +13,8 @@ mod native_io;
 mod remote_proxy;
 #[path = "../src/remote_server.rs"]
 mod remote_server;
+#[path = "../src/ssh.rs"]
+mod ssh;
 #[path = "../src/static_assets.rs"]
 mod static_assets;
 #[path = "../src/update.rs"]
@@ -26,6 +28,7 @@ mod workbench_http;
 #[path = "../src/wsl.rs"]
 mod wsl;
 
+use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -45,6 +48,7 @@ async fn upgrades_only_the_workbench_origin() {
                 None,
                 None,
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 None,
@@ -95,6 +99,7 @@ async fn accepts_only_local_worker_asset_hosts() {
                 None,
                 None,
                 Some(&assets),
+                None,
                 None,
                 None,
                 |_| async {},
@@ -180,6 +185,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 None,
@@ -384,6 +390,7 @@ async fn serves_local_gallery() {
                 None,
                 None,
                 None,
+                None,
                 |_| async {},
             )
             .await
@@ -514,6 +521,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 None,
                 Some(&assets),
                 Some("native script"),
+                None,
                 None,
                 |_| async {},
             )
@@ -743,6 +751,30 @@ async fn wsl_page_requests_need_the_host_key() {
         ),
     ] {
         match workbench_http::wsl_remote(Some(&wsl), Some(&query)).await {
+            Err(workbench_http::WslPageError::Refused) => {}
+            other => panic!("expected a refusal for {query}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssh_page_requires_a_valid_ssh_key() {
+    let manager = ssh::SshManager::new(
+        String::new(),
+        String::new(),
+        PathBuf::from("."),
+        PathBuf::from("."),
+        PathBuf::from("."),
+    );
+    for query in [
+        "ssh=user@example.com&sshKey=wrong&sshFolder=%2Fhome".to_owned(),
+        format!(
+            "ssh=user@example.com&sshKey={}&sshFolder=relative",
+            manager.key()
+        ),
+        format!("ssh=-oProxyCommand=calc&sshKey={}", manager.key()),
+    ] {
+        match workbench_http::remote_override(None, Some(&manager), Some(&query)).await {
             Err(workbench_http::WslPageError::Refused) => {}
             other => panic!("expected a refusal for {query}: {other:?}"),
         }

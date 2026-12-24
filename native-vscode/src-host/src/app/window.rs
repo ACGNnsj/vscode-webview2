@@ -253,13 +253,22 @@ impl App {
             return false;
         }
         let mut context = wry::WebContext::new(Some(profile));
-        // A WSL window must sign with the Linux server's token, not this
+        // A remote window must sign with its Linux server's token, not this
         // host's; the page origin is the same either way.
-        let wsl_page = native_vscode_host::wsl::wsl_target(url);
-        let native_token = wsl_page.as_ref().map_or_else(
-            || self.backend.connection_token.to_string(),
-            |(distro, _)| self.backend.wsl.token_for(distro),
-        );
+        let native_token = if let Some((distro, _)) = native_vscode_host::wsl::wsl_target(url) {
+            self.backend.wsl.token_for(&distro)
+        } else if let Some((host, _)) = native_vscode_host::ssh::ssh_target(url) {
+            self.backend.ssh.token_for(&host)
+        } else {
+            self.backend.connection_token.to_string()
+        };
+        let remote_page = if native_vscode_host::wsl::wsl_target(url).is_some() {
+            native_vscode_host::wsl::wsl_target(url)
+                .map(|(distro, _)| cli::RemoteTarget::Wsl { distro })
+        } else {
+            native_vscode_host::ssh::ssh_target(url)
+                .map(|(host, _)| cli::RemoteTarget::Ssh { host })
+        };
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
             .with_devtools(true)
@@ -513,7 +522,7 @@ impl App {
                 native_io,
                 service,
                 current_url,
-                remote: wsl_page.map(|(distro, _)| cli::RemoteTarget::Wsl { distro }),
+                remote: remote_page,
                 closing: false,
                 maximized: false,
                 geometry,
@@ -642,6 +651,13 @@ pub(crate) fn session_target_from_url(
         .split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(q))
     {
+        if let Ok(Some(target)) = native_vscode_host::ssh::ssh_query_full(query) {
+            return session_state::SessionTarget::Ssh {
+                host: target.distro,
+                folder: target.folder,
+                workspace: target.workspace,
+            };
+        }
         if let Ok(Some(target)) = native_vscode_host::wsl::wsl_query_full(query) {
             return session_state::SessionTarget::Wsl {
                 distro: target.distro,

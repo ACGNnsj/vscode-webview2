@@ -243,6 +243,14 @@ impl NativeIo {
                 Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
             };
         }
+        if op == Some("ssh-list") && !binary {
+            let hosts = crate::ssh::list_config_hosts();
+            return reply(
+                StatusCode::OK,
+                serde_json::to_vec(&serde_json::json!({ "hosts": hosts })).unwrap_or_default(),
+                "application/json",
+            );
+        }
         if binary != (op == Some("write")) || data["path"].as_str().is_none() {
             return error(StatusCode::BAD_REQUEST, "invalid native operation or path");
         }

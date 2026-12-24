@@ -164,7 +164,48 @@
         if (!folder) return;
         channel.postMessage(message('open-wsl', { distro, folder }));
       }));
+      // Open Folder in SSH: the host reads ~/.ssh/config and owns ssh.exe.
+      const sshLists = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openSshFolder', async () => {
+        const id = crypto.randomUUID();
+        const answer = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            sshLists.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          sshLists.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('ssh-list', { id }));
+        });
+        if (answer.error) { void vscode.window.showErrorMessage('SSH: ' + answer.error); return; }
+        const choice = await vscode.window.showQuickPick(
+          [...(Array.isArray(answer.hosts) ? answer.hosts : []).map(host => ({ label: host })),
+            { label: '$(edit) Enter SSH host manually' }],
+          { placeHolder: 'Select an SSH host' }
+        );
+        if (!choice) return;
+        const host = choice.label.startsWith('$(edit)')
+          ? (await vscode.window.showInputBox({
+              prompt: 'SSH host (user@host)',
+              placeHolder: 'user@example.com',
+              validateInput: value => !value || value.startsWith('-') || !/^[A-Za-z0-9._@:[\]-]+$/.test(value)
+                ? 'Invalid SSH host' : undefined
+            }))?.trim()
+          : choice.label;
+        if (!host) return;
+        const folder = (await vscode.window.showInputBox({
+          prompt: 'Linux folder on ' + host,
+          placeHolder: '/home/me/project',
+          validateInput: value => value && !value.startsWith('/') ? 'Use an absolute Linux path' : undefined
+        }))?.trim();
+        if (!folder) return;
+        channel.postMessage(message('open-ssh', { host, folder }));
+      }));
       channel.onmessage = ({ data }) => {
+        if (matches(data, 'ssh-list-result')) {
+          sshLists.get(data.id)?.({ hosts: Array.isArray(data.hosts) ? data.hosts : [], error: data.error });
+          sshLists.delete(data.id);
+          return;
+        }
         if (matches(data, 'wsl-list-result')) {
           wslLists.get(data.id)?.({ distros: Array.isArray(data.distros) ? data.distros : [], error: data.error });
           wslLists.delete(data.id);
@@ -225,7 +266,8 @@
               matches(data, 'reveal') || matches(data, 'update-download') ||
               matches(data, 'update-check') || matches(data, 'update-apply') ||
               matches(data, 'wait-done') || matches(data, 'roots') ||
-              matches(data, 'wsl-list') || matches(data, 'open-wsl')) parent.postMessage(data, origin);
+              matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
+              matches(data, 'ssh-list') || matches(data, 'open-ssh')) parent.postMessage(data, origin);
         };
       }
     };
@@ -235,7 +277,8 @@
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
             matches(event.data, 'update') || matches(event.data, 'update-progress') ||
-            matches(event.data, 'wait') || matches(event.data, 'wsl-list-result'))) return;
+            matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
+            matches(event.data, 'ssh-list-result'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
@@ -670,6 +713,24 @@
       request('wsl-list', '').then(
         value => answer({ distros: value?.distros }),
         error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'ssh-list')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = result => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('ssh-list-result', { id: data.id, hosts: result.hosts, error: result.error }),
+            frame.target);
+        }
+      };
+      request('ssh-list', '').then(
+        value => answer({ hosts: value?.hosts }),
+        error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'open-ssh')) return () => {
+      if (typeof data.host === 'string' && typeof data.folder === 'string') {
+        webview.postMessage(JSON.stringify(message('native-io-open-ssh', { host: data.host, folder: data.folder })));
+      }
     };
     if (matches(data, 'open-wsl')) return () => {
       if (typeof data.distro === 'string' && typeof data.folder === 'string') {
