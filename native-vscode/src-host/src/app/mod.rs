@@ -184,6 +184,8 @@ pub(crate) enum AppEvent {
     /// The downloaded update finished staging, or failed with a reason.
     UpdateStaged(Result<PathBuf, String>),
     PageReady(WindowId),
+    /// Ends the brief synthetic-focus quiet period after session restore.
+    RestoreSettled,
 }
 pub(crate) struct App {
     pub(crate) pages: HashMap<WindowId, Page>,

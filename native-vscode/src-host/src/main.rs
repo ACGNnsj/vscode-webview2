@@ -23,12 +23,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::WindowId,
 };
 
@@ -289,6 +287,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
             AppEvent::UpdateStaged(result) => self.on_update_staged(result),
             AppEvent::PageReady(id) => self.on_page_ready(id),
+            AppEvent::RestoreSettled => self.on_restore_settled(),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),
         }
@@ -326,11 +325,14 @@ impl ApplicationHandler<AppEvent> for App {
                         return;
                     }
                 }
-                self.restoring_session = false;
-                // Flush entries that were skipped because they no longer exist.
-                // Focus events are handled normally: only a window that is
-                // actually the OS foreground window can become active.
-                self.save_session();
+                // Synthetic WebView2 focus events from window creation are
+                // ignored until RestoreSettled, or until real user input, a
+                // close, or an update restart ends the quiet period early.
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    let _ = events.send_event(AppEvent::RestoreSettled);
+                });
             } else {
                 let url = windows
                     .into_iter()
@@ -347,6 +349,21 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // A real click or key press means the user has chosen a window, so end
+        // the synthetic-focus quiet period immediately and record that choice.
+        if self.restoring_session
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: winit::event::ElementState::Pressed,
+                    ..
+                } | WindowEvent::KeyboardInput { .. }
+            )
+        {
+            self.restoring_session = false;
+            self.active_window = Some(id);
+            self.save_session();
+        }
         match event {
             WindowEvent::CloseRequested => self.close(id),
             WindowEvent::Resized(size) => {
@@ -375,24 +392,9 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            WindowEvent::Focused(_) if self.restoring_session => (),
             WindowEvent::Focused(true) => {
-                // WebView2 can emit synthetic Focused(true) for a window that
-                // is not actually in the foreground during creation. Only the
-                // real foreground window becomes active.
-                // SAFETY: GetForegroundWindow is a read-only Win32 query with
-                // no pointer arguments or preconditions.
-                let foreground = unsafe { GetForegroundWindow().0 as isize }; // NOSONAR
-                let hwnd = self
-                    .pages
-                    .get(&id)
-                    .and_then(|page| match page.window.window_handle() {
-                        Ok(handle) => match handle.as_ref() {
-                            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
-                            _ => None,
-                        },
-                        Err(_) => None,
-                    });
-                if hwnd == Some(foreground) && self.active_window != Some(id) {
+                if self.active_window != Some(id) {
                     self.active_window = Some(id);
                     self.save_session();
                 }
