@@ -65,21 +65,32 @@ pub fn validate_ssh_host(host: &str) -> Result<(), String> {
         return Err(format!("invalid SSH host: {host:?}"));
     }
     if endpoint.contains(['[', ']']) {
-        // Only `[hex:...]` or `[hex:...]:port` may contain brackets.
-        let Some((bracketed, port)) = endpoint.rsplit_once("]:") else {
-            return Err(format!("invalid SSH IPv6 host: {host:?}"));
+        // Accept `[hex:...]` or `[hex:...]:port`; reject any other bracket use.
+        let (bracketed, port) = match endpoint.rsplit_once("]:") {
+            Some((bracketed, port)) => (bracketed, Some(port)),
+            None if endpoint.ends_with(']') => (endpoint, None),
+            None => return Err(format!("invalid SSH IPv6 host: {host:?}")),
         };
-        let Some(inner) = bracketed.strip_prefix('[') else {
+        let inner = if port.is_some() {
+            bracketed.strip_prefix('[')
+        } else {
+            bracketed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+        };
+        let Some(inner) = inner else {
             return Err(format!("invalid SSH IPv6 host: {host:?}"));
         };
         if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
             return Err(format!("invalid SSH IPv6 host: {host:?}"));
         }
-        let port: u16 = port
-            .parse()
-            .map_err(|_| format!("invalid SSH port: {host:?}"))?;
-        if port == 0 {
-            return Err(format!("invalid SSH port: {host:?}"));
+        if let Some(port) = port {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| format!("invalid SSH port: {host:?}"))?;
+            if port == 0 {
+                return Err(format!("invalid SSH port: {host:?}"));
+            }
         }
         return Ok(());
     }
@@ -774,6 +785,8 @@ mod tests {
             "user@example.com",
             "build-host",
             "example.com:2222",
+            "[::1]",
+            "user@[::1]",
             "[::1]:22",
         ] {
             assert!(validate_ssh_host(good).is_ok(), "{good}");
