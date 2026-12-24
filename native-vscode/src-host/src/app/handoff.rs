@@ -1,0 +1,463 @@
+//! CLI handoff, URL-to-workspace routing and window reuse. Decide which
+//! target a URL names, authorize its roots, and decide whether an existing
+//! window can show it or a new one is needed.
+
+use super::cli_setup::{record_recent, wsl_workbench_url};
+use super::workers::queue_roots_update;
+use super::*;
+use native_vscode_host::launch::{self as cli};
+use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+impl App {
+    /// Opens a Workbench window at `url` and wires its chrome, native I/O and watch.
+    /// The marker a `--wait` launch carries into the opened URL.
+    pub(crate) fn wait_marker(request: &cli::OpenRequest) -> Option<String> {
+        request
+            .wait
+            .then(|| format!("{:032x}", rand::random::<u128>()))
+    }
+    /// Register a `--wait` launcher; the reply keeps its connection open.
+    pub(crate) fn register_wait(&mut self, id: &str) -> cli::ControlReply {
+        let (done, waiting) = std::sync::mpsc::channel();
+        self.waiters.insert(id.to_owned(), done);
+        cli::ControlReply::Wait(waiting)
+    }
+    pub(crate) fn finish_wait(&mut self, id: &str) {
+        self.release_wait(id, true);
+    }
+    /// Ends a wait that can no longer succeed (the open failed or was
+    /// superseded); the launcher gets a failure answer.
+    pub(crate) fn abandon_wait(&mut self, id: &str) {
+        self.release_wait(id, false);
+    }
+    pub(crate) fn release_wait(&mut self, id: &str, success: bool) {
+        self.wait_windows.remove(id);
+        let Some(done) = self.waiters.remove(id) else {
+            return;
+        };
+        let (ack, acked) = std::sync::mpsc::channel();
+        if done.send((success, ack)).is_ok() {
+            // The control thread owns the socket; wait for it to flush the
+            // answer before a possible process exit turns it into EOF.
+            let _ = acked.recv_timeout(std::time::Duration::from_millis(500));
+        }
+    }
+    /// Tie a wait marker to the window that carries it.
+    pub(crate) fn map_wait_window(&mut self, id: &str) {
+        if let Some(window) = self.last_opened_window {
+            self.wait_windows.insert(id.to_owned(), window);
+        }
+    }
+
+    pub(crate) fn on_wait_done(&mut self, window: WindowId, id: String) {
+        // BroadcastChannel spans every window of this origin: only
+        // the window the wait belongs to may release it.
+        if self.wait_windows.get(&id) == Some(&window) {
+            self.finish_wait(&id);
+        }
+    }
+    pub(crate) fn on_cli_handoff(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        mode: cli::HandoffMode,
+        request: cli::OpenRequest,
+        reply: std::sync::mpsc::Sender<cli::ControlReply>,
+    ) {
+        // A cold start rejects a missing workspace file with status 2;
+        // the handoff must not acknowledge it and open anyway.
+        if request
+            .workspace_file
+            .as_ref()
+            .is_some_and(|file| !file.is_file())
+        {
+            let _ = reply.send(cli::ControlReply::Reject);
+            return;
+        }
+        if let Some(missing) = request
+            .workspace_file
+            .as_ref()
+            .and_then(|file| file.parent())
+            .filter(|folder| !folder.is_dir())
+            .or_else(|| {
+                request
+                    .folders
+                    .first()
+                    .map(PathBuf::as_path)
+                    .filter(|folder| !folder.is_dir())
+            })
+        {
+            eprintln!("workspace does not exist: {}", missing.display());
+            let _ = reply.send(cli::ControlReply::Reject);
+            return;
+        }
+        if request.folders.len() > 1 {
+            eprintln!(
+                "multiple folders handed off; only the first opens: {}",
+                request.folders[1..]
+                    .iter()
+                    .map(|folder| folder.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        // The receiver owns the file service, so it must grant the files the
+        // launcher asked for. The external-file map is shared by every
+        // window, so the grant works before the target window exists.
+        let base = self.backend.url.clone();
+        let authority = base
+            .trim_start_matches("http://")
+            .trim_end_matches(char::from(47));
+        let granted = grant_request_files(&self.backend.native_io, &request, authority);
+        let url = request_url(&base, authority, &request, &self.backend.wsl);
+        let wait_id = Self::wait_marker(&request);
+        let url = match &wait_id {
+            Some(id) => cli::with_wait(url, &request, id),
+            None => url,
+        };
+        let opened = if mode == cli::HandoffMode::Reuse {
+            self.open_with(event_loop, &url, false)
+        } else {
+            self.open(event_loop, &url)
+        };
+        // Only an open that succeeded changes the workspace history.
+        if opened {
+            if let Some(entry) = recent_entry(&request) {
+                record_recent(&self.vendor, &self.backend.data_root, entry);
+            }
+        }
+        let answer = if !opened || (wait_id.is_some() && !granted) {
+            if let Some(id) = &wait_id {
+                self.abandon_wait(id);
+            }
+            cli::ControlReply::Reject
+        } else {
+            match &wait_id {
+                Some(id) => {
+                    let answer = self.register_wait(id);
+                    self.map_wait_window(id);
+                    answer
+                }
+                None => cli::ControlReply::Accept,
+            }
+        };
+        let _ = reply.send(answer);
+    }
+    pub(crate) fn on_open(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        url: String,
+        reuse: bool,
+    ) {
+        if let Some(folder) = Self::missing_target(&url, &self.backend.url) {
+            Self::report_missing_folder(&folder);
+            return;
+        }
+        // The workspace file is edited in a tab outside every folder root.
+        if let Some(file) = Self::workspace_from_open_url(&url, &self.backend.url) {
+            let authority = self
+                .backend
+                .url
+                .trim_start_matches("http://")
+                .trim_end_matches(char::from(47));
+            let _ = self
+                .backend
+                .native_io
+                .register_external_file(&file, authority);
+        }
+        // A window navigation stays in its window; a Workbench "open"
+        // message gets a window of its own.
+        let opened = if reuse {
+            self.reuse_window(id, &url) || self.open(event_loop, &url)
+        } else {
+            self.open(event_loop, &url)
+        };
+        if opened {
+            if let Some(entry) = Self::recent_entry_for_url(&url, &self.backend.url) {
+                record_recent(&self.vendor, &self.backend.data_root, entry);
+            }
+        }
+    }
+    /// Loads `url` into an existing window, pointing its file service at the
+    /// URL's target first. False when that window cannot show the URL: its
+    /// initialization script bakes in another target's connection token.
+    pub(crate) fn reuse_window(&mut self, id: WindowId, url: &str) -> bool {
+        let events = self.events.clone();
+        let backend_url = self.backend.url.clone();
+        let Some(page) = self.pages.get(&id) else {
+            return false;
+        };
+        if !Self::reusable_for(page.wsl.as_deref(), url) {
+            return false;
+        }
+        let roots = match Self::roots_for_url(url, &backend_url) {
+            Some(Ok(roots)) => Some(roots),
+            Some(Err(error)) => {
+                eprintln!("read window workspace: {error}");
+                return false;
+            }
+            None => None,
+        };
+        // Authorize before loading, so a refusal leaves the window unchanged.
+        if let Some(roots) = &roots {
+            if let Err(error) = page.service.allow_roots(roots) {
+                eprintln!("allow window roots: {error}");
+                return false;
+            }
+        }
+        // The navigation this load starts must read as a reload, or the
+        // handler would intercept it as another switch forever.
+        let previous = page
+            .current_url
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        *page
+            .current_url
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = url.to_owned();
+        if let Err(error) = page.webview.load_url(url) {
+            // The page still shows the old target: record that one again.
+            *page
+                .current_url
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = previous;
+            eprintln!("reuse window: {error}");
+            return false;
+        }
+        // Swap the roots only after the load started: a failed load must
+        // leave the old workspace served.
+        if let Some(roots) = roots {
+            queue_roots_update(page.service.clone(), events, id, String::new(), roots);
+        }
+        self.last_opened_window = Some(id);
+        true
+    }
+    /// Whether a navigation target belongs to the Workbench window at `source`:
+    /// the scheme and authority must match exactly, so a look-alike host is not
+    /// mistaken for the local Workbench.
+    pub(crate) fn same_window_origin(target: &wry::http::Uri, source: &wry::http::Uri) -> bool {
+        target.scheme() == source.scheme() && target.authority() == source.authority()
+    }
+    /// Whether a window created for `page_wsl` can show `url`. The WebView's
+    /// initialization script is fixed at creation and carries the connection
+    /// token of that first target, so only the same remote target may reuse it.
+    pub(crate) fn reusable_for(page_wsl: Option<&str>, url: &str) -> bool {
+        page_wsl
+            == native_vscode_host::wsl::wsl_target(url)
+                .as_ref()
+                .map(|(distro, _)| distro.as_str())
+    }
+    /// Whether a Workbench URL asks to switch the opened folder or workspace.
+    pub(crate) fn switches_workspace(url: &str) -> bool {
+        let Some((_, query)) = url.split_once('?') else {
+            return false;
+        };
+        let query = query.split('#').next().unwrap_or(query);
+        query
+            .split('&')
+            .any(|pair| matches!(pair.split('=').next(), Some("folder" | "workspace")))
+    }
+    /// A workspace URL whose folder is gone: navigating there would load a
+    /// workspace the file service cannot serve.
+    pub(crate) fn missing_target(url: &str, backend_url: &str) -> Option<PathBuf> {
+        Self::folder_from_open_url(url, backend_url).filter(|folder| !folder.is_dir())
+    }
+    /// Blocking dialog on the UI thread; every caller is a user gesture,
+    /// so nothing else needs that thread until it is dismissed.
+    pub(crate) fn show_message(title: &str, message: &str) {
+        let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(wide.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    /// Tells the user why the window stayed put, with the path they picked.
+    pub(crate) fn report_missing_folder(folder: &Path) {
+        Self::show_message(
+            "Open Folder",
+            &format!(
+                "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
+                folder.display()
+            ),
+        );
+    }
+    /// The target a window URL opens: `(is_workspace, path)`. Folder and
+    /// workspace URLs carry it percent-encoded in the query, plain window
+    /// URLs carry none.
+    pub(crate) fn open_url_target(url: &str, backend_url: &str) -> Option<(bool, PathBuf)> {
+        let authority = backend_url
+            .trim_start_matches("http://")
+            .trim_end_matches(char::from(47));
+        let query = url.split_once('?')?.1.split('#').next()?;
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=')?;
+            if key != "folder" && key != "workspace" {
+                continue;
+            }
+            let decoded = Self::percent_decode(value)?;
+            // Open URLs carry a full vscode-remote URI on this backend; a
+            // bare path is accepted as-is, anything else is not servable here.
+            let path = match decoded.split_once("://") {
+                Some(("vscode-remote", rest)) => {
+                    let (host, path) = rest.split_once('/')?;
+                    if host != authority {
+                        continue;
+                    }
+                    // The URI path is percent-encoded a second time.
+                    Self::percent_decode(path)?
+                }
+                None if !decoded.is_empty() => decoded,
+                _ => continue,
+            };
+            // The Workbench sends a bare folder as a rooted path (`/d:/work/app`),
+            // which Windows does not treat as absolute on its own.
+            let rooted = match path.strip_prefix('/') {
+                Some(rooted) => rooted,
+                None => path.as_str(),
+            };
+            let path = PathBuf::from(rooted);
+            if path.is_absolute() {
+                return Some((key == "workspace", path));
+            }
+        }
+        None
+    }
+    /// The directory a window URL opens: a workspace file roots the backend
+    /// at its directory.
+    pub(crate) fn folder_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
+        let (workspace, path) = Self::open_url_target(url, backend_url)?;
+        if !workspace {
+            return Some(path);
+        }
+        let parent = path.parent().map(Path::to_path_buf);
+        parent.or(Some(path))
+    }
+    /// The `.code-workspace` file a window URL opens, if any.
+    pub(crate) fn workspace_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
+        let (workspace, path) = Self::open_url_target(url, backend_url)?;
+        workspace.then_some(path)
+    }
+    /// The Windows roots a window URL serves, when it names a target: none for
+    /// a remote window, the workspace file's folders, or the one folder. A
+    /// workspace file that cannot be read is an error, not an empty jail.
+    pub(crate) fn roots_for_url(
+        url: &str,
+        backend_url: &str,
+    ) -> Option<std::io::Result<Vec<PathBuf>>> {
+        if native_vscode_host::wsl::wsl_target(url).is_some() {
+            return Some(Ok(Vec::new()));
+        }
+        if let Some(file) = Self::workspace_from_open_url(url, backend_url) {
+            return Some(native_vscode_host::workspace::folders(&file));
+        }
+        Self::folder_from_open_url(url, backend_url).map(|folder| Ok(vec![folder]))
+    }
+    /// The history entry a window URL opens, once it opened.
+    pub(crate) fn recent_entry_for_url(
+        url: &str,
+        backend_url: &str,
+    ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
+        if let Some((distro, folder)) = native_vscode_host::wsl::wsl_target(url) {
+            return folder.map(
+                |path| native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path },
+            );
+        }
+        let path = Self::workspace_from_open_url(url, backend_url)
+            .or_else(|| Self::folder_from_open_url(url, backend_url))?;
+        Some(native_vscode_host::workspace_state::RecentEntry::Local { path })
+    }
+    /// Percent-decodes one query value; invalid escapes decline the switch.
+    pub(crate) fn percent_decode(value: &str) -> Option<String> {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let high = (bytes[index + 1] as char).to_digit(16)?;
+                let low = (bytes[index + 2] as char).to_digit(16)?;
+                decoded.push((high << 4 | low) as u8);
+                index += 3;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(decoded).ok()
+    }
+    /// Spelling used when a path cannot be canonicalized: slashes unified,
+    /// drive letter lowercased, trailing slash dropped — enough to tell
+    /// the same folder written two ways.
+    #[cfg(test)]
+    pub(crate) fn normalize_path(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.trim_end_matches('/');
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+                drive.to_ascii_lowercase().to_string() + ":" + chars.as_str()
+            }
+            _ => text.to_owned(),
+        }
+    }
+    /// Compares workspace paths by their canonical form, so /d:/ and D:\ match.
+    #[cfg(test)]
+    pub(crate) fn same_workspace(left: &Path, right: &Path) -> bool {
+        match (left.canonicalize(), right.canonicalize()) {
+            (Ok(left), Ok(right)) => left == right,
+            // A deleted folder cannot canonicalize; fall back to a normalized
+            // spelling so the folder that is already open still counts as itself.
+            _ => Self::normalize_path(left) == Self::normalize_path(right),
+        }
+    }
+}
+/// The URL one handoff request opens: its target plus the CLI payload.
+pub(crate) fn request_url(
+    base: &str,
+    authority: &str,
+    request: &cli::OpenRequest,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    if let Some(remote) = &request.remote {
+        let url = wsl_workbench_url(
+            base,
+            remote,
+            request.folders.first().map(PathBuf::as_path),
+            wsl,
+        );
+        let payload = cli::launch_payload(authority, request);
+        return cli::with_payload(&url, payload.as_deref());
+    }
+    let base = match &request.workspace_file {
+        Some(file) => cli::workspace_url(base, authority, file),
+        None => match request.folders.first() {
+            Some(folder) => cli::folder_url(base, authority, folder),
+            None => base.to_owned(),
+        },
+    };
+    let payload = cli::launch_payload(authority, request);
+    cli::with_payload(&base, payload.as_deref())
+}
+/// The history entry one accepted request records.
+pub(crate) fn recent_entry(
+    request: &cli::OpenRequest,
+) -> Option<native_vscode_host::workspace_state::RecentEntry> {
+    if let Some(cli::RemoteTarget::Wsl { distro }) = &request.remote {
+        return request.folders.first().map(|folder| {
+            native_vscode_host::workspace_state::RecentEntry::Wsl {
+                distro: distro.clone(),
+                path: folder.to_string_lossy().into_owned(),
+            }
+        });
+    }
+    request
+        .workspace_file
+        .clone()
+        .or_else(|| request.folders.first().cloned())
+        .map(|path| native_vscode_host::workspace_state::RecentEntry::Local { path })
+}

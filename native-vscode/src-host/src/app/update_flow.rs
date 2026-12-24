@@ -1,0 +1,297 @@
+//! Release check, download, staging and apply. The update state lives on
+//! `App`; these methods drive the background workers and post hints to the
+//! windows.
+
+use super::*;
+use std::ffi::OsString;
+impl App {
+    /// Posts the release hint to one window, if that window still exists.
+    pub(crate) fn hint_update(&self, id: WindowId, update: &Update) {
+        if let Some(page) = self.pages.get(&id) {
+            let _ = page.native_io.notify_update(
+                &update.version,
+                &update.sha256,
+                update.bytes,
+                &update.url,
+            );
+        }
+    }
+    /// Posts an update progress message to one window. `can_apply` marks a
+    /// downloaded update as installable in place.
+    pub(crate) fn hint_update_progress(
+        &self,
+        id: WindowId,
+        state: &str,
+        version: &str,
+        file: &str,
+        message: &str,
+        can_apply: bool,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            let _ = page
+                .native_io
+                .notify_update_progress(state, version, file, message, can_apply);
+        }
+    }
+    /// Starts a background release check; the caller decides how the result
+    /// is announced (startup stays silent, manual reports up-to-date/failed).
+    pub(crate) fn spawn_update_check(&self) {
+        let proxy = self.events.clone();
+        let vendor = self.update_vendor.clone();
+        let scripts = self.update_scripts.clone();
+        std::thread::spawn(move || {
+            match native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION")) {
+                Ok(Some(update)) => {
+                    let _ = proxy.send_event(AppEvent::Update(update));
+                }
+                // An empty update reaches the up-to-date branch of the handler.
+                Ok(None) => {
+                    let _ = proxy.send_event(AppEvent::Update(Update::default()));
+                }
+                Err(message) => {
+                    let _ = proxy
+                        .send_event(AppEvent::UpdateRequest(format!("check-failed:{message}")));
+                }
+            }
+        });
+    }
+    /// Starts a background download into the state downloads directory.
+    pub(crate) fn spawn_update_download(&self) {
+        let proxy = self.events.clone();
+        let vendor = self.update_vendor.clone();
+        let scripts = self.update_scripts.clone();
+        let state = self.update_state.clone();
+        let known = self.update.clone();
+        std::thread::spawn(move || {
+            // A verified artifact from an earlier run is reused as-is; the
+            // network is not touched again for the same release.
+            if let Some(known) = &known {
+                if let Ok(Some(pending)) = native_vscode_host::update::load_pending(&state) {
+                    if pending.version == known.version && pending.sha256 == known.sha256 {
+                        let _ = proxy.send_event(AppEvent::Update(known.clone()));
+                        let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
+                            "downloaded:{}",
+                            pending.file.display()
+                        )));
+                        return;
+                    }
+                }
+            }
+            let directory = native_vscode_host::update::download_directory(&state);
+            if std::fs::create_dir_all(&directory).is_err() {
+                let _ = proxy.send_event(AppEvent::UpdateRequest(
+                    "failed:download directory unavailable".to_owned(),
+                ));
+                return;
+            }
+            match native_vscode_host::update::download(
+                &vendor,
+                &scripts,
+                &directory,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Some(updated) => {
+                    let pending = native_vscode_host::update::Pending {
+                        version: updated.update.version.clone(),
+                        sha256: updated.update.sha256.clone(),
+                        bytes: updated.update.bytes,
+                        url: updated.update.url.clone(),
+                        file: updated.file.clone(),
+                    };
+                    if native_vscode_host::update::save_pending(&state, &pending).is_ok() {
+                        let _ = proxy.send_event(AppEvent::Update(updated.update));
+                        let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
+                            "downloaded:{}",
+                            updated.file.display()
+                        )));
+                    } else {
+                        let _ = proxy.send_event(AppEvent::UpdateRequest(
+                            "failed:could not persist the downloaded update".to_owned(),
+                        ));
+                    }
+                }
+                None => {
+                    let _ = proxy.send_event(AppEvent::UpdateRequest(
+                        "failed:download or verification failed".to_owned(),
+                    ));
+                }
+            }
+        });
+    }
+    pub(crate) fn on_update(&mut self, update: Update) {
+        self.update_busy = false;
+        if update.version.is_empty() {
+            // Defensive: an empty update never clears a downloaded
+            // pending hint; it only reports up-to-date.
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "up-to-date", "", "", "", false);
+            }
+        } else {
+            // A check that re-announces the already-downloaded release
+            // must not clear its downloaded state.
+            let same_pending = self.update_pending
+                && self.update.as_ref().is_some_and(|current| {
+                    current.version == update.version && current.sha256 == update.sha256
+                });
+            self.update = Some(update.clone());
+            self.update_pending = same_pending;
+            if !same_pending {
+                self.update_file.clear();
+            }
+            for id in self.pages.keys().copied() {
+                self.hint_update(id, &update);
+            }
+        }
+    }
+    pub(crate) fn on_update_request(&mut self, action: String) {
+        if action == "check" {
+            if !self.update_busy {
+                self.update_busy = true;
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(id, "checking", "", "", "", false);
+                }
+                self.spawn_update_check();
+            }
+        } else if action == "download" {
+            if self.update_busy {
+                eprintln!("update download already in progress");
+            } else if self.update.is_none() {
+                eprintln!("update download requested with no available update");
+            } else {
+                self.update_busy = true;
+                let version = self
+                    .update
+                    .as_ref()
+                    .map(|u| u.version.clone())
+                    .unwrap_or_default();
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(id, "downloading", &version, "", "", false);
+                }
+                self.spawn_update_download();
+            }
+        } else if action == "apply" {
+            self.request_update_apply();
+        } else if let Some(file) = action.strip_prefix("downloaded:") {
+            self.update_busy = false;
+            self.update_pending = true;
+            self.update_file = file.to_owned();
+            let version = self
+                .update
+                .as_ref()
+                .map(|u| u.version.clone())
+                .unwrap_or_default();
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(
+                    id,
+                    "downloaded",
+                    &version,
+                    file,
+                    "",
+                    self.can_apply_update(),
+                );
+            }
+        } else if let Some(message) = action.strip_prefix("check-failed:") {
+            self.update_busy = false;
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "failed", "", "", message, false);
+            }
+        } else if let Some(message) = action.strip_prefix("failed:") {
+            self.update_busy = false;
+            for id in self.pages.keys().copied() {
+                self.hint_update_progress(id, "failed", "", "", message, false);
+            }
+        }
+    }
+    /// A staged update closes every window; a cancelled close aborts it.
+    pub(crate) fn on_update_staged(&mut self, result: Result<PathBuf, String>) {
+        self.update_apply_busy = false;
+        match result {
+            Ok(plan) => {
+                self.pending_apply = Some(plan);
+                let ids: Vec<WindowId> = self.pages.keys().copied().collect();
+                for id in ids {
+                    self.close(id);
+                }
+            }
+            Err(error) => {
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(id, "failed", "", "", &error, false);
+                }
+            }
+        }
+    }
+    /// Whether this install can update itself in place.
+    pub(crate) fn can_apply_update(&self) -> bool {
+        native_vscode_host::update::can_self_update(&self.install)
+    }
+    /// Stages the downloaded update, then closes every window. The updater
+    /// starts only after the event loop has exited.
+    pub(crate) fn request_update_apply(&mut self) {
+        if self.update_apply_busy || !self.update_pending {
+            return;
+        }
+        self.update_apply_busy = true;
+        let version = self
+            .update
+            .as_ref()
+            .map(|update| update.version.clone())
+            .unwrap_or_default();
+        for id in self.pages.keys().copied() {
+            self.hint_update_progress(id, "staging", &version, "", "", false);
+        }
+        let state = self.update_state.clone();
+        let install = self.install.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = native_vscode_host::update::stage_update(&state, &install, Vec::new());
+            let _ = events.send_event(AppEvent::UpdateStaged(result));
+        });
+    }
+    pub(crate) fn on_page_ready(&mut self, id: WindowId) {
+        // The check can finish before the Workbench exists, so the hint
+        // is posted again once the page is ready.
+        if let Some(update) = &self.update {
+            self.hint_update(id, update);
+            if self.update_pending {
+                let can_apply = self.can_apply_update();
+                self.hint_update_progress(
+                    id,
+                    "downloaded",
+                    &update.version,
+                    &self.update_file,
+                    "",
+                    can_apply,
+                );
+            }
+        }
+    }
+}
+/// Handles the hidden updater entry; true means the process is done.
+pub(crate) fn apply_update_request(
+    args: &[OsString],
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(index) = args.iter().position(|arg| arg == "--apply-update") else {
+        return Ok(false);
+    };
+    let Some(plan) = args.get(index + 1) else {
+        return Err("--apply-update needs a plan path".into());
+    };
+    let plan = PathBuf::from(plan);
+    native_vscode_host::update::apply_update(&plan)?;
+    Ok(true)
+}
+/// Checks for a release in the background; startup stays silent either way.
+pub(crate) fn spawn_update_check(
+    events: EventLoopProxy<AppEvent>,
+    vendor: PathBuf,
+    scripts: PathBuf,
+) {
+    std::thread::spawn(move || {
+        // Startup stays silent: no update and a failed check are the same here.
+        if let Ok(Some(update)) =
+            native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION"))
+        {
+            let _ = events.send_event(AppEvent::Update(update));
+        }
+    });
+}

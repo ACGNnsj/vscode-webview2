@@ -1,0 +1,485 @@
+//! Command-line parsing, shell/PATH registration, the vscode:// protocol
+//! handler and startup target resolution. Everything that runs before the
+//! event loop is set up.
+
+use super::*;
+use native_vscode_host::{
+    desktop::{install_root, runtime_root},
+    launch::{self as cli, LaunchArgs},
+};
+use std::ffi::OsString;
+use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+/// Parses the host command line into structured launch arguments.
+pub(crate) fn parse_command(args: &[OsString]) -> Result<LaunchArgs, String> {
+    cli::parse_args(args)
+}
+/// Grant the file service access to the files a request names. Files outside
+/// the workspace are only served when they carry such a grant, so the grant
+/// covers exactly the requested files and nothing else.
+/// Grants the request's files to the native file service and reports whether
+/// every one of them was accepted.
+pub(crate) fn grant_request_files(
+    native_io: &NativeIo,
+    request: &cli::OpenRequest,
+    authority: &str,
+) -> bool {
+    let mut paths = request.files.clone();
+    if let Some(spec) = &request.goto {
+        if let Some((path, _, _)) = cli::parse_line_col(spec) {
+            paths.push(std::path::PathBuf::from(path));
+        }
+    }
+    if let Some((left, right)) = &request.diff {
+        paths.push(left.clone());
+        paths.push(right.clone());
+    }
+    // The workspace file is edited in a normal tab, outside every folder root.
+    if let Some(file) = &request.workspace_file {
+        paths.push(file.clone());
+    }
+    let mut granted = true;
+    for path in &paths {
+        if native_io.register_external_file(path, authority).is_err() {
+            granted = false;
+        }
+    }
+    granted
+}
+/// Quote one Windows command-line argument. Backslashes are literal except
+/// right before the closing quote, where each must be doubled so the parser
+/// does not read `\"` as an escaped quote (a data root like `D:\` ends that way).
+pub(crate) fn quote_arg(value: &str) -> String {
+    let trailing = value.chars().rev().take_while(|c| *c == '\\').count();
+    let mut quoted = String::with_capacity(value.len() + trailing + 2);
+    quoted.push('"');
+    quoted.push_str(value);
+    quoted.extend(std::iter::repeat_n('\\', trailing));
+    quoted.push('"');
+    quoted
+}
+/// Register this executable as the `vscode://` protocol handler under
+/// HKCU (ticket #156), so editor links can wake the host. First instance
+/// only: second instances hand off and exit before reaching the call.
+/// Failures are silent on purpose — a broken registry must not block launch.
+pub(crate) fn register_vscode_protocol(data_root: &Path) {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
+        HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // Protocol-activated processes inherit no VSCODE_DATA, so the command
+    // passes this instance's data root explicitly; without it the new process
+    // computes a different root and the handoff misses. No shell: both paths
+    // are quoted arguments, so cmd metacharacters in them stay literal.
+    let command = format!(
+        "{} --data-root {} \"%1\"",
+        quote_arg(&exe.to_string_lossy()),
+        quote_arg(&data_root.to_string_lossy())
+    );
+    let set = |hkey: HKEY, name: &str, value: &str| {
+        let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let data_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr().cast(),
+                (data_w.len() * 2) as u32,
+            ) == 0
+        }
+    };
+    unsafe {
+        // Never take over an existing vscode:// registration (for example an
+        // installed official VS Code, whose OAuth callbacks would break).
+        // HKCR is the merged view: a machine-wide HKLM registration is just as
+        // real as a per-user one, and HKCU would shadow it.
+        let command_key: Vec<u16> = "vscode\\shell\\open\\command"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut size = 0u32;
+        if RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            command_key.as_ptr(),
+            std::ptr::null(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        ) == 0
+            && size > 2
+        {
+            let mut data = vec![0u16; (size as usize).div_ceil(2)];
+            if RegGetValueW(
+                HKEY_CLASSES_ROOT,
+                command_key.as_ptr(),
+                std::ptr::null(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                data.as_mut_ptr().cast(),
+                &mut size,
+            ) == 0
+            {
+                let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
+                let existing = String::from_utf16_lossy(&data[..len]);
+                // Our own registration may name another data root; keep it
+                // current. Anything else (official VS Code) is left alone.
+                let ours = format!("\"{}\"", exe.display()).to_lowercase();
+                if !existing.is_empty() && !existing.to_lowercase().starts_with(&ours) {
+                    return;
+                }
+            }
+        }
+        let subkey_w: Vec<u16> = "Software\\Classes\\vscode"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return;
+        }
+        let _ = set(hkey, "", "URL:vscode");
+        let _ = set(hkey, "URL Protocol", "1");
+        let cmd_w: Vec<u16> = "shell\\open\\command"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmd_key: HKEY = std::ptr::null_mut();
+        if RegCreateKeyExW(
+            hkey,
+            cmd_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut cmd_key,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            let _ = set(cmd_key, "", &command);
+            let _ = RegCloseKey(cmd_key);
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+pub(crate) const DATA_ROOT_ENV: &str = "VSCODE_DATA";
+/// A GUI launch has no console: a startup failure must reach the user as a
+/// native dialog, not only as stderr.
+pub(crate) fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
+    // A console or CI run still gets the text on stderr.
+    eprintln!("native-vscode failed to start: {error}");
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push('\n');
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    if text.to_lowercase().contains("webview2") {
+        text.push_str("\n\nInstall the Microsoft Edge WebView2 Runtime, then start native-vscode again:\nhttps://developer.microsoft.com/microsoft-edge/webview2/");
+    }
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "native-vscode"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+/// Runs `--register-shell` / `--unregister-shell`; true means the process is
+/// done and the caller must return.
+/// The CLI shim directory next to the running executable: the PATH flags must
+/// not depend on the runtime payload layout.
+pub(crate) fn cli_bin_dir() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(exe.parent().unwrap_or_else(|| Path::new(".")).join("bin"))
+}
+pub(crate) fn run_shell_registration(
+    args: &mut Vec<OsString>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    const FLAGS: [&str; 4] = [
+        "--register-shell",
+        "--unregister-shell",
+        "--register-path",
+        "--unregister-path",
+    ];
+    let Some(index) = args
+        .iter()
+        .position(|arg| FLAGS.iter().any(|flag| arg == flag))
+    else {
+        return Ok(false);
+    };
+    let flag = args[index].to_string_lossy().into_owned();
+    args.remove(index);
+    if !args.is_empty() {
+        eprintln!("{flag} takes no other arguments\n{}", cli::USAGE);
+        std::process::exit(2);
+    }
+    let result = match flag.as_str() {
+        "--register-shell" => {
+            let runtime = runtime_root()?;
+            let install = install_root()?;
+            if std::env::var_os(DATA_ROOT_ENV).is_none() {
+                std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
+            }
+            let vendor = std::env::var_os("VSCODE_VENDOR")
+                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+                .canonicalize()?;
+            let data_root = native_vscode_host::data_root::root(&vendor);
+            native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
+        }
+        "--register-path" => {
+            let added = native_vscode_host::shell_integration::register_path(&cli_bin_dir()?)?;
+            if !added {
+                // Already on PATH: a distinct code keeps the installer from
+                // claiming an entry it did not create.
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        "--unregister-path" => {
+            native_vscode_host::shell_integration::unregister_path(&cli_bin_dir()?)
+        }
+        // Unregistration must work even when the runtime payload is gone.
+        _ => native_vscode_host::shell_integration::unregister(),
+    };
+    if let Err(error) = result {
+        eprintln!("shell integration: {error}");
+        std::process::exit(1);
+    }
+    Ok(true)
+}
+/// Forwards the request to a running instance; true means this process is done.
+pub(crate) fn handoff_to_running(data_root: &Path, vendor: &Path, req: &cli::OpenRequest) -> bool {
+    let Some((port, _token, _)) = cli::read_rendezvous(data_root) else {
+        return false;
+    };
+    if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        return false;
+    }
+    // The official desktop reuses an open window unless `--new-window`
+    // is given (`forceNewWindow: args['new-window']` in the pinned
+    // upstream), so an unqualified second instance reuses the window.
+    let mode = if req.new_window {
+        cli::HandoffMode::New
+    } else {
+        cli::HandoffMode::Reuse
+    };
+    match cli::try_handoff(data_root, &cli::encode_request(req), mode, req.wait) {
+        cli::HandoffOutcome::Accepted => {
+            // A handed-off target still becomes the next startup's workspace.
+            if let Some(workspace) = &req.workspace_file {
+                native_vscode_host::workspace_state::save(vendor, workspace);
+            } else if let Some(folder) = req.folders.first().filter(|p| p.is_dir()) {
+                native_vscode_host::workspace_state::save(vendor, folder);
+            }
+            true
+        }
+        // The live instance refused this request (for example, a
+        // folder switch is already in progress). A second host
+        // against the same profile cannot succeed, so report the
+        // refusal instead of falling back to startup.
+        cli::HandoffOutcome::Rejected => {
+            eprintln!("the running native-vscode instance refused this request");
+            std::process::exit(2);
+        }
+        cli::HandoffOutcome::Unavailable => false,
+    }
+}
+/// The workspace the command line selects: a workspace file, the first
+/// folder, or the usual fallback chain.
+pub(crate) fn resolve_workspace_target(
+    req: &cli::OpenRequest,
+    vendor: &Path,
+    install: &Path,
+) -> Result<native_vscode_host::workspace::WorkspaceTarget, Box<dyn std::error::Error + Send + Sync>>
+{
+    if let Some(file) = &req.workspace_file {
+        if !file.is_file() {
+            eprintln!("workspace file does not exist: {}", file.display());
+            std::process::exit(2);
+        }
+        return Ok(native_vscode_host::workspace::resolve(file)?);
+    }
+    let folder = if let Some(folder) = req.folders.first() {
+        if !folder.is_dir() {
+            let reason = if folder.exists() {
+                "is not a folder"
+            } else {
+                "does not exist"
+            };
+            eprintln!("workspace {reason}: {}", folder.display());
+            std::process::exit(2);
+        }
+        folder.clone()
+    } else {
+        // ponytail: CLI folder > VSCODE_WORKSPACE > last workspace > bundled demo.
+        // A stale path is skipped instead of leaving the host with no folder.
+        let mut candidates = Vec::new();
+        if let Some(env) = std::env::var_os("VSCODE_WORKSPACE").map(PathBuf::from) {
+            candidates.push(env);
+        }
+        if let Some(saved) = native_vscode_host::workspace_state::load(vendor) {
+            candidates.push(saved);
+        }
+        let fallback = install.join("demo-workspace");
+        native_vscode_host::workspace_state::resolve(&candidates).unwrap_or(fallback)
+    };
+    Ok(native_vscode_host::workspace::WorkspaceTarget::Folder(
+        folder,
+    ))
+}
+/// Serves second-instance requests; every handoff is answered by the UI loop.
+pub(crate) fn spawn_control_listener(
+    listener: std::net::TcpListener,
+    control_key: std::sync::Arc<str>,
+    events: EventLoopProxy<AppEvent>,
+) {
+    std::thread::spawn(move || {
+        cli::serve_control(listener, &control_key, move |mode, text| {
+            // The grant must use the current backend, so the request goes
+            // through the event loop instead of a stale clone.
+            let Some(request) = cli::decode_request(&text) else {
+                return cli::ControlReply::Reject;
+            };
+            let (reply, answer) = std::sync::mpsc::channel();
+            if events
+                .send_event(AppEvent::CliHandoff(mode, request, reply))
+                .is_err()
+            {
+                return cli::ControlReply::Reject;
+            }
+            answer.recv().unwrap_or(cli::ControlReply::Reject)
+        });
+    });
+}
+/// A recent workspace file reopens as a workspace, not as its directory, but
+/// only when the command line names no target of its own.
+pub(crate) fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path) {
+    if req.workspace_file.is_some()
+        || !req.folders.is_empty()
+        || std::env::var_os("VSCODE_WORKSPACE").is_some()
+    {
+        return;
+    }
+    if let Some(saved) = native_vscode_host::workspace_state::load(vendor) {
+        if native_vscode_host::workspace::is_workspace_file(&saved) && saved.is_file() {
+            req.workspace_file = Some(saved);
+        }
+    }
+}
+/// The URL the first window opens: the resolved target plus the CLI payload.
+pub(crate) fn initial_workbench_url(
+    authority: &str,
+    backend: &str,
+    req: &cli::OpenRequest,
+    target: Option<&native_vscode_host::workspace::WorkspaceTarget>,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    if let Some(remote) = &req.remote {
+        let url = wsl_workbench_url(
+            backend,
+            remote,
+            req.folders.first().map(PathBuf::as_path),
+            wsl,
+        );
+        // Only the profile can survive here: files, goto and diffs are
+        // refused together with --remote.
+        let payload = cli::launch_payload(authority, req);
+        return cli::with_payload(&url, payload.as_deref());
+    }
+    let payload = cli::launch_payload(authority, req);
+    let base = match target {
+        Some(native_vscode_host::workspace::WorkspaceTarget::File { file, .. }) => {
+            cli::workspace_url(backend, authority, file)
+        }
+        Some(native_vscode_host::workspace::WorkspaceTarget::Folder(folder)) => {
+            cli::folder_url(backend, authority, folder)
+        }
+        None => backend.to_owned(),
+    };
+    cli::with_payload(&base, payload.as_deref())
+}
+/// Records an opened workspace and refreshes the taskbar jump list.
+pub(crate) fn record_recent(
+    vendor: &Path,
+    data_root: &Path,
+    entry: native_vscode_host::workspace_state::RecentEntry,
+) {
+    let _ = native_vscode_host::workspace_state::record_recent(vendor, entry);
+    if let Ok(exe) = std::env::current_exe() {
+        // The jump list re-reads the stored list under its own lock.
+        native_vscode_host::jump_list::sync_async(
+            exe,
+            vendor.to_path_buf(),
+            data_root.to_path_buf(),
+        );
+    }
+}
+/// The Workbench URL for a WSL window. The page stays on this host's origin;
+/// the query tells the page handler which distro to connect and which Linux
+/// folder to open (`wslFolder`, since the Workbench bootstrap owns `folder`
+/// and expects a full URI there). `wslKey` proves the URL came from this host.
+pub(crate) fn wsl_workbench_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    folder: Option<&Path>,
+    wsl: &native_vscode_host::wsl::WslManager,
+) -> String {
+    let cli::RemoteTarget::Wsl { distro } = remote;
+    let mut url = format!(
+        "{backend}?wsl={}&wslKey={}",
+        cli::url_encode(distro),
+        cli::url_encode(wsl.key())
+    );
+    if let Some(folder) = folder {
+        url.push_str(&format!(
+            "&wslFolder={}",
+            cli::url_encode(&folder.to_string_lossy())
+        ));
+    }
+    url
+}
+/// Parses the command line; None means --help was printed.
+pub(crate) fn launch_request(
+    args: &[OsString],
+) -> Result<Option<cli::OpenRequest>, Box<dyn std::error::Error + Send + Sync>> {
+    let command = match parse_command(args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    match command {
+        LaunchArgs::Help => {
+            println!("{}", cli::USAGE);
+            Ok(None)
+        }
+        LaunchArgs::Open(req) => Ok(Some(*req)),
+    }
+}
