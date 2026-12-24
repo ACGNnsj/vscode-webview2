@@ -333,26 +333,6 @@ impl NativeIo {
         Ok(())
     }
 
-    /// Canonicalizes the folders a window target names without authorizing
-    /// them, so a switch can reject a bad root before its page loads.
-    pub fn canonical_allowed_roots(paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-        paths
-            .iter()
-            .map(|path| host_root(path).and_then(|path| path.canonicalize()))
-            .collect()
-    }
-
-    /// Replaces the folders this window may serve with roots already resolved
-    /// by `canonical_allowed_roots` after the load started. Unlike
-    /// `allow_roots`, which only adds, this revokes the previous workspace's
-    /// folders in one infallible swap.
-    pub fn replace_allowed_roots(&self, roots: &[PathBuf]) {
-        *self
-            .allowed_roots
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = roots.iter().cloned().collect();
-    }
-
     /// Replaces the served roots (the Workbench added or removed folders).
     /// Every root is opened and proven before the old list is swapped out, so
     /// a bad entry leaves the previous handles in place.

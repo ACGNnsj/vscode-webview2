@@ -73,10 +73,6 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = |name: &str, default: PathBuf| std::env::var_os(name).map_or(default, PathBuf::from);
     let vendor = path("VSCODE_VENDOR", runtime.join("vendor")).canonicalize()?;
     let update_state = native_vscode_host::data_root::state(&vendor);
-    // Recent Windows workspaces never reopen a remote request.
-    if req.remote.is_none() {
-        restore_recent_workspace(&mut req, &vendor);
-    }
     // The release check is optional information: it runs in the background
     // and every failure stays silent, so startup is never disturbed.
     let update_vendor = vendor.clone();
@@ -85,6 +81,13 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Second instance: hand the request to the first one and exit cleanly.
     if handoff_to_running(&data_root, &vendor, &req) {
         return Ok(());
+    }
+    // Only a cold start reopens the saved workspace file as a workspace:
+    // a request handed to a running window keeps that window's shown
+    // workspace, so the saved one must not enter the handoff URL.
+    // Recent Windows workspaces never reopen a remote request.
+    if req.remote.is_none() {
+        restore_recent_workspace(&mut req, &vendor);
     }
     // A previous self-update may have left its updater copy or a half-swapped
     // tree behind. Only this instance owns the install now: a second launch

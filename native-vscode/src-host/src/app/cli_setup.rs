@@ -378,7 +378,9 @@ pub(crate) fn spawn_control_listener(
     });
 }
 /// A recent workspace file reopens as a workspace, not as its directory, but
-/// only when the command line names no target of its own.
+/// only when the command line names no target of its own. The caller runs this
+/// only for a cold start: a handoff to a running window must keep that
+/// window's shown workspace instead.
 pub(crate) fn restore_recent_workspace(req: &mut cli::OpenRequest, vendor: &Path) {
     if req.workspace_file.is_some()
         || !req.folders.is_empty()

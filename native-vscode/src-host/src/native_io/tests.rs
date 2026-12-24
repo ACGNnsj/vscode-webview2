@@ -72,33 +72,6 @@ fn root_updates_stay_within_allowed_roots() {
 }
 
 #[test]
-fn a_switch_revokes_the_previous_allowed_roots() {
-    let base = scratch_root(&format!("native-switch-{}", rand::random::<u64>()));
-    let (first, second) = (base.join("first"), base.join("second"));
-    fs::create_dir(&first).unwrap();
-    fs::create_dir(&second).unwrap();
-    let io = NativeIo::with_roots([first.clone()], "http://localhost:12345/").unwrap();
-    // A switch validates its target first, then commits the replacement.
-    let second_roots = NativeIo::canonical_allowed_roots(std::slice::from_ref(&second)).unwrap();
-    io.replace_allowed_roots(&second_roots);
-    io.set_roots(std::slice::from_ref(&second)).unwrap();
-    // The previous workspace's folder is no longer authorized.
-    assert_eq!(
-        io.set_roots(std::slice::from_ref(&first))
-            .unwrap_err()
-            .to_string(),
-        "workspace root is not authorized"
-    );
-    // An invalid new target fails validation before anything is replaced,
-    // so the current set still serves the workspace it was given.
-    let missing = base.join("missing");
-    assert!(NativeIo::canonical_allowed_roots(std::slice::from_ref(&missing)).is_err());
-    io.set_roots(std::slice::from_ref(&second)).unwrap();
-    drop(io);
-    fs::remove_dir_all(base).unwrap();
-}
-
-#[test]
 fn windows_keep_separate_roots() {
     let base = scratch_root(&format!("native-windows-{}", rand::random::<u64>()));
     let (first, second) = (base.join("first"), base.join("second"));
