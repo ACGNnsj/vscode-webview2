@@ -214,7 +214,7 @@ impl App {
             .with_navigation_handler(move |target| {
                 // The Workbench switches folders by navigating this window to
                 // `?folder=...`, which never reaches window.open; take it over
-                // here and let the two-phase switch run instead.
+                // here and reload the window with the new target's own roots.
                 let Ok(uri) = target.parse::<wry::http::Uri>() else {
                     return true;
                 };
@@ -475,8 +475,11 @@ impl App {
         }
         true
     }
-    /// Switches the single backend to a new workspace folder, keeping the fixed
-    /// origin so the Workbench retains its localStorage profiles.
+    /// Shows the native folder picker for one window and answers the page.
+    /// The picked folder is authorized in that window's file service. The
+    /// dialog only picks: the window keeps its fixed origin so the Workbench
+    /// retains its localStorage profiles, and the open request that follows
+    /// carries the folder.
     pub(crate) fn open_folder(&self, id: WindowId, request: &str, options: &serde_json::Value) {
         let picked = match self.pages.get(&id) {
             Some(page) => page.native_io.pick_folder(options),
@@ -513,8 +516,8 @@ impl App {
             return;
         }
         // The dialog only picks: the File menu follow-up openWindow carries
-        // the folder, and only that open request switches the workspace, so
-        // extension pickers and Add Folder never move the backend.
+        // the folder, and only that open request switches the window's
+        // workspace, so extension pickers and Add Folder never do.
         if let Some(page) = self.pages.get(&id) {
             // The user picked this folder: it may now enter the window's jail.
             match page.service.allow_roots(std::slice::from_ref(&folder)) {

@@ -179,7 +179,8 @@ impl App {
         }
     }
     /// Loads `url` into an existing window, pointing its file service at the
-    /// URL's target first. False when that window cannot show the URL: its
+    /// URL's target first. A URL that names no workspace keeps the one the
+    /// window already shows. False when that window cannot show the URL: its
     /// initialization script bakes in another target's connection token.
     pub(crate) fn reuse_window(&mut self, id: WindowId, url: &str) -> bool {
         let events = self.events.clone();
@@ -190,6 +191,16 @@ impl App {
         if !Self::reusable_for(page.wsl.as_deref(), url) {
             return false;
         }
+        let previous = page
+            .current_url
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        // A relaunch that names no workspace of its own (files, goto, diff,
+        // profile, or no arguments) opens them in the workspace this window
+        // shows instead of reloading it empty.
+        let carried = carry_window_target(url, &previous);
+        let url = carried.as_deref().unwrap_or(url);
         let roots = match Self::roots_for_url(url, &backend_url) {
             Some(Ok(roots)) => Some(roots),
             Some(Err(error)) => {
@@ -207,11 +218,6 @@ impl App {
         }
         // The navigation this load starts must read as a reload, or the
         // handler would intercept it as another switch forever.
-        let previous = page
-            .current_url
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
         *page
             .current_url
             .lock()
@@ -359,7 +365,7 @@ impl App {
         }
         Ok(None)
     }
-    /// The directory a window URL opens: a workspace file roots the backend
+    /// The directory a window URL opens: a workspace file roots the window
     /// at its directory.
     pub(crate) fn folder_from_open_url(
         url: &str,
@@ -474,6 +480,38 @@ impl App {
             _ => Self::normalize_path(left) == Self::normalize_path(right),
         }
     }
+}
+/// Keeps the workspace a window already shows when `incoming` names none:
+/// a relaunch that only carries files, a goto/diff position, a profile or no
+/// arguments opens them inside that workspace instead of reloading the window
+/// empty. Returns the URL to load instead of `incoming`, or `None` when
+/// `incoming` names a target of its own or `current` has none to keep.
+pub(crate) fn carry_window_target(incoming: &str, current: &str) -> Option<String> {
+    if App::switches_workspace(incoming) || native_vscode_host::wsl::wsl_target(incoming).is_some()
+    {
+        return None;
+    }
+    // Only the target-bearing pairs survive: the old payload and wait marker
+    // belong to the previous launch.
+    let (_, query) = current.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| matches!(pair.split_once('='), Some(("folder" | "workspace", _))))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let carried = kept.join("&");
+    let (head, tail) = match incoming.split_once('?') {
+        Some((head, tail)) => (head, tail),
+        None => (incoming, ""),
+    };
+    Some(if tail.is_empty() {
+        format!("{head}?{carried}")
+    } else {
+        format!("{head}?{carried}&{tail}")
+    })
 }
 /// The URL one handoff request opens: its target plus the CLI payload.
 pub(crate) fn request_url(
