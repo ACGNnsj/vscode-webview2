@@ -33,8 +33,6 @@ const COMMON_SSH_ARGS: &[&str] = &[
     "ServerAliveCountMax=3",
     "-o",
     "ExitOnForwardFailure=yes",
-    "-o",
-    "ClearAllForwardings=yes",
 ];
 
 /// Accepts `host`, `user@host`, `host:port` or `~/.ssh/config` aliases.
@@ -227,6 +225,27 @@ fn ssh_exe() -> Result<PathBuf, String> {
     ))
 }
 
+/// Splits a validated `host`, `user@host`, `[ipv6]` or `host:port` into an
+/// OpenSSH destination and optional `-p` port.
+fn split_host_port(host: &str) -> (&str, Option<&str>) {
+    if host.starts_with('[') {
+        if let Some((_, port)) = host.rsplit_once("]:") {
+            return (&host[..host.len() - port.len() - 1], Some(port));
+        }
+        return (host, None);
+    }
+    match host.rsplit_once(':') {
+        Some((dest, port)) if !dest.contains(':') => (dest, Some(port)),
+        _ => (host, None),
+    }
+}
+
+/// Quotes one argument for a POSIX login shell: OpenSSH space-joins remote
+/// argv and the login shell re-parses it, so scripts must be one quoted word.
+fn posix_quote(script: &str) -> String {
+    format!("'{}'", script.replace('\'', "'\\''"))
+}
+
 /// Local ssh client options come before `--`; remote command arguments come
 /// after `-- <host>` so `-c` is never parsed as an OpenSSH cipher option.
 fn ssh_command(
@@ -235,10 +254,19 @@ fn ssh_command(
     client_args: &[&str],
     remote_args: &[&str],
 ) -> std::process::Command {
+    let (dest, port) = split_host_port(host);
     let mut cmd = std::process::Command::new(exe);
     cmd.args(COMMON_SSH_ARGS);
+    if !remote_args.is_empty() {
+        // Only suppress config-file forwards for remote exec commands; the
+        // tunnel's explicit -L must survive.
+        cmd.args(["-o", "ClearAllForwardings=yes"]);
+    }
+    if let Some(port) = port {
+        cmd.args(["-p", port]);
+    }
     cmd.args(client_args);
-    cmd.arg("--").arg(host);
+    cmd.arg("--").arg(dest);
     cmd.args(remote_args);
     cmd
 }
@@ -351,9 +379,9 @@ impl SshManager {
         if let Some(existing) = self.live_session(host) {
             return Ok(existing.endpoint.clone());
         }
-        let tarball = self.server_cache.ensure(&self.commit).await?;
         let installed = probe_remote(&exe, host, &self.commit).await?;
         if !installed {
+            let tarball = self.server_cache.ensure(&self.commit).await?;
             install_server(&exe, host, &self.commit, &tarball).await?;
         }
         let token = self.token_for(host);
@@ -447,9 +475,10 @@ impl SshManager {
 /// `vscode-reh-linux-x64`.
 async fn probe_remote(exe: &Path, host: &str, commit: &str) -> Result<bool, String> {
     let script = format!(
-        "LC_ALL=C uname -s -m; test -x \"$HOME/.native-vscode-server/bin/{commit}/bin/code-server\" && echo OK"
+        "LC_ALL=C uname -s -m; if test -x \"$HOME/.native-vscode-server/bin/{commit}/bin/code-server\"; then echo OK; fi"
     );
-    let mut cmd = Command::from(ssh_command(exe, host, &[], &["sh", "-c", &script]));
+    let remote = format!("sh -c {}", posix_quote(&script));
+    let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -515,7 +544,8 @@ async fn install_server(
          test -x \"$tmp/bin/code-server\"; \
          rm -rf \"$dir\"; mv \"$tmp\" \"$dir\""
     );
-    let mut cmd = Command::from(ssh_command(exe, host, &[], &["sh", "-c", &script]));
+    let remote = format!("sh -c {}", posix_quote(&script));
+    let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -577,7 +607,8 @@ async fn start_remote_server(
            --connection-token-file=\"$HOME/.native-vscode-server/tokens/{token_name}\" \
            --telemetry-level=off --without-browser-env-var --accept-server-license-terms </dev/null"
     );
-    let mut cmd = Command::from(ssh_command(exe, host, &[], &["sh", "-c", &script]));
+    let remote = format!("sh -c {}", posix_quote(&script));
+    let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -750,25 +781,31 @@ mod tests {
     }
 
     #[test]
-    fn ssh_command_places_remote_script_after_host_separator() {
+    fn ssh_command_places_quoted_remote_script_and_port_correctly() {
+        let script = "LC_ALL=C uname -s -m; if test -x /bin/sh; then echo OK; fi";
+        let remote = format!("sh -c {}", posix_quote(script));
         let cmd = ssh_command(
             Path::new("ssh.exe"),
-            "user@example.com",
+            "user@example.com:2222",
             &[],
-            &["sh", "-c", "uname -m"],
+            &[remote.as_str()],
         );
         let args: Vec<_> = cmd
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         let sep = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(args[..sep].windows(2).any(|w| w == ["-p", "2222"]));
+        assert!(args[..sep]
+            .windows(2)
+            .any(|w| w == ["-o", "ClearAllForwardings=yes"]));
         assert_eq!(args[sep + 1], "user@example.com");
-        assert_eq!(&args[sep + 2..], &["sh", "-c", "uname -m"]);
-        assert!(!args[..sep].contains(&"uname -m".to_owned()));
+        assert_eq!(&args[sep + 2..], &[remote.as_str()]);
+        assert_eq!(posix_quote("a'b"), "'a'\\''b'");
 
         let tunnel = ssh_command(
             Path::new("ssh.exe"),
-            "user@example.com",
+            "user@example.com:2222",
             &["-N", "-L", "127.0.0.1:1234:127.0.0.1:5678"],
             &[],
         );
@@ -778,7 +815,12 @@ mod tests {
             .collect();
         let tsep = targs.iter().position(|arg| arg == "--").unwrap();
         assert!(targs[..tsep].contains(&"-N".to_owned()));
+        assert!(!targs[..tsep]
+            .windows(2)
+            .any(|w| w == ["-o", "ClearAllForwardings=yes"]));
+        assert!(targs[..tsep].windows(2).any(|w| w == ["-p", "2222"]));
         assert_eq!(targs[tsep + 1], "user@example.com");
+        assert_eq!(split_host_port("[::1]:22"), ("[::1]", Some("22")));
     }
 
     #[test]

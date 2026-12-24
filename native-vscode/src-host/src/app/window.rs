@@ -255,20 +255,22 @@ impl App {
         let mut context = wry::WebContext::new(Some(profile));
         // A remote window must sign with its Linux server's token, not this
         // host's; the page origin is the same either way.
-        let native_token = if let Some((distro, _)) = native_vscode_host::wsl::wsl_target(url) {
-            self.backend.wsl.token_for(&distro)
-        } else if let Some((host, _)) = native_vscode_host::ssh::ssh_target(url) {
-            self.backend.ssh.token_for(&host)
-        } else {
-            self.backend.connection_token.to_string()
-        };
-        let remote_page = if native_vscode_host::wsl::wsl_target(url).is_some() {
-            native_vscode_host::wsl::wsl_target(url)
-                .map(|(distro, _)| cli::RemoteTarget::Wsl { distro })
-        } else {
-            native_vscode_host::ssh::ssh_target(url)
-                .map(|(host, _)| cli::RemoteTarget::Ssh { host })
-        };
+        // Match remote_override's SSH-first order: a URL carrying both remote
+        // schemes loads SSH, so its token and page record must be SSH too.
+        let (native_token, remote_page) =
+            if let Some((host, _)) = native_vscode_host::ssh::ssh_target(url) {
+                (
+                    self.backend.ssh.token_for(&host),
+                    Some(cli::RemoteTarget::Ssh { host }),
+                )
+            } else if let Some((distro, _)) = native_vscode_host::wsl::wsl_target(url) {
+                (
+                    self.backend.wsl.token_for(&distro),
+                    Some(cli::RemoteTarget::Wsl { distro }),
+                )
+            } else {
+                (self.backend.connection_token.to_string(), None)
+            };
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
             .with_devtools(true)

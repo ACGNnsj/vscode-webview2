@@ -187,7 +187,7 @@
           ? (await vscode.window.showInputBox({
               prompt: 'SSH host (user@host)',
               placeHolder: 'user@example.com',
-              validateInput: value => !value || value.startsWith('-') || !/^[A-Za-z0-9._@:[\]-]+$/.test(value)
+              validateInput: value => !value || value.startsWith('-') || value.endsWith('@') || !/^[A-Za-z0-9._@:[\]-]+$/.test(value)
                 ? 'Invalid SSH host' : undefined
             }))?.trim()
           : choice.label;

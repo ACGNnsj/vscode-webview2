@@ -337,11 +337,11 @@ impl App {
     /// initialization script is fixed at creation and carries the connection
     /// token of that first target, so only the same remote target may reuse it.
     pub(crate) fn reusable_for(page_remote: Option<&cli::RemoteTarget>, url: &str) -> bool {
-        let target_remote = native_vscode_host::wsl::wsl_target(url)
-            .map(|(distro, _)| cli::RemoteTarget::Wsl { distro })
+        let target_remote = native_vscode_host::ssh::ssh_target(url)
+            .map(|(host, _)| cli::RemoteTarget::Ssh { host })
             .or_else(|| {
-                native_vscode_host::ssh::ssh_target(url)
-                    .map(|(host, _)| cli::RemoteTarget::Ssh { host })
+                native_vscode_host::wsl::wsl_target(url)
+                    .map(|(distro, _)| cli::RemoteTarget::Wsl { distro })
             });
         page_remote == target_remote.as_ref()
     }
@@ -560,6 +560,16 @@ impl App {
         url: &str,
         backend_url: &str,
     ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
+        if let Some((host, folder)) = native_vscode_host::ssh::ssh_target(url) {
+            if native_vscode_host::ssh::ssh_workspace_target(url)
+                .and_then(|(_, workspace)| workspace)
+                .is_some()
+            {
+                return None;
+            }
+            return folder
+                .map(|path| native_vscode_host::workspace_state::RecentEntry::Ssh { host, path });
+        }
         if let Some((distro, folder)) = native_vscode_host::wsl::wsl_target(url) {
             if native_vscode_host::wsl::wsl_workspace_target(url)
                 .and_then(|(_, workspace)| workspace)
@@ -570,16 +580,6 @@ impl App {
             return folder.map(
                 |path| native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path },
             );
-        }
-        if let Some((host, folder)) = native_vscode_host::ssh::ssh_target(url) {
-            if native_vscode_host::ssh::ssh_workspace_target(url)
-                .and_then(|(_, workspace)| workspace)
-                .is_some()
-            {
-                return None;
-            }
-            return folder
-                .map(|path| native_vscode_host::workspace_state::RecentEntry::Ssh { host, path });
         }
         let path = match Self::workspace_from_open_url(url, backend_url) {
             Ok(Some(path)) => Some(path),

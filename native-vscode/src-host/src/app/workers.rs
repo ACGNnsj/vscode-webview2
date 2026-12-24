@@ -81,11 +81,13 @@ impl App {
                 Ok(remote) => remote,
                 Err(error) => {
                     eprintln!("open SSH folder: {error}");
+                    App::show_message("Open Folder in SSH", &error);
                     return;
                 }
             };
             if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
                 eprintln!("open SSH folder: {error}");
+                App::show_message("Open Folder in SSH", &error);
                 return;
             }
             let url = ssh_workbench_url(
