@@ -225,19 +225,40 @@ fn ssh_exe() -> Result<PathBuf, String> {
     ))
 }
 
-/// Splits a validated `host`, `user@host`, `[ipv6]` or `host:port` into an
-/// OpenSSH destination and optional `-p` port.
-fn split_host_port(host: &str) -> (&str, Option<&str>) {
-    if host.starts_with('[') {
-        if let Some((_, port)) = host.rsplit_once("]:") {
-            return (&host[..host.len() - port.len() - 1], Some(port));
+/// Splits a validated `host`, `user@host`, `host:port`, `[ipv6]` or
+/// `user@[ipv6]:port` into an OpenSSH destination and optional `-p` port.
+/// OpenSSH rejects brackets in the destination and does not parse `host:port`.
+fn split_host_port(host: &str) -> (String, Option<String>) {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((inner, port)) = rest.split_once("]:") {
+            return (inner.to_owned(), Some(port.to_owned()));
         }
-        return (host, None);
+        if let Some(inner) = rest.strip_suffix(']') {
+            return (inner.to_owned(), None);
+        }
     }
-    match host.rsplit_once(':') {
-        Some((dest, port)) if !dest.contains(':') => (dest, Some(port)),
-        _ => (host, None),
+    if let Some((user, rest)) = host.split_once('@') {
+        if let Some(ipv6) = rest.strip_prefix('[') {
+            if let Some((inner, port)) = ipv6.split_once("]:") {
+                return (format!("{user}@{inner}"), Some(port.to_owned()));
+            }
+            if let Some(inner) = ipv6.strip_suffix(']') {
+                return (format!("{user}@{inner}"), None);
+            }
+        }
+        if let Some((hostname, port)) = rest.rsplit_once(':') {
+            if !hostname.contains(':') {
+                return (format!("{user}@{hostname}"), Some(port.to_owned()));
+            }
+        }
+        return (host.to_owned(), None);
     }
+    if let Some((hostname, port)) = host.rsplit_once(':') {
+        if !hostname.contains(':') {
+            return (hostname.to_owned(), Some(port.to_owned()));
+        }
+    }
+    (host.to_owned(), None)
 }
 
 /// Quotes one argument for a POSIX login shell: OpenSSH space-joins remote
@@ -263,7 +284,7 @@ fn ssh_command(
         cmd.args(["-o", "ClearAllForwardings=yes"]);
     }
     if let Some(port) = port {
-        cmd.args(["-p", port]);
+        cmd.arg("-p").arg(port);
     }
     cmd.args(client_args);
     cmd.arg("--").arg(dest);
@@ -820,7 +841,27 @@ mod tests {
             .any(|w| w == ["-o", "ClearAllForwardings=yes"]));
         assert!(targs[..tsep].windows(2).any(|w| w == ["-p", "2222"]));
         assert_eq!(targs[tsep + 1], "user@example.com");
-        assert_eq!(split_host_port("[::1]:22"), ("[::1]", Some("22")));
+        assert_eq!(
+            split_host_port("[::1]:22"),
+            ("::1".into(), Some("22".into()))
+        );
+        assert_eq!(
+            split_host_port("user@[::1]:2222"),
+            ("user@::1".into(), Some("2222".into()))
+        );
+        let ipv6_cmd = ssh_command(
+            Path::new("ssh.exe"),
+            "user@[::1]:2222",
+            &[],
+            &[remote.as_str()],
+        );
+        let iargs: Vec<_> = ipv6_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let isep = iargs.iter().position(|arg| arg == "--").unwrap();
+        assert!(iargs[..isep].windows(2).any(|w| w == ["-p", "2222"]));
+        assert_eq!(iargs[isep + 1], "user@::1");
     }
 
     #[test]
