@@ -26,6 +26,7 @@ pub async fn run(
     extension: Option<Arc<str>>,
     external: crate::native_io::ExternalFiles,
     wsl: Arc<crate::wsl::WslManager>,
+    ssh: Arc<crate::ssh::SshManager>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
@@ -68,12 +69,13 @@ pub async fn run(
                 let resource_root = resource_root.clone();
                 let connection_token = connection_token.clone();
                 let wsl = wsl.clone();
+                let ssh = ssh.clone();
                 tasks.spawn(async move {
                     // The Workbench tree and its page shell are read-only for
                     // the process lifetime.
                     let web_root = vendor.join("vscode-web");
                     let assets = crate::static_assets::Assets { web_root: &web_root, reference: &reference };
-                    let result=workbench_http::serve_with_upgrade(io,&authority,Some(&product),Some(&resource_root),Some(&gallery),Some(&assets),extension.as_deref(),Some(&wsl),move |mut socket| {
+                    let result=workbench_http::serve_with_upgrade(io,&authority,Some(&product),Some(&resource_root),Some(&gallery),Some(&assets),extension.as_deref(),Some(&wsl),Some(&ssh),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let connection_token = connection_token.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();

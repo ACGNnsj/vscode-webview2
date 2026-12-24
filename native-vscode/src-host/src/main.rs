@@ -119,6 +119,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &backend.url,
             authority,
             &backend.wsl,
+            &backend.ssh,
             saved,
             |file, authority| {
                 let _ = backend.native_io.register_external_file(file, authority);
@@ -136,6 +137,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     &req,
                     workspace_target.as_ref(),
                     &backend.wsl,
+                    &backend.ssh,
                 ),
                 geometry: None,
             }]
@@ -150,6 +152,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &req,
                 workspace_target.as_ref(),
                 &backend.wsl,
+                &backend.ssh,
             ),
             geometry: None,
         }]
@@ -167,16 +170,24 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             native_vscode_host::workspace_state::RecentEntry::Local { path: saved_target },
         );
     }
-    if let Some(cli::RemoteTarget::Wsl { distro }) = req.remote.as_ref() {
+    if let Some(remote) = req.remote.as_ref() {
         if let Some(folder) = req.folders.first() {
-            record_recent(
-                &state_vendor,
-                &data_root,
-                native_vscode_host::workspace_state::RecentEntry::Wsl {
-                    distro: distro.clone(),
-                    path: folder.to_string_lossy().into_owned(),
-                },
-            );
+            let path = folder.to_string_lossy().into_owned();
+            let entry = match remote {
+                cli::RemoteTarget::Wsl { distro } => {
+                    native_vscode_host::workspace_state::RecentEntry::Wsl {
+                        distro: distro.clone(),
+                        path,
+                    }
+                }
+                cli::RemoteTarget::Ssh { host } => {
+                    native_vscode_host::workspace_state::RecentEntry::Ssh {
+                        host: host.clone(),
+                        path,
+                    }
+                }
+            };
+            record_recent(&state_vendor, &data_root, entry);
         }
     }
     // Files outside the workspace need an explicit grant before the file service
@@ -248,6 +259,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     event_loop.run_app(&mut app)?;
     // Kill WSL servers and proxies while their tokio runtime is still alive.
     app.backend.wsl.shutdown_all();
+    app.backend.ssh.shutdown_all();
     // Every window is closed: start the detached updater now, so it waits on
     // this process exit instead of racing it.
     if let Some(plan) = app.pending_apply.take() {
@@ -498,6 +510,16 @@ mod tests {
         cli::RemoteTarget::Wsl {
             distro: distro.into(),
         }
+    }
+
+    fn test_ssh_manager() -> native_vscode_host::ssh::SshManager {
+        native_vscode_host::ssh::SshManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        )
     }
 
     #[test]
@@ -827,31 +849,66 @@ mod tests {
         );
         let remote = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fme%2FprojB";
         assert_eq!(
-            translate_remote_open_url(remote, backend, None, true, &manager),
+            translate_remote_open_url(remote, backend, None, true, &manager, &test_ssh_manager()),
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(
-            translate_remote_open_url(remote, backend, Some(&wsl("Ubuntu-26.04")), true, &manager),
+            translate_remote_open_url(
+                remote,
+                backend,
+                Some(&wsl("Ubuntu-26.04")),
+                true,
+                &manager,
+                &test_ssh_manager()
+            ),
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(
-            translate_remote_open_url(remote, backend, Some(&wsl("Ubuntu-26.04")), false, &manager),
+            translate_remote_open_url(
+                remote,
+                backend,
+                Some(&wsl("Ubuntu-26.04")),
+                false,
+                &manager,
+                &test_ssh_manager()
+            ),
             Err(RemoteTranslationError::UnsignedSource)
         );
         // A bare rooted Linux path is only a Linux target in a host-signed
         // WSL window; Windows drive paths stay local.
         let linux = "http://localhost:51789/?folder=%2Fhome%2Fme%2FprojB";
         assert_eq!(
-            translate_remote_open_url(linux, backend, Some(&wsl("Ubuntu-26.04")), true, &manager),
+            translate_remote_open_url(
+                linux,
+                backend,
+                Some(&wsl("Ubuntu-26.04")),
+                true,
+                &manager,
+                &test_ssh_manager()
+            ),
             Ok(Some((false, wsl("Ubuntu-26.04"), "/home/me/projB".into())))
         );
         assert_eq!(
-            translate_remote_open_url(linux, backend, Some(&wsl("Ubuntu-26.04")), false, &manager),
+            translate_remote_open_url(
+                linux,
+                backend,
+                Some(&wsl("Ubuntu-26.04")),
+                false,
+                &manager,
+                &test_ssh_manager()
+            ),
             Ok(None)
         );
         let windows = "http://localhost:51789/?folder=/d:/work/app";
         assert_eq!(
-            translate_remote_open_url(windows, backend, Some(&wsl("Ubuntu-26.04")), true, &manager),
+            translate_remote_open_url(
+                windows,
+                backend,
+                Some(&wsl("Ubuntu-26.04")),
+                true,
+                &manager,
+                &test_ssh_manager()
+            ),
             Ok(None)
         );
         assert_eq!(
@@ -860,7 +917,8 @@ mod tests {
                 backend,
                 Some(&wsl("Ubuntu-26.04")),
                 true,
-                &manager
+                &manager,
+                &test_ssh_manager(),
             ),
             Err(RemoteTranslationError::Malformed)
         );
@@ -1087,10 +1145,15 @@ mod tests {
         let backend = "http://localhost:51789/";
         let authority = "localhost:51789";
         let registered = std::cell::RefCell::new(Vec::new());
-        let resolved =
-            resolve_session_windows(&req, backend, authority, &manager, windows, |path, _| {
-                registered.borrow_mut().push(path.to_path_buf())
-            });
+        let resolved = resolve_session_windows(
+            &req,
+            backend,
+            authority,
+            &manager,
+            &test_ssh_manager(),
+            windows,
+            |path, _| registered.borrow_mut().push(path.to_path_buf()),
+        );
         assert_eq!(resolved.len(), 3);
         assert!(resolved[0].url.contains("folder="));
         assert!(resolved[0].url.contains("existing"));
@@ -1146,6 +1209,7 @@ mod tests {
             "http://localhost:51789/",
             "localhost:51789",
             &manager,
+            &test_ssh_manager(),
             windows,
             |_, _| panic!("no external file should be registered"),
         );
@@ -1289,6 +1353,7 @@ mod tests {
             backend,
             authority,
             &manager,
+            &test_ssh_manager(),
             vec![
                 entry(a.clone(), false),
                 entry(b.clone(), true),
@@ -1305,6 +1370,7 @@ mod tests {
             backend,
             authority,
             &manager,
+            &test_ssh_manager(),
             vec![
                 entry(a.clone(), false),
                 entry(b.clone(), false),

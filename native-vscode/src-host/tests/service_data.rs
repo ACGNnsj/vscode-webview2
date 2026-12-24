@@ -22,6 +22,8 @@ mod remote_proxy;
 mod remote_server;
 #[path = "../src/service_data.rs"]
 mod service_data;
+#[path = "../src/ssh.rs"]
+mod ssh;
 #[path = "../src/update.rs"]
 mod update;
 #[path = "../src/vsix.rs"]

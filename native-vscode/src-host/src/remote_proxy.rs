@@ -166,19 +166,26 @@ pub fn drain_stderr(
     cap: usize,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-            log.push_str(&line);
-            log.push('\n');
-            if log.len() > cap {
-                // Drain at a char boundary: cutting a multibyte character
-                // would make String::drain panic.
-                let mut cut = log.len() - cap;
-                while !log.is_char_boundary(cut) {
-                    cut += 1;
+        let mut reader = BufReader::new(stderr);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                    log.push_str(&String::from_utf8_lossy(&line));
+                    if log.len() > cap {
+                        // Drain at a char boundary: cutting a multibyte character
+                        // would make String::drain panic.
+                        let mut cut = log.len() - cap;
+                        while !log.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        log.drain(..cut);
+                    }
                 }
-                log.drain(..cut);
+                Err(_) => break,
             }
         }
     })

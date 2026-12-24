@@ -34,6 +34,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         }, {
             "command": "native-vscode.openWslFolder",
             "title": "Open Folder in WSL"
+        }, {
+            "command": "native-vscode.openSshFolder",
+            "title": "Open Folder in SSH"
         }]),
     );
     contributes.insert(
@@ -661,4 +664,20 @@ fn uri(path: &Path, authority: &str) -> Value {
         text.to_owned()
     };
     json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_contributes_ssh_folder_command() {
+        let mut manifest = json!({});
+        native_reveal_contribution(&mut manifest);
+        let commands = manifest["contributes"]["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.openSshFolder"
+                && command["title"] == "Open Folder in SSH"
+        }));
+    }
 }

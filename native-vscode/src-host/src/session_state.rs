@@ -25,6 +25,11 @@ pub enum SessionTarget {
         folder: Option<String>,
         workspace: Option<String>,
     },
+    Ssh {
+        host: String,
+        folder: Option<String>,
+        workspace: Option<String>,
+    },
     Empty,
 }
 
@@ -39,7 +44,12 @@ impl SessionTarget {
                 distro,
                 folder,
                 workspace,
-            } => format!("{distro}:{folder:?}:{workspace:?}"),
+            } => format!("wsl:{distro}:{folder:?}:{workspace:?}"),
+            Self::Ssh {
+                host,
+                folder,
+                workspace,
+            } => format!("ssh:{host}:{folder:?}:{workspace:?}"),
             Self::Empty => String::new(),
         }
     }
@@ -82,7 +92,8 @@ pub fn load(vendor: &Path) -> Vec<SessionWindow> {
         .take(crate::bridge::MAX_WINDOWS)
         .filter_map(|entry| serde_json::from_value::<SessionWindow>(entry.clone()).ok())
         .filter(|window| match &window.target {
-            SessionTarget::Wsl { distro, .. } => !distro.is_empty(),
+            SessionTarget::Wsl { distro, .. } => crate::wsl::validate_distro(distro).is_ok(),
+            SessionTarget::Ssh { host, .. } => crate::ssh::validate_ssh_host(host).is_ok(),
             _ => true,
         })
         .collect()
@@ -201,6 +212,15 @@ mod tests {
                 false,
             ),
             window(SessionTarget::Empty, 400, true),
+            window(
+                SessionTarget::Ssh {
+                    host: "user@example.com".into(),
+                    folder: Some("/home/me/app".into()),
+                    workspace: None,
+                },
+                500,
+                false,
+            ),
         ];
         let (base, _env) = test_env();
         assert!(save(&base, &windows));

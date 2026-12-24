@@ -39,7 +39,7 @@ async function main() {
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [], rootUpdates = [], rootListeners = [];
   const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
-  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [];
+  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -71,6 +71,11 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-open-wsl') { wslOpened.push(data); return; }
+      if (data.kind === 'native-io-ssh-list') {
+        webviewListeners.message({ data: { kind: 'native-io-ssh-list-result', channel, id: data.id, hosts: ['user@example.com'] } });
+        return;
+      }
+      if (data.kind === 'native-io-open-ssh') { sshOpened.push(data); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
@@ -128,6 +133,7 @@ async function main() {
       const request = JSON.parse(opts.body);
       calls.push(request);
       if (request.op === 'wsl-list') return new Response(JSON.stringify({ distros: ['Ubuntu-26.04', 'Debian'] }));
+      if (request.op === 'ssh-list') return new Response(JSON.stringify({ hosts: ['user@example.com'] }));
       if (request.path === '../outside') return new Response('denied', { status: 403 });
       if (request.path === 'missing') return new Response('missing', { status: 200, headers: { 'native-io-status': '404' } });
       if (request.path === 'large.bin' || request.path === 'chunked.bin' || request.path.startsWith('chunk/')) return new Response(null, { status: 204 });
@@ -440,6 +446,14 @@ async function main() {
   assert.deepEqual(
     wslOpened.map(({ distro, folder }) => ({ distro, folder })),
     [{ distro: 'Ubuntu-26.04', folder: '/home/me/project' }]);
+  // Open Folder in SSH: host list from ~/.ssh/config, then the chosen folder.
+  const openSsh = registered.findLast(([name]) => name === 'native-vscode.openSshFolder');
+  assert(openSsh, 'Open Folder in SSH command must be registered');
+  await openSsh[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    sshOpened.map(({ host, folder }) => ({ host, folder })),
+    [{ host: 'user@example.com', folder: '/home/me/project' }]);
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

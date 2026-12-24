@@ -2,7 +2,7 @@
 //! message handlers that feed them. Jobs run on dedicated threads so the
 //! WebView2 message thread stays free.
 
-use super::cli_setup::wsl_workbench_url;
+use super::cli_setup::{ssh_workbench_url, wsl_workbench_url};
 use super::*;
 use native_vscode_host::launch::{self as cli};
 impl App {
@@ -69,6 +69,35 @@ impl App {
             );
             if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
                 eprintln!("queue WSL window: {error}");
+            }
+            return;
+        }
+        // `Open Folder in SSH` picked the host and Linux folder in the
+        // Workbench; reuse the window when it belongs to the same host.
+        if let (Some(host), Some(folder)) =
+            (options["sshHost"].as_str(), options["sshFolder"].as_str())
+        {
+            let remote = match cli::RemoteTarget::parse(&format!("ssh-remote+{host}")) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    eprintln!("open SSH folder: {error}");
+                    App::show_message("Open Folder in SSH", &error);
+                    return;
+                }
+            };
+            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
+                eprintln!("open SSH folder: {error}");
+                App::show_message("Open Folder in SSH", &error);
+                return;
+            }
+            let url = ssh_workbench_url(
+                &self.backend.url,
+                &remote,
+                Some(Path::new(folder)),
+                &self.backend.ssh,
+            );
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
+                eprintln!("queue SSH window: {error}");
             }
             return;
         }

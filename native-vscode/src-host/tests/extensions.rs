@@ -10,6 +10,8 @@ mod native_io;
 mod remote_proxy;
 #[path = "../src/remote_server.rs"]
 mod remote_server;
+#[path = "../src/ssh.rs"]
+mod ssh;
 #[path = "../src/update.rs"]
 mod update;
 #[path = "../src/wsl.rs"]

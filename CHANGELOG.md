@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Multi-window session restore: a separate `session-state.json` snapshot records every window's target (local folder, local workspace, WSL folder/workspace or empty), geometry and active flag. A cold start with no explicit folder/workspace restores those windows in order with the active window last, skips entries whose folder disappeared, attaches CLI file/goto/diff payloads to the restored active window (or the last remaining window if that entry was stale), and falls back to the existing single-window chain when nothing valid remains. Geometry writes are deferred to blur, explicit window closes remove only that window from the snapshot, and `Restart to Update` freezes the full snapshot before closing windows.
 
+- SSH remote windows via Windows OpenSSH (`ssh.exe`): `native-vscode --remote ssh-remote+<host> /home/me/project` connects with `BatchMode=yes`, shares the commit-pinned Linux server cache and loopback proxy with WSL, supports `Open Folder in SSH` from the Command Palette using `~/.ssh/config` hosts or a typed `user@host`, restores SSH windows in multi-window sessions, and adds SSH entries to the taskbar Jump List. Only Linux x86_64 remotes with working key/agent authentication and an accepted `known_hosts` entry are supported; connection and install stderr is surfaced on failure.
+
 ### Changed
 
 - Extracted the transport-independent loopback proxy (`remote_proxy.rs`) and commit-pinned Linux server cache (`remote_server.rs`) out of `wsl.rs`, generalized `RemoteOverride` and page remote identity in preparation for additional Linux remote backends. No behavior change.
