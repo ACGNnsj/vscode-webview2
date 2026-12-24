@@ -469,35 +469,35 @@ mod tests {
         let backend = "http://localhost:51789/";
         let folder = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fwork%2Fapp";
         assert_eq!(
-            App::folder_from_open_url(folder, backend),
+            App::folder_from_open_url(folder, backend).ok().flatten(),
             Some(PathBuf::from("d:/work/app"))
         );
         let workspace = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fapp.code-workspace";
         // The backend roots at the workspace file's directory.
         assert_eq!(
-            App::folder_from_open_url(workspace, backend),
+            App::folder_from_open_url(workspace, backend).ok().flatten(),
             Some(PathBuf::from("d:/"))
         );
         // The URI path is encoded a second time inside the query value.
         let spaced = "http://localhost:51789/?workspace=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fmy%2520folder%2Fapp.code-workspace";
         assert_eq!(
-            App::folder_from_open_url(spaced, backend),
+            App::folder_from_open_url(spaced, backend).ok().flatten(),
             Some(PathBuf::from("d:/my folder"))
         );
-        assert_eq!(App::folder_from_open_url(backend, backend), None);
+        assert_eq!(App::folder_from_open_url(backend, backend).ok().flatten(), None);
         assert_eq!(
-            App::folder_from_open_url("http://localhost:51789/?folder=", backend),
+            App::folder_from_open_url("http://localhost:51789/?folder=", backend).ok().flatten(),
             None
         );
         let foreign =
             "http://localhost:51789/?folder=vscode-remote%3A%2F%2Fother%3A9999%2Fd%3A%2Fx";
-        assert_eq!(App::folder_from_open_url(foreign, backend), None);
+        assert_eq!(App::folder_from_open_url(foreign, backend).ok().flatten(), None);
         let file = "http://localhost:51789/?openFile=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fa.rs";
-        assert_eq!(App::folder_from_open_url(file, backend), None);
+        assert_eq!(App::folder_from_open_url(file, backend).ok().flatten(), None);
         // The Workbench itself sends the bare rooted form.
         let rooted = "http://localhost:51789/?folder=/d:/work/app";
         assert_eq!(
-            App::folder_from_open_url(rooted, backend),
+            App::folder_from_open_url(rooted, backend).ok().flatten(),
             Some(PathBuf::from("d:/work/app"))
         );
     }
@@ -532,6 +532,21 @@ mod tests {
         // Valid escapes and plain text still decode.
         assert_eq!(App::percent_decode("a%41b"), Some("aAb".to_owned()));
         assert_eq!(App::percent_decode("plain"), Some("plain".to_owned()));
+    }
+
+    #[test]
+    fn malformed_folder_target_is_rejected_not_treated_as_absent() {
+        // A truncated percent escape in folder= is a malformed target, not
+        // an absent one. It must block navigation (like a missing folder)
+        // rather than open a plain window with no roots.
+        let backend = "http://localhost:51789";
+        let malformed = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fa%25";
+        assert!(App::missing_target(malformed, backend).is_some());
+        assert!(App::roots_for_url(malformed, backend).unwrap().is_err());
+        // A plain window URL with no target still opens with no roots.
+        let plain = "http://localhost:51789/";
+        assert_eq!(App::missing_target(plain, backend), None);
+        assert!(App::roots_for_url(plain, backend).unwrap().is_ok());
     }
 
     #[test]

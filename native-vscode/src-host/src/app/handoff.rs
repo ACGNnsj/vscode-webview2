@@ -154,7 +154,7 @@ impl App {
             return;
         }
         // The workspace file is edited in a tab outside every folder root.
-        if let Some(file) = Self::workspace_from_open_url(&url, &self.backend.url) {
+        if let Ok(Some(file)) = Self::workspace_from_open_url(&url, &self.backend.url) {
             let authority = self
                 .backend
                 .url
@@ -258,10 +258,17 @@ impl App {
             .split('&')
             .any(|pair| matches!(pair.split('=').next(), Some("folder" | "workspace")))
     }
-    /// A workspace URL whose folder is gone: navigating there would load a
-    /// workspace the file service cannot serve.
+    /// A workspace URL whose folder is gone or whose target is malformed:
+    /// navigating there would load a workspace the file service cannot serve.
+    /// A malformed target returns a sentinel empty path so callers block
+    /// navigation the same way a missing folder does.
     pub(crate) fn missing_target(url: &str, backend_url: &str) -> Option<PathBuf> {
-        Self::folder_from_open_url(url, backend_url).filter(|folder| !folder.is_dir())
+        match Self::folder_from_open_url(url, backend_url) {
+            Ok(Some(folder)) if folder.is_dir() => None,
+            Ok(Some(folder)) => Some(folder),
+            Ok(None) => None,
+            Err(()) => Some(PathBuf::new()),
+        }
     }
     /// Blocking dialog on the UI thread; every caller is a user gesture,
     /// so nothing else needs that thread until it is dismissed.
@@ -278,39 +285,58 @@ impl App {
         }
     }
     /// Tells the user why the window stayed put, with the path they picked.
+    /// An empty path is the sentinel for a malformed target, not a real
+    /// folder, so it gets its own message.
     pub(crate) fn report_missing_folder(folder: &Path) {
-        Self::show_message(
-            "Open Folder",
-            &format!(
+        let message = if folder.as_os_str().is_empty() {
+            "The folder target is malformed, so this window kept its current workspace."
+                .to_owned()
+        } else {
+            format!(
                 "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
                 folder.display()
-            ),
-        );
+            )
+        };
+        Self::show_message("Open Folder", &message);
     }
     /// The target a window URL opens: `(is_workspace, path)`. Folder and
     /// workspace URLs carry it percent-encoded in the query, plain window
-    /// URLs carry none.
-    pub(crate) fn open_url_target(url: &str, backend_url: &str) -> Option<(bool, PathBuf)> {
+    /// URLs carry none. `Err(())` means a `folder=`/`workspace=` key is
+    /// present but its value is malformed (undecodable), which must be
+    /// rejected rather than treated as an absent target; `Ok(None)` means
+    /// the URL names no target at all.
+    pub(crate) fn open_url_target(url: &str, backend_url: &str) -> Result<Option<(bool, PathBuf)>, ()> {
         let authority = backend_url
             .trim_start_matches("http://")
             .trim_end_matches(char::from(47));
-        let query = url.split_once('?')?.1.split('#').next()?;
+        let Some(query) = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q)) else {
+            return Ok(None);
+        };
         for pair in query.split('&') {
-            let (key, value) = pair.split_once('=')?;
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
             if key != "folder" && key != "workspace" {
                 continue;
             }
-            let decoded = Self::percent_decode(value)?;
+            let Some(decoded) = Self::percent_decode(value) else {
+                return Err(());
+            };
             // Open URLs carry a full vscode-remote URI on this backend; a
             // bare path is accepted as-is, anything else is not servable here.
             let path = match decoded.split_once("://") {
                 Some(("vscode-remote", rest)) => {
-                    let (host, path) = rest.split_once('/')?;
+                    let Some((host, path)) = rest.split_once('/') else {
+                        return Err(());
+                    };
                     if host != authority {
                         continue;
                     }
                     // The URI path is percent-encoded a second time.
-                    Self::percent_decode(path)?
+                    match Self::percent_decode(path) {
+                        Some(decoded) => decoded,
+                        None => return Err(()),
+                    }
                 }
                 None if !decoded.is_empty() => decoded,
                 _ => continue,
@@ -323,29 +349,34 @@ impl App {
             };
             let path = PathBuf::from(rooted);
             if path.is_absolute() {
-                return Some((key == "workspace", path));
+                return Ok(Some((key == "workspace", path)));
             }
         }
-        None
+        Ok(None)
     }
     /// The directory a window URL opens: a workspace file roots the backend
     /// at its directory.
-    pub(crate) fn folder_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
-        let (workspace, path) = Self::open_url_target(url, backend_url)?;
+    pub(crate) fn folder_from_open_url(url: &str, backend_url: &str) -> Result<Option<PathBuf>, ()> {
+        let Some((workspace, path)) = Self::open_url_target(url, backend_url)? else {
+            return Ok(None);
+        };
         if !workspace {
-            return Some(path);
+            return Ok(Some(path));
         }
         let parent = path.parent().map(Path::to_path_buf);
-        parent.or(Some(path))
+        Ok(parent.or(Some(path)))
     }
     /// The `.code-workspace` file a window URL opens, if any.
-    pub(crate) fn workspace_from_open_url(url: &str, backend_url: &str) -> Option<PathBuf> {
-        let (workspace, path) = Self::open_url_target(url, backend_url)?;
-        workspace.then_some(path)
+    pub(crate) fn workspace_from_open_url(url: &str, backend_url: &str) -> Result<Option<PathBuf>, ()> {
+        let Some((workspace, path)) = Self::open_url_target(url, backend_url)? else {
+            return Ok(None);
+        };
+        Ok(workspace.then_some(path))
     }
     /// The Windows roots a window URL serves, when it names a target: none for
     /// a remote window, the workspace file's folders, or the one folder. A
-    /// workspace file that cannot be read is an error, not an empty jail.
+    /// workspace file that cannot be read is an error, not an empty jail. A
+    /// malformed target is an error so the window is not opened at all.
     pub(crate) fn roots_for_url(
         url: &str,
         backend_url: &str,
@@ -353,10 +384,24 @@ impl App {
         if native_vscode_host::wsl::wsl_target(url).is_some() {
             return Some(Ok(Vec::new()));
         }
-        if let Some(file) = Self::workspace_from_open_url(url, backend_url) {
-            return Some(native_vscode_host::workspace::folders(&file));
+        match Self::workspace_from_open_url(url, backend_url) {
+            Ok(Some(file)) => return Some(native_vscode_host::workspace::folders(&file)),
+            Ok(None) => {}
+            Err(()) => {
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "malformed workspace target",
+                )));
+            }
         }
-        Self::folder_from_open_url(url, backend_url).map(|folder| Ok(vec![folder]))
+        match Self::folder_from_open_url(url, backend_url) {
+            Ok(Some(folder)) => Some(Ok(vec![folder])),
+            Ok(None) => Some(Ok(Vec::new())),
+            Err(()) => Some(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "malformed folder target",
+            ))),
+        }
     }
     /// The history entry a window URL opens, once it opened.
     pub(crate) fn recent_entry_for_url(
@@ -368,8 +413,11 @@ impl App {
                 |path| native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path },
             );
         }
-        let path = Self::workspace_from_open_url(url, backend_url)
-            .or_else(|| Self::folder_from_open_url(url, backend_url))?;
+        let path = match Self::workspace_from_open_url(url, backend_url) {
+            Ok(Some(path)) => Some(path),
+            Ok(None) => Self::folder_from_open_url(url, backend_url).ok().flatten(),
+            Err(()) => None,
+        }?;
         Some(native_vscode_host::workspace_state::RecentEntry::Local { path })
     }
     /// Percent-decodes one query value; invalid escapes decline the switch.
