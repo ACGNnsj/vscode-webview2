@@ -1,0 +1,569 @@
+//! Window creation, chrome sync, resize/move and close. `open_new` builds the
+//! WebView2 page; `sync_chrome` and the geometry handlers keep the native
+//! window and the Workbench's CSS state in step.
+
+use super::workers::queue_roots_update;
+use super::*;
+use native_vscode_host::desktop::perf_mark;
+use winit::{
+    event_loop::ActiveEventLoop,
+    window::{ResizeDirection, Window, WindowId},
+};
+use wry::{
+    NewWindowResponse, PageLoadEvent, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
+};
+impl App {
+    pub(crate) fn sync_chrome(&mut self, id: WindowId, force: bool) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        let maximized = page.window.is_maximized();
+        if force || maximized != page.maximized {
+            page.maximized = maximized;
+            let script = format!(
+                "document.documentElement?.toggleAttribute('data-native-maximized', {maximized});"
+            );
+            if let Err(error) = page.webview.evaluate_script(&script) {
+                eprintln!("update native window controls: {error}");
+            }
+        }
+    }
+    pub(crate) fn refresh_monitors(&mut self, event_loop: &ActiveEventLoop) {
+        self.monitors = event_loop
+            .available_monitors()
+            .map(|m| window_state::Rect {
+                x: m.position().x,
+                y: m.position().y,
+                width: m.size().width,
+                height: m.size().height,
+            })
+            .collect();
+    }
+    pub(crate) fn on_chrome(&mut self, id: WindowId, command: Chrome) {
+        let Some(page) = &self.pages.get(&id) else {
+            return;
+        };
+        let result = match command {
+            Chrome::Minimize => return page.window.set_minimized(true),
+            Chrome::ToggleMaximize => {
+                return page.window.set_maximized(!page.window.is_maximized());
+            }
+            Chrome::Drag => page.window.drag_window(),
+            Chrome::Resize(direction) if !page.window.is_maximized() => {
+                page.window.drag_resize_window(direction)
+            }
+            _ => return,
+        };
+        if let Err(error) = result {
+            eprintln!("move or resize native window: {error}");
+        }
+    }
+    pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        // A veto clears this flag through CloseCancelled, so a later
+        // confirmed close sets it again.
+        if !self.pages.get(&id).is_some_and(|page| page.closing) {
+            return;
+        }
+        if let Some(page) = self.pages.get(&id) {
+            window_state::save(
+                &self.backend.data_root,
+                &WindowState {
+                    width: page.geometry.size.width,
+                    height: page.geometry.size.height,
+                    x: page.geometry.position.x,
+                    y: page.geometry.position.y,
+                    maximized: page.window.is_maximized(),
+                },
+            );
+        }
+        self.pages.remove(&id);
+        // Closing the window disposes its editors, including any the
+        // wait marker was blocked on.
+        let waits: Vec<String> = self
+            .wait_windows
+            .iter()
+            .filter(|(_, window)| **window == id)
+            .map(|(wait, _)| wait.clone())
+            .collect();
+        for wait in waits {
+            self.finish_wait(&wait);
+        }
+        if self.active_window == Some(id) {
+            self.active_window = self.pages.keys().next().copied();
+        }
+        if self.pages.is_empty() {
+            event_loop.exit();
+        }
+    }
+    pub(crate) fn on_close_cancelled(&mut self, id: WindowId) {
+        if let Some(page) = self.pages.get_mut(&id) {
+            // The vetoed navigation is gone; a confirmed close starts over.
+            page.closing = false;
+        }
+        // The user kept a window (unsaved files): do not update behind it.
+        self.pending_apply = None;
+    }
+    pub(crate) fn open(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
+        self.open_with(event_loop, url, true)
+    }
+    /// Reports whether a window now shows the URL; a false return leaves every
+    /// existing window untouched, so callers can bail out instead of closing them.
+    pub(crate) fn open_with(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        url: &str,
+        new_window: bool,
+    ) -> bool {
+        if !new_window {
+            let target = self
+                .active_window
+                .filter(|id| self.pages.contains_key(id))
+                .or_else(|| self.pages.keys().next().copied());
+            if let Some(id) = target {
+                if self.reuse_window(id, url) {
+                    return true;
+                }
+            }
+        }
+        self.open_new(event_loop, url)
+    }
+    pub(crate) fn open_new(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
+        if !url.starts_with(&self.backend.url) {
+            eprintln!("ignore new window request outside the Workbench: {url}");
+            return false;
+        }
+        // ponytail: flat window cap; the Workbench itself only opens a handful.
+        if self.pages.len() >= native_vscode_host::bridge::MAX_WINDOWS {
+            eprintln!("ignore new window request: window limit reached");
+            return false;
+        }
+        let (size, position, maximized) = restored_window(event_loop, &self.backend.data_root);
+        let window = match event_loop.create_window(
+            Window::default_attributes()
+                .with_title("native-vscode")
+                .with_decorations(false)
+                .with_inner_size(size)
+                .with_position(position),
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("create native window: {error}");
+                return false;
+            }
+        };
+        let id = window.id();
+        self.last_opened_window = Some(id);
+        // Capture the normal rectangle before maximizing; winit reports the maximized
+        // rectangle through inner_size() once the state change settles.
+        let geometry = WindowGeometry {
+            size: window.inner_size(),
+            position: window.outer_position().unwrap_or(position),
+        };
+        window.set_maximized(maximized);
+        let events = self.events.clone();
+        let ipc_events = self.events.clone();
+        let source: wry::http::Uri = match self.backend.url.parse() {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("Workbench URL: {error}");
+                return false;
+            }
+        };
+        let origin = self.backend.url.trim_end_matches('/');
+        let nav_source = source.clone();
+        let nav_authority = format!(
+            "{}://{}",
+            nav_source
+                .scheme()
+                .map(|part| part.as_str())
+                .unwrap_or("http"),
+            nav_source
+                .authority()
+                .map(|part| part.as_str())
+                .unwrap_or("")
+        );
+        let nav_events = self.events.clone();
+        let current_url = std::sync::Arc::new(std::sync::Mutex::new(url.to_owned()));
+        let nav_current_url = current_url.clone();
+        // The WebView2 profile lives in the data root, so a portable install keeps
+        // its localStorage and browser profile across upgrades.
+        let profile = self.backend.data_root.join("webview2");
+        if let Err(error) = std::fs::create_dir_all(&profile) {
+            eprintln!("create WebView2 profile {profile:?}: {error}");
+            return false;
+        }
+        let mut context = wry::WebContext::new(Some(profile));
+        // A WSL window must sign with the Linux server's token, not this
+        // host's; the page origin is the same either way.
+        let wsl_page = native_vscode_host::wsl::wsl_target(url);
+        let native_token = wsl_page.as_ref().map_or_else(
+            || self.backend.connection_token.to_string(),
+            |(distro, _)| self.backend.wsl.token_for(distro),
+        );
+        let nav_wsl = wsl_page.is_some();
+        let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(url)
+            .with_devtools(true)
+            .with_initialization_script(format!(
+                "if(location.origin==={origin:?})globalThis.__nativeConnectionToken='{native_token}';"
+            ))
+            .with_initialization_script(
+                include_str!("../../../scripts/window-chrome.js")
+                    .replace("__WORKBENCH_ORIGIN__", origin),
+            )
+            .with_navigation_handler(move |target| {
+                // The Workbench switches folders by navigating this window to
+                // `?folder=...`, which never reaches window.open; take it over
+                // here and let the two-phase switch run instead.
+                let Ok(uri) = target.parse::<wry::http::Uri>() else {
+                    return true;
+                };
+                // Exact origin match: a prefix test would accept look-alike
+                // hosts such as `localhost:517890` or `localhost:51789@evil`.
+                if !Self::same_window_origin(&uri, &nav_source) {
+                    // External links the opener sends via location.href
+                    // (mailto:, ...) go to the OS handler; cancel the navigation
+                    // so WebView2 does not try to load the scheme itself.
+                    if NativeIo::external_url_ok(&target) {
+                        if let Err(error) = NativeIo::open_external(&target) {
+                            eprintln!("open-external rejected: {error}");
+                        }
+                        return false;
+                    }
+                    // Closing a page navigates it to about:blank. Every other
+                    // foreign target (file:, data:, ...) must stay out.
+                    return target == "about:blank";
+                }
+                // A WSL window keeps its remote target: the folder-switch URL
+                // carries no `wsl=` and would reload the page against the
+                // local backend, so it is refused until remote switching
+                // exists.
+                if nav_wsl
+                    && native_vscode_host::wsl::wsl_target(&target).is_none()
+                    && Self::switches_workspace(&target)
+                {
+                    return false;
+                }
+                // The host already pointed this window here; a reload is not
+                // another workspace switch.
+                if nav_current_url
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_str()
+                    == target
+                {
+                    return true;
+                }
+                if let Some(folder) = Self::missing_target(&target, &nav_authority) {
+                    // Navigate nowhere: the file service cannot serve that folder.
+                    let _ = nav_events.send_event(AppEvent::MissingFolder(folder));
+                    return false;
+                }
+                if Self::switches_workspace(&target) {
+                    // A workspace switch reloads this window with its own
+                    // roots; the page handler renders it from the URL.
+                    let _ = nav_events.send_event(AppEvent::Open(id, target, true));
+                    return false;
+                }
+                true
+            })
+            .with_new_window_req_handler(|url, _features| {
+                if allow_auxiliary_popup(&url) {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
+                }
+            })
+            .with_ipc_handler(move |request| {
+                let uri = request.uri();
+                if uri.scheme() != source.scheme()
+                    || uri.authority() != source.authority()
+                    || uri.path() != "/"
+                {
+                    return;
+                }
+                let body = request.body();
+                if let Some(target) = body.strip_prefix("window:open ") {
+                    let _ = ipc_events.send_event(AppEvent::Open(id, target.to_owned(), false));
+                } else if let Some(target) = body.strip_prefix("window:open-external ") {
+                    match NativeIo::open_external(target) {
+                        Ok(()) => eprintln!("open-external: {target}"),
+                        Err(error) => eprintln!("open-external rejected: {error}"),
+                    }
+                } else if let Some(command) = window_message(body) {
+                    let _ = ipc_events.send_event(AppEvent::Chrome(id, command));
+                }
+            })
+            .with_on_page_load_handler(move |event, loaded| {
+                match event {
+                    PageLoadEvent::Started => perf_mark("P5 page-start"),
+                    PageLoadEvent::Finished => perf_mark("P5 page-finish"),
+                }
+                if !matches!(event, PageLoadEvent::Finished) {
+                    return;
+                }
+                if loaded == "about:blank" {
+                    let _ = events.send_event(AppEvent::ClosedPage(id));
+                } else {
+                    let _ = events.send_event(AppEvent::PageReady(id));
+                }
+            });
+        // WebView2 allows one environment per user data folder, and the debugging
+        // port belongs to it, so every later window joins the first one's environment.
+        match self.pages.values().next() {
+            Some(page) => builder = builder.with_environment(page.webview.environment()),
+            None => {
+                if let Some(port) = std::env::var_os("VSCODE_WEBVIEW2_DEBUG_PORT") {
+                    builder = builder.with_additional_browser_args(format!(
+                        "--remote-debugging-port={}",
+                        port.to_string_lossy()
+                    ));
+                }
+            }
+        }
+        perf_mark("P4 build-start");
+        // Each window gets its own file service over the process channel.
+        let roots = match Self::roots_for_url(url, &self.backend.url) {
+            Some(Ok(roots)) => roots,
+            Some(Err(error)) => {
+                eprintln!("read window workspace: {error}");
+                return false;
+            }
+            None => Vec::new(),
+        };
+        let service = match self.backend.native_io.window(roots) {
+            Ok(service) => service,
+            Err(error) => {
+                eprintln!("native file service: {error}");
+                return false;
+            }
+        };
+        let webview = match service.register(builder).build(&window) {
+            Ok(webview) => webview,
+            Err(error) => {
+                eprintln!("create WebView2: {error}");
+                // A double-clicked exe has no console; without this dialog a
+                // missing WebView2 runtime looks like nothing happened.
+                Self::show_message(
+                    "native-vscode",
+                    &format!(
+                        "The Workbench window could not be created:\n\n{error}\n\nIf the Microsoft Edge WebView2 Runtime is missing, install it from:\nhttps://developer.microsoft.com/microsoft-edge/webview2/"
+                    ),
+                );
+                return false;
+            }
+        };
+        perf_mark("P4 build-done");
+        // Chromium would otherwise show its own permission prompt for APIs
+        // such as the Local Font Access API and leave the page pending.
+        if let Err(error) = native_vscode_host::permissions::install(&webview, origin) {
+            eprintln!("answer WebView2 permission requests: {error}");
+        }
+        if let Err(error) = native_vscode_host::native_io::disable_browser_accelerators(&webview)
+            .and_then(|()| native_vscode_host::native_io::enable_non_client_region(&webview))
+        {
+            eprintln!("configure WebView2: {error}");
+        }
+        {
+            // A beforeunload veto cancels the about:blank navigation; without
+            // this the page would stay marked as closing forever.
+            let events = self.events.clone();
+            if let Err(error) =
+                native_vscode_host::native_io::watch_navigation_completed(&webview, move || {
+                    let _ = events.send_event(AppEvent::CloseCancelled(id));
+                })
+            {
+                eprintln!("watch Workbench navigation: {error}");
+            }
+        }
+        let native_io = match service.attach(
+            &webview,
+            {
+                let events = self.events.clone();
+                move |read| {
+                    let _ = events.send_event(AppEvent::Read(id, read));
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |request, options| {
+                    if let Err(error) = events.send_event(AppEvent::OpenFiles(id, request, options))
+                    {
+                        eprintln!("queue native file dialog: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |request, options| {
+                    if let Err(error) =
+                        events.send_event(AppEvent::OpenFolder(id, request, options))
+                    {
+                        eprintln!("queue native folder dialog: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |request, options| {
+                    if let Err(error) = events.send_event(AppEvent::Secret(id, request, options)) {
+                        eprintln!("queue secret request: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |wait_id| {
+                    let _ = events.send_event(AppEvent::WaitDone(id, wait_id));
+                }
+            },
+            {
+                let native_io = service.clone();
+                let events = self.events.clone();
+                move |request, roots| {
+                    queue_roots_update(native_io.clone(), events.clone(), id, request, roots);
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |request, options| {
+                    if let Err(error) = events.send_event(AppEvent::SaveFile(id, request, options))
+                    {
+                        eprintln!("queue native save dialog: {error}");
+                    }
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |changes, ack| {
+                    events
+                        .send_event(AppEvent::FilesChanged(id, changes, ack))
+                        .is_ok()
+                }
+            },
+            {
+                let events = self.events.clone();
+                move |action| {
+                    let _ = events.send_event(AppEvent::UpdateRequest(action));
+                }
+            },
+        ) {
+            Ok(registration) => registration,
+            Err(error) => {
+                eprintln!("attach native I/O: {error}");
+                return false;
+            }
+        };
+        self.active_window = Some(id);
+        self.pages.insert(
+            id,
+            Page {
+                window,
+                webview,
+                native_io,
+                service,
+                current_url,
+                wsl: wsl_page.map(|(distro, _)| distro),
+                closing: false,
+                maximized: false,
+                geometry,
+            },
+        );
+        // A release check that finished before this window opened still counts.
+        if let Some(update) = &self.update {
+            self.hint_update(id, update);
+        }
+        true
+    }
+    /// Switches the single backend to a new workspace folder, keeping the fixed
+    /// origin so the Workbench retains its localStorage profiles.
+    pub(crate) fn open_folder(&self, id: WindowId, request: &str, options: &serde_json::Value) {
+        let picked = match self.pages.get(&id) {
+            Some(page) => page.native_io.pick_folder(options),
+            None => return,
+        };
+        let picked = match picked {
+            Ok(picked) => picked,
+            Err(error) => {
+                let error = error.to_string();
+                if let Some(page) = self.pages.get(&id) {
+                    let _ = page
+                        .native_io
+                        .answer_folder(request, None, Some(error.as_str()));
+                }
+                eprintln!("native folder dialog: {error}");
+                return;
+            }
+        };
+        let Some(folder) = picked else {
+            // ponytail: cancelling the dialog keeps the current workspace; no state changes.
+            if let Some(page) = self.pages.get(&id) {
+                let _ = page.native_io.answer_folder(request, None, None);
+            }
+            return;
+        };
+        if !folder.is_dir() {
+            if let Some(page) = self.pages.get(&id) {
+                let _ = page.native_io.answer_folder(
+                    request,
+                    None,
+                    Some("selected folder is not available"),
+                );
+            }
+            return;
+        }
+        // The dialog only picks: the File menu follow-up openWindow carries
+        // the folder, and only that open request switches the workspace, so
+        // extension pickers and Add Folder never move the backend.
+        if let Some(page) = self.pages.get(&id) {
+            // The user picked this folder: it may now enter the window's jail.
+            match page.service.allow_roots(std::slice::from_ref(&folder)) {
+                Ok(()) => {
+                    let path = folder.to_string_lossy().into_owned();
+                    let _ = page.native_io.answer_folder(request, Some(&path), None);
+                }
+                Err(error) => {
+                    let _ = page
+                        .native_io
+                        .answer_folder(request, None, Some(&error.to_string()));
+                }
+            }
+        }
+    }
+    pub(crate) fn close(&mut self, id: WindowId) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        // Let WebView2 run the Workbench beforeunload handlers and honor a veto.
+        // A veto cancels the navigation, so a later close request retries here.
+        page.closing = true;
+        if let Err(error) = page.webview.load_url("about:blank") {
+            page.closing = false;
+            eprintln!("close Workbench: {error}");
+        }
+    }
+}
+pub(crate) fn window_message(message: &str) -> Option<Chrome> {
+    Some(match message {
+        "window:ready" => {
+            perf_mark("P6 window-ready");
+            Chrome::Ready
+        }
+        "window:minimize" => Chrome::Minimize,
+        "window:maximize" => Chrome::ToggleMaximize,
+        "window:close" => Chrome::Close,
+        "window:drag" => Chrome::Drag,
+        "window:n" => Chrome::Resize(ResizeDirection::North),
+        "window:ne" => Chrome::Resize(ResizeDirection::NorthEast),
+        "window:e" => Chrome::Resize(ResizeDirection::East),
+        "window:se" => Chrome::Resize(ResizeDirection::SouthEast),
+        "window:s" => Chrome::Resize(ResizeDirection::South),
+        "window:sw" => Chrome::Resize(ResizeDirection::SouthWest),
+        "window:w" => Chrome::Resize(ResizeDirection::West),
+        "window:nw" => Chrome::Resize(ResizeDirection::NorthWest),
+        _ => return None,
+    })
+}
+pub(crate) fn allow_auxiliary_popup(url: &str) -> bool {
+    url == "about:blank"
+}

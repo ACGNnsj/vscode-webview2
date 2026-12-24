@@ -1,0 +1,253 @@
+//! Background workers for secrets and root-list rebuilds, plus the IPC
+//! message handlers that feed them. Jobs run on dedicated threads so the
+//! WebView2 message thread stays free.
+
+use super::cli_setup::wsl_workbench_url;
+use super::*;
+use native_vscode_host::launch::{self as cli};
+impl App {
+    pub(crate) fn on_read(&mut self, id: WindowId, read: LargeRead) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.deliver(read) {
+                eprintln!("native I/O delivery: {error}");
+            }
+        }
+    }
+    pub(crate) fn on_open_files(
+        &mut self,
+        id: WindowId,
+        request: String,
+        options: serde_json::Value,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.open_files(&request, options) {
+                eprintln!("native file dialog: {error}");
+            }
+        }
+    }
+    pub(crate) fn on_save_file(
+        &mut self,
+        id: WindowId,
+        request: String,
+        options: serde_json::Value,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.save_file(&request, &options) {
+                eprintln!("native save dialog: {error}");
+            }
+        }
+    }
+    pub(crate) fn on_open_folder(
+        &mut self,
+        id: WindowId,
+        request: String,
+        options: serde_json::Value,
+    ) {
+        // `Open Folder in WSL` already picked the distro and the Linux folder
+        // in the Workbench, so no Windows dialog runs: the request only names
+        // the remote target for a new window.
+        if let (Some(distro), Some(folder)) =
+            (options["wslDistro"].as_str(), options["wslFolder"].as_str())
+        {
+            let remote = match cli::RemoteTarget::parse(&format!("wsl+{distro}")) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    eprintln!("open WSL folder: {error}");
+                    return;
+                }
+            };
+            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
+                eprintln!("open WSL folder: {error}");
+                return;
+            }
+            let url = wsl_workbench_url(
+                &self.backend.url,
+                &remote,
+                Some(Path::new(folder)),
+                &self.backend.wsl,
+            );
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, false)) {
+                eprintln!("queue WSL window: {error}");
+            }
+            return;
+        }
+        self.open_folder(id, &request, &options);
+    }
+    pub(crate) fn on_secret(&mut self, id: WindowId, request: String, data: serde_json::Value) {
+        let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
+        let events = self.events.clone();
+        // A write can wait on another instance's lock; never sleep on
+        // the UI thread. The worker keeps requests in order and the
+        // result comes back as SecretDone.
+        if let Err(error) = secret_queue(root, events).send(SecretJob { id, request, data }) {
+            // The worker is gone; still answer the request so the
+            // page is not left waiting forever.
+            let job = error.0;
+            if let Err(error) = self.events.send_event(AppEvent::SecretDone(
+                job.id,
+                job.request,
+                None,
+                None,
+                Some("secret worker unavailable".to_owned()),
+            )) {
+                eprintln!("queue secret result: {error}");
+            }
+        }
+    }
+    pub(crate) fn on_secret_done(
+        &mut self,
+        id: WindowId,
+        request: String,
+        value: Option<String>,
+        keys: Option<Vec<String>>,
+        error: Option<String>,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.answer_secret(
+                &request,
+                value.as_deref(),
+                keys.as_deref(),
+                error.as_deref(),
+            ) {
+                eprintln!("answer secret request: {error}");
+            }
+        }
+    }
+    pub(crate) fn on_files_changed(
+        &mut self,
+        id: WindowId,
+        changes: Vec<(u32, String, u8)>,
+        ack: std::sync::mpsc::Sender<()>,
+    ) {
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.deliver_changes(changes) {
+                eprintln!("workspace watch delivery: {error}");
+            }
+        }
+        let _ = ack.send(());
+    }
+    /// Answers a root list the roots worker finished with.
+    pub(crate) fn answer_roots(&mut self, id: WindowId, request: String, ok: bool) {
+        if request.is_empty() {
+            // A host-initiated root swap: no page request waits on it.
+            return;
+        }
+        if let Some(page) = self.pages.get(&id) {
+            if let Err(error) = page.native_io.answer_roots(&request, ok) {
+                eprintln!("answer roots request: {error}");
+            }
+        }
+    }
+}
+/// One in-flight secret request. They run in order on one worker thread:
+/// the Workbench relies on set-then-get ordering, which a thread per
+/// request would break.
+pub(crate) struct SecretJob {
+    id: WindowId,
+    request: String,
+    data: serde_json::Value,
+}
+pub(crate) fn secret_queue(
+    root: PathBuf,
+    events: EventLoopProxy<AppEvent>,
+) -> &'static std::sync::mpsc::Sender<SecretJob> {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<SecretJob>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<SecretJob>();
+        std::thread::spawn(move || {
+            let secrets = native_vscode_host::secrets::shared(&root);
+            for SecretJob { id, request, data } in receiver {
+                let key = data["key"].as_str();
+                let (value, keys, error) = match data["kind"].as_str().unwrap_or("") {
+                    "native-io-secret-get" => match key {
+                        Some(key) => (secrets.get(key), None, None),
+                        None => (None, None, Some("missing secret key".to_owned())),
+                    },
+                    "native-io-secret-set" => match (key, data["value"].as_str()) {
+                        (Some(key), Some(value)) => match secrets.set(key, value) {
+                            Ok(()) => (None, None, None),
+                            Err(error) => (None, None, Some(error.to_string())),
+                        },
+                        _ => (None, None, Some("missing secret key or value".to_owned())),
+                    },
+                    "native-io-secret-delete" => match key.map(|key| secrets.delete(key)) {
+                        Some(Ok(())) => (None, None, None),
+                        Some(Err(error)) => (None, None, Some(error.to_string())),
+                        None => (None, None, Some("missing secret key".to_owned())),
+                    },
+                    "native-io-secret-keys" => (None, Some(secrets.keys()), None),
+                    _ => (None, None, Some("unknown secret request".to_owned())),
+                };
+                if let Err(error) =
+                    events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
+                {
+                    eprintln!("queue secret result: {error}");
+                }
+            }
+        });
+        sender
+    })
+}
+/// Rebuilding the served roots opens every directory and restarts its
+/// watchers, so it runs here instead of the WebView2 message thread. Jobs are
+/// serialized: two root lists must never interleave their handles.
+pub(crate) struct RootsJob {
+    native_io: NativeIo,
+    id: WindowId,
+    request: String,
+    roots: Vec<PathBuf>,
+}
+pub(crate) fn roots_queue(
+    events: EventLoopProxy<AppEvent>,
+) -> &'static std::sync::mpsc::Sender<RootsJob> {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<RootsJob>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<RootsJob>();
+        std::thread::spawn(move || {
+            for RootsJob {
+                native_io,
+                id,
+                request,
+                roots,
+            } in receiver
+            {
+                let result = native_io.set_roots(&roots);
+                if let Err(error) = &result {
+                    eprintln!("roots update rejected: {error}");
+                }
+                let ok = result.is_ok();
+                if let Err(error) = events.send_event(AppEvent::RootsDone(id, request, ok)) {
+                    eprintln!("queue roots result: {error}");
+                }
+            }
+        });
+        sender
+    })
+}
+/// Queues one root list for the worker; a missing worker still answers.
+pub(crate) fn queue_roots_update(
+    native_io: NativeIo,
+    events: EventLoopProxy<AppEvent>,
+    id: WindowId,
+    request: String,
+    roots: Vec<PathBuf>,
+) {
+    // The page expects an answer for every request; an oversized list never
+    // reaches the worker.
+    if roots.len() > 32 {
+        let _ = events.send_event(AppEvent::RootsDone(id, request, false));
+        return;
+    }
+    let job = RootsJob {
+        native_io,
+        id,
+        request,
+        roots,
+    };
+    if let Err(error) = roots_queue(events.clone()).send(job) {
+        let job = error.0;
+        let _ = events.send_event(AppEvent::RootsDone(job.id, job.request, false));
+    }
+}
