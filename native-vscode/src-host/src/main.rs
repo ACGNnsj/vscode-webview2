@@ -522,6 +522,19 @@ mod tests {
     }
 
     #[test]
+    fn percent_decode_declines_truncated_escapes() {
+        // A trailing `%` or `%X` has no two hex digits after it; the doc
+        // comment says invalid escapes decline the switch, so these must
+        // return None rather than pass the literal bytes through.
+        assert_eq!(App::percent_decode("a%4"), None);
+        assert_eq!(App::percent_decode("a%"), None);
+        assert_eq!(App::percent_decode("%"), None);
+        // Valid escapes and plain text still decode.
+        assert_eq!(App::percent_decode("a%41b"), Some("aAb".to_owned()));
+        assert_eq!(App::percent_decode("plain"), Some("plain".to_owned()));
+    }
+
+    #[test]
     fn workspace_comparison_ignores_spelling() {
         let dir = std::env::temp_dir();
         assert!(App::same_workspace(&dir, &dir));

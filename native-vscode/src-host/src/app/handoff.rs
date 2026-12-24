@@ -378,9 +378,9 @@ impl App {
         let mut decoded = Vec::with_capacity(bytes.len());
         let mut index = 0;
         while index < bytes.len() {
-            if bytes[index] == b'%' && index + 2 < bytes.len() {
-                let high = (bytes[index + 1] as char).to_digit(16)?;
-                let low = (bytes[index + 2] as char).to_digit(16)?;
+            if bytes[index] == b'%' {
+                let high = (*bytes.get(index + 1)? as char).to_digit(16)?;
+                let low = (*bytes.get(index + 2)? as char).to_digit(16)?;
                 decoded.push((high << 4 | low) as u8);
                 index += 3;
             } else {
