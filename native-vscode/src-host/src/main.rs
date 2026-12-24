@@ -298,7 +298,8 @@ impl ApplicationHandler<AppEvent> for App {
 mod tests {
     use super::*;
     use crate::app::{
-        allow_auxiliary_popup, grant_request_files, initial_window_size, parse_command, quote_arg,
+        allow_auxiliary_popup, grant_request_files, handoff::carry_window_target,
+        initial_window_size, parse_command, quote_arg,
     };
     use native_vscode_host::{launch::LaunchArgs, native_io::NativeIo};
     use winit::dpi::PhysicalSize;
@@ -559,6 +560,57 @@ mod tests {
         let plain = "http://localhost:51789/";
         assert_eq!(App::missing_target(plain, backend), None);
         assert!(App::roots_for_url(plain, backend).unwrap().is_ok());
+    }
+
+    #[test]
+    fn window_reuse_keeps_its_workspace_when_the_request_names_none() {
+        // The host routes a window purely from its URL. A relaunch that only
+        // opens files or positions (payload only), or passes no arguments,
+        // must keep the workspace that window already shows.
+        let backend = "http://localhost:51789/";
+        let authority = "localhost:51789";
+        let folder = cli::folder_url(backend, authority, Path::new("d:/work/appa"));
+        let workspace =
+            cli::workspace_url(backend, authority, Path::new("d:/work/app.code-workspace"));
+        let shown = format!("{folder}&payload=old&nativeWait=old&nativeWaitPath=%2Fd%3A%2Fx");
+        let files = cli::with_payload(backend, Some("new"));
+        let with_wait = format!("{files}&nativeWait=new&nativeWaitPath=%2Fd%3A%2Fx");
+        // The old payload and wait marker are dropped; the new ones stay.
+        assert_eq!(
+            carry_window_target(&with_wait, &shown),
+            Some(
+                cli::with_payload(&folder, Some("new"))
+                    + "&nativeWait=new&nativeWaitPath=%2Fd%3A%2Fx"
+            )
+        );
+        // A bare relaunch carries the target too.
+        assert_eq!(carry_window_target(backend, &shown), Some(folder.clone()));
+        // A workspace target is kept as a workspace, not turned into a folder.
+        assert_eq!(
+            carry_window_target(&files, &format!("{workspace}&payload=old")),
+            Some(cli::with_payload(&workspace, Some("new")))
+        );
+        // The carried URL is the one roots are derived from: the window keeps
+        // serving the folder it already showed instead of an empty list.
+        let effective = carry_window_target(&files, &shown).unwrap();
+        assert_eq!(
+            App::roots_for_url(&effective, backend).unwrap().unwrap(),
+            vec![PathBuf::from("d:/work/appa")]
+        );
+        // An explicit target switches the window; nothing is carried over.
+        let other = cli::folder_url(backend, authority, Path::new("d:/work/appb"));
+        assert_eq!(carry_window_target(&other, &shown), None);
+        assert_eq!(
+            carry_window_target(&format!("{workspace}&payload=new"), &shown),
+            None
+        );
+        // A malformed explicit target is not rescued with the old workspace.
+        assert_eq!(
+            carry_window_target("http://localhost:51789/?folder=%", &shown),
+            None
+        );
+        // A window that never showed a target has nothing to keep.
+        assert_eq!(carry_window_target(&files, backend), None);
     }
 
     #[test]

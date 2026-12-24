@@ -333,6 +333,23 @@ impl NativeIo {
         Ok(())
     }
 
+    /// Replaces the folders this window may serve after it loaded a new
+    /// target. Unlike `allow_roots`, which only adds, this revokes the
+    /// previous workspace's folders; the old set stays in place if any new
+    /// root cannot be resolved.
+    pub fn replace_allowed_roots(&self, paths: &[PathBuf]) -> io::Result<()> {
+        let mut next = std::collections::HashSet::with_capacity(paths.len());
+        for path in paths {
+            let path = host_root(path)?;
+            next.insert(path.canonicalize()?);
+        }
+        *self
+            .allowed_roots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = next;
+        Ok(())
+    }
+
     /// Replaces the served roots (the Workbench added or removed folders).
     /// Every root is opened and proven before the old list is swapped out, so
     /// a bad entry leaves the previous handles in place.
