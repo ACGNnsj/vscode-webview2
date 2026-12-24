@@ -79,7 +79,10 @@ pub struct RemoteOverride {
     /// Loopback proxy authority the Workbench connects to (`localhost:<port>`).
     pub authority: String,
     pub signing_key: String,
-    pub distro: String,
+    /// Status bar label for the remote connection (transport-agnostic).
+    pub label: String,
+    /// Status bar tooltip for the remote connection.
+    pub tooltip: String,
     /// Linux folder opened in the remote window.
     pub folder: Option<String>,
     /// Linux `.code-workspace` file opened in the remote window.
@@ -102,8 +105,8 @@ pub fn configure(
     if let Some(remote) = remote {
         config["connectionToken"] = remote.signing_key.as_str().into();
         config["windowIndicator"] = serde_json::json!({
-            "label": format!("$(remote) WSL: {}", remote.distro),
-            "tooltip": format!("Editing in WSL: {}", remote.distro),
+            "label": remote.label,
+            "tooltip": remote.tooltip,
         });
     }
     if let Some(product) = product {

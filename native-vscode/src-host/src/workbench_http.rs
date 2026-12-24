@@ -471,7 +471,8 @@ pub(crate) async fn wsl_remote(
     Ok(Some(crate::workbench_html::RemoteOverride {
         authority: endpoint.proxy_authority(),
         signing_key: endpoint.signing_key,
-        distro: endpoint.distro,
+        label: format!("$(remote) WSL: {}", endpoint.distro),
+        tooltip: format!("Editing in WSL: {}", endpoint.distro),
         folder,
         workspace,
     }))

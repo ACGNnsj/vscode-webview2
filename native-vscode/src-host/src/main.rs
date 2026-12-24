@@ -494,6 +494,12 @@ mod tests {
     };
     use winit::dpi::PhysicalSize;
 
+    fn wsl(distro: &str) -> cli::RemoteTarget {
+        cli::RemoteTarget::Wsl {
+            distro: distro.into(),
+        }
+    }
+
     #[test]
     fn quotes_registry_arguments_without_losing_trailing_backslashes() {
         assert_eq!(
@@ -515,15 +521,15 @@ mod tests {
             "http://localhost:51789/?wsl=Ubuntu"
         ));
         assert!(App::reusable_for(
-            Some("Ubuntu"),
+            Some(&wsl("Ubuntu")),
             "http://localhost:51789/?wsl=Ubuntu&wslFolder=%2Fhome"
         ));
         assert!(!App::reusable_for(
-            Some("Ubuntu"),
+            Some(&wsl("Ubuntu")),
             "http://localhost:51789/?wsl=Debian"
         ));
         assert!(!App::reusable_for(
-            Some("Ubuntu"),
+            Some(&wsl("Ubuntu")),
             "http://localhost:51789/"
         ));
     }
@@ -533,11 +539,11 @@ mod tests {
         let backend = "http://localhost:51789/";
         let ubuntu =
             "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=key&wslFolder=%2Fhome%2Fme%2FprojB";
-        assert!(App::reusable_for(Some("Ubuntu-26.04"), ubuntu));
-        assert!(!App::reusable_for(Some("Debian"), ubuntu));
+        assert!(App::reusable_for(Some(&wsl("Ubuntu-26.04")), ubuntu));
+        assert!(!App::reusable_for(Some(&wsl("Debian")), ubuntu));
         assert!(!App::reusable_for(None, ubuntu));
         assert!(!App::reusable_for(
-            Some("Ubuntu-26.04"),
+            Some(&wsl("Ubuntu-26.04")),
             "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fwork"
         ));
         let manager = native_vscode_host::wsl::WslManager::new(
@@ -559,7 +565,7 @@ mod tests {
                 Some("/home/me/my project.code-workspace".into())
             ))
         );
-        assert!(App::reusable_for(Some("Ubuntu-26.04"), &signed));
+        assert!(App::reusable_for(Some(&wsl("Ubuntu-26.04")), &signed));
         assert_eq!(App::recent_entry_for_url(&signed, backend), None);
     }
 
@@ -825,38 +831,34 @@ mod tests {
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(
-            translate_remote_open_url(remote, backend, Some("Ubuntu-26.04"), true, &manager),
+            translate_remote_open_url(remote, backend, Some(&wsl("Ubuntu-26.04")), true, &manager),
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(
-            translate_remote_open_url(remote, backend, Some("Ubuntu-26.04"), false, &manager),
+            translate_remote_open_url(remote, backend, Some(&wsl("Ubuntu-26.04")), false, &manager),
             Err(RemoteTranslationError::UnsignedSource)
         );
         // A bare rooted Linux path is only a Linux target in a host-signed
         // WSL window; Windows drive paths stay local.
         let linux = "http://localhost:51789/?folder=%2Fhome%2Fme%2FprojB";
         assert_eq!(
-            translate_remote_open_url(linux, backend, Some("Ubuntu-26.04"), true, &manager),
-            Ok(Some((
-                false,
-                "Ubuntu-26.04".into(),
-                "/home/me/projB".into()
-            )))
+            translate_remote_open_url(linux, backend, Some(&wsl("Ubuntu-26.04")), true, &manager),
+            Ok(Some((false, wsl("Ubuntu-26.04"), "/home/me/projB".into())))
         );
         assert_eq!(
-            translate_remote_open_url(linux, backend, Some("Ubuntu-26.04"), false, &manager),
+            translate_remote_open_url(linux, backend, Some(&wsl("Ubuntu-26.04")), false, &manager),
             Ok(None)
         );
         let windows = "http://localhost:51789/?folder=/d:/work/app";
         assert_eq!(
-            translate_remote_open_url(windows, backend, Some("Ubuntu-26.04"), true, &manager),
+            translate_remote_open_url(windows, backend, Some(&wsl("Ubuntu-26.04")), true, &manager),
             Ok(None)
         );
         assert_eq!(
             translate_remote_open_url(
                 "http://localhost:51789/?folder=%",
                 backend,
-                Some("Ubuntu-26.04"),
+                Some(&wsl("Ubuntu-26.04")),
                 true,
                 &manager
             ),
@@ -867,25 +869,29 @@ mod tests {
     #[test]
     fn translation_distro_binds_wsl_source_to_its_live_distro() {
         assert_eq!(
-            translation_distro(Some("Ubuntu-26.04"), true, Some("Ubuntu-26.04")),
-            Ok("Ubuntu-26.04".into())
+            translation_distro(Some(&wsl("Ubuntu-26.04")), true, Some(&wsl("Ubuntu-26.04"))),
+            Ok(wsl("Ubuntu-26.04"))
         );
         assert_eq!(
-            translation_distro(Some("Ubuntu-26.04"), true, Some("Debian")),
+            translation_distro(Some(&wsl("Ubuntu-26.04")), true, Some(&wsl("Debian"))),
             Err(RemoteTranslationError::CrossDistro)
         );
         assert_eq!(
-            translation_distro(Some("Ubuntu-26.04"), true, None),
+            translation_distro(Some(&wsl("Ubuntu-26.04")), true, None),
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(
-            translation_distro(Some("Ubuntu-26.04"), false, Some("Ubuntu-26.04")),
+            translation_distro(
+                Some(&wsl("Ubuntu-26.04")),
+                false,
+                Some(&wsl("Ubuntu-26.04"))
+            ),
             Err(RemoteTranslationError::UnsignedSource)
         );
         // A local window may open any active WSL session, but not a dead port.
         assert_eq!(
-            translation_distro(None, false, Some("Debian")),
-            Ok("Debian".into())
+            translation_distro(None, false, Some(&wsl("Debian"))),
+            Ok(wsl("Debian"))
         );
         assert_eq!(
             translation_distro(None, false, None),
@@ -905,7 +911,7 @@ mod tests {
                 path: "/home/me/projB".into(),
             })
         );
-        assert!(App::reusable_for(Some("Ubuntu-26.04"), signed));
+        assert!(App::reusable_for(Some(&wsl("Ubuntu-26.04")), signed));
     }
 
     #[test]

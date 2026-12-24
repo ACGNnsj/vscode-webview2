@@ -181,7 +181,8 @@ fn a_remote_override_owns_the_remote_connection() {
     let remote = workbench_html::RemoteOverride {
         authority: "localhost:4321".into(),
         signing_key: "token-1".into(),
-        distro: "Ubuntu-26.04".into(),
+        label: "$(remote) WSL: Ubuntu-26.04".into(),
+        tooltip: "Editing in WSL: Ubuntu-26.04".into(),
         folder: Some("/home/me/app".into()),
         workspace: None,
     };
@@ -212,7 +213,8 @@ fn a_remote_workspace_override_owns_the_remote_connection() {
     let remote = workbench_html::RemoteOverride {
         authority: "localhost:4321".into(),
         signing_key: "token-1".into(),
-        distro: "Ubuntu-26.04".into(),
+        label: "$(remote) WSL: Ubuntu-26.04".into(),
+        tooltip: "Editing in WSL: Ubuntu-26.04".into(),
         folder: None,
         workspace: Some("/home/me/app.code-workspace".into()),
     };

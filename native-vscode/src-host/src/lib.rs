@@ -27,6 +27,8 @@ pub mod native_io;
 pub mod permissions;
 pub mod process_tree;
 pub mod relay;
+pub mod remote_proxy;
+pub mod remote_server;
 pub mod secrets;
 #[cfg(windows)]
 pub mod service_data;

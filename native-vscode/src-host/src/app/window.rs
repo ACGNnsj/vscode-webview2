@@ -513,7 +513,7 @@ impl App {
                 native_io,
                 service,
                 current_url,
-                wsl: wsl_page.map(|(distro, _)| distro),
+                remote: wsl_page.map(|(distro, _)| cli::RemoteTarget::Wsl { distro }),
                 closing: false,
                 maximized: false,
                 geometry,

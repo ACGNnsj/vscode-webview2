@@ -9,6 +9,10 @@ mod extensions;
 mod gallery;
 #[path = "../src/native_io.rs"]
 mod native_io;
+#[path = "../src/remote_proxy.rs"]
+mod remote_proxy;
+#[path = "../src/remote_server.rs"]
+mod remote_server;
 #[path = "../src/static_assets.rs"]
 mod static_assets;
 #[path = "../src/update.rs"]
