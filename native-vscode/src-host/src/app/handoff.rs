@@ -209,13 +209,18 @@ impl App {
             }
             None => None,
         };
-        // Authorize before loading, so a refusal leaves the window unchanged.
-        if let Some(roots) = &roots {
-            if let Err(error) = page.service.allow_roots(roots) {
-                eprintln!("allow window roots: {error}");
-                return false;
-            }
-        }
+        // Validate the new target's folders before loading, so a bad root
+        // aborts the switch without touching the window or its allowed set.
+        let switch = match roots {
+            Some(roots) => match NativeIo::canonical_allowed_roots(&roots) {
+                Ok(allowed) => Some((roots, allowed)),
+                Err(error) => {
+                    eprintln!("allow window roots: {error}");
+                    return false;
+                }
+            },
+            None => None,
+        };
         // The navigation this load starts must read as a reload, or the
         // handler would intercept it as another switch forever.
         *page
@@ -233,12 +238,10 @@ impl App {
         }
         // Swap the roots only after the load started: a failed load must
         // leave the old workspace served.
-        if let Some(roots) = roots {
+        if let Some((roots, allowed)) = switch {
             // The switch is committed: only the new target's folders stay
             // authorized, so the previous workspace leaves the window's jail.
-            if let Err(error) = page.service.replace_allowed_roots(&roots) {
-                eprintln!("restrict window roots: {error}");
-            }
+            page.service.replace_allowed_roots(&allowed);
             queue_roots_update(page.service.clone(), events, id, String::new(), roots);
         }
         self.last_opened_window = Some(id);

@@ -333,21 +333,24 @@ impl NativeIo {
         Ok(())
     }
 
-    /// Replaces the folders this window may serve after it loaded a new
-    /// target. Unlike `allow_roots`, which only adds, this revokes the
-    /// previous workspace's folders; the old set stays in place if any new
-    /// root cannot be resolved.
-    pub fn replace_allowed_roots(&self, paths: &[PathBuf]) -> io::Result<()> {
-        let mut next = std::collections::HashSet::with_capacity(paths.len());
-        for path in paths {
-            let path = host_root(path)?;
-            next.insert(path.canonicalize()?);
-        }
+    /// Canonicalizes the folders a window target names without authorizing
+    /// them, so a switch can reject a bad root before its page loads.
+    pub fn canonical_allowed_roots(paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+        paths
+            .iter()
+            .map(|path| host_root(path).and_then(|path| path.canonicalize()))
+            .collect()
+    }
+
+    /// Replaces the folders this window may serve with roots already resolved
+    /// by `canonical_allowed_roots` after the load started. Unlike
+    /// `allow_roots`, which only adds, this revokes the previous workspace's
+    /// folders in one infallible swap.
+    pub fn replace_allowed_roots(&self, roots: &[PathBuf]) {
         *self
             .allowed_roots
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = next;
-        Ok(())
+            .unwrap_or_else(|error| error.into_inner()) = roots.iter().cloned().collect();
     }
 
     /// Replaces the served roots (the Workbench added or removed folders).
