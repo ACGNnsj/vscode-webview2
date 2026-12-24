@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `native-vscode file.txt` and `native-vscode folder` without `--new-window` reuse the running window and keep the workspace it already shows; a cold start with no target restores the most recent workspace only when no other request was provided.
+- A relaunch that names only a file (`native-vscode file.txt`) keeps the shown workspace of the window it reuses, while a folder request switches that window to the folder. A cold start with no explicit folder or workspace target restores the saved recent workspace.
 - A WSL remote request handed to an already-running instance is no longer rejected by Windows `is_dir` checks on the Linux folder; the distro validates its own path, while missing local folders and workspace files are still refused before the handoff is acknowledged.
 
 ## [0.3.29] - 2026-12-23
