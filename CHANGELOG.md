@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Multi-window session restore: a separate `session-state.json` snapshot records every window's target (local folder, local workspace, WSL folder/workspace or empty), geometry and active flag. A cold start with no explicit folder/workspace restores those windows in order with the active window last, skips entries whose folder disappeared, attaches CLI file/goto/diff payloads to the restored active window, and falls back to the existing single-window chain when nothing valid remains. Geometry writes are deferred to blur, explicit window closes remove only that window from the snapshot, and `Restart to Update` freezes the full snapshot before closing windows.
+
 ### Fixed
 
 - Workbench `Open Folder` and `Open Recent` navigation in a WSL window now translates the distro's loopback proxy authority back into a host-signed WSL URL. Opening another folder in the same distro reloads that window, local and WSL recent entries from either side open in a new window of the correct kind, and a remote `.code-workspace` file renders through the same proxy. Switching to another WSL distro from inside a remote window is refused with a message; malformed `wsl`/`wslFolder`/`wslWorkspace` values are refused, and a proxy port left over from an earlier host run is reported as stale instead of opening an empty local window. A `beforeunload` veto during a switch keeps the same behavior as local folder switches and does not roll back the host's pending target.

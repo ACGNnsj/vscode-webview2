@@ -7,6 +7,7 @@ use native_vscode_host::{
     desktop::Desktop,
     launch::{self as cli},
     native_io::{LargeRead, NativeIo, Registration},
+    session_state,
     update::Update,
     window_state::{self, WindowState},
 };
@@ -30,7 +31,9 @@ pub(crate) mod workers;
 #[allow(unused_imports)]
 pub(crate) use handoff::request_url;
 #[allow(unused_imports)]
-pub(crate) use window::{allow_auxiliary_popup, window_message};
+pub(crate) use window::{
+    allow_auxiliary_popup, session_target_from_url, sort_session_windows, window_message,
+};
 // Re-exports the test module reaches through `crate::app::*`.
 #[allow(unused_imports)]
 pub(crate) use cli_setup::{grant_request_files, parse_command, quote_arg};
@@ -65,7 +68,15 @@ pub(crate) fn initial_window(
 /// stale position from an unplugged screen would otherwise open an unreachable window.
 pub(crate) fn restored_window(
     event_loop: &ActiveEventLoop,
-    vendor: &std::path::Path,
+    data_root: &std::path::Path,
+) -> (PhysicalSize<u32>, PhysicalPosition<i32>, bool) {
+    resolve_window_geometry(event_loop, window_state::load(data_root))
+}
+/// Sanitizes one saved (or absent) window geometry against the connected
+/// monitors, so session restore and single-window startup share the same clamp.
+pub(crate) fn resolve_window_geometry(
+    event_loop: &ActiveEventLoop,
+    saved: Option<WindowState>,
 ) -> (PhysicalSize<u32>, PhysicalPosition<i32>, bool) {
     let (logical, position) = initial_window(event_loop);
     let scale = event_loop
@@ -89,12 +100,18 @@ pub(crate) fn restored_window(
         y: position.y,
         maximized: false,
     };
-    let state = window_state::sanitize(window_state::load(vendor), &monitors, fallback);
+    let state = window_state::sanitize(saved, &monitors, fallback);
     (
         PhysicalSize::new(state.width, state.height),
         PhysicalPosition::new(state.x, state.y),
         state.maximized,
     )
+}
+/// One window to open on cold start, with its restored geometry when known.
+#[derive(Clone, Debug)]
+pub(crate) struct InitialWindow {
+    pub(crate) url: String,
+    pub(crate) geometry: Option<WindowState>,
 }
 /// The last normal geometry, updated on resize/move while the window is not maximized.
 #[derive(Clone, Copy)]
@@ -182,7 +199,11 @@ pub(crate) struct App {
     /// The window the last `open`/`open_with` used.
     pub(crate) last_opened_window: Option<WindowId>,
     pub(crate) events: EventLoopProxy<AppEvent>,
-    pub(crate) initial_url: String,
+    pub(crate) initial_windows: Vec<InitialWindow>,
+    /// Suppresses per-window snapshot writes during the synchronous restore loop.
+    pub(crate) restoring_session: bool,
+    /// Geometry changed since the last session snapshot; saved on blur.
+    pub(crate) geometry_dirty: bool,
     pub(crate) active_window: Option<WindowId>,
     pub(crate) update: Option<Update>,
     pub(crate) update_pending: bool,

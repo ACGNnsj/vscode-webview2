@@ -76,7 +76,33 @@ impl App {
                 },
             );
         }
+        if self.pending_apply.is_none() {
+            // Pick the successor before snapshotting when other windows
+            // remain, so a saved window is marked active rather than the one
+            // being closed. For the final window keep active=true in the
+            // snapshot so it is focused again on the next cold start.
+            if self.active_window == Some(id) && self.pages.len() > 1 {
+                let next_active = self
+                    .last_opened_window
+                    .filter(|window| *window != id && self.pages.contains_key(window))
+                    .or_else(|| self.pages.keys().copied().find(|window| *window != id));
+                self.active_window = next_active;
+                if self.last_opened_window == Some(id) {
+                    self.last_opened_window = next_active;
+                }
+            }
+            if self.pages.len() == 1 {
+                // Keep the last window in the snapshot before removing it; an
+                // empty snapshot would reopen nothing on the next cold start.
+                self.save_session();
+            }
+        }
         self.pages.remove(&id);
+        if self.pending_apply.is_none() && !self.pages.is_empty() {
+            // Explicitly closing one of several windows drops it from the
+            // snapshot, matching the desktop VS Code behavior.
+            self.save_session();
+        }
         // Closing the window disposes its editors, including any the
         // wait marker was blocked on.
         let waits: Vec<String> = self
@@ -87,9 +113,6 @@ impl App {
             .collect();
         for wait in waits {
             self.finish_wait(&wait);
-        }
-        if self.active_window == Some(id) {
-            self.active_window = self.pages.keys().next().copied();
         }
         if self.pages.is_empty() {
             event_loop.exit();
@@ -128,6 +151,14 @@ impl App {
         self.open_new(event_loop, url)
     }
     pub(crate) fn open_new(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
+        self.open_new_with_geometry(event_loop, url, None)
+    }
+    pub(crate) fn open_new_with_geometry(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        url: &str,
+        saved_geometry: Option<window_state::WindowState>,
+    ) -> bool {
         if !url.starts_with(&self.backend.url) {
             eprintln!("ignore new window request outside the Workbench: {url}");
             return false;
@@ -137,7 +168,10 @@ impl App {
             eprintln!("ignore new window request: window limit reached");
             return false;
         }
-        let (size, position, maximized) = restored_window(event_loop, &self.backend.data_root);
+        let (size, position, maximized) = match saved_geometry {
+            Some(geometry) => resolve_window_geometry(event_loop, Some(geometry)),
+            None => restored_window(event_loop, &self.backend.data_root),
+        };
         let window = match event_loop.create_window(
             Window::default_attributes()
                 .with_title("native-vscode")
@@ -462,7 +496,44 @@ impl App {
         if let Some(update) = &self.update {
             self.hint_update(id, update);
         }
+        if !self.restoring_session {
+            self.save_session();
+        }
         true
+    }
+    /// What workspace this window's URL was showing, for the session snapshot.
+    pub(crate) fn session_target_for_url(&self, url: &str) -> session_state::SessionTarget {
+        session_target_from_url(url, &self.backend.url)
+    }
+    /// Persists the live window list, with the active window last so it sits on
+    /// top when restored in order.
+    pub(crate) fn save_session(&mut self) {
+        if self.restoring_session {
+            return;
+        }
+        let mut windows: Vec<session_state::SessionWindow> = self
+            .pages
+            .iter()
+            .map(|(id, page)| session_state::SessionWindow {
+                target: self.session_target_for_url(
+                    &page
+                        .current_url
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                ),
+                geometry: window_state::WindowState {
+                    width: page.geometry.size.width,
+                    height: page.geometry.size.height,
+                    x: page.geometry.position.x,
+                    y: page.geometry.position.y,
+                    maximized: page.window.is_maximized(),
+                },
+                active: self.active_window == Some(*id),
+            })
+            .collect();
+        sort_session_windows(&mut windows);
+        session_state::save(&self.vendor, &windows);
+        self.geometry_dirty = false;
     }
     /// Shows the native folder picker for one window and answers the page.
     /// The picked folder is authorized in that window's file service. The
@@ -534,6 +605,49 @@ impl App {
             eprintln!("close Workbench: {error}");
         }
     }
+}
+/// Classifies a Workbench URL into a persistable session target.
+pub(crate) fn session_target_from_url(
+    url: &str,
+    backend_url: &str,
+) -> session_state::SessionTarget {
+    if let Some(query) = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+    {
+        if let Ok(Some(target)) = native_vscode_host::wsl::wsl_query_full(query) {
+            return session_state::SessionTarget::Wsl {
+                distro: target.distro,
+                folder: target.folder,
+                workspace: target.workspace,
+            };
+        }
+    }
+    if let Ok(Some(file)) = App::workspace_from_open_url(url, backend_url) {
+        return session_state::SessionTarget::LocalWorkspace { path: file };
+    }
+    if let Ok(Some(folder)) = App::folder_from_open_url(url, backend_url) {
+        return session_state::SessionTarget::LocalFolder { path: folder };
+    }
+    session_state::SessionTarget::Empty
+}
+/// Orders inactive windows before the active one, with deterministic ordering
+/// inside each group.
+pub(crate) fn sort_session_windows(windows: &mut [session_state::SessionWindow]) {
+    windows.sort_by(|left, right| {
+        (
+            left.active,
+            left.target.sort_key(),
+            left.geometry.x,
+            left.geometry.y,
+        )
+            .cmp(&(
+                right.active,
+                right.target.sort_key(),
+                right.geometry.x,
+                right.geometry.y,
+            ))
+    });
 }
 pub(crate) fn window_message(message: &str) -> Option<Chrome> {
     Some(match message {
