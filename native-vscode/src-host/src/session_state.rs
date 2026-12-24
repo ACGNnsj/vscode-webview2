@@ -88,19 +88,22 @@ pub fn load(vendor: &Path) -> Vec<SessionWindow> {
         .collect()
 }
 
-/// Atomically writes at most `MAX_WINDOWS` entries.
-pub fn save(vendor: &Path, windows: &[SessionWindow]) {
+/// Atomically writes at most `MAX_WINDOWS` entries. Returns false on failure
+/// so the caller can retry instead of assuming the snapshot was persisted.
+pub fn save(vendor: &Path, windows: &[SessionWindow]) -> bool {
     let kept = &windows[..windows.len().min(crate::bridge::MAX_WINDOWS)];
     let state = SessionStateFile {
         version: VERSION,
         windows: kept,
     };
     let Ok(text) = serde_json::to_string_pretty(&state) else {
-        return;
+        return false;
     };
     if let Err(error) = data_root::write_atomic(&path(vendor), &text) {
         eprintln!("save session state: {error}");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -200,7 +203,7 @@ mod tests {
             window(SessionTarget::Empty, 400, true),
         ];
         let (base, _env) = test_env();
-        save(&base, &windows);
+        assert!(save(&base, &windows));
         assert_eq!(load(&base), windows);
         cleanup(&base);
     }
@@ -252,6 +255,18 @@ mod tests {
         });
         std::fs::write(path(&base), value.to_string()).unwrap();
         assert_eq!(load(&base), vec![good.clone(), good]);
+        cleanup(&base);
+    }
+
+    #[test]
+    fn save_reports_failure_when_state_root_cannot_be_created() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (base, _env) = test_env();
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        std::env::set_var("VSCODE_DATA", &blocker);
+        assert!(!save(&base.join("vendor"), &[]));
         cleanup(&base);
     }
 }

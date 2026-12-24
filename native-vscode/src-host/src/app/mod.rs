@@ -208,6 +208,8 @@ pub(crate) struct App {
     pub(crate) restore_ready_remaining: usize,
     /// Geometry changed since the last session snapshot; saved on blur.
     pub(crate) geometry_dirty: bool,
+    /// Last session snapshot write failed; retried at restore settlement.
+    pub(crate) session_save_failed: bool,
     pub(crate) active_window: Option<WindowId>,
     pub(crate) update: Option<Update>,
     pub(crate) update_pending: bool,

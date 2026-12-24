@@ -132,7 +132,11 @@ impl App {
         }
     }
     pub(crate) fn on_restore_settled(&mut self) {
-        // Bounded fallback for a restored page that never reports PageReady.
+        if !self.restoring_session && !self.session_save_failed {
+            return;
+        }
+        // Bounded fallback for a restored page that never reports PageReady,
+        // or a retry of a session save that failed before settlement.
         self.restoring_session = false;
         self.restore_ready_remaining = 0;
         self.save_session();
@@ -143,7 +147,11 @@ impl App {
             page.closing = false;
         }
         // The user kept a window (unsaved files): do not update behind it.
-        self.pending_apply = None;
+        // If an update freeze was active, persist the remaining windows now
+        // instead of leaving the closed one in the frozen snapshot.
+        if self.pending_apply.take().is_some() {
+            self.save_session();
+        }
     }
     pub(crate) fn open(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
         self.open_with(event_loop, url, true)
@@ -551,8 +559,8 @@ impl App {
             })
             .collect();
         sort_session_windows(&mut windows);
-        session_state::save(&self.vendor, &windows);
-        self.geometry_dirty = false;
+        self.session_save_failed = !session_state::save(&self.vendor, &windows);
+        self.geometry_dirty = self.session_save_failed;
     }
     /// Shows the native folder picker for one window and answers the page.
     /// The picked folder is authorized in that window's file service. The
