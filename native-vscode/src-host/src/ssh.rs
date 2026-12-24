@@ -64,9 +64,22 @@ pub fn validate_ssh_host(host: &str) -> Result<(), String> {
     if endpoint.is_empty() || endpoint.starts_with('-') {
         return Err(format!("invalid SSH host: {host:?}"));
     }
-    if let Some(inner) = endpoint.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+    if endpoint.contains(['[', ']']) {
+        // Only `[hex:...]` or `[hex:...]:port` may contain brackets.
+        let Some((bracketed, port)) = endpoint.rsplit_once("]:") else {
+            return Err(format!("invalid SSH IPv6 host: {host:?}"));
+        };
+        let Some(inner) = bracketed.strip_prefix('[') else {
+            return Err(format!("invalid SSH IPv6 host: {host:?}"));
+        };
         if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
             return Err(format!("invalid SSH IPv6 host: {host:?}"));
+        }
+        let port: u16 = port
+            .parse()
+            .map_err(|_| format!("invalid SSH port: {host:?}"))?;
+        if port == 0 {
+            return Err(format!("invalid SSH port: {host:?}"));
         }
         return Ok(());
     }
@@ -774,6 +787,9 @@ mod tests {
             "host\nProxyCommand calc",
             "host:99999",
             "host:0",
+            "[::1",
+            "user@[::1",
+            "[::1]:abc",
             "a".repeat(254).as_str(),
         ] {
             assert!(validate_ssh_host(bad).is_err(), "{bad:?}");
