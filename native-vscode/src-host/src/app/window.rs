@@ -147,7 +147,11 @@ impl App {
             page.closing = false;
         }
         // The user kept a window (unsaved files): do not update behind it.
-        self.pending_apply = None;
+        // If an update freeze was active, persist the remaining windows now
+        // instead of leaving the closed one in the frozen snapshot.
+        if self.pending_apply.take().is_some() {
+            self.save_session();
+        }
     }
     pub(crate) fn open(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
         self.open_with(event_loop, url, true)
