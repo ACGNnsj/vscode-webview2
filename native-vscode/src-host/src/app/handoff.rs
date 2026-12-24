@@ -289,8 +289,7 @@ impl App {
     /// folder, so it gets its own message.
     pub(crate) fn report_missing_folder(folder: &Path) {
         let message = if folder.as_os_str().is_empty() {
-            "The folder target is malformed, so this window kept its current workspace."
-                .to_owned()
+            "The folder target is malformed, so this window kept its current workspace.".to_owned()
         } else {
             format!(
                 "{}\n\nThe folder is no longer available, so this window kept its current workspace.",
@@ -305,11 +304,17 @@ impl App {
     /// present but its value is malformed (undecodable), which must be
     /// rejected rather than treated as an absent target; `Ok(None)` means
     /// the URL names no target at all.
-    pub(crate) fn open_url_target(url: &str, backend_url: &str) -> Result<Option<(bool, PathBuf)>, ()> {
+    pub(crate) fn open_url_target(
+        url: &str,
+        backend_url: &str,
+    ) -> Result<Option<(bool, PathBuf)>, ()> {
         let authority = backend_url
             .trim_start_matches("http://")
             .trim_end_matches(char::from(47));
-        let Some(query) = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q)) else {
+        let Some(query) = url
+            .split_once('?')
+            .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        else {
             return Ok(None);
         };
         for pair in query.split('&') {
@@ -356,7 +361,10 @@ impl App {
     }
     /// The directory a window URL opens: a workspace file roots the backend
     /// at its directory.
-    pub(crate) fn folder_from_open_url(url: &str, backend_url: &str) -> Result<Option<PathBuf>, ()> {
+    pub(crate) fn folder_from_open_url(
+        url: &str,
+        backend_url: &str,
+    ) -> Result<Option<PathBuf>, ()> {
         let Some((workspace, path)) = Self::open_url_target(url, backend_url)? else {
             return Ok(None);
         };
@@ -367,7 +375,10 @@ impl App {
         Ok(parent.or(Some(path)))
     }
     /// The `.code-workspace` file a window URL opens, if any.
-    pub(crate) fn workspace_from_open_url(url: &str, backend_url: &str) -> Result<Option<PathBuf>, ()> {
+    pub(crate) fn workspace_from_open_url(
+        url: &str,
+        backend_url: &str,
+    ) -> Result<Option<PathBuf>, ()> {
         let Some((workspace, path)) = Self::open_url_target(url, backend_url)? else {
             return Ok(None);
         };
