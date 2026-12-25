@@ -24,6 +24,13 @@ pub(crate) fn grant_request_files(
     request: &cli::OpenRequest,
     authority: &str,
 ) -> bool {
+    // A remote request names Linux paths: registering them with the Windows
+    // native file service would grant a matching Windows file access it was
+    // never asked for. The remote pages get their own transport, so there is
+    // nothing to grant here.
+    if request.remote.is_some() {
+        return true;
+    }
     let mut paths = request.files.clone();
     if let Some(spec) = &request.goto {
         if let Some((path, _, _)) = cli::parse_line_col(spec) {
@@ -513,13 +520,7 @@ pub(crate) fn initial_workbench_url(
     ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
     if let Some(remote) = &req.remote {
-        let url = remote_workbench_url(
-            backend,
-            remote,
-            req.folders.first().map(PathBuf::as_path),
-            wsl,
-            ssh,
-        );
+        let url = remote_request_url(backend, remote, req, wsl, ssh);
         // Only the profile can survive here: files, goto and diffs are
         // refused together with --remote.
         let payload = cli::launch_payload(authority, req);
@@ -571,6 +572,27 @@ pub(crate) fn remote_workbench_workspace_url(
     ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
     remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), Some(ssh))
+}
+/// The Workbench URL for one remote request, dispatching on whether it
+/// opens a `.code-workspace` file or a folder, so every caller builds the
+/// remote URL through the same branch.
+pub(crate) fn remote_request_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    request: &cli::OpenRequest,
+    wsl: &native_vscode_host::wsl::WslManager,
+    ssh: &native_vscode_host::ssh::SshManager,
+) -> String {
+    match request.workspace_file.as_ref() {
+        Some(workspace) => remote_workbench_workspace_url(backend, remote, workspace, wsl, ssh),
+        None => remote_workbench_url(
+            backend,
+            remote,
+            request.folders.first().map(PathBuf::as_path),
+            wsl,
+            ssh,
+        ),
+    }
 }
 /// The Workbench URL for a WSL window (`?wsl=&wslKey=`).
 pub(crate) fn wsl_workbench_url(

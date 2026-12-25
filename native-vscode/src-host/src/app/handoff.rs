@@ -2,7 +2,9 @@
 //! target a URL names, authorize its roots, and decide whether an existing
 //! window can show it or a new one is needed.
 
-use super::cli_setup::{record_recent, remote_workbench_url, remote_workbench_workspace_url};
+use super::cli_setup::{
+    record_recent, remote_request_url, remote_workbench_url, remote_workbench_workspace_url,
+};
 use super::workers::queue_roots_update;
 use super::*;
 use native_vscode_host::launch::{self as cli};
@@ -561,25 +563,18 @@ impl App {
         backend_url: &str,
     ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
         if let Some((host, folder)) = native_vscode_host::ssh::ssh_target(url) {
-            if native_vscode_host::ssh::ssh_workspace_target(url)
-                .and_then(|(_, workspace)| workspace)
-                .is_some()
-            {
-                return None;
-            }
-            return folder
+            let workspace = native_vscode_host::ssh::ssh_workspace_target(url)
+                .and_then(|(_, workspace)| workspace);
+            return workspace
+                .or(folder)
                 .map(|path| native_vscode_host::workspace_state::RecentEntry::Ssh { host, path });
         }
         if let Some((distro, folder)) = native_vscode_host::wsl::wsl_target(url) {
-            if native_vscode_host::wsl::wsl_workspace_target(url)
-                .and_then(|(_, workspace)| workspace)
-                .is_some()
-            {
-                return None;
-            }
-            return folder.map(
-                |path| native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path },
-            );
+            let workspace = native_vscode_host::wsl::wsl_workspace_target(url)
+                .and_then(|(_, workspace)| workspace);
+            return workspace.or(folder).map(|path| {
+                native_vscode_host::workspace_state::RecentEntry::Wsl { distro, path }
+            });
         }
         let path = match Self::workspace_from_open_url(url, backend_url) {
             Ok(Some(path)) => Some(path),
@@ -787,13 +782,7 @@ pub(crate) fn request_url(
     ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
     if let Some(remote) = &request.remote {
-        let url = remote_workbench_url(
-            base,
-            remote,
-            request.folders.first().map(PathBuf::as_path),
-            wsl,
-            ssh,
-        );
+        let url = remote_request_url(base, remote, request, wsl, ssh);
         let payload = cli::launch_payload(authority, request);
         return cli::with_payload(&url, payload.as_deref());
     }
@@ -812,8 +801,11 @@ pub(crate) fn recent_entry(
     request: &cli::OpenRequest,
 ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
     if let Some(remote) = &request.remote {
-        let folder = request.folders.first()?;
-        let path = folder.to_string_lossy().into_owned();
+        let target = request
+            .workspace_file
+            .as_ref()
+            .or_else(|| request.folders.first())?;
+        let path = target.to_string_lossy().into_owned();
         return match remote {
             cli::RemoteTarget::Wsl { distro } => {
                 Some(native_vscode_host::workspace_state::RecentEntry::Wsl {
