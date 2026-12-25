@@ -1175,6 +1175,28 @@ mod tests {
         // A remote request that names its own target switches, nothing carries.
         let own = format!("{remote_base}&wslFolder=%2Fother&payload=new");
         assert_eq!(carry_window_target(&own, &shown), None);
+        // Switching between folder and workspace must never carry the old
+        // target of the other kind: the renderer prefers workspace over
+        // folder, so a leftover wslWorkspace would silently reload the old
+        // .code-workspace instead of opening the new folder (and vice versa).
+        assert_eq!(carry_window_target(&own, &shown_workspace), None);
+        let switch_to_workspace =
+            format!("{remote_base}&wslWorkspace=%2Fother.code-workspace&payload=new");
+        assert_eq!(carry_window_target(&switch_to_workspace, &shown), None);
+        // SSH mirrors WSL in both directions.
+        let ssh_shown_workspace =
+            format!("{ssh_base}&sshWorkspace=%2Fhome%2Fme%2Fapp.code-workspace&payload=old");
+        let ssh_switch_to_folder = format!("{ssh_base}&sshFolder=%2Fother&payload=new");
+        assert_eq!(
+            carry_window_target(&ssh_switch_to_folder, &ssh_shown_workspace),
+            None
+        );
+        let ssh_switch_to_workspace =
+            format!("{ssh_base}&sshWorkspace=%2Fother.code-workspace&payload=new");
+        assert_eq!(
+            carry_window_target(&ssh_switch_to_workspace, &ssh_shown),
+            None
+        );
         // A window on another remote or a local window never receives the
         // remote payload: the request opens its own remote window.
         let other_remote = "http://localhost:51789/?wsl=Debian&wslKey=k&wslFolder=%2Fx&payload=old";
