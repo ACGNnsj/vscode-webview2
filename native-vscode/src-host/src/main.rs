@@ -408,13 +408,14 @@ impl ApplicationHandler<AppEvent> for App {
                 // holding the gate forever.
                 self.restore_ready_remaining = self.pages.len() + usize::from(reattached);
                 let events = self.events.clone();
-                // The fallback timer runs on the host runtime, so it is
-                // cancelled with the rest of its tasks when the backend stops.
-                // Dropping the JoinHandle detaches the timer task.
-                drop(self.backend.runtime.spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                // This fallback stays on its own thread rather than the
+                // backend runtime: the UI can outlive a bridge that exits
+                // early, and the quiet period must still end after 30s even
+                // when that runtime (and its timers) are already gone.
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
                     let _ = events.send_event(AppEvent::RestoreSettled);
-                }));
+                });
             } else {
                 let url = windows
                     .into_iter()
