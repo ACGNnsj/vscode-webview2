@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -374,7 +374,9 @@ struct SshSession {
     /// Detached remote server identity, used to stop it when the session ends.
     exe: PathBuf,
     host: String,
-    token_name: String,
+    /// Current detached server identity, shared with the supervisor so a
+    /// level-2 restart is stopped when the session is eventually dropped.
+    token_name: Arc<Mutex<String>>,
 }
 
 impl Drop for SshSession {
@@ -384,7 +386,11 @@ impl Drop for SshSession {
         self.supervisor_task.abort();
         let exe = self.exe.clone();
         let host = self.host.clone();
-        let token_name = self.token_name.clone();
+        let token_name = self
+            .token_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             drop(handle.spawn(async move {
                 let _ = stop_remote_server(&exe, &host, &token_name).await;
@@ -486,6 +492,8 @@ impl SshManager {
         // __nativeConnectionToken keeps working after reconnects.
         let remote_port =
             start_remote_server(&exe, host, &self.commit, arch, &token, &token_name).await?;
+        let shared_token_name = Arc::new(Mutex::new(token_name));
+        let unreachable = Arc::new(AtomicBool::new(false));
         // If the tunnel or proxy cannot be brought up, stop the detached
         // remote server immediately instead of leaking it.
         let setup = async {
@@ -496,6 +504,7 @@ impl SshManager {
                 upstream_port.clone(),
                 self.allowed_origin.clone(),
                 Some(reconnect_now.clone()),
+                Some(unreachable.clone()),
             )
             .await?;
             Ok::<_, String>((
@@ -510,7 +519,11 @@ impl SshManager {
         let (tunnel_child, upstream_port, reconnect_now, proxy_port, proxy_task) = match setup {
             Ok(parts) => parts,
             Err(error) => {
-                let _ = stop_remote_server(&exe, host, &token_name).await;
+                let name = {
+                    let guard = shared_token_name.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
+                let _ = stop_remote_server(&exe, host, &name).await;
                 return Err(error);
             }
         };
@@ -520,11 +533,12 @@ impl SshManager {
             self.commit.clone(),
             arch,
             token.clone(),
-            token_name.clone(),
+            shared_token_name.clone(),
             remote_port,
             tunnel_child,
             upstream_port.clone(),
             reconnect_now.clone(),
+            unreachable,
             self.server_cache.clone(),
         );
         let endpoint = SshEndpoint {
@@ -540,7 +554,7 @@ impl SshManager {
             reconnect_now,
             exe,
             host: host.to_owned(),
-            token_name,
+            token_name: shared_token_name,
         });
         let previous = self
             .sessions
@@ -1001,11 +1015,12 @@ fn spawn_tunnel_supervisor(
     commit: String,
     arch: LinuxArch,
     token: String,
-    mut token_name: String,
+    token_name: Arc<Mutex<String>>,
     mut remote_port: u16,
     mut tunnel_child: Child,
     upstream_port: Arc<AtomicU16>,
     reconnect_now: Arc<Notify>,
+    unreachable: Arc<AtomicBool>,
     server_cache: Arc<LinuxServerCache>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1023,15 +1038,24 @@ fn spawn_tunnel_supervisor(
             loop {
                 if attempt >= MAX_RECOVERY_ATTEMPTS {
                     eprintln!("SSH tunnel recovery gave up for {host} after {attempt} attempts");
-                    let _ = stop_remote_server(&exe, &host, &token_name).await;
+                    let name = {
+                        let guard = token_name.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.clone()
+                    };
+                    let _ = stop_remote_server(&exe, &host, &name).await;
                     return;
                 }
+                // A failure observed while we were busy reconnecting must
+                // trigger an immediate retry without a stored Notify permit.
+                let woken = unreachable.swap(false, Ordering::AcqRel);
                 let delay = backoff_delay(attempt);
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = reconnect_now.notified() => {
-                        // Let the network settle before using the wakeup.
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                if !woken {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = reconnect_now.notified() => {
+                            // Let the network settle before using the wakeup.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                     }
                 }
                 // Level 1: reopen the forward to the existing detached server.
@@ -1045,7 +1069,11 @@ fn spawn_tunnel_supervisor(
                 // Level 2: the remote machine rebooted or code-server died.
                 // Stop any old detached server before starting a replacement,
                 // and reuse the same token so the WebView keeps its connection.
-                let _ = stop_remote_server(&exe, &host, &token_name).await;
+                let previous = {
+                    let guard = token_name.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
+                let _ = stop_remote_server(&exe, &host, &previous).await;
                 let next_token_name = random_token();
                 let recovered = async {
                     ensure_remote_installed(&exe, &host, &commit, arch, &server_cache).await?;
@@ -1054,7 +1082,7 @@ fn spawn_tunnel_supervisor(
                 .await;
                 match recovered {
                     Ok(port) => {
-                        token_name = next_token_name;
+                        *token_name.lock().unwrap_or_else(|e| e.into_inner()) = next_token_name;
                         remote_port = port;
                         if let Some(child) =
                             try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await

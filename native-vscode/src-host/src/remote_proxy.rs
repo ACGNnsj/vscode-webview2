@@ -14,7 +14,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     sync::{
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -38,17 +38,21 @@ pub async fn start(
         Arc::new(AtomicU16::new(upstream_port)),
         allowed_origin,
         None,
+        None,
     )
     .await
 }
 
 /// Starts a loopback proxy whose upstream port can change across SSH tunnel
 /// reconnects without disturbing the browser's fixed `proxy_port`. When the
-/// upstream is unreachable, `on_unreachable` wakes the tunnel supervisor.
+/// upstream is unreachable, `on_unreachable` wakes the tunnel supervisor and
+/// `unreachable` records the failure so a wakeup raised while the supervisor
+/// is busy is never lost.
 pub async fn start_dynamic(
     upstream_port: Arc<AtomicU16>,
     allowed_origin: String,
     on_unreachable: Option<Arc<Notify>>,
+    unreachable: Option<Arc<AtomicBool>>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -72,6 +76,7 @@ pub async fn start_dynamic(
             let allowed = allowed.clone();
             let upstream_port = upstream_port.clone();
             let on_unreachable = on_unreachable.clone();
+            let unreachable = unreachable.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |req| {
                     proxy_request(
@@ -79,6 +84,7 @@ pub async fn start_dynamic(
                         upstream_port.clone(),
                         allowed.clone(),
                         on_unreachable.clone(),
+                        unreachable.clone(),
                     )
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -98,7 +104,16 @@ async fn proxy_request(
     upstream_port: Arc<AtomicU16>,
     allowed_origin: Arc<String>,
     on_unreachable: Option<Arc<Notify>>,
+    unreachable: Option<Arc<AtomicBool>>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
+    let failed = |on_unreachable: &Option<Arc<Notify>>, unreachable: &Option<Arc<AtomicBool>>| {
+        if let Some(flag) = unreachable {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(notify) = on_unreachable {
+            notify.notify_waiters();
+        }
+    };
     if let Some(origin) = req
         .headers()
         .get(header::ORIGIN)
@@ -132,18 +147,14 @@ async fn proxy_request(
         // A tunnel is being rebuilt: never connect to port 0 (which the OS
         // could otherwise reuse for an unrelated local service), and wake the
         // supervisor so VS Code Web's built-in retry sees a quick recovery.
-        if let Some(notify) = &on_unreachable {
-            notify.notify_waiters();
-        }
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "remote server reconnecting",
         ));
     }
     let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
-        if let Some(notify) = &on_unreachable {
-            notify.notify_waiters();
-        }
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
             "remote server unreachable",
@@ -151,6 +162,9 @@ async fn proxy_request(
     };
     let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     else {
+        // code-server can die while ssh -L stays connected; the local forward
+        // then accepts TCP but the HTTP exchange fails.
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
             "remote handshake failed",
@@ -164,6 +178,7 @@ async fn proxy_request(
     }
     req.headers_mut().remove("proxy-connection");
     let Ok(mut upstream) = sender.send_request(req).await else {
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
             "remote upstream error",
@@ -394,10 +409,12 @@ mod tests {
         let (port_b, server_b) = http_upstream("B").await;
         let port = Arc::new(AtomicU16::new(port_a));
         let notify = Arc::new(Notify::new());
+        let unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (proxy_port, proxy) = start_dynamic(
             port.clone(),
             "http://localhost:51789".to_owned(),
             Some(notify.clone()),
+            Some(unreachable.clone()),
         )
         .await
         .unwrap();
@@ -416,6 +433,8 @@ mod tests {
             .await
             .expect("the supervisor must be woken")
             .unwrap();
+        assert!(unreachable.load(Ordering::Acquire));
+        unreachable.store(false, Ordering::Release);
         // The very same proxy port seamlessly serves the new upstream,
         // including WebSocket upgrades.
         port.store(port_b, Ordering::Release);
