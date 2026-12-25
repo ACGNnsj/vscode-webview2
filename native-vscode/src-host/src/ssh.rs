@@ -2,7 +2,10 @@
 //! `ssh.exe`, forwards its loopback port to the host, and proxies Workbench
 //! traffic through the shared `remote_proxy`.
 
-use crate::{remote_proxy, remote_server::LinuxServerCache};
+use crate::{
+    remote_proxy,
+    remote_server::{LinuxArch, LinuxServerCache},
+};
 use rand::RngCore;
 use std::{
     collections::HashMap,
@@ -442,15 +445,15 @@ impl SshManager {
         if let Some(existing) = self.live_session(host) {
             return Ok(existing.endpoint.clone());
         }
-        let installed = probe_remote(&exe, host, &self.commit).await?;
+        let (arch, installed) = probe_remote(&exe, host, &self.commit).await?;
         if !installed {
-            let tarball = self.server_cache.ensure(&self.commit).await?;
-            install_server(&exe, host, &self.commit, &tarball).await?;
+            let tarball = self.server_cache.ensure(&self.commit, arch).await?;
+            install_server(&exe, host, &self.commit, arch, &tarball).await?;
         }
         let token = self.token_for(host);
         let token_name = random_token();
         let (mut server_child, remote_port) =
-            start_remote_server(&exe, host, &self.commit, &token, &token_name).await?;
+            start_remote_server(&exe, host, &self.commit, arch, &token, &token_name).await?;
         let (mut tunnel_child, tunnel_port) = start_tunnel(&exe, host, remote_port).await?;
         let (proxy_port, proxy_task) =
             match remote_proxy::start(tunnel_port, self.allowed_origin.clone()).await {
@@ -533,12 +536,33 @@ impl SshManager {
     }
 }
 
+/// The per-commit, per-architecture remote install directory name. Including
+/// the architecture avoids x64/arm64 binaries clobbering each other on a
+/// shared NFS home.
+fn remote_bin_dir(commit: &str, arch: LinuxArch) -> String {
+    format!("{commit}-{}", arch.tag())
+}
+
+/// Parses the first line of `uname -s -m` and the architecture-specific
+/// install markers from a probe response.
+fn parse_probe(text: &str, host: &str) -> Result<(LinuxArch, bool), String> {
+    let first = text.lines().next().unwrap_or("");
+    let arch = LinuxArch::parse_uname(first).ok_or_else(|| {
+        format!(
+            "unsupported SSH remote platform for {host}: {first:?}; supported platforms are Linux x86_64 and Linux aarch64/arm64"
+        )
+    })?;
+    let marker = format!("INSTALLED-{}", arch.tag());
+    Ok((arch, text.split_whitespace().any(|token| token == marker)))
+}
+
 /// One SSH round trip reports remote OS/architecture and whether this commit
-/// is already installed. Rejects non-linux-x64 remotes: the release ships only
-/// `vscode-reh-linux-x64`.
-async fn probe_remote(exe: &Path, host: &str, commit: &str) -> Result<bool, String> {
+/// is already installed for that architecture.
+async fn probe_remote(exe: &Path, host: &str, commit: &str) -> Result<(LinuxArch, bool), String> {
     let script = format!(
-        "LC_ALL=C uname -s -m; if test -x \"$HOME/.native-vscode-server/bin/{commit}/bin/code-server\"; then echo OK; fi"
+        "LC_ALL=C uname -s -m; \
+         if test -x \"$HOME/.native-vscode-server/bin/{commit}-linux-x64/bin/code-server\"; then echo INSTALLED-linux-x64; fi; \
+         if test -x \"$HOME/.native-vscode-server/bin/{commit}-linux-arm64/bin/code-server\"; then echo INSTALLED-linux-arm64; fi",
     );
     let remote = format!("sh -c {}", posix_quote(&script));
     let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
@@ -580,16 +604,7 @@ async fn probe_remote(exe: &Path, host: &str, commit: &str) -> Result<bool, Stri
             remote_proxy::log_tail(&stderr_log)
         ));
     }
-    let mut lines = text.lines();
-    match lines.next() {
-        Some("Linux x86_64") => {}
-        other => {
-            return Err(format!(
-            "unsupported SSH remote platform for {host}: {other:?}; only Linux x86_64 is supported"
-        ))
-        }
-    }
-    Ok(text.split_whitespace().any(|line| line == "OK"))
+    parse_probe(&text, host)
 }
 
 /// Streams the verified local tarball into the remote machine over ssh stdin;
@@ -598,10 +613,12 @@ async fn install_server(
     exe: &Path,
     host: &str,
     commit: &str,
+    arch: LinuxArch,
     tarball: &Path,
 ) -> Result<(), String> {
+    let dir = remote_bin_dir(commit, arch);
     let script = format!(
-        "set -e; dir=\"$HOME/.native-vscode-server/bin/{commit}\"; \
+        "set -e; dir=\"$HOME/.native-vscode-server/bin/{dir}\"; \
          tmp=\"$dir.tmp.$$\"; rm -rf \"$tmp\"; mkdir -p \"$tmp\"; \
          tar -xzf - --strip-components=1 -C \"$tmp\"; \
          test -x \"$tmp/bin/code-server\"; \
@@ -666,14 +683,16 @@ async fn start_remote_server(
     exe: &Path,
     host: &str,
     commit: &str,
+    arch: LinuxArch,
     token: &str,
     token_name: &str,
 ) -> Result<(Child, u16), String> {
+    let dir = remote_bin_dir(commit, arch);
     let script = format!(
         "umask 077; mkdir -p \"$HOME/.native-vscode-server/tokens\"; \
          IFS= read -r tok; \
          printf '%s' \"$tok\" > \"$HOME/.native-vscode-server/tokens/{token_name}\"; \
-         exec \"$HOME/.native-vscode-server/bin/{commit}/bin/code-server\" \
+         exec \"$HOME/.native-vscode-server/bin/{dir}/bin/code-server\" \
            --host=127.0.0.1 --port=0 \
            --connection-token-file=\"$HOME/.native-vscode-server/tokens/{token_name}\" \
            --telemetry-level=off --without-browser-env-var --accept-server-license-terms </dev/null"
@@ -936,5 +955,37 @@ mod tests {
             signing_key: "token".into(),
         };
         assert_eq!(endpoint.proxy_authority(), "localhost:5290");
+    }
+
+    #[test]
+    fn probe_recognizes_both_architectures_and_their_install_markers() {
+        let commit = "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d";
+        assert_eq!(
+            remote_bin_dir(commit, LinuxArch::X64),
+            format!("{commit}-linux-x64")
+        );
+        assert_eq!(
+            remote_bin_dir(commit, LinuxArch::Arm64),
+            format!("{commit}-linux-arm64")
+        );
+        assert_eq!(
+            parse_probe("Linux x86_64\nINSTALLED-linux-x64\n", "dev"),
+            Ok((LinuxArch::X64, true))
+        );
+        assert_eq!(
+            parse_probe("Linux aarch64\n", "dev"),
+            Ok((LinuxArch::Arm64, false))
+        );
+        assert_eq!(
+            parse_probe("Linux arm64\nINSTALLED-linux-arm64\n", "dev"),
+            Ok((LinuxArch::Arm64, true))
+        );
+        // An x64 install marker must not satisfy an ARM64 host.
+        assert_eq!(
+            parse_probe("Linux aarch64\nINSTALLED-linux-x64\n", "dev"),
+            Ok((LinuxArch::Arm64, false))
+        );
+        assert!(parse_probe("Darwin arm64\n", "dev").is_err());
+        assert!(parse_probe("Linux armv7l\n", "dev").is_err());
     }
 }

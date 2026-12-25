@@ -72,27 +72,44 @@ async function packageRelease(options = {}) {
   assert.equal(listed.status, 0, 'the staged archive is not readable: ' + listed.stderr);
   const sha256 = await build.sha256File(stage);
   const { size } = await fs.stat(stage);
-  // The release workflow exports the ubuntu job's WSL server descriptor
-  // (wsl-server.json) through the environment; without it (a local package)
-  // the manifest just has no WSL payload.
-  let wslServer = null;
-  if (process.env.WSL_SERVER_MANIFEST) {
+  // The release workflow exports the ubuntu matrix descriptors through the
+  // environment; without them (a local package) the manifest has no Linux
+  // payload. CI requires both architectures to be present and valid so a
+  // missing arm64 or x64 payload can never ship silently.
+  function parseLinuxDescriptor(raw, expectedArch, envName) {
+    let entry;
     try {
-      const entry = JSON.parse(process.env.WSL_SERVER_MANIFEST);
-      if (typeof entry.file === 'string' && Number.isSafeInteger(entry.bytes) &&
-          entry.bytes > 0 && typeof entry.sha256 === 'string' &&
-          /^[0-9a-f]{64}$/.test(entry.sha256)) {
-        wslServer = { file: entry.file, bytes: entry.bytes, sha256: entry.sha256 };
-      }
+      entry = JSON.parse(raw);
     } catch (error) {
-      // In CI a malformed descriptor would silently drop the WSL payload
-      // from the release; locally it only means "no payload".
-      if (process.env.CI) throw new Error('invalid WSL_SERVER_MANIFEST: ' + error.message);
+      if (process.env.CI) throw new Error('invalid ' + envName + ': ' + error.message);
+      return null;
     }
-    // A parsed but incomplete descriptor is the same silent loss.
-    if (!wslServer && process.env.CI) {
-      throw new Error('invalid WSL_SERVER_MANIFEST: the descriptor is incomplete');
+    const valid =
+      entry && typeof entry === 'object' && !Array.isArray(entry) &&
+      typeof entry.file === 'string' && Number.isSafeInteger(entry.bytes) &&
+      entry.bytes > 0 && typeof entry.sha256 === 'string' &&
+      /^[0-9a-f]{64}$/.test(entry.sha256) &&
+      (entry.arch === undefined || entry.arch === expectedArch);
+    if (!valid) {
+      if (process.env.CI) throw new Error('invalid ' + envName + ': the descriptor is incomplete');
+      return null;
     }
+    return { file: entry.file, bytes: entry.bytes, sha256: entry.sha256 };
+  }
+
+  const x64Raw = process.env.LINUX_SERVER_MANIFEST_X64 || process.env.WSL_SERVER_MANIFEST;
+  const arm64Raw = process.env.LINUX_SERVER_MANIFEST_ARM64;
+  if (process.env.CI && (!x64Raw || !arm64Raw)) {
+    throw new Error('CI requires both LINUX_SERVER_MANIFEST_X64 and LINUX_SERVER_MANIFEST_ARM64');
+  }
+  const linuxServers = {};
+  if (x64Raw) {
+    const entry = parseLinuxDescriptor(x64Raw, 'linux-x64', 'LINUX_SERVER_MANIFEST_X64');
+    if (entry) linuxServers['linux-x64'] = entry;
+  }
+  if (arm64Raw) {
+    const entry = parseLinuxDescriptor(arm64Raw, 'linux-arm64', 'LINUX_SERVER_MANIFEST_ARM64');
+    if (entry) linuxServers['linux-arm64'] = entry;
   }
   const manifest = {
     name: 'native-vscode',
@@ -101,7 +118,10 @@ async function packageRelease(options = {}) {
     gitCommit: commit,
     upstream: { version: build.VERSION, commit: build.COMMIT, referenceCommit: build.REFERENCE_COMMIT },
     artifact: { file: path.basename(zip), bytes: size, sha256 },
-    ...(wslServer ? { wslServer } : {}),
+    ...(Object.keys(linuxServers).length ? { linuxServers } : {}),
+    // v0.4.0 / v0.4.1 clients still call `update.cjs wsl-server` and read
+    // this top-level field; keep it pointing at the x64 payload forever.
+    ...(linuxServers['linux-x64'] ? { wslServer: linuxServers['linux-x64'] } : {}),
   };
   await fs.writeFile(manifestStage, JSON.stringify(manifest, null, 2) + '\n');
   await fs.rename(stage, zip);

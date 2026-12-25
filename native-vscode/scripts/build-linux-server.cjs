@@ -1,8 +1,9 @@
 'use strict';
-// Builds the Linux vscode-server payload for WSL (vscode-reh-linux-x64) from the
-// same pinned upstream commit as the Windows host, and packs it for release.
+// Builds the Linux vscode-server payload for WSL and SSH (linux-x64 and
+// linux-arm64) from the same pinned upstream commit as the Windows host, and
+// packs it for release.
 //
-// Runs on Linux only (the release workflow's ubuntu job); build-native.cjs
+// Runs on Linux only (the release workflow's ubuntu jobs); build-native.cjs
 // stays the Windows entry point.
 
 const { execFileSync } = require('node:child_process');
@@ -12,7 +13,21 @@ const path = require('node:path');
 const { VERSION, COMMIT, fetchSource } = require('./build-native.cjs');
 
 const PNPM_VERSION = '12.26.0';
-const SERVER_FOLDER = 'vscode-reh-linux-x64';
+
+function archTagFor(arch) {
+  if (arch === 'x64' || arch === 'arm64') return 'linux-' + arch;
+  throw new Error('unsupported Linux server architecture: ' + arch + ' (expected x64 or arm64)');
+}
+
+function normalizeArch(arch) {
+  if (arch === undefined || arch === '') {
+    return process.arch === 'x64' || process.arch === 'arm64'
+      ? process.arch
+      : (() => { throw new Error('unsupported host architecture: ' + process.arch); })();
+  }
+  archTagFor(arch);
+  return arch;
+}
 
 function run(command, args, cwd) {
   execFileSync(command, args, { cwd, stdio: 'inherit' });
@@ -53,13 +68,21 @@ function sha256File(file) {
   });
 }
 
-async function main() {
+function cliArch() {
+  const index = process.argv.indexOf('--arch');
+  return index === -1 ? undefined : process.argv[index + 1];
+}
+
+async function main(options = {}) {
   if (process.platform !== 'linux') {
     throw new Error('the Linux server payload must be built on Linux');
   }
+  const arch = normalizeArch(options.arch ?? cliArch());
+  const archTag = archTagFor(arch);
+  const SERVER_FOLDER = 'vscode-reh-' + archTag;
   const native = path.resolve(__dirname, '..');
   const repo = path.resolve(native, '..');
-  const work = path.join(repo, '.scratch', 'native-build-linux');
+  const work = path.join(repo, '.scratch', 'native-build-linux-' + arch);
   fs.mkdirSync(work, { recursive: true });
   const source = await fetchSource(
     'https://github.com/microsoft/vscode.git',
@@ -84,7 +107,7 @@ async function main() {
   // The OSS build skips the metadata-only product patching (rcedit and the
   // Authenticode steps); the env var only matters for the gulp task.
   process.env.VSCODE_OSS_BUILD = '1';
-  pnpm(['run', 'gulp', 'vscode-reh-linux-x64'], source);
+  pnpm(['run', 'gulp', SERVER_FOLDER], source);
   delete process.env.VSCODE_OSS_BUILD;
 
   const server = path.join(work, SERVER_FOLDER);
@@ -110,11 +133,20 @@ async function main() {
   run('tar', ['-czf', archive, '-C', work, SERVER_FOLDER]);
   const bytes = fs.statSync(archive).size;
   const sha256 = await sha256File(archive);
-  fs.writeFileSync(
-    path.join(release, 'wsl-server.json'),
-    JSON.stringify({ file, bytes, sha256, version: VERSION, upstreamCommit: COMMIT }, null, 2) + '\n'
-  );
-  console.log(`WSL server payload: ${archive} (${bytes} bytes, sha256 ${sha256})`);
+  const descriptor = {
+    file,
+    bytes,
+    sha256,
+    version: VERSION,
+    upstreamCommit: COMMIT,
+    arch: archTag,
+  };
+  const text = JSON.stringify(descriptor, null, 2) + '\n';
+  fs.writeFileSync(path.join(release, `linux-server-${arch}.json`), text);
+  // v0.4.0 / v0.4.1 tools and workflows still look for wsl-server.json;
+  // keep an identical copy for x64 so they stay valid.
+  if (arch === 'x64') fs.writeFileSync(path.join(release, 'wsl-server.json'), text);
+  console.log(`Linux server payload (${archTag}): ${archive} (${bytes} bytes, sha256 ${sha256})`);
 }
 
 if (require.main === module) {
@@ -124,4 +156,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, SERVER_FOLDER };
+module.exports = { main, archTagFor, normalizeArch, cliArch, SERVER_FOLDER: 'vscode-reh-linux-x64' };
