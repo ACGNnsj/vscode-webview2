@@ -11,13 +11,17 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
+    sync::Notify,
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
@@ -31,12 +35,19 @@ const COMMON_SSH_ARGS: &[&str] = &[
     "-o",
     "ConnectTimeout=15",
     "-o",
-    "ServerAliveInterval=30",
-    "-o",
-    "ServerAliveCountMax=3",
-    "-o",
     "ExitOnForwardFailure=yes",
 ];
+/// OpenSSH uses the first occurrence of a `-o` option, so the tunnel's
+/// keepalive values live here (ahead of `COMMON_SSH_ARGS` in the argument
+/// list) rather than being appended behind defaults. 10s x 2 detects a dead
+/// tunnel within ~20s instead of 90s.
+const TUNNEL_SSH_ARGS: &[&str] = &[
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=2",
+];
+const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15];
 
 /// Accepts `host`, `user@host`, `host:port` or `~/.ssh/config` aliases.
 /// Rejects option injection, whitespace and shell metacharacters.
@@ -347,20 +358,23 @@ impl SshEndpoint {
 
 struct SshSession {
     endpoint: SshEndpoint,
-    server_child: Mutex<Child>,
-    tunnel_child: Mutex<Child>,
+    /// The live tunnel's local port, or 0 while reconnecting. The proxy reads
+    /// it on every request so `endpoint.proxy_port` never changes.
+    #[allow(dead_code)] // held to keep the Arc shared with the proxy and supervisor
+    upstream_port: Arc<AtomicU16>,
     proxy_task: tokio::task::JoinHandle<()>,
+    /// Owns the current `tunnel_child` and self-heals it on disconnect.
+    supervisor_task: tokio::task::JoinHandle<()>,
+    /// Woken by the proxy on upstream failures.
+    #[allow(dead_code)] // held to keep the Notify shared with the proxy and supervisor
+    reconnect_now: Arc<Notify>,
 }
 
 impl Drop for SshSession {
     fn drop(&mut self) {
         self.proxy_task.abort();
-        if let Ok(mut child) = self.tunnel_child.lock() {
-            let _ = child.start_kill();
-        }
-        if let Ok(mut child) = self.server_child.lock() {
-            let _ = child.start_kill();
-        }
+        // The supervisor owns the current ssh -L child with kill_on_drop(true).
+        self.supervisor_task.abort();
     }
 }
 
@@ -452,18 +466,39 @@ impl SshManager {
         }
         let token = self.token_for(host);
         let token_name = random_token();
-        let (mut server_child, remote_port) =
+        // The remote `code-server` is detached from the SSH connection; its
+        // token stays stable across network changes so the WebView's
+        // __nativeConnectionToken keeps working after reconnects.
+        let remote_port =
             start_remote_server(&exe, host, &self.commit, arch, &token, &token_name).await?;
         let (mut tunnel_child, tunnel_port) = start_tunnel(&exe, host, remote_port).await?;
-        let (proxy_port, proxy_task) =
-            match remote_proxy::start(tunnel_port, self.allowed_origin.clone()).await {
-                Ok(pair) => pair,
-                Err(error) => {
-                    let _ = tunnel_child.start_kill();
-                    let _ = server_child.start_kill();
-                    return Err(error);
-                }
-            };
+        let upstream_port = Arc::new(AtomicU16::new(tunnel_port));
+        let reconnect_now = Arc::new(Notify::new());
+        let (proxy_port, proxy_task) = match remote_proxy::start_dynamic(
+            upstream_port.clone(),
+            self.allowed_origin.clone(),
+            Some(reconnect_now.clone()),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = tunnel_child.start_kill();
+                return Err(error);
+            }
+        };
+        let supervisor_task = spawn_tunnel_supervisor(
+            exe.clone(),
+            host.to_owned(),
+            self.commit.clone(),
+            arch,
+            token.clone(),
+            remote_port,
+            tunnel_child,
+            upstream_port.clone(),
+            reconnect_now.clone(),
+            self.server_cache.clone(),
+        );
         let endpoint = SshEndpoint {
             host: host.to_owned(),
             proxy_port,
@@ -471,9 +506,10 @@ impl SshManager {
         };
         let session = Arc::new(SshSession {
             endpoint: endpoint.clone(),
-            server_child: Mutex::new(server_child),
-            tunnel_child: Mutex::new(tunnel_child),
+            upstream_port,
             proxy_task,
+            supervisor_task,
+            reconnect_now,
         });
         let previous = self
             .sessions
@@ -520,19 +556,7 @@ impl SshManager {
     }
 
     fn session_alive(session: &SshSession) -> bool {
-        !session.proxy_task.is_finished()
-            && session
-                .server_child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.try_wait().ok())
-                .is_some_and(|status| status.is_none())
-            && session
-                .tunnel_child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.try_wait().ok())
-                .is_some_and(|status| status.is_none())
+        !session.proxy_task.is_finished() && !session.supervisor_task.is_finished()
     }
 }
 
@@ -686,30 +710,43 @@ async fn start_remote_server(
     arch: LinuxArch,
     token: &str,
     token_name: &str,
-) -> Result<(Child, u16), String> {
+) -> Result<u16, String> {
     let dir = remote_bin_dir(commit, arch);
+    let log = format!("$HOME/.native-vscode-server/logs/{token_name}.log");
+    let token_file = format!("$HOME/.native-vscode-server/tokens/{token_name}");
+    // `nohup` plus redirected stdio detaches code-server from the SSH channel,
+    // so a sleep/network change cannot kill the remote server or its running
+    // terminals and language servers. The short-lived SSH command only waits
+    // for the listening port in the log and then exits. The token file must
+    // be reused on reconnect: the WebView already initialized
+    // __nativeConnectionToken from it.
     let script = format!(
-        "umask 077; mkdir -p \"$HOME/.native-vscode-server/tokens\"; \
-         IFS= read -r tok; \
-         printf '%s' \"$tok\" > \"$HOME/.native-vscode-server/tokens/{token_name}\"; \
-         exec \"$HOME/.native-vscode-server/bin/{dir}/bin/code-server\" \
-           --host=127.0.0.1 --port=0 \
-           --connection-token-file=\"$HOME/.native-vscode-server/tokens/{token_name}\" \
-           --telemetry-level=off --without-browser-env-var --accept-server-license-terms </dev/null"
+        r#"umask 077; mkdir -p "$HOME/.native-vscode-server/tokens" "$HOME/.native-vscode-server/logs";
+printf '%s' {token_quoted} > "{token_file}";
+nohup "$HOME/.native-vscode-server/bin/{dir}/bin/code-server" \
+  --host=127.0.0.1 --port=0 \
+  --connection-token-file="{token_file}" \
+  --telemetry-level=off --without-browser-env-var --accept-server-license-terms \
+  </dev/null >"{log}" 2>&1 &
+i=0; while [ $i -lt 450 ]; do
+  line=$(grep -m1 '{LISTEN_PREFIX}' "{log}" 2>/dev/null || true)
+  case "$line" in *'{LISTEN_PREFIX}'*)
+    printf '%s\n' "$line" | sed -n 's/.*{LISTEN_PREFIX}\([0-9][0-9]*\).*/\1/p'
+    exit 0;;
+  esac
+  i=$((i+1)); sleep 0.1
+done
+tail -n 20 "{log}" >&2; echo 'SSH server start timed out' >&2; exit 1"#,
+        token_quoted = posix_quote(token),
     );
     let remote = format!("sh -c {}", posix_quote(&script));
     let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
-    cmd.stdin(Stdio::piped())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     hide_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("start ssh server: {e}"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let token_line = format!("{token}\n");
-    let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(token_line.as_bytes()).await;
-    });
     let stderr_log = Arc::new(Mutex::new(String::new()));
     let drain = remote_proxy::drain_stderr(child.stderr.take().unwrap(), stderr_log.clone(), 8192);
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -725,43 +762,33 @@ async fn start_remote_server(
                 return Err("SSH server closed stdout before reporting a port".to_owned());
             }
             let text = String::from_utf8_lossy(&line);
-            if let Some(port) = text.split_once(LISTEN_PREFIX).and_then(|(_, rest)| {
-                rest.split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<u16>().ok())
-            }) {
+            if let Ok(port) = text.trim().parse::<u16>() {
                 return Ok(port);
             }
         }
     })
     .await;
-    let port = match result {
-        Ok(Ok(port)) => port,
-        Ok(Err(error)) => {
-            let _ = child.start_kill();
-            let _ = writer.await;
-            let _ = drain.await;
-            return Err(format!(
-                "{error}; ssh stderr: {}",
-                remote_proxy::log_tail(&stderr_log)
-            ));
-        }
+    let status = child.wait().await;
+    let _ = drain.await;
+    match result {
+        Ok(Ok(port)) if status.as_ref().is_ok_and(|s| s.success()) => Ok(port),
+        Ok(Ok(_)) => Err(format!(
+            "SSH server reported a port but exited with {status:?}; ssh stderr: {}",
+            remote_proxy::log_tail(&stderr_log)
+        )),
+        Ok(Err(error)) => Err(format!(
+            "{error}; ssh stderr: {}",
+            remote_proxy::log_tail(&stderr_log)
+        )),
         Err(_) => {
             let _ = child.start_kill();
-            let _ = writer.await;
-            let _ = drain.await;
-            return Err(format!(
+            Err(format!(
                 "SSH server timed out after {}s for {host}; ssh stderr: {}",
                 START_TIMEOUT.as_secs(),
                 remote_proxy::log_tail(&stderr_log)
-            ));
+            ))
         }
-    };
-    // Keep draining stdout to prevent a full pipe from blocking code-server.
-    tokio::spawn(async move {
-        while stdout.read_until(b'\n', &mut Vec::new()).await.unwrap_or(0) > 0 {}
-    });
-    Ok((child, port))
+    }
 }
 
 /// Opens an explicit local-loopback forward to the remote code-server port and
@@ -776,7 +803,9 @@ async fn start_tunnel(exe: &Path, host: &str, remote_port: u16) -> Result<(Child
         .port();
     drop(listener);
     let forward = format!("127.0.0.1:{tunnel_port}:127.0.0.1:{remote_port}");
-    let mut cmd = Command::from(ssh_command(exe, host, &["-N", "-L", &forward], &[]));
+    let mut client_args = vec!["-N", "-L", forward.as_str()];
+    client_args.extend_from_slice(TUNNEL_SSH_ARGS);
+    let mut cmd = Command::from(ssh_command(exe, host, &client_args, &[]));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -817,6 +846,138 @@ async fn start_tunnel(exe: &Path, host: &str, remote_port: u16) -> Result<(Child
             ))
         }
     }
+}
+
+fn backoff_delay(attempt: usize) -> Duration {
+    Duration::from_secs(BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)])
+}
+
+/// A lightweight HTTP check through the local SSH forward. `ssh -N -L`
+/// accepts local connections as soon as SSH connects even when the remote
+/// port is dead, so a plain TCP connect is not enough: any `HTTP/1.` response
+/// line proves code-server is alive on the far end.
+async fn tunnel_reports_http(tunnel_port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", tunnel_port)).await else {
+        return false;
+    };
+    if stream
+        .write_all(b"GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut first = [0u8; 16];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), stream.read(&mut first)).await,
+        Ok(Ok(n)) if n >= 7 && first[..7].eq_ignore_ascii_case(b"HTTP/1.")
+    )
+}
+
+async fn ensure_remote_installed(
+    exe: &Path,
+    host: &str,
+    commit: &str,
+    arch: LinuxArch,
+    server_cache: &LinuxServerCache,
+) -> Result<(), String> {
+    let (_, installed) = probe_remote(exe, host, commit).await?;
+    if installed {
+        return Ok(());
+    }
+    let tarball = server_cache.ensure(commit, arch).await?;
+    install_server(exe, host, commit, arch, &tarball).await
+}
+
+/// Owns the current `ssh -L` child and rebuilds it after a network change.
+/// The proxy's `upstream_port` is set to 0 while reconnecting and switched to
+/// the new tunnel port on recovery; `endpoint.proxy_port` never changes.
+/// Opens a forward to `remote_port` and proves with an HTTP probe that the
+/// far end is alive before publishing the new upstream port. Returns the new
+/// tunnel child on success, or `None` after dropping any false-connect tunnel.
+async fn try_reconnect_tunnel(
+    exe: &Path,
+    host: &str,
+    remote_port: u16,
+    upstream_port: &AtomicU16,
+) -> Option<Child> {
+    let (mut child, tunnel_port) = start_tunnel(exe, host, remote_port).await.ok()?;
+    if tunnel_reports_http(tunnel_port).await {
+        upstream_port.store(tunnel_port, Ordering::Release);
+        Some(child)
+    } else {
+        let _ = child.start_kill();
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tunnel_supervisor(
+    exe: PathBuf,
+    host: String,
+    commit: String,
+    arch: LinuxArch,
+    token: String,
+    mut remote_port: u16,
+    mut tunnel_child: Child,
+    upstream_port: Arc<AtomicU16>,
+    reconnect_now: Arc<Notify>,
+    server_cache: Arc<LinuxServerCache>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut attempt = 0usize;
+        loop {
+            tokio::select! {
+                _ = tunnel_child.wait() => {}
+                _ = reconnect_now.notified() => {}
+            }
+            // Kill the old forward (harmless if it already exited) before
+            // taking the upstream offline, so requests never hit a stale port.
+            let _ = tunnel_child.start_kill();
+            let _ = tunnel_child.wait().await;
+            upstream_port.store(0, Ordering::Release);
+            loop {
+                let delay = backoff_delay(attempt);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = reconnect_now.notified() => {
+                        // Let the network settle before using the wakeup.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                // Level 1: reopen the forward to the existing detached server.
+                if let Some(child) =
+                    try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await
+                {
+                    tunnel_child = child;
+                    attempt = 0;
+                    break;
+                }
+                // Level 2: the remote machine rebooted or code-server died.
+                // Reuse the same token so the WebView keeps its connection.
+                let recovered = async {
+                    ensure_remote_installed(&exe, &host, &commit, arch, &server_cache).await?;
+                    let token_name = random_token();
+                    start_remote_server(&exe, &host, &commit, arch, &token, &token_name).await
+                }
+                .await;
+                match recovered {
+                    Ok(port) => {
+                        remote_port = port;
+                        if let Some(child) =
+                            try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await
+                        {
+                            tunnel_child = child;
+                            attempt = 0;
+                            break;
+                        }
+                    }
+                    Err(error) => eprintln!("SSH server recovery for {host}: {error}"),
+                }
+                attempt = (attempt + 1).min(BACKOFF_SECS.len() - 1);
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -987,5 +1148,77 @@ mod tests {
         );
         assert!(parse_probe("Darwin arm64\n", "dev").is_err());
         assert!(parse_probe("Linux armv7l\n", "dev").is_err());
+    }
+
+    #[test]
+    fn tunnel_command_puts_fast_keepalive_before_any_other() {
+        let mut args = vec!["-N", "-L", "127.0.0.1:5000:127.0.0.1:3000"];
+        args.extend_from_slice(TUNNEL_SSH_ARGS);
+        let cmd = ssh_command(Path::new("ssh.exe"), "dev", &args, &[]);
+        let client: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .take_while(|arg| arg != "--")
+            .collect();
+        let first_keepalive = client
+            .iter()
+            .position(|arg| arg.starts_with("ServerAliveInterval="))
+            .expect("tunnel keepalive present");
+        assert_eq!(client[first_keepalive], "ServerAliveInterval=10");
+        assert_eq!(client[first_keepalive + 2], "ServerAliveCountMax=2");
+        assert!(
+            !client[first_keepalive + 1..]
+                .iter()
+                .any(|arg| arg.starts_with("ServerAliveInterval=")),
+            "OpenSSH honours the first -o occurrence only"
+        );
+        // Short commands keep the conservative defaults without the fast
+        // tunnel keepalive.
+        let plain = ssh_command(Path::new("ssh.exe"), "dev", &[], &["true"]);
+        let plain_args: Vec<String> = plain
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!plain_args
+            .iter()
+            .any(|arg| arg.contains("ServerAliveInterval")));
+    }
+
+    #[test]
+    fn backoff_sequence_caps_at_fifteen_seconds() {
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(4), Duration::from_secs(15));
+        assert_eq!(backoff_delay(99), Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn tunnel_probe_distinguishes_http_response_from_eof() {
+        use tokio::io::AsyncWriteExt;
+        // Any HTTP status line (even 403) proves code-server is alive.
+        let live = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let live_task = tokio::spawn(async move {
+            let (mut stream, _) = live.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        assert!(tunnel_reports_http(live_port).await);
+        live_task.await.unwrap();
+
+        // Immediate EOF means the forward connected to a dead remote port.
+        let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        let dead_task = tokio::spawn(async move {
+            let (stream, _) = dead.accept().await.unwrap();
+            drop(stream);
+        });
+        assert!(!tunnel_reports_http(dead_port).await);
+        dead_task.await.unwrap();
     }
 }
