@@ -1045,14 +1045,18 @@ fn spawn_tunnel_supervisor(
                     let _ = stop_remote_server(&exe, &host, &name).await;
                     return;
                 }
-                // A failure observed while we were busy reconnecting must
-                // trigger an immediate retry without a stored Notify permit.
+                // Register the waiter before re-checking the flag so a failure
+                // raised in the gap cannot be lost (notify_waiters stores no
+                // permit) and cannot leave us sleeping out the full backoff.
+                let notified = reconnect_now.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let woken = unreachable.swap(false, Ordering::AcqRel);
                 let delay = backoff_delay(attempt);
                 if !woken {
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
-                        _ = reconnect_now.notified() => {
+                        _ = notified => {
                             // Let the network settle before using the wakeup.
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
