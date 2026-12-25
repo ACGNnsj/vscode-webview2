@@ -13,22 +13,46 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpListener, TcpStream},
     process::Command,
+    sync::Notify,
 };
 
 type ProxyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
 
 /// Starts a loopback proxy forwarding to `upstream_port`, accepting only
-/// requests carrying `allowed_origin`.
+/// requests carrying `allowed_origin`. Kept for fixed-upstream backends (WSL).
 pub async fn start(
     upstream_port: u16,
     allowed_origin: String,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    start_dynamic(
+        Arc::new(AtomicU16::new(upstream_port)),
+        allowed_origin,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Starts a loopback proxy whose upstream port can change across SSH tunnel
+/// reconnects without disturbing the browser's fixed `proxy_port`. When the
+/// upstream is unreachable, `on_unreachable` wakes the tunnel supervisor and
+/// `unreachable` records the failure so a wakeup raised while the supervisor
+/// is busy is never lost.
+pub async fn start_dynamic(
+    upstream_port: Arc<AtomicU16>,
+    allowed_origin: String,
+    on_unreachable: Option<Arc<Notify>>,
+    unreachable: Option<Arc<AtomicBool>>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -50,9 +74,19 @@ pub async fn start(
                 }
             };
             let allowed = allowed.clone();
+            let upstream_port = upstream_port.clone();
+            let on_unreachable = on_unreachable.clone();
+            let unreachable = unreachable.clone();
             tokio::spawn(async move {
-                let service =
-                    service_fn(move |req| proxy_request(req, upstream_port, allowed.clone()));
+                let service = service_fn(move |req| {
+                    proxy_request(
+                        req,
+                        upstream_port.clone(),
+                        allowed.clone(),
+                        on_unreachable.clone(),
+                        unreachable.clone(),
+                    )
+                });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(5))
@@ -67,9 +101,19 @@ pub async fn start(
 
 async fn proxy_request(
     mut req: Request<Incoming>,
-    upstream_port: u16,
+    upstream_port: Arc<AtomicU16>,
     allowed_origin: Arc<String>,
+    on_unreachable: Option<Arc<Notify>>,
+    unreachable: Option<Arc<AtomicBool>>,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
+    let failed = |on_unreachable: &Option<Arc<Notify>>, unreachable: &Option<Arc<AtomicBool>>| {
+        if let Some(flag) = unreachable {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(notify) = on_unreachable {
+            notify.notify_waiters();
+        }
+    };
     if let Some(origin) = req
         .headers()
         .get(header::ORIGIN)
@@ -98,7 +142,19 @@ async fn proxy_request(
 
     let is_upgrade = req.headers().contains_key(header::UPGRADE);
     let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
-    let Ok(stream) = TcpStream::connect(("127.0.0.1", upstream_port)).await else {
+    let port = upstream_port.load(Ordering::Acquire);
+    if port == 0 {
+        // A tunnel is being rebuilt: never connect to port 0 (which the OS
+        // could otherwise reuse for an unrelated local service), and wake the
+        // supervisor so VS Code Web's built-in retry sees a quick recovery.
+        failed(&on_unreachable, &unreachable);
+        return Ok(plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "remote server reconnecting",
+        ));
+    }
+    let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
             "remote server unreachable",
@@ -106,6 +162,9 @@ async fn proxy_request(
     };
     let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     else {
+        // code-server can die while ssh -L stays connected; the local forward
+        // then accepts TCP but the HTTP exchange fails.
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
             "remote handshake failed",
@@ -114,11 +173,12 @@ async fn proxy_request(
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
-    if let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{upstream_port}")) {
+    if let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
         req.headers_mut().insert(header::HOST, host);
     }
     req.headers_mut().remove("proxy-connection");
     let Ok(mut upstream) = sender.send_request(req).await else {
+        failed(&on_unreachable, &unreachable);
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
             "remote upstream error",
@@ -209,7 +269,8 @@ pub fn hide_window_tokio(_cmd: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
-    use super::start;
+    use super::{start, start_dynamic};
+    use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
 
     fn control(body: &str) -> Vec<u8> {
@@ -294,5 +355,123 @@ mod tests {
         drop(client);
         proxy.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn start_dynamic_switches_upstream_and_notifies() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{
+            atomic::{AtomicU16, Ordering},
+            Arc,
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::Notify,
+        };
+
+        async fn http_upstream(body: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buffer = [0u8; 1024];
+                        let _ = stream.read(&mut buffer).await;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            (port, handle)
+        }
+
+        async fn get(proxy_port: u16) -> String {
+            let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            client
+                .write_all(
+                    b"GET / HTTP/1.1\r\nHost: localhost:51789\r\nOrigin: http://localhost:51789\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        }
+
+        let (port_a, server_a) = http_upstream("A").await;
+        let (port_b, server_b) = http_upstream("B").await;
+        let port = Arc::new(AtomicU16::new(port_a));
+        let notify = Arc::new(Notify::new());
+        let unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (proxy_port, proxy) = start_dynamic(
+            port.clone(),
+            "http://localhost:51789".to_owned(),
+            Some(notify.clone()),
+            Some(unreachable.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert!(get(proxy_port).await.ends_with("A"));
+        // Port 0 means "tunnel rebuilding": 503 and a wakeup, never a
+        // connect to a possibly reused local port.
+        let waiting = tokio::spawn({
+            let notify = notify.clone();
+            async move { notify.notified().await }
+        });
+        tokio::task::yield_now().await;
+        port.store(0, Ordering::Release);
+        assert!(get(proxy_port).await.starts_with("HTTP/1.1 503"));
+        tokio::time::timeout(Duration::from_millis(500), waiting)
+            .await
+            .expect("the supervisor must be woken")
+            .unwrap();
+        assert!(unreachable.load(Ordering::Acquire));
+        unreachable.store(false, Ordering::Release);
+        // The very same proxy port seamlessly serves the new upstream,
+        // including WebSocket upgrades.
+        port.store(port_b, Ordering::Release);
+        assert!(get(proxy_port).await.ends_with("B"));
+        let ws_server = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let local_port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(message)) = ws.next().await {
+                    let reply =
+                        tokio_tungstenite::tungstenite::Message::Binary(message.into_data());
+                    if ws.send(reply).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            port.store(local_port, Ordering::Release);
+            server
+        };
+        let url = format!(
+            "ws://127.0.0.1:{proxy_port}/?reconnectionToken=t&reconnection=false&skipWebSocketFrames=false"
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                control("{\"type\":\"auth\"}").into(),
+            ))
+            .await
+            .unwrap();
+        let echoed = client.next().await.unwrap().unwrap();
+        assert_eq!(echoed.into_data().first(), Some(&2));
+        drop(client);
+        proxy.abort();
+        server_a.abort();
+        server_b.abort();
+        ws_server.abort();
     }
 }
