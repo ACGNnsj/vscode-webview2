@@ -655,7 +655,7 @@ pub(crate) fn session_target_from_url(
     {
         if let Ok(Some(target)) = native_vscode_host::ssh::ssh_query_full(query) {
             return session_state::SessionTarget::Ssh {
-                host: target.distro,
+                host: target.host,
                 folder: target.folder,
                 workspace: target.workspace,
             };

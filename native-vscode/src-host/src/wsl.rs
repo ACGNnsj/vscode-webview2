@@ -59,7 +59,7 @@ pub struct WslManager {
     commit: String,
     allowed_origin: String,
     /// Shared commit-pinned Linux server download/cache.
-    server_cache: LinuxServerCache,
+    server_cache: Arc<LinuxServerCache>,
     /// Unguessable marker the host puts in every WSL page URL: a web page
     /// cannot start a WSL server by framing the fixed loopback port.
     key: String,
@@ -68,8 +68,10 @@ pub struct WslManager {
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<WslSession>>>,
     /// One initialization lock per distro: two page loads for the same distro
-    /// must not start two servers (the loser would kill the winner's), while
-    /// a slow download in one distro must not stall another window.
+    /// must not start two servers (the loser would kill the winner's). The
+    /// payload download goes through the cache shared with SSH, so a cold
+    /// download by either transport delays the other's first window; a warm
+    /// cache is served without waiting for that lock.
     ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -252,10 +254,25 @@ impl WslManager {
         scripts: std::path::PathBuf,
         state: std::path::PathBuf,
     ) -> Self {
+        Self::new_with_cache(
+            commit,
+            allowed_origin,
+            Arc::new(LinuxServerCache::new(state, vendor, scripts)),
+        )
+    }
+
+    /// Shares one payload cache with the other remote backend so a cold start
+    /// downloads the Linux server once and both transports serialize on the
+    /// same download lock.
+    pub fn new_with_cache(
+        commit: String,
+        allowed_origin: String,
+        server_cache: Arc<LinuxServerCache>,
+    ) -> Self {
         Self {
             commit,
             allowed_origin,
-            server_cache: LinuxServerCache::new(state, vendor, scripts),
+            server_cache,
             key: random_token(),
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
