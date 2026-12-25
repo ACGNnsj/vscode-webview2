@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Remote page requests that carry both a folder and a workspace now validate each path on its own; previously a valid folder let an invalid workspace through, even though the renderer prefers the workspace. Applies to both WSL and SSH page URLs.
+- SSH server installation streams the Linux server tarball instead of reading it whole into memory, and reports the remote exit status and stderr first when the remote side fails early, instead of surfacing a local `BrokenPipe` from the terminated stdin.
+- `~/.ssh/config` host listing now accepts case-insensitive `host` keywords and `=` separators (`host=dev`, `HOST = dev`), matching what OpenSSH itself accepts.
+
+### Changed
+
+- WSL and SSH backends now share one Linux server payload cache instance, so a cold start downloads the payload once and both transports serialize on the same download lock.
+
 ## [0.4.1] - 2026-12-25
 
 ### Added

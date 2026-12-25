@@ -130,12 +130,15 @@ fn parse_config_hosts(text: &str) -> Vec<String> {
     let mut hosts = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or(line).trim();
-        let Some(rest) = line
-            .strip_prefix("Host")
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-        else {
+        // ssh_config keywords are case-insensitive and accept whitespace or
+        // `=` as the separator (`Host dev`, `host=dev`, `HOST = dev`).
+        let Some((keyword, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
             continue;
         };
+        if !keyword.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
         for alias in rest.split_whitespace() {
             if alias.contains(['*', '?', '!']) || validate_ssh_host(alias).is_err() {
                 continue;
@@ -150,7 +153,7 @@ fn parse_config_hosts(text: &str) -> Vec<String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshHosts {
-    pub distro: String,
+    pub host: String,
     pub folder: Option<String>,
     pub workspace: Option<String>,
 }
@@ -187,7 +190,7 @@ pub fn ssh_query_full(query: &str) -> Result<Option<SshHosts>, MalformedSshQuery
         return Ok(None);
     }
     Ok(Some(SshHosts {
-        distro: host.ok_or(MalformedSshQuery)?,
+        host: host.ok_or(MalformedSshQuery)?,
         folder,
         workspace,
     }))
@@ -198,7 +201,7 @@ pub fn ssh_target(url: &str) -> Option<(String, Option<String>)> {
     ssh_query_full(query)
         .ok()
         .flatten()
-        .map(|target| (target.distro, target.folder))
+        .map(|target| (target.host, target.folder))
 }
 
 pub fn ssh_workspace_target(url: &str) -> Option<(String, Option<String>)> {
@@ -206,7 +209,7 @@ pub fn ssh_workspace_target(url: &str) -> Option<(String, Option<String>)> {
     ssh_query_full(query)
         .ok()
         .flatten()
-        .map(|target| (target.distro, target.workspace))
+        .map(|target| (target.host, target.workspace))
 }
 
 pub fn query_param(query: &str, name: &str) -> Option<String> {
@@ -363,7 +366,7 @@ impl Drop for SshSession {
 pub struct SshManager {
     commit: String,
     allowed_origin: String,
-    server_cache: LinuxServerCache,
+    server_cache: Arc<LinuxServerCache>,
     /// Unguessable marker for SSH page URLs, separate from `wslKey`.
     key: String,
     tokens: Mutex<HashMap<String, String>>,
@@ -379,10 +382,25 @@ impl SshManager {
         vendor: PathBuf,
         scripts: PathBuf,
     ) -> Self {
+        Self::new_with_cache(
+            commit,
+            allowed_origin,
+            Arc::new(LinuxServerCache::new(state, vendor, scripts)),
+        )
+    }
+
+    /// Shares one payload cache with the other remote backend so a cold start
+    /// downloads the Linux server once and both transports serialize on the
+    /// same download lock.
+    pub fn new_with_cache(
+        commit: String,
+        allowed_origin: String,
+        server_cache: Arc<LinuxServerCache>,
+    ) -> Self {
         Self {
             commit,
             allowed_origin,
-            server_cache: LinuxServerCache::new(state, vendor, scripts),
+            server_cache,
             key: random_token(),
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -596,40 +614,48 @@ async fn install_server(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     hide_window(&mut cmd);
+    let mut file = tokio::fs::File::open(tarball)
+        .await
+        .map_err(|e| format!("read Linux server tarball: {e}"))?;
     let mut child = cmd.spawn().map_err(|e| format!("start ssh install: {e}"))?;
     let stderr_log = Arc::new(Mutex::new(String::new()));
     let drain = remote_proxy::drain_stderr(child.stderr.take().unwrap(), stderr_log.clone(), 8192);
-    let bytes = tokio::fs::read(tarball)
-        .await
-        .map_err(|e| format!("read Linux server tarball: {e}"))?;
     let mut stdin = child.stdin.take().unwrap();
-    let result = tokio::time::timeout(INSTALL_TIMEOUT, async {
-        stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("stream tarball to {host}: {e}"))?;
+    let outcome = tokio::time::timeout(INSTALL_TIMEOUT, async {
+        // Stream the tarball instead of reading it all into memory, and keep
+        // the copy result instead of failing on it immediately: when the
+        // remote side dies early (unreachable host, rejected key, tar error)
+        // the copy surfaces BrokenPipe, which would hide the real exit
+        // status and stderr. Report those first; a copy error is only
+        // surfaced when the remote side itself succeeded.
+        let copy_result = tokio::io::copy(&mut file, &mut stdin).await;
         drop(stdin);
-        child
-            .wait()
-            .await
-            .map_err(|e| format!("ssh install wait: {e}"))
+        let wait_result = child.wait().await;
+        (copy_result, wait_result)
     })
-    .await
-    .map_err(|_| {
-        let _ = child.start_kill();
-        format!(
-            "SSH server install timed out after {}s for {host}",
-            INSTALL_TIMEOUT.as_secs()
-        )
-    })?;
-    let _ = drain.await;
-    let status = result?;
-    if !status.success() {
-        return Err(format!(
-            "SSH server install failed for {host} ({}): {}",
-            status,
-            remote_proxy::log_tail(&stderr_log)
-        ));
+    .await;
+    match outcome {
+        Ok((copy_result, wait_result)) => {
+            let _ = drain.await;
+            let status = wait_result.map_err(|e| format!("ssh install wait: {e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "SSH server install failed for {host} ({}): {}",
+                    status,
+                    remote_proxy::log_tail(&stderr_log)
+                ));
+            }
+            copy_result.map_err(|e| format!("stream tarball to {host}: {e}"))?;
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = drain.await;
+            return Err(format!(
+                "SSH server install timed out after {}s for {host}: {}",
+                INSTALL_TIMEOUT.as_secs(),
+                remote_proxy::log_tail(&stderr_log)
+            ));
+        }
     }
     Ok(())
 }
@@ -817,7 +843,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(query.distro, "user@example.com");
+        assert_eq!(query.host, "user@example.com");
         assert_eq!(query.folder.as_deref(), Some("/home/me/app"));
         assert_eq!(
             query.workspace.as_deref(),
@@ -895,8 +921,11 @@ mod tests {
 
     #[test]
     fn parses_ssh_config_hosts_without_wildcards_or_comments() {
-        let config = "# comment\nHost * !bad\n  Host dev prod dev\nHost prod\n  HostName 10.0.0.1\nHost -oProxyCommand=calc\n";
-        assert_eq!(parse_config_hosts(config), vec!["dev", "prod"]);
+        let config = "# comment\nHost * !bad\n  Host dev prod dev\nHost prod\n  HostName 10.0.0.1\nHost -oProxyCommand=calc\nhost=lower\nhost spaced\nHOST =upper\nHost=eq\n";
+        assert_eq!(
+            parse_config_hosts(config),
+            vec!["dev", "prod", "lower", "spaced", "upper", "eq"]
+        );
     }
 
     #[test]

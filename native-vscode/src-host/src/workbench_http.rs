@@ -436,6 +436,20 @@ pub(crate) enum WslPageError {
     Server(String),
 }
 
+/// Validates every Linux path a remote page request carries. Folder and
+/// workspace normally arrive alone, but a hand-crafted query can carry both
+/// and the renderer prefers the workspace, so validating only one of them
+/// (e.g. via `.or()`) would let an invalid workspace through.
+fn validate_remote_paths(
+    folder: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<(), WslPageError> {
+    for path in [folder, workspace].into_iter().flatten() {
+        crate::wsl::validate_linux_path(path).map_err(|_| WslPageError::Refused)?;
+    }
+    Ok(())
+}
+
 /// Resolves the remote override a page request asks for (`?wsl=...` or
 /// `?ssh=...`), starting the backend's Linux server when needed. `None` is an
 /// ordinary local window. WSL and SSH keys are checked separately so a page
@@ -450,7 +464,7 @@ pub(crate) async fn remote_override(
     };
     if let (Some(manager), Ok(Some(target))) = (ssh, crate::ssh::ssh_query_full(query)) {
         let crate::ssh::SshHosts {
-            distro: host,
+            host,
             folder,
             workspace,
         } = target;
@@ -458,9 +472,7 @@ pub(crate) async fn remote_override(
         if crate::ssh::query_param(query, "sshKey").as_deref() != Some(manager.key()) {
             return Err(WslPageError::Refused);
         }
-        if let Some(path) = folder.as_deref().or(workspace.as_deref()) {
-            crate::wsl::validate_linux_path(path).map_err(|_| WslPageError::Refused)?;
-        }
+        validate_remote_paths(folder.as_deref(), workspace.as_deref())?;
         let endpoint = manager
             .ensure_session(&host)
             .await
@@ -487,9 +499,7 @@ pub(crate) async fn remote_override(
         if crate::wsl::query_param(query, "wslKey").as_deref() != Some(manager.key()) {
             return Err(WslPageError::Refused);
         }
-        if let Some(path) = folder.as_deref().or(workspace.as_deref()) {
-            crate::wsl::validate_linux_path(path).map_err(|_| WslPageError::Refused)?;
-        }
+        validate_remote_paths(folder.as_deref(), workspace.as_deref())?;
         let endpoint = manager
             .ensure_session(&distro)
             .await

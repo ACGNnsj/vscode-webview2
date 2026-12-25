@@ -137,19 +137,23 @@ impl Desktop {
                 let native_io = crate::native_io::NativeIo::with_roots([], &url)?;
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
-                let wsl = std::sync::Arc::new(crate::wsl::WslManager::new(
+                // One payload cache for both remote backends: a cold start
+                // downloads the Linux server once instead of racing itself.
+                let server_cache =
+                    std::sync::Arc::new(crate::remote_server::LinuxServerCache::new(
+                        crate::data_root::state(&vendor),
+                        vendor.clone(),
+                        scripts.clone(),
+                    ));
+                let wsl = std::sync::Arc::new(crate::wsl::WslManager::new_with_cache(
                     server_commit.clone(),
                     format!("http://{authority}"),
-                    vendor.clone(),
-                    scripts.clone(),
-                    crate::data_root::state(&vendor),
+                    server_cache.clone(),
                 ));
-                let ssh = std::sync::Arc::new(crate::ssh::SshManager::new(
+                let ssh = std::sync::Arc::new(crate::ssh::SshManager::new_with_cache(
                     server_commit.clone(),
                     format!("http://{authority}"),
-                    crate::data_root::state(&vendor),
-                    vendor.clone(),
-                    scripts.clone(),
+                    server_cache,
                 ));
                 perf_mark("P3 bridge-ready");
                 ready

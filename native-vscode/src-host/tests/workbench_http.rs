@@ -749,6 +749,16 @@ async fn wsl_page_requests_need_the_host_key() {
             "wsl=Ubuntu-26.04&wslKey={}&wslWorkspace=relative.code-workspace",
             wsl.key()
         ),
+        // Both paths present: each one is validated on its own, so a valid
+        // folder must not let an invalid workspace through (and vice versa).
+        format!(
+            "wsl=Ubuntu-26.04&wslKey={}&wslFolder=%2Fhome&wslWorkspace=relative.code-workspace",
+            wsl.key()
+        ),
+        format!(
+            "wsl=Ubuntu-26.04&wslKey={}&wslFolder=relative&wslWorkspace=%2Fhome%2Fws.code-workspace",
+            wsl.key()
+        ),
     ] {
         match workbench_http::wsl_remote(Some(&wsl), Some(&query)).await {
             Err(workbench_http::WslPageError::Refused) => {}
@@ -773,6 +783,16 @@ async fn ssh_page_requires_a_valid_ssh_key() {
             manager.key()
         ),
         format!("ssh=-oProxyCommand=calc&sshKey={}", manager.key()),
+        // Both paths present: each one is validated on its own, so a valid
+        // folder must not let an invalid workspace through (and vice versa).
+        format!(
+            "ssh=user@example.com&sshKey={}&sshFolder=%2Fhome&sshWorkspace=relative",
+            manager.key()
+        ),
+        format!(
+            "ssh=user@example.com&sshKey={}&sshFolder=relative&sshWorkspace=%2Fhome%2Fws.code-workspace",
+            manager.key()
+        ),
     ] {
         match workbench_http::remote_override(None, Some(&manager), Some(&query)).await {
             Err(workbench_http::WslPageError::Refused) => {}
