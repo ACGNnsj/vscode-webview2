@@ -739,14 +739,90 @@ pub(crate) fn translate_remote_open_url(
     Ok(None)
 }
 
+/// The value of one query pair, when the pair carries that key.
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        pair.split_once('=')
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    })
+}
+
+/// Carries the folder/workspace of an open window onto a remote request
+/// that names none (a bare `--goto`/`--diff` position). The incoming URL
+/// already carries the transport and its key; the current window's
+/// `wslFolder`/`wslWorkspace` or `sshFolder`/`sshWorkspace` pairs are appended
+/// when the incoming URL lacks them. Returns `None` when the current window
+/// is not the same remote or carries no target of its own.
+fn carry_remote_target(incoming: &str, current: &str) -> Option<String> {
+    let (transport_param, folder_param, workspace_param) =
+        if native_vscode_host::wsl::wsl_target(incoming).is_some() {
+            ("wsl", "wslFolder", "wslWorkspace")
+        } else if native_vscode_host::ssh::ssh_target(incoming).is_some() {
+            ("ssh", "sshFolder", "sshWorkspace")
+        } else {
+            return None;
+        };
+    let (head, tail) = match incoming.split_once('?') {
+        Some((head, tail)) => (head, tail),
+        None => return None,
+    };
+    // The current window must be the very same remote: another transport,
+    // another distro or host, or a local window never receives the remote
+    // payload.
+    let incoming_value = query_value(tail, transport_param)?;
+    let current_query = current.split_once('?')?.1.split('#').next()?;
+    if query_value(current_query, transport_param) != Some(incoming_value) {
+        return None;
+    }
+    let kept: Vec<&str> = current_query
+        .split('&')
+        .filter(|pair| {
+            matches!(pair.split_once('='), Some((key, _)) if key == folder_param || key == workspace_param)
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let present: Vec<&str> = tail.split('&').collect();
+    let extra: Vec<String> = kept
+        .into_iter()
+        .filter(|pair| {
+            let (key, _) = pair.split_once('=').unwrap_or((pair, ""));
+            !present
+                .iter()
+                .any(|candidate| candidate.split_once('=').is_some_and(|(k, _)| k == key))
+        })
+        .map(str::to_owned)
+        .collect();
+    if extra.is_empty() {
+        return None;
+    }
+    let merged = if tail.is_empty() {
+        extra.join("&")
+    } else {
+        format!("{tail}&{}", extra.join("&"))
+    };
+    Some(format!("{head}?{merged}"))
+}
+
 /// Keeps the workspace a window already shows when `incoming` names none:
 /// a relaunch that only carries files, a goto/diff position, a profile or no
 /// arguments opens them inside that workspace instead of reloading the window
 /// empty. Returns the URL to load instead of `incoming`, or `None` when
 /// `incoming` names a target of its own or `current` has none to keep.
 pub(crate) fn carry_window_target(incoming: &str, current: &str) -> Option<String> {
-    if App::switches_workspace(incoming)
-        || native_vscode_host::wsl::wsl_target(incoming).is_some()
+    if App::switches_workspace(incoming) {
+        return None;
+    }
+    // A remote request that names no folder/workspace (a bare --goto/--diff
+    // position) reuses the folder/workspace of an already-open window on
+    // the same remote and keeps the new payload. A window on another remote
+    // or a local window is never stuffed with a remote payload.
+    if let Some(carried) = carry_remote_target(incoming, current) {
+        return Some(carried);
+    }
+    if native_vscode_host::wsl::wsl_target(incoming).is_some()
         || native_vscode_host::ssh::ssh_target(incoming).is_some()
     {
         return None;

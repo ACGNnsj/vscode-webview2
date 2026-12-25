@@ -202,6 +202,23 @@ fn inject_secret_provider(html: String) -> String {
     }
 }
 
+/// The bootstrap snippet that swaps a remote page's `payload` query value
+/// for the authority-substituted one before the Workbench reads
+/// `window.location.search`. Remote payloads carry the
+/// `launch::REMOTE_PAYLOAD_AUTHORITY` placeholder because the proxy port
+/// does not exist yet at window-construction time; the server validates and
+/// rewrites the payload and hands the result here. `history.replaceState`
+/// keeps the other query pairs (`wsl=`/`ssh=` and their keys) untouched.
+pub fn remote_payload_bootstrap(payload: &str) -> String {
+    let literal = serde_json::to_string(payload).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "<script>(function(){{var u=new URL(location.href);\
+if(u.searchParams.get(\"payload\")!==null){{\
+u.searchParams.set(\"payload\",{literal});\
+history.replaceState(history.state,\"\",u.toString());}}}})();</script>\n"
+    )
+}
+
 /// Rewrite the bootstrap module the Workbench page inlines: point it at the
 /// local Workbench bundle and inject the native providers.
 pub fn rewrite_native_main(main: &str, base_url: &str) -> String {

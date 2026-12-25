@@ -196,6 +196,35 @@ async fn proxy(
                             query.and_then(|query| folder_query_path(query, &authority)),
                         )
                     };
+                    // A remote payload carries the placeholder authority;
+                    // validate its URIs and substitute the live proxy
+                    // authority before the page renders.
+                    let remote_payload = match remote.as_ref().map(|remote| {
+                        req.uri()
+                            .query()
+                            .and_then(|query| crate::ssh::query_param(query, "payload"))
+                            .filter(|payload| {
+                                payload.contains(crate::launch::REMOTE_PAYLOAD_AUTHORITY)
+                            })
+                            .map(|payload| rewrite_remote_payload(&payload, &remote.authority))
+                            .transpose()
+                    }) {
+                        Some(Ok(payload)) => payload,
+                        Some(Err(WslPageError::Refused)) => {
+                            return Ok(reply(
+                                StatusCode::FORBIDDEN,
+                                "remote payload request refused",
+                            ));
+                        }
+                        Some(Err(WslPageError::Server(error))) => {
+                            eprintln!("remote payload: {error}");
+                            return Ok(reply_text(
+                                StatusCode::BAD_GATEWAY,
+                                format!("remote payload unavailable: {error}"),
+                            ));
+                        }
+                        None => None,
+                    };
                     let page = tokio::task::spawn_blocking(move || {
                         crate::static_assets::workbench_page(
                             &reference,
@@ -204,6 +233,7 @@ async fn proxy(
                             folder_uri.as_deref(),
                             workspace_uri.as_deref(),
                             remote.as_ref(),
+                            remote_payload.as_deref(),
                         )
                     })
                     .await;
@@ -448,6 +478,31 @@ fn validate_remote_paths(
         crate::wsl::validate_linux_path(path).map_err(|_| WslPageError::Refused)?;
     }
     Ok(())
+}
+
+/// Validates the `vscode-remote://__native_remote__/...` URIs a remote
+/// launch payload carries and substitutes the live proxy authority for the
+/// placeholder. Remote windows are constructed before the proxy port
+/// exists, so the payload URIs carry `launch::REMOTE_PAYLOAD_AUTHORITY`;
+/// every path is checked with `validate_linux_path` and an invalid path
+/// refuses the page, mirroring the folder/workspace checks. The path runs
+/// to the goto `:line` suffix or the end of the JSON string value, and is
+/// percent-decoded before validation.
+pub(crate) fn rewrite_remote_payload(
+    payload: &str,
+    authority: &str,
+) -> Result<String, WslPageError> {
+    const MARKER: &str = "vscode-remote://__native_remote__";
+    let mut cursor = 0;
+    while let Some(at) = payload[cursor..].find(MARKER) {
+        let path_start = cursor + at + MARKER.len();
+        let rest = &payload[path_start..];
+        let end = rest.find([':', '"']).unwrap_or(rest.len());
+        let decoded = percent_decode(&rest[..end]).ok_or(WslPageError::Refused)?;
+        crate::wsl::validate_linux_path(&decoded).map_err(|_| WslPageError::Refused)?;
+        cursor = path_start + end;
+    }
+    Ok(payload.replace(crate::launch::REMOTE_PAYLOAD_AUTHORITY, authority))
 }
 
 /// Resolves the remote override a page request asks for (`?wsl=...` or
@@ -982,7 +1037,8 @@ async fn serve_remote_resource(req: &Request<Incoming>, root: &Path) -> Response
 mod tests {
     use super::{
         etag_matches, folder_query_path, is_remote_resource_path, patched_bundle,
-        resource_relative_path, rewrite_fs_manifest, workspace_query_path,
+        resource_relative_path, rewrite_fs_manifest, rewrite_remote_payload, workspace_query_path,
+        WslPageError,
     };
     use hyper::header;
     use std::path::{Path, PathBuf};
@@ -1031,6 +1087,37 @@ mod tests {
         assert_eq!(folder_query_path(query, "localhost:1"), None);
         // The two keys never read each other's value.
         assert_eq!(folder_query_path("workspace=x", "localhost:51789"), None);
+    }
+
+    #[test]
+    fn remote_payloads_are_validated_and_bound_to_the_proxy_authority() {
+        let payload = r#"[["openFile","vscode-remote://__native_remote__/home/me/a.rs:42"],["gotoLineMode","true"]]"#;
+        let rewritten = rewrite_remote_payload(payload, "localhost:59999").unwrap();
+        assert!(rewritten.contains("vscode-remote://localhost:59999/home/me/a.rs:42"));
+        assert!(!rewritten.contains("__native_remote__"));
+        // Every URI in the payload is bound, not just the first.
+        let payload = r#"[["diffFileSecondary","vscode-remote://__native_remote__/home/me/a.rs"],["diffFilePrimary","vscode-remote://__native_remote__/home/me/b.rs"]]"#;
+        let rewritten = rewrite_remote_payload(payload, "localhost:59999").unwrap();
+        assert!(rewritten.contains("vscode-remote://localhost:59999/home/me/a.rs"));
+        assert!(rewritten.contains("vscode-remote://localhost:59999/home/me/b.rs"));
+        // Percent-encoded paths are decoded for validation and kept encoded.
+        let payload =
+            r#"[["openFile","vscode-remote://__native_remote__/home/me/my%20project/a.rs"]]"#;
+        let rewritten = rewrite_remote_payload(payload, "localhost:59999").unwrap();
+        assert!(rewritten.contains("vscode-remote://localhost:59999/home/me/my%20project/a.rs"));
+        // A path that is not a legal Linux path (here a NUL after
+        // percent-decoding) refuses the page.
+        let payload = r#"[["openFile","vscode-remote://__native_remote__/home/%00me/a.rs"]]"#;
+        assert!(matches!(
+            rewrite_remote_payload(payload, "localhost:59999"),
+            Err(WslPageError::Refused)
+        ));
+        // A payload without the placeholder is left alone.
+        let payload = r#"[["profile","work"]]"#;
+        assert_eq!(
+            rewrite_remote_payload(payload, "localhost:59999").unwrap(),
+            payload
+        );
     }
 
     #[test]

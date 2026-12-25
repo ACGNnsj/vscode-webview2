@@ -86,6 +86,7 @@ pub fn workbench_page(
     folder_uri: Option<&str>,
     workspace_uri: Option<&str>,
     remote: Option<&crate::workbench_html::RemoteOverride>,
+    remote_payload: Option<&str>,
 ) -> io::Result<String> {
     let template = fs::read_to_string(reference.join("views/workbench-esm.html"))?;
     let main = fs::read_to_string(reference.join("out/browser/esm/main.js"))?;
@@ -122,9 +123,15 @@ pub fn workbench_page(
     let config = html_attribute_encode(&serde_json::to_string(&config).map_err(invalid)?);
     let base_url = html_attribute_encode(&base_url);
     let main = crate::workbench_html::rewrite_native_main(&main, &base_url);
-    // The order of the script tags is part of the startup contract.
+    // A rewritten remote payload must reach `location.search` before the
+    // Workbench bootstrap reads it: the swap runs as a classic script ahead
+    // of the module bootstrap. The order of the script tags is part of the
+    // startup contract.
+    let bootstrap = remote_payload
+        .map(crate::workbench_html::remote_payload_bootstrap)
+        .unwrap_or_default();
     let main = format!(
-        "<script src=\"{base_url}/out/nls.messages.js\"></script>\n<script type=\"module\">{main}</script>"
+        "<script src=\"{base_url}/out/nls.messages.js\"></script>\n{bootstrap}<script type=\"module\">{main}</script>"
     );
     Ok(substitute(
         &template,
@@ -233,6 +240,7 @@ mod tests {
             Some("/d:/{{WORKBENCH_MAIN}}"),
             None,
             None,
+            Some(r#"[["openFile","vscode-remote://localhost:9999/home/me/a.rs:42"]]"#),
         )
         .unwrap();
         assert!(
@@ -242,6 +250,23 @@ mod tests {
         assert_eq!(page.matches("<script type=\"module\">").count(), 1);
         assert!(page.contains(
             "http://localhost:1234/static/build/out/vs/workbench/workbench.web.main.internal.js"
+        ));
+        // The rewritten remote payload swap runs before the module bootstrap
+        // and carries the substituted payload verbatim.
+        let bootstrap = page
+            .find("history.replaceState")
+            .expect("payload bootstrap");
+        let module = page
+            .find("<script type=\"module\">")
+            .expect("module script");
+        assert!(
+            bootstrap < module,
+            "bootstrap must run before the bootstrap module"
+        );
+        // The payload is embedded as a JS string literal, so its quotes are
+        // escaped and the literal still evaluates to the payload text.
+        assert!(page.contains(
+            r#"u.searchParams.set("payload","[[\"openFile\",\"vscode-remote://localhost:9999/home/me/a.rs:42\"]]"#
         ));
         std::fs::remove_dir_all(reference).unwrap();
     }
