@@ -263,10 +263,13 @@ mod tests {
             bootstrap < module,
             "bootstrap must run before the bootstrap module"
         );
-        // The payload is embedded as a JS string literal, so its quotes are
-        // escaped and the literal still evaluates to the payload text.
+        // The swap splices only the payload pair into the raw query string
+        // (URLSearchParams.set would re-encode the whole query and turn
+        // folder paths' %20 into '+'), and embeds the payload as an
+        // encodeURIComponent'd JS string literal.
+        assert!(page.contains(r#"p.split("=")[0]==="payload"?"payload="+v:p"#));
         assert!(page.contains(
-            r#"u.searchParams.set("payload","[[\"openFile\",\"vscode-remote://localhost:9999/home/me/a.rs:42\"]]"#
+            r#"var v=encodeURIComponent("[[\"openFile\",\"vscode-remote://localhost:9999/home/me/a.rs:42\"]]")"#
         ));
         std::fs::remove_dir_all(reference).unwrap();
     }

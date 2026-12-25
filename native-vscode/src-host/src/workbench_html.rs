@@ -207,15 +207,21 @@ fn inject_secret_provider(html: String) -> String {
 /// `window.location.search`. Remote payloads carry the
 /// `launch::REMOTE_PAYLOAD_AUTHORITY` placeholder because the proxy port
 /// does not exist yet at window-construction time; the server validates and
-/// rewrites the payload and hands the result here. `history.replaceState`
-/// keeps the other query pairs (`wsl=`/`ssh=` and their keys) untouched.
+/// rewrites the payload and hands the result here.
+///
+/// Only the `payload` pair is spliced into the raw query string: going
+/// through `URLSearchParams.set` would re-serialize the whole query as
+/// `application/x-www-form-urlencoded` and turn the folder paths' `%20`
+/// into `+`, which the Rust side decodes literally.
 pub fn remote_payload_bootstrap(payload: &str) -> String {
     let literal = serde_json::to_string(payload).unwrap_or_else(|_| "\"\"".to_owned());
     format!(
-        "<script>(function(){{var u=new URL(location.href);\
-if(u.searchParams.get(\"payload\")!==null){{\
-u.searchParams.set(\"payload\",{literal});\
-history.replaceState(history.state,\"\",u.toString());}}}})();</script>\n"
+        "<script>(function(){{var s=location.search.slice(1);\
+if(!/(^|&)payload=/.test(s)){{return;}}\
+var v=encodeURIComponent({literal});\
+var parts=s.split(\"&\").map(function(p){{return p.split(\"=\")[0]===\"payload\"?\"payload=\"+v:p;}});\
+history.replaceState(history.state,\"\",location.pathname+\"?\"+parts.join(\"&\")+location.hash);\
+}})();</script>\n"
     )
 }
 
