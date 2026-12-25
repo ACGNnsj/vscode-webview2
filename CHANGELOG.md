@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Remote `.code-workspace` files open over `--remote`: a `.code-workspace` positional under `--remote` is classified as the workspace file (Windows cannot `is_dir()` a Linux path, so the extension is the only signal) and validated with the same Linux path check as folders, on both WSL and SSH. Remote workspace URLs, cold-start history and the taskbar Jump List record the workspace path, and handoff `on_open` navigation already builds `wslWorkspace=`/`sshWorkspace=` URLs for them.
+- Remote `--goto` and `--diff` positions open over `--remote`, alone or alongside a folder or workspace. Remote windows are constructed before the WSL/SSH proxy port exists, so payload URIs carry a `__native_remote__` placeholder authority that the page server validates (each path must pass the Linux path check) and substitutes with the live proxy authority before the Workbench bootstrap; the page swaps the `payload` query value in `location.search` via `history.replaceState` before the bootstrap reads it. A handoff that carries only a remote goto/diff position reuses the folder/workspace of an already-open window on the same remote, and never carries a remote payload into a window on another remote or a local one. `--wait` stays refused under `--remote`.
 
 ### Fixed
 

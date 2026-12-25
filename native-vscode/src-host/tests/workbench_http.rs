@@ -7,6 +7,8 @@ mod eh_frame;
 mod extensions;
 #[path = "../src/gallery.rs"]
 mod gallery;
+#[path = "../src/launch.rs"]
+mod launch;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/remote_proxy.rs"]

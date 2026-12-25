@@ -1144,6 +1144,48 @@ mod tests {
     }
 
     #[test]
+    fn remote_goto_requests_carry_the_open_window_target() {
+        let backend = "http://localhost:51789/";
+        let remote_base = "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=k";
+        // A bare remote --goto names no folder: the already-open window's
+        // wslFolder is carried onto the incoming URL, payload included.
+        let goto = cli::with_payload(remote_base, Some("new"));
+        let shown = format!("{remote_base}&wslFolder=%2Fhome%2Fme%2Fapp&payload=old");
+        assert_eq!(
+            carry_window_target(&goto, &shown),
+            Some(format!("{goto}&wslFolder=%2Fhome%2Fme%2Fapp"))
+        );
+        // A workspace target is carried the same way.
+        let shown_workspace =
+            format!("{remote_base}&wslWorkspace=%2Fhome%2Fme%2Fapp.code-workspace&payload=old");
+        assert_eq!(
+            carry_window_target(&goto, &shown_workspace),
+            Some(format!(
+                "{goto}&wslWorkspace=%2Fhome%2Fme%2Fapp.code-workspace"
+            ))
+        );
+        // SSH mirrors WSL.
+        let ssh_base = "http://localhost:51789/?ssh=dev&sshKey=k";
+        let ssh_goto = cli::with_payload(ssh_base, Some("new"));
+        let ssh_shown = format!("{ssh_base}&sshFolder=%2Fhome%2Fme%2Fapp&payload=old");
+        assert_eq!(
+            carry_window_target(&ssh_goto, &ssh_shown),
+            Some(format!("{ssh_goto}&sshFolder=%2Fhome%2Fme%2Fapp"))
+        );
+        // A remote request that names its own target switches, nothing carries.
+        let own = format!("{remote_base}&wslFolder=%2Fother&payload=new");
+        assert_eq!(carry_window_target(&own, &shown), None);
+        // A window on another remote or a local window never receives the
+        // remote payload: the request opens its own remote window.
+        let other_remote = "http://localhost:51789/?wsl=Debian&wslKey=k&wslFolder=%2Fx&payload=old";
+        assert_eq!(carry_window_target(&goto, other_remote), None);
+        let local_shown = format!(
+            "{backend}?folder=vscode-remote%3A%2F%2Flocalhost%3A51789%2Fd%3A%2Fwork&payload=old"
+        );
+        assert_eq!(carry_window_target(&goto, &local_shown), None);
+    }
+
+    #[test]
     fn workspace_comparison_ignores_spelling() {
         let dir = std::env::temp_dir();
         assert!(App::same_workspace(&dir, &dir));

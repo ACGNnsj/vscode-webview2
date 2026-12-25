@@ -10,12 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder inside a WSL distro\n  --remote ssh-remote+<host> open a Linux folder over Windows OpenSSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
 /// Total time budget for one control frame.
 const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Authority placeholder embedded in remote launch payloads. A remote window
+/// is constructed before the WSL/SSH proxy port exists, so payload URIs carry
+/// this marker and the page server substitutes the live proxy authority
+/// before the Workbench bootstrap reads them.
+pub const REMOTE_PAYLOAD_AUTHORITY: &str = "__native_remote__";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenRequest {
@@ -259,19 +265,36 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
         ));
     }
     if req.remote.is_some() {
-        // Phase 1 opens one remote folder or `.code-workspace`; files,
-        // goto, diffs and wait markers still assume Windows paths.
-        if !req.files.is_empty() || req.goto.is_some() || req.diff.is_some() || req.wait {
+        // A remote window opens one Linux folder or `.code-workspace`,
+        // optionally with a --goto/--diff position; positional files and
+        // --wait still assume Windows paths.
+        if !req.files.is_empty() || req.wait {
             return Err(format!(
-                "--remote only opens a folder or workspace in this release\n{USAGE}"
+                "--remote cannot open files or wait for a remote editor\n{USAGE}"
             ));
         }
-        let Some(target) = req.workspace_file.as_ref().or_else(|| req.folders.first()) else {
+        if req.workspace_file.is_none()
+            && req.folders.is_empty()
+            && req.goto.is_none()
+            && req.diff.is_none()
+        {
             return Err(format!(
-                "--remote needs a folder or workspace path\n{USAGE}"
+                "--remote needs a folder, workspace, goto or diff\n{USAGE}"
             ));
-        };
-        crate::wsl::validate_linux_path(&target.to_string_lossy())?;
+        }
+        if let Some(target) = req.workspace_file.as_ref().or_else(|| req.folders.first()) {
+            crate::wsl::validate_linux_path(&target.to_string_lossy())?;
+        }
+        if let Some(spec) = req.goto.as_deref() {
+            let Some((path, _, _)) = parse_line_col(spec) else {
+                return Err(format!("invalid --goto path: {spec}\n{USAGE}"));
+            };
+            crate::wsl::validate_linux_path(&path)?;
+        }
+        if let Some((left, right)) = &req.diff {
+            crate::wsl::validate_linux_path(&left.to_string_lossy())?;
+            crate::wsl::validate_linux_path(&right.to_string_lossy())?;
+        }
     }
     Ok(())
 }
@@ -356,6 +379,21 @@ pub fn remote_uri(authority: &str, path: &Path) -> String {
                 url_encode(seg)
             }
         })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("vscode-remote://{authority}{encoded}")
+}
+
+/// The `vscode-remote` URI for a Linux path: segments are percent-encoded
+/// with `/` preserved, and no Windows drive-letter or backslash
+/// normalization is applied. The remote proxy authority is still unknown
+/// when a remote payload is built, so callers pass
+/// [`REMOTE_PAYLOAD_AUTHORITY`] and the page server substitutes the live
+/// proxy authority at serve time.
+pub fn linux_remote_uri(authority: &str, path: &str) -> String {
+    let encoded = path
+        .split(char::from(47))
+        .map(url_encode)
         .collect::<Vec<_>>()
         .join("/");
     format!("vscode-remote://{authority}{encoded}")
@@ -468,20 +506,23 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
 /// `gotoLineMode`, the diff pair and `profile`).
 pub fn launch_payload(authority: &str, request: &OpenRequest) -> Option<String> {
     let mut items: Vec<serde_json::Value> = Vec::new();
+    // A remote payload is built before the proxy port exists: its URIs carry
+    // the placeholder authority the page server substitutes later.
+    let uri = |path: &Path| {
+        if request.remote.is_some() {
+            linux_remote_uri(REMOTE_PAYLOAD_AUTHORITY, &path.to_string_lossy())
+        } else {
+            remote_uri(authority, path)
+        }
+    };
     if let Some((left, right)) = &request.diff {
         // The Workbench shows `diffFileSecondary` as the original side and
         // `diffFilePrimary` as the modified one.
-        items.push(serde_json::json!([
-            "diffFileSecondary",
-            remote_uri(authority, left)
-        ]));
-        items.push(serde_json::json!([
-            "diffFilePrimary",
-            remote_uri(authority, right)
-        ]));
+        items.push(serde_json::json!(["diffFileSecondary", uri(left)]));
+        items.push(serde_json::json!(["diffFilePrimary", uri(right)]));
     } else if let Some(spec) = &request.goto {
         let (path, line, col) = parse_line_col(spec)?;
-        let uri = remote_uri(authority, Path::new(&path));
+        let uri = uri(Path::new(&path));
         let with_pos = match line {
             Some(line) => format!(
                 "{uri}:{line}{}",
@@ -493,7 +534,7 @@ pub fn launch_payload(authority: &str, request: &OpenRequest) -> Option<String> 
         items.push(serde_json::json!(["gotoLineMode", "true"]));
     } else {
         for path in &request.files {
-            items.push(serde_json::json!(["openFile", remote_uri(authority, path)]));
+            items.push(serde_json::json!(["openFile", uri(path)]));
         }
     }
     if let Some(profile) = &request.profile {
@@ -1144,17 +1185,73 @@ mod tests {
         .is_err());
         // A relative Linux workspace path is rejected like any remote path.
         assert!(parse(&["--remote", "wsl+Ub", "w.code-workspace"]).is_err());
-        // Files, goto and diffs still assume Windows paths under --remote.
-        assert!(parse(&[
+        // A goto position combines with a remote workspace.
+        match parse(&[
             "--remote",
             "wsl+Ub",
             "/home/me/w.code-workspace",
             "-g",
-            "/home/me/a.rs:1"
-        ])
-        .is_err());
+            "/home/me/a.rs:1",
+        ]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(
+                    req.workspace_file,
+                    Some(PathBuf::from("/home/me/w.code-workspace"))
+                );
+                assert_eq!(req.goto.as_deref(), Some("/home/me/a.rs:1"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
         // No target at all: neither a folder nor a workspace.
         assert!(parse(&["--remote", "wsl+Ub"]).is_err());
+    }
+    #[test]
+    fn remote_goto_and_diff_payloads_use_the_placeholder_authority() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // A bare --goto is a valid remote request: the proxy port does not
+        // exist yet, so the payload URI carries the placeholder authority.
+        let req = match parse(&["--remote", "ssh-remote+dev", "-g", "/home/me/a.rs:42:5"]) {
+            Ok(LaunchArgs::Open(req)) => req,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(req.folders.is_empty() && req.workspace_file.is_none());
+        let payload = launch_payload("localhost:51789", &req).unwrap();
+        assert!(payload.contains("vscode-remote://__native_remote__/home/me/a.rs:42:5"));
+        assert!(payload.contains("\"openFile\""));
+        assert!(payload.contains("\"gotoLineMode\""));
+        assert!(!payload.contains("localhost:51789"));
+        // --diff alongside a folder: both sides carry the placeholder, with
+        // no Windows drive-letter conversion and no CWD prefix.
+        let req = match parse(&[
+            "--remote",
+            "wsl+Ubuntu",
+            "/home/me/app",
+            "-d",
+            "/home/me/a.rs",
+            "/home/me/b.rs",
+        ]) {
+            Ok(LaunchArgs::Open(req)) => req,
+            other => panic!("unexpected: {other:?}"),
+        };
+        let payload = launch_payload("localhost:51789", &req).unwrap();
+        assert!(payload.contains("vscode-remote://__native_remote__/home/me/a.rs"));
+        assert!(payload.contains("vscode-remote://__native_remote__/home/me/b.rs"));
+        assert!(payload.contains("diffFileSecondary"));
+        assert!(payload.contains("diffFilePrimary"));
+        assert!(!payload.contains("localhost:51789"));
+        // Linux path validation applies to goto and diff paths too.
+        assert!(parse(&["--remote", "wsl+Ub", "-g", "a.rs:1"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "-g", ":::"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "-d", "/home/me/a.rs", "b.rs"]).is_err());
+        // --wait stays refused under --remote.
+        assert!(parse(&["--remote", "wsl+Ub", "-g", "/home/me/a.rs", "-w"]).is_err());
     }
     #[test]
     fn positional_order_is_preserved_for_urls_and_paths() {
