@@ -214,7 +214,12 @@ fn inject_secret_provider(html: String) -> String {
 /// `application/x-www-form-urlencoded` and turn the folder paths' `%20`
 /// into `+`, which the Rust side decodes literally.
 pub fn remote_payload_bootstrap(payload: &str) -> String {
-    let literal = serde_json::to_string(payload).unwrap_or_else(|_| "\"\"".to_owned());
+    // The literal sits inside an inline <script>: escape `<` so a profile
+    // value containing `</script>` cannot close the element and inject HTML.
+    // Inside a JS string literal `\u003c` still evaluates to `<`.
+    let literal = serde_json::to_string(payload)
+        .unwrap_or_else(|_| "\"\"".to_owned())
+        .replace('<', "\\u003c");
     format!(
         "<script>(function(){{var s=location.search.slice(1);\
 if(!/(^|&)payload=/.test(s)){{return;}}\
@@ -234,4 +239,16 @@ pub fn rewrite_native_main(main: &str, base_url: &str) -> String {
         1,
     );
     inject_secret_provider(main)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn remote_payload_bootstrap_escapes_script_closing_sequences() {
+        let snippet = super::remote_payload_bootstrap(r#"[["profile","x</script><img>"]]"#);
+        // Only the real closing tag of the injected script may appear.
+        assert_eq!(snippet.matches("</script>").count(), 1);
+        assert!(snippet.contains(r"\u003c/script>"));
+        assert!(snippet.contains(r"\u003cimg>"));
+    }
 }

@@ -285,7 +285,10 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
         if let Some(target) = req.workspace_file.as_ref().or_else(|| req.folders.first()) {
             crate::wsl::validate_linux_path(&target.to_string_lossy())?;
         }
-        if let Some((path, _, _)) = req.goto.as_deref().and_then(parse_line_col) {
+        if let Some(spec) = req.goto.as_deref() {
+            let Some((path, _, _)) = parse_line_col(spec) else {
+                return Err(format!("invalid --goto path: {spec}\n{USAGE}"));
+            };
             crate::wsl::validate_linux_path(&path)?;
         }
         if let Some((left, right)) = &req.diff {
@@ -1245,6 +1248,7 @@ mod tests {
         assert!(!payload.contains("localhost:51789"));
         // Linux path validation applies to goto and diff paths too.
         assert!(parse(&["--remote", "wsl+Ub", "-g", "a.rs:1"]).is_err());
+        assert!(parse(&["--remote", "wsl+Ub", "-g", ":::"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "-d", "/home/me/a.rs", "b.rs"]).is_err());
         // --wait stays refused under --remote.
         assert!(parse(&["--remote", "wsl+Ub", "-g", "/home/me/a.rs", "-w"]).is_err());
