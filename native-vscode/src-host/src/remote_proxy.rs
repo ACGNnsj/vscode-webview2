@@ -144,10 +144,9 @@ async fn proxy_request(
     let client_upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut req));
     let port = upstream_port.load(Ordering::Acquire);
     if port == 0 {
-        // A tunnel is being rebuilt: never connect to port 0 (which the OS
-        // could otherwise reuse for an unrelated local service), and wake the
-        // supervisor so VS Code Web's built-in retry sees a quick recovery.
-        failed(&on_unreachable, &unreachable);
+        // The supervisor is already in its recovery loop: answer 503 so
+        // VS Code Web backs off, but do not record a failure or wake it —
+        // browser retries must not collapse the exponential backoff.
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "remote server reconnecting",
@@ -420,8 +419,9 @@ mod tests {
         .unwrap();
 
         assert!(get(proxy_port).await.ends_with("A"));
-        // Port 0 means "tunnel rebuilding": 503 and a wakeup, never a
-        // connect to a possibly reused local port.
+        // Port 0 (tunnel rebuilding) answers 503 without waking the
+        // supervisor or setting the failure flag: browser polling must not
+        // collapse the exponential backoff.
         let waiting = tokio::spawn({
             let notify = notify.clone();
             async move { notify.notified().await }
@@ -429,6 +429,28 @@ mod tests {
         tokio::task::yield_now().await;
         port.store(0, Ordering::Release);
         assert!(get(proxy_port).await.starts_with("HTTP/1.1 503"));
+        assert!(!unreachable.load(Ordering::Acquire));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waiting)
+                .await
+                .is_err(),
+            "503 polling must not wake the supervisor"
+        );
+        // A real upstream failure (port != 0) does wake and flag it.
+        let dead = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        let dead_server = tokio::spawn(async move {
+            let (stream, _) = dead.accept().await.unwrap();
+            drop(stream);
+        });
+        let waiting = tokio::spawn({
+            let notify = notify.clone();
+            async move { notify.notified().await }
+        });
+        tokio::task::yield_now().await;
+        port.store(dead_port, Ordering::Release);
+        assert!(get(proxy_port).await.starts_with("HTTP/1.1 502"));
+        dead_server.await.unwrap();
         tokio::time::timeout(Duration::from_millis(500), waiting)
             .await
             .expect("the supervisor must be woken")

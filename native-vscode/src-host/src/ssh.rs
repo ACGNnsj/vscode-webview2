@@ -986,22 +986,33 @@ async fn ensure_remote_installed(
     install_server(exe, host, commit, arch, &tarball).await
 }
 
+/// Distinguishes a local/network SSH failure from a dead remote server:
+/// only `RemoteServerDead` justifies killing and restarting code-server.
+enum TunnelReconnect {
+    Live(Box<Child>),
+    SshUnreachable,
+    RemoteServerDead,
+}
+
 /// Opens a forward to `remote_port` and proves with an HTTP probe that the
-/// far end is alive before publishing the new upstream port. Returns the new
-/// tunnel child on success, or `None` after dropping any false-connect tunnel.
+/// far end is alive before publishing the new upstream port.
 async fn try_reconnect_tunnel(
     exe: &Path,
     host: &str,
     remote_port: u16,
     upstream_port: &AtomicU16,
-) -> Option<Child> {
-    let (mut child, tunnel_port) = start_tunnel(exe, host, remote_port).await.ok()?;
+) -> TunnelReconnect {
+    let (mut child, tunnel_port) = match start_tunnel(exe, host, remote_port).await {
+        Ok(pair) => pair,
+        Err(_) => return TunnelReconnect::SshUnreachable,
+    };
     if tunnel_reports_http(tunnel_port).await {
         upstream_port.store(tunnel_port, Ordering::Release);
-        Some(child)
+        TunnelReconnect::Live(Box::new(child))
     } else {
+        // `ssh -N -L` succeeded but the remote server is gone.
         let _ = child.start_kill();
-        None
+        TunnelReconnect::RemoteServerDead
     }
 }
 
@@ -1026,6 +1037,7 @@ fn spawn_tunnel_supervisor(
     tokio::spawn(async move {
         let mut attempt = 0usize;
         loop {
+            unreachable.store(false, Ordering::Release);
             tokio::select! {
                 _ = tunnel_child.wait() => {}
                 _ = reconnect_now.notified() => {}
@@ -1035,6 +1047,7 @@ fn spawn_tunnel_supervisor(
             let _ = tunnel_child.start_kill();
             let _ = tunnel_child.wait().await;
             upstream_port.store(0, Ordering::Release);
+            unreachable.store(false, Ordering::Release);
             loop {
                 if attempt >= MAX_RECOVERY_ATTEMPTS {
                     eprintln!("SSH tunnel recovery gave up for {host} after {attempt} attempts");
@@ -1045,17 +1058,22 @@ fn spawn_tunnel_supervisor(
                     let _ = stop_remote_server(&exe, &host, &name).await;
                     return;
                 }
-                // Register the waiter before re-checking the flag so a failure
-                // raised in the gap cannot be lost (notify_waiters stores no
-                // permit) and cannot leave us sleeping out the full backoff.
                 let notified = reconnect_now.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let woken = unreachable.swap(false, Ordering::AcqRel);
-                let delay = backoff_delay(attempt);
-                if !woken {
+                // Even on a wakeup keep a minimal cooldown after the first
+                // attempt so a burst of failures cannot spin.
+                let sleep = if !woken {
+                    backoff_delay(attempt)
+                } else if attempt > 0 {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                };
+                if !sleep.is_zero() {
                     tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
+                        _ = tokio::time::sleep(sleep) => {}
                         _ = notified => {
                             // Let the network settle before using the wakeup.
                             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1063,12 +1081,20 @@ fn spawn_tunnel_supervisor(
                     }
                 }
                 // Level 1: reopen the forward to the existing detached server.
-                if let Some(child) =
-                    try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await
-                {
-                    tunnel_child = child;
-                    attempt = 0;
-                    break;
+                match try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await {
+                    TunnelReconnect::Live(child) => {
+                        tunnel_child = *child;
+                        attempt = 0;
+                        unreachable.store(false, Ordering::Release);
+                        break;
+                    }
+                    // The local network is down: back off and retry without
+                    // killing a healthy detached remote server.
+                    TunnelReconnect::SshUnreachable => {
+                        attempt += 1;
+                        continue;
+                    }
+                    TunnelReconnect::RemoteServerDead => {}
                 }
                 // Level 2: the remote machine rebooted or code-server died.
                 // Stop any old detached server before starting a replacement,
@@ -1088,12 +1114,15 @@ fn spawn_tunnel_supervisor(
                     Ok(port) => {
                         *token_name.lock().unwrap_or_else(|e| e.into_inner()) = next_token_name;
                         remote_port = port;
-                        if let Some(child) =
-                            try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await
-                        {
-                            tunnel_child = child;
-                            attempt = 0;
-                            break;
+                        match try_reconnect_tunnel(&exe, &host, remote_port, &upstream_port).await {
+                            TunnelReconnect::Live(child) => {
+                                tunnel_child = *child;
+                                attempt = 0;
+                                unreachable.store(false, Ordering::Release);
+                                break;
+                            }
+                            TunnelReconnect::SshUnreachable | TunnelReconnect::RemoteServerDead => {
+                            }
                         }
                     }
                     Err(error) => eprintln!("SSH server recovery for {host}: {error}"),
