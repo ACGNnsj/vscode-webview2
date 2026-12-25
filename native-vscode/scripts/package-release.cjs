@@ -85,6 +85,7 @@ async function packageRelease(options = {}) {
       return null;
     }
     const valid =
+      entry && typeof entry === 'object' && !Array.isArray(entry) &&
       typeof entry.file === 'string' && Number.isSafeInteger(entry.bytes) &&
       entry.bytes > 0 && typeof entry.sha256 === 'string' &&
       /^[0-9a-f]{64}$/.test(entry.sha256) &&

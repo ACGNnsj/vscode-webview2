@@ -119,6 +119,14 @@ async function main() {
       delete process.env.LINUX_SERVER_MANIFEST_X64;
       delete process.env.LINUX_SERVER_MANIFEST_ARM64;
     }
+    // Locally (CI unset) a null or malformed descriptor is ignored rather
+    // than crashing the packager.
+    process.env.LINUX_SERVER_MANIFEST_X64 = 'null';
+    delete process.env.LINUX_SERVER_MANIFEST_ARM64;
+    const noPayload = await packageRelease({ dist, out, repo: scratch });
+    assert.equal(noPayload.manifest.linuxServers, undefined);
+    assert.equal(noPayload.manifest.wslServer, undefined);
+    delete process.env.LINUX_SERVER_MANIFEST_X64;
     // A dirty tracked tree makes the recorded commit a lie (checked with CI
     // cleared so the descriptor guard does not run first).
     const ciDuringDirty = process.env.CI;
