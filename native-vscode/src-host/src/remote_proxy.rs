@@ -133,7 +133,7 @@ async fn proxy_request(
         // could otherwise reuse for an unrelated local service), and wake the
         // supervisor so VS Code Web's built-in retry sees a quick recovery.
         if let Some(notify) = &on_unreachable {
-            notify.notify_one();
+            notify.notify_waiters();
         }
         return Ok(plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -142,7 +142,7 @@ async fn proxy_request(
     }
     let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
         if let Some(notify) = &on_unreachable {
-            notify.notify_one();
+            notify.notify_waiters();
         }
         return Ok(plain_response(
             StatusCode::BAD_GATEWAY,
@@ -405,11 +405,17 @@ mod tests {
         assert!(get(proxy_port).await.ends_with("A"));
         // Port 0 means "tunnel rebuilding": 503 and a wakeup, never a
         // connect to a possibly reused local port.
+        let waiting = tokio::spawn({
+            let notify = notify.clone();
+            async move { notify.notified().await }
+        });
+        tokio::task::yield_now().await;
         port.store(0, Ordering::Release);
         assert!(get(proxy_port).await.starts_with("HTTP/1.1 503"));
-        tokio::time::timeout(Duration::from_millis(500), notify.notified())
+        tokio::time::timeout(Duration::from_millis(500), waiting)
             .await
-            .expect("the supervisor must be woken");
+            .expect("the supervisor must be woken")
+            .unwrap();
         // The very same proxy port seamlessly serves the new upstream,
         // including WebSocket upgrades.
         port.store(port_b, Ordering::Release);
