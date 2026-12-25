@@ -15,6 +15,9 @@ const digest = crypto.createHash('sha256').update(payload).digest('hex');
 const wslPayload = Buffer.from('linux server payload');
 const wslDigest = crypto.createHash('sha256').update(wslPayload).digest('hex');
 const wslFile = 'vscode-reh-linux-x64-abc.tar.gz';
+const arm64Payload = Buffer.from('linux arm64 server payload');
+const arm64Digest = crypto.createHash('sha256').update(arm64Payload).digest('hex');
+const arm64File = 'vscode-reh-linux-arm64-abc.tar.gz';
 const repo = 'mock/native-vscode';
 
 // The helper runs in its own process so this one keeps serving the mock
@@ -55,7 +58,8 @@ async function main() {
           // The API digest is deliberately wrong: the manifest is the authority.
           { name: 'release-manifest.json', browser_download_url: manifestUrl, digest: 'sha256:' + 'b'.repeat(64), size: 1 },
           { name: 'native-vscode-9.9.9-win32-x64.zip', browser_download_url: base + '/artifact.zip' },
-          { name: wslFile, browser_download_url: base + '/wsl.tar.gz' }
+          { name: wslFile, browser_download_url: base + '/wsl.tar.gz' },
+          { name: arm64File, browser_download_url: base + '/arm64.tar.gz' }
         ]
       }));
       return;
@@ -78,6 +82,11 @@ async function main() {
     if (request.url === '/wsl.tar.gz') {
       response.writeHead(200, { 'content-type': 'application/octet-stream' });
       response.end(wslPayload);
+      return;
+    }
+    if (request.url === '/arm64.tar.gz') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      response.end(arm64Payload);
       return;
     }
     response.writeHead(404);
@@ -149,7 +158,8 @@ async function main() {
     assert.notEqual(escaped.status, 0, 'an output outside the directory fails');
     assert.equal(fs.existsSync(path.join(directory, '..', 'escape.zip')), false, 'nothing is written outside');
 
-    // The WSL server payload rides the same release as a second entry.
+    // The Linux server payloads ride the same release as further entries:
+    // old releases only carry wslServer, newer ones carry linuxServers.
     const upstream = 'e'.repeat(40);
     manifest = {
       version: good.version,
@@ -163,6 +173,32 @@ async function main() {
     assert.equal(wslAnswer.sha256, wslDigest);
     assert.equal(wslAnswer.bytes, wslPayload.length);
     fs.rmSync(path.join(directory, 'wsl.tar.gz'), { force: true });
+    // A legacy manifest without linuxServers cannot serve arm64.
+    const legacyArm64 = await run(['wsl-server', '--arch', 'linux-arm64', '--repo', repo, '--api-base', base, '--upstream-commit', upstream, '--out', 'arm.tar.gz'], directory);
+    assert.notEqual(legacyArm64.status, 0, 'arm64 is not in a legacy manifest');
+    assert.match(legacyArm64.stderr, /linux-arm64.*VSCODE_LINUX_SERVER_TAR_ARM64/);
+    // Both architectures from the new linuxServers map.
+    manifest = {
+      version: good.version,
+      artifact: good.artifact,
+      upstream: { version: '1.151.1', commit: upstream },
+      linuxServers: {
+        'linux-x64': { file: wslFile, bytes: wslPayload.length, sha256: wslDigest },
+        'linux-arm64': { file: arm64File, bytes: arm64Payload.length, sha256: arm64Digest },
+      },
+      wslServer: { file: wslFile, bytes: wslPayload.length, sha256: wslDigest },
+    };
+    for (const [arch, expected, out] of [
+      ['linux-x64', wslDigest, 'x64.tar.gz'],
+      ['linux-arm64', arm64Digest, 'arm.tar.gz'],
+    ]) {
+      const answer = await run(['wsl-server', '--arch', arch, '--repo', repo, '--api-base', base, '--upstream-commit', upstream, '--out', out], directory);
+      assert.equal(answer.status, 0, answer.stderr);
+      assert.equal(JSON.parse(answer.stdout).sha256, expected);
+      fs.rmSync(path.join(directory, out), { force: true });
+    }
+    const badArch = await run(['wsl-server', '--arch', 'linux-armv7l', '--repo', repo, '--api-base', base, '--upstream-commit', upstream], directory);
+    assert.notEqual(badArch.status, 0, 'an unsupported arch fails');
     // A release built from another upstream commit would install a mismatched server.
     const mismatch = await run(['wsl-server', '--repo', repo, '--api-base', base, '--upstream-commit', 'f'.repeat(40), '--out', 'wsl.tar.gz'], directory);
     assert.notEqual(mismatch.status, 0, 'a different upstream commit fails');

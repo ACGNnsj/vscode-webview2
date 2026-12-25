@@ -173,14 +173,16 @@ pub fn download(vendor: &Path, scripts: &Path, directory: &Path, current: &str) 
     }
 }
 
-/// Downloads the WSL Linux server payload of the latest release through the
-/// helper. The release must carry one; its error explains when it does not.
-pub async fn download_wsl_server(
+/// Downloads the Linux server payload of `arch` for the latest release
+/// through the helper. The release must carry one; its error explains when it
+/// does not.
+pub async fn download_linux_server(
     vendor: &Path,
     scripts: &Path,
     directory: &Path,
     current: &str,
     upstream: &str,
+    arch: crate::remote_server::LinuxArch,
 ) -> Result<Option<Updated>, String> {
     let node = vendor.join("vscode-server").join("node.exe");
     let script = scripts.join("update.cjs");
@@ -195,6 +197,8 @@ pub async fn download_wsl_server(
         .arg(current)
         .arg("--upstream-commit")
         .arg(upstream)
+        .arg("--arch")
+        .arg(arch.tag())
         .current_dir(directory)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -220,19 +224,29 @@ pub async fn download_wsl_server(
     ))
 }
 
-/// The cached WSL server payload for `commit`: the tarball and the sidecar
-/// that pins its size and SHA-256.
-pub fn wsl_server_paths(directory: &Path, commit: &str) -> (PathBuf, PathBuf) {
+/// The cached Linux server payload for `commit` and `arch`: the tarball and
+/// the sidecar that pins its size and SHA-256.
+pub fn linux_server_paths(
+    directory: &Path,
+    commit: &str,
+    arch: crate::remote_server::LinuxArch,
+) -> (PathBuf, PathBuf) {
+    let tag = arch.tag();
     (
-        directory.join(format!("vscode-reh-linux-x64-{commit}.tar.gz")),
-        directory.join(format!("vscode-reh-linux-x64-{commit}.json")),
+        directory.join(format!("vscode-reh-{tag}-{commit}.tar.gz")),
+        directory.join(format!("vscode-reh-{tag}-{commit}.json")),
     )
 }
 
-/// A previously downloaded WSL server payload for `commit`, re-verified
-/// against its sidecar: a second distro reuses it instead of downloading.
-pub fn cached_wsl_server(directory: &Path, commit: &str) -> Option<PathBuf> {
-    let (file, sidecar) = wsl_server_paths(directory, commit);
+/// A previously downloaded Linux server payload for `commit` and `arch`,
+/// re-verified against its sidecar: a second remote of the same architecture
+/// reuses it instead of downloading.
+pub fn cached_linux_server(
+    directory: &Path,
+    commit: &str,
+    arch: crate::remote_server::LinuxArch,
+) -> Option<PathBuf> {
+    let (file, sidecar) = linux_server_paths(directory, commit, arch);
     let entry: serde_json::Value = serde_json::from_str(&fs::read_to_string(sidecar).ok()?).ok()?;
     let sha256 = entry["sha256"].as_str()?;
     let bytes = entry["bytes"].as_u64()?;
@@ -242,16 +256,19 @@ pub fn cached_wsl_server(directory: &Path, commit: &str) -> Option<PathBuf> {
     Some(file)
 }
 
-/// Removes WSL server payloads for other commits: only the pinned one can
-/// ever install again.
-pub fn prune_wsl_server_cache(directory: &Path, commit: &str) {
+/// Removes Linux server payloads for other commits, keeping both
+/// architectures of the pinned commit so downloading arm64 never clears x64
+/// (or vice versa).
+pub fn prune_linux_server_cache(directory: &Path, commit: &str) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("vscode-reh-linux-x64-") && !name.contains(commit) {
+        let linux_payload = name.starts_with("vscode-reh-linux-x64-")
+            || name.starts_with("vscode-reh-linux-arm64-");
+        if linux_payload && !name.contains(commit) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -744,15 +761,19 @@ mod tests {
     }
 
     #[test]
-    fn cached_wsl_server_trusts_only_a_verified_sidecar() {
+    fn cached_linux_server_trusts_only_a_verified_sidecar() {
+        use crate::remote_server::LinuxArch;
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
             .join(format!("native-wsl-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         let commit = "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d";
-        let (file, sidecar) = wsl_server_paths(&directory, commit);
-        assert_eq!(cached_wsl_server(&directory, commit), None);
+        let (file, sidecar) = linux_server_paths(&directory, commit, LinuxArch::X64);
+        assert_eq!(
+            cached_linux_server(&directory, commit, LinuxArch::X64),
+            None
+        );
         fs::write(&file, b"payload").unwrap();
         let sha256 = sha256_file(&file).unwrap();
         fs::write(
@@ -760,17 +781,92 @@ mod tests {
             serde_json::json!({ "bytes": 7, "sha256": sha256 }).to_string(),
         )
         .unwrap();
-        assert_eq!(cached_wsl_server(&directory, commit), Some(file));
+        assert_eq!(
+            cached_linux_server(&directory, commit, LinuxArch::X64),
+            Some(file)
+        );
         // Same length, different bytes: only the SHA-256 check can refuse it.
-        fs::write(wsl_server_paths(&directory, commit).0.as_path(), b"PAYLOAD").unwrap();
-        assert_eq!(cached_wsl_server(&directory, commit), None);
+        fs::write(
+            linux_server_paths(&directory, commit, LinuxArch::X64)
+                .0
+                .as_path(),
+            b"PAYLOAD",
+        )
+        .unwrap();
+        assert_eq!(
+            cached_linux_server(&directory, commit, LinuxArch::X64),
+            None
+        );
         // A newer commit prunes older payloads but keeps its own.
-        let (other, other_sidecar) = wsl_server_paths(&directory, "f".repeat(40).as_str());
+        let (other, other_sidecar) =
+            linux_server_paths(&directory, "f".repeat(40).as_str(), LinuxArch::X64);
         fs::write(&other, b"old").unwrap();
         fs::write(&other_sidecar, b"{}").unwrap();
-        prune_wsl_server_cache(&directory, commit);
+        prune_linux_server_cache(&directory, commit);
         assert!(!other.exists());
-        assert!(wsl_server_paths(&directory, commit).0.exists());
+        assert!(linux_server_paths(&directory, commit, LinuxArch::X64)
+            .0
+            .exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn linux_server_caches_are_per_arch_and_pruning_keeps_both() {
+        use crate::remote_server::LinuxArch;
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-linux-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let commit = "5333c1dd678257d8b3d71cbd683e0923ad2d3d0d";
+        let (x64, x64_sidecar) = linux_server_paths(&directory, commit, LinuxArch::X64);
+        let (arm64, arm64_sidecar) = linux_server_paths(&directory, commit, LinuxArch::Arm64);
+        assert_eq!(
+            x64.file_name(),
+            Some(std::ffi::OsStr::new(
+                "vscode-reh-linux-x64-5333c1dd678257d8b3d71cbd683e0923ad2d3d0d.tar.gz"
+            ))
+        );
+        assert_eq!(
+            arm64.file_name(),
+            Some(std::ffi::OsStr::new(
+                "vscode-reh-linux-arm64-5333c1dd678257d8b3d71cbd683e0923ad2d3d0d.tar.gz"
+            ))
+        );
+        fs::write(&x64, b"x64payload").unwrap();
+        fs::write(
+            &x64_sidecar,
+            serde_json::json!({ "bytes": 10, "sha256": sha256_file(&x64).unwrap(), "arch": "linux-x64" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            cached_linux_server(&directory, commit, LinuxArch::X64),
+            Some(x64.clone())
+        );
+        // An unverified arm64 cache never borrows the x64 payload.
+        assert_eq!(
+            cached_linux_server(&directory, commit, LinuxArch::Arm64),
+            None
+        );
+        fs::write(&arm64, b"arm64payload!").unwrap();
+        fs::write(
+            &arm64_sidecar,
+            serde_json::json!({ "bytes": 13, "sha256": sha256_file(&arm64).unwrap(), "arch": "linux-arm64" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            cached_linux_server(&directory, commit, LinuxArch::Arm64),
+            Some(arm64.clone())
+        );
+        // Pruning both old architectures while keeping this commit's pair.
+        let old = "a".repeat(40);
+        let (old_x64, _) = linux_server_paths(&directory, &old, LinuxArch::X64);
+        let (old_arm64, _) = linux_server_paths(&directory, &old, LinuxArch::Arm64);
+        fs::write(&old_x64, b"old").unwrap();
+        fs::write(&old_arm64, b"old").unwrap();
+        prune_linux_server_cache(&directory, commit);
+        assert!(!old_x64.exists() && !old_arm64.exists());
+        assert!(x64.exists() && arm64.exists());
         let _ = fs::remove_dir_all(&directory);
     }
 

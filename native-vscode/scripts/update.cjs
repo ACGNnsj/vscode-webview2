@@ -33,7 +33,7 @@ function allowedHost(hostname, options) {
 }
 
 function parseArgs(argv) {
-  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', upstreamCommit: '', out: '' };
+  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', upstreamCommit: '', out: '', arch: 'linux-x64' };
   for (let index = 1; index < argv.length; index++) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -43,6 +43,13 @@ function parseArgs(argv) {
     else if (flag === '--current') { options.current = value; index++; }
     else if (flag === '--upstream-commit') { options.upstreamCommit = value; index++; }
     else if (flag === '--out') { options.out = value; index++; }
+    else if (flag === '--arch') {
+      if (value !== 'linux-x64' && value !== 'linux-arm64') {
+        throw new Error('unsupported Linux server architecture: ' + value + ' (expected linux-x64 or linux-arm64)');
+      }
+      options.arch = value;
+      index++;
+    }
     else throw new Error('unknown option: ' + flag);
   }
   if (!options.command) throw new Error('usage: update.cjs <check|download|wsl-server> [options]');
@@ -216,21 +223,26 @@ async function download(options) {
   await downloadEntry(manifest.artifact, asset, options, options.out, manifest);
 }
 
-// The Linux vscode-server payload WSL windows run (the manifest carries it
-// only when the release built one).
+// The Linux vscode-server payload WSL and SSH windows run (the manifest
+// carries one entry per architecture; older releases only have wslServer).
 async function wslServer(options) {
+  const arch = options.arch || 'linux-x64';
+  const envHint = arch === 'linux-arm64'
+    ? 'VSCODE_LINUX_SERVER_TAR_ARM64 or VSCODE_LINUX_SERVER_TAR'
+    : 'VSCODE_LINUX_SERVER_TAR_X64, VSCODE_WSL_SERVER_TAR or VSCODE_LINUX_SERVER_TAR';
   const release = await latestRelease(options);
   const manifest = await readManifest(release, options);
-  const meta = manifest.wslServer;
+  const meta = manifest.linuxServers?.[arch] ||
+    (arch === 'linux-x64' ? manifest.wslServer : undefined);
   if (!meta || !/^[0-9a-f]{64}$/.test(String(meta.sha256)) ||
       !Number.isSafeInteger(meta.bytes) || meta.bytes <= 0 || typeof meta.file !== 'string') {
-    throw new Error('this release carries no WSL server payload; set VSCODE_WSL_SERVER_TAR');
+    throw new Error('this release carries no ' + arch + ' Linux server payload; set ' + envHint);
   }
   // The Linux server must be the same build as the host's bundled one: an
   // older host downloading the latest release would install a mismatched
   // server under its own commit path.
   if (!options.upstreamCommit || manifest.upstream?.commit !== options.upstreamCommit) {
-    throw new Error('the latest release bundles a different vscode commit; set VSCODE_WSL_SERVER_TAR');
+    throw new Error('the latest release bundles a different vscode commit; set ' + envHint);
   }
   const asset = (release.assets || []).find(item => item.name === meta.file);
   if (!asset) throw new Error('release has no ' + meta.file);
@@ -252,4 +264,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { compareVersions, main };
+module.exports = { compareVersions, parseArgs, wslServer, main };

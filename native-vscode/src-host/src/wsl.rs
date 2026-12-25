@@ -5,7 +5,10 @@
 //! the folder URI) point at the proxy, so themes, secrets, the window chrome
 //! and the WebView2 profile keep working unchanged.
 
-use crate::{remote_proxy, remote_server::LinuxServerCache};
+use crate::{
+    remote_proxy,
+    remote_server::{LinuxArch, LinuxServerCache},
+};
 use rand::RngCore;
 use std::{
     collections::HashMap,
@@ -349,13 +352,16 @@ impl WslManager {
     }
 
     /// Makes sure the distro has the server for the pinned commit: installs
-    /// from `VSCODE_WSL_SERVER_TAR` when set, otherwise from the release's
-    /// verified Linux server payload.
+    /// from `VSCODE_LINUX_SERVER_TAR_X64` / `VSCODE_WSL_SERVER_TAR` when set,
+    /// otherwise from the release's verified linux-x64 server payload.
     async fn ensure_server(&self, distro: &str) -> Result<(), String> {
         if server_installed(distro, &self.commit).await {
             return Ok(());
         }
-        let tarball = self.server_cache.ensure(&self.commit).await?;
+        let tarball = self
+            .server_cache
+            .ensure(&self.commit, LinuxArch::X64)
+            .await?;
         install_server(distro, &self.commit, &tarball).await
     }
 
