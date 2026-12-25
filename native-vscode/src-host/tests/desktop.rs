@@ -37,6 +37,19 @@ fn desktop_owns_the_static_server_and_bridge_lifetime() {
         .trim_start_matches("http://")
         .trim_end_matches('/')
         .to_owned();
+    // The exposed handle schedules work on the one long-lived runtime; a
+    // task (with a timer, which needs the enabled time driver) completes.
+    let (done, received) = std::sync::mpsc::channel();
+    backend.runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = done.send("done");
+    });
+    assert_eq!(
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("task spawned on the desktop runtime must complete"),
+        "done"
+    );
     let mut connection = TcpStream::connect(&authority).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(5)))

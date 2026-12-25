@@ -12,6 +12,31 @@ use winit::{
 use wry::{
     NewWindowResponse, PageLoadEvent, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
 };
+
+/// Logical-pixel diagonal offset for each cascaded new window: 28px at 100%
+/// scaling, 42px at 150%, enough to expose the title bar of the window below.
+const CASCADE_STEP_LOGICAL: f64 = 28.0;
+
+/// Scale factor of the monitor that owns `(x, y)`, falling back to the
+/// primary monitor and then 1.0 when no connected monitor reports that point.
+fn monitor_scale_at(event_loop: &ActiveEventLoop, x: i32, y: i32) -> f64 {
+    for monitor in event_loop.available_monitors() {
+        let origin = monitor.position();
+        let size = monitor.size();
+        if x >= origin.x
+            && x < origin.x.saturating_add(size.width as i32)
+            && y >= origin.y
+            && y < origin.y.saturating_add(size.height as i32)
+        {
+            return monitor.scale_factor();
+        }
+    }
+    event_loop
+        .primary_monitor()
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or(1.0)
+}
+
 impl App {
     pub(crate) fn sync_chrome(&mut self, id: WindowId, force: bool) {
         let Some(page) = self.pages.get_mut(&id) else {
@@ -177,6 +202,30 @@ impl App {
         }
         self.open_new(event_loop, url)
     }
+    /// Places a newly created window relative to the live ones. Restored
+    /// windows keep their saved geometry (they carry `Some(geometry)` and
+    /// never reach this path), as do maximized windows and the first window;
+    /// any other new window is offset when it would otherwise land on an
+    /// existing window's origin. A window opened by another process while a
+    /// restore is still settling counts as new and cascades normally.
+    fn cascade_new_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        state: window_state::WindowState,
+    ) -> window_state::WindowState {
+        if state.maximized || self.pages.is_empty() {
+            return state;
+        }
+        let existing: Vec<(i32, i32)> = self
+            .pages
+            .values()
+            .filter(|page| !page.window.is_maximized() && page.window.is_minimized() != Some(true))
+            .map(|page| (page.geometry.position.x, page.geometry.position.y))
+            .collect();
+        let scale = monitor_scale_at(event_loop, state.x, state.y);
+        let step = (CASCADE_STEP_LOGICAL * scale).round() as i32;
+        window_state::cascade(state, &existing, &self.monitors, step)
+    }
     pub(crate) fn open_new(&mut self, event_loop: &ActiveEventLoop, url: &str) -> bool {
         self.open_new_with_geometry(event_loop, url, None)
     }
@@ -195,10 +244,21 @@ impl App {
             eprintln!("ignore new window request: window limit reached");
             return false;
         }
-        let (size, position, maximized) = match saved_geometry {
-            Some(geometry) => resolve_window_geometry(event_loop, Some(geometry)),
-            None => restored_window(event_loop, &self.backend.data_root),
+        let state = match saved_geometry {
+            Some(geometry) => resolve_window_state(event_loop, Some(geometry)),
+            None => {
+                // No geometry of its own: start from the shared last-normal
+                // geometry, then offset it off any window already sitting there.
+                let state =
+                    resolve_window_state(event_loop, window_state::load(&self.backend.data_root));
+                self.cascade_new_window(event_loop, state)
+            }
         };
+        let (size, position, maximized) = (
+            PhysicalSize::new(state.width, state.height),
+            PhysicalPosition::new(state.x, state.y),
+            state.maximized,
+        );
         let window = match event_loop.create_window(
             Window::default_attributes()
                 .with_title("native-vscode")

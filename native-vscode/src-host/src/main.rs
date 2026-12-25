@@ -214,6 +214,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
     spawn_update_check(
+        &backend.runtime,
         events.clone(),
         update_vendor.clone(),
         update_scripts.clone(),
@@ -407,6 +408,10 @@ impl ApplicationHandler<AppEvent> for App {
                 // holding the gate forever.
                 self.restore_ready_remaining = self.pages.len() + usize::from(reattached);
                 let events = self.events.clone();
+                // This fallback stays on its own thread rather than the
+                // backend runtime: the UI can outlive a bridge that exits
+                // early, and the quiet period must still end after 30s even
+                // when that runtime (and its timers) are already gone.
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(30));
                     let _ = events.send_event(AppEvent::RestoreSettled);

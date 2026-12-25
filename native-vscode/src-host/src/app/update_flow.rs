@@ -33,14 +33,22 @@ impl App {
                 .notify_update_progress(state, version, file, message, can_apply);
         }
     }
-    /// Starts a background release check; the caller decides how the result
-    /// is announced (startup stays silent, manual reports up-to-date/failed).
+    /// Starts a background release check on the host runtime; the caller
+    /// decides how the result is announced (startup stays silent, manual
+    /// reports up-to-date/failed).
     pub(crate) fn spawn_update_check(&self) {
         let proxy = self.events.clone();
         let vendor = self.update_vendor.clone();
         let scripts = self.update_scripts.clone();
-        std::thread::spawn(move || {
-            match native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION")) {
+        // Dropping the JoinHandle detaches the task on the host runtime.
+        drop(self.backend.runtime.spawn(async move {
+            match native_vscode_host::update::check_async(
+                &vendor,
+                &scripts,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .await
+            {
                 Ok(Some(update)) => {
                     let _ = proxy.send_event(AppEvent::Update(update));
                 }
@@ -53,7 +61,7 @@ impl App {
                         .send_event(AppEvent::UpdateRequest(format!("check-failed:{message}")));
                 }
             }
-        });
+        }));
     }
     /// Starts a background download into the state downloads directory.
     pub(crate) fn spawn_update_download(&self) {
@@ -62,34 +70,49 @@ impl App {
         let scripts = self.update_scripts.clone();
         let state = self.update_state.clone();
         let known = self.update.clone();
-        std::thread::spawn(move || {
+        // Dropping the JoinHandle detaches the task on the host runtime.
+        drop(self.backend.runtime.spawn(async move {
             // A verified artifact from an earlier run is reused as-is; the
-            // network is not touched again for the same release.
-            if let Some(known) = &known {
-                if let Ok(Some(pending)) = native_vscode_host::update::load_pending(&state) {
-                    if pending.version == known.version && pending.sha256 == known.sha256 {
-                        let _ = proxy.send_event(AppEvent::Update(known.clone()));
-                        let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
-                            "downloaded:{}",
-                            pending.file.display()
-                        )));
-                        return;
-                    }
-                }
+            // network is not touched again for the same release. The pending
+            // record is re-verified by hashing the whole archive: blocking
+            // disk work for the blocking pool, not for a runtime worker that
+            // serves the windows.
+            let reusable_state = state.clone();
+            let reusable_known = known.clone();
+            let reusable = tokio::task::spawn_blocking(move || {
+                let known = reusable_known?;
+                native_vscode_host::update::load_pending(&reusable_state)
+                    .ok()
+                    .flatten()
+                    .filter(|pending| {
+                        pending.version == known.version && pending.sha256 == known.sha256
+                    })
+            })
+            .await
+            .unwrap_or(None);
+            if let (Some(known), Some(pending)) = (&known, reusable) {
+                let _ = proxy.send_event(AppEvent::Update(known.clone()));
+                let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
+                    "downloaded:{}",
+                    pending.file.display()
+                )));
+                return;
             }
             let directory = native_vscode_host::update::download_directory(&state);
-            if std::fs::create_dir_all(&directory).is_err() {
+            if tokio::fs::create_dir_all(&directory).await.is_err() {
                 let _ = proxy.send_event(AppEvent::UpdateRequest(
                     "failed:download directory unavailable".to_owned(),
                 ));
                 return;
             }
-            match native_vscode_host::update::download(
+            match native_vscode_host::update::download_async(
                 &vendor,
                 &scripts,
                 &directory,
                 env!("CARGO_PKG_VERSION"),
-            ) {
+            )
+            .await
+            {
                 Some(updated) => {
                     let pending = native_vscode_host::update::Pending {
                         version: updated.update.version.clone(),
@@ -98,7 +121,13 @@ impl App {
                         url: updated.update.url.clone(),
                         file: updated.file.clone(),
                     };
-                    if native_vscode_host::update::save_pending(&state, &pending).is_ok() {
+                    // Persisting the pending record is blocking file I/O too.
+                    let save_state = state.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        native_vscode_host::update::save_pending(&save_state, &pending)
+                    })
+                    .await;
+                    if matches!(saved, Ok(Ok(()))) {
                         let _ = proxy.send_event(AppEvent::Update(updated.update));
                         let _ = proxy.send_event(AppEvent::UpdateRequest(format!(
                             "downloaded:{}",
@@ -116,7 +145,7 @@ impl App {
                     ));
                 }
             }
-        });
+        }));
     }
     pub(crate) fn on_update(&mut self, update: Update) {
         self.update_busy = false;
@@ -247,10 +276,12 @@ impl App {
         let state = self.update_state.clone();
         let install = self.install.clone();
         let events = self.events.clone();
-        std::thread::spawn(move || {
+        // Staging unpacks a large archive: blocking I/O on the host runtime's
+        // blocking pool instead of a one-off thread.
+        drop(self.backend.runtime.spawn_blocking(move || {
             let result = native_vscode_host::update::stage_update(&state, &install, Vec::new());
             let _ = events.send_event(AppEvent::UpdateStaged(result));
-        });
+        }));
     }
     pub(crate) fn on_page_ready(&mut self, id: WindowId) {
         // The check can finish before the Workbench exists, so the hint
@@ -285,18 +316,22 @@ pub(crate) fn apply_update_request(
     native_vscode_host::update::apply_update(&plan)?;
     Ok(true)
 }
-/// Checks for a release in the background; startup stays silent either way.
+/// Checks for a release in the background on the host runtime; startup stays
+/// silent either way.
 pub(crate) fn spawn_update_check(
+    runtime: &tokio::runtime::Handle,
     events: EventLoopProxy<AppEvent>,
     vendor: PathBuf,
     scripts: PathBuf,
 ) {
-    std::thread::spawn(move || {
+    // Dropping the JoinHandle detaches the task on the host runtime.
+    drop(runtime.spawn(async move {
         // Startup stays silent: no update and a failed check are the same here.
         if let Ok(Some(update)) =
-            native_vscode_host::update::check(&vendor, &scripts, env!("CARGO_PKG_VERSION"))
+            native_vscode_host::update::check_async(&vendor, &scripts, env!("CARGO_PKG_VERSION"))
+                .await
         {
             let _ = events.send_event(AppEvent::Update(update));
         }
-    });
+    }));
 }

@@ -87,6 +87,11 @@ pub struct Desktop {
     pub wsl: std::sync::Arc<crate::wsl::WslManager>,
     /// Per-host SSH servers, forwards and proxies; empty until an SSH window asks.
     pub ssh: std::sync::Arc<crate::ssh::SshManager>,
+    /// Handle to the one long-lived multi-thread runtime that serves the
+    /// bridge. Background window work spawns onto it instead of creating
+    /// private runtimes or one-off threads; its tasks are cancelled when the
+    /// backend thread exits in `stop`.
+    pub runtime: tokio::runtime::Handle,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -117,6 +122,7 @@ impl Desktop {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
+            let handle = runtime.handle().clone();
             let result = runtime.block_on(async {
                 // The Workbench keeps profiles, layout and every other UI setting in
                 // localStorage, which is keyed by origin. A random port would give each
@@ -157,7 +163,7 @@ impl Desktop {
                 ));
                 perf_mark("P3 bridge-ready");
                 ready
-                    .send(Ok((url, native_io, wsl.clone(), ssh.clone())))
+                    .send(Ok((url, native_io, wsl.clone(), ssh.clone(), handle)))
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
                 let result = crate::bridge::run(
                     listener,
@@ -182,13 +188,14 @@ impl Desktop {
             result
         });
         match received.recv_timeout(Duration::from_secs(12)) {
-            Ok(Ok((url, native_io, wsl, ssh))) => Ok(Self {
+            Ok(Ok((url, native_io, wsl, ssh, runtime))) => Ok(Self {
                 url,
                 native_io,
                 connection_token,
                 data_root,
                 wsl,
                 ssh,
+                runtime,
                 shutdown: Some(shutdown),
                 thread: Some(thread),
             }),
