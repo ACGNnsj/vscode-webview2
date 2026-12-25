@@ -486,8 +486,8 @@ fn validate_remote_paths(
 /// exists, so the payload URIs carry `launch::REMOTE_PAYLOAD_AUTHORITY`;
 /// every path is checked with `validate_linux_path` and an invalid path
 /// refuses the page, mirroring the folder/workspace checks. The path runs
-/// to the goto `:line` suffix or the end of the JSON string value, and is
-/// percent-decoded before validation.
+/// to the end of the JSON string value, with a trailing `:line[:col]` goto
+/// suffix stripped before validation, and is percent-decoded first.
 pub(crate) fn rewrite_remote_payload(
     payload: &str,
     authority: &str,
@@ -497,12 +497,27 @@ pub(crate) fn rewrite_remote_payload(
     while let Some(at) = payload[cursor..].find(MARKER) {
         let path_start = cursor + at + MARKER.len();
         let rest = &payload[path_start..];
-        let end = rest.find([':', '"']).unwrap_or(rest.len());
-        let decoded = percent_decode(&rest[..end]).ok_or(WslPageError::Refused)?;
+        let end = rest.find('"').unwrap_or(rest.len());
+        let mut path = &rest[..end];
+        // The app encodes colons inside path segments; a literal `:digits`
+        // suffix is the Workbench's goto position, not path content. Strip
+        // the whole position before validating, so nothing after a literal
+        // colon in a crafted path escapes the check.
+        while let Some(colon) = path.rfind(':') {
+            let suffix = &path[colon + 1..];
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                break;
+            }
+            path = &path[..colon];
+        }
+        let decoded = percent_decode(path).ok_or(WslPageError::Refused)?;
         crate::wsl::validate_linux_path(&decoded).map_err(|_| WslPageError::Refused)?;
         cursor = path_start + end;
     }
-    Ok(payload.replace(crate::launch::REMOTE_PAYLOAD_AUTHORITY, authority))
+    // Substitute the whole authority marker, never the bare placeholder: a
+    // path segment can legitimately contain `__native_remote__` and must
+    // reach the Workbench unchanged.
+    Ok(payload.replace(MARKER, &format!("vscode-remote://{authority}")))
 }
 
 /// Resolves the remote override a page request asks for (`?wsl=...` or
@@ -1108,6 +1123,20 @@ mod tests {
         // A path that is not a legal Linux path (here a NUL after
         // percent-decoding) refuses the page.
         let payload = r#"[["openFile","vscode-remote://__native_remote__/home/%00me/a.rs"]]"#;
+        assert!(matches!(
+            rewrite_remote_payload(payload, "localhost:59999"),
+            Err(WslPageError::Refused)
+        ));
+        // Substitute the whole authority marker only: a path segment that
+        // literally contains `__native_remote__` must stay untouched.
+        let payload = r#"[["openFile","vscode-remote://__native_remote__/home/me/__native_remote__/a.rs:42"]]"#;
+        let rewritten = rewrite_remote_payload(payload, "localhost:59999").unwrap();
+        assert!(
+            rewritten.contains("vscode-remote://localhost:59999/home/me/__native_remote__/a.rs:42")
+        );
+        // A literal colon in a crafted path must not truncate validation
+        // before an encoded control byte.
+        let payload = r#"[["openFile","vscode-remote://__native_remote__/home/me/a:b%00c.rs:42"]]"#;
         assert!(matches!(
             rewrite_remote_payload(payload, "localhost:59999"),
             Err(WslPageError::Refused)
