@@ -40,42 +40,74 @@ pub struct Pending {
     pub file: PathBuf,
 }
 
-/// Ask the bundled Node runtime whether a newer release exists.
+/// Ask the bundled Node runtime whether a newer release exists, on the
+/// caller's Tokio runtime.
 ///
 /// `Ok(None)` means the helper answered that this build is current. Failures
 /// are errors: the caller decides whether to stay silent (startup) or report
-/// them (a manual check).
-pub fn check(vendor: &Path, scripts: &Path, current: &str) -> Result<Option<Update>, String> {
+/// them (a manual check). `check` is the blocking wrapper for callers that
+/// are not already inside an async context.
+pub async fn check_async(
+    vendor: &Path,
+    scripts: &Path,
+    current: &str,
+) -> Result<Option<Update>, String> {
     let node = vendor.join("vscode-server").join("node.exe");
     let script = scripts.join("update.cjs");
     if !script.is_file() {
         return Err("update helper is missing".to_owned());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let mut command = tokio::process::Command::new(&node);
+    command
+        .arg(&script)
+        .arg("check")
+        .arg("--current")
+        .arg(current)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(|error| error.to_string())?;
+    let output = tokio::time::timeout(CHECK_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| "update check timed out".to_owned())?
         .map_err(|error| error.to_string())?;
-    runtime.block_on(async {
-        let mut command = tokio::process::Command::new(&node);
-        command
-            .arg(&script)
-            .arg("check")
-            .arg("--current")
-            .arg(current)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let child = command.spawn().map_err(|error| error.to_string())?;
-        let output = tokio::time::timeout(CHECK_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| "update check timed out".to_owned())?
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err("update helper failed".to_owned());
-        }
-        parse(&String::from_utf8_lossy(&output.stdout))
-    })
+    if !output.status.success() {
+        return Err("update helper failed".to_owned());
+    }
+    parse(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The ambient Tokio runtime when a blocking helper may safely drive work on
+/// it. Only a multi-thread runtime qualifies: its worker threads keep the IO
+/// and timer drivers advancing while `Handle::block_on` waits on this thread
+/// (the host runtime enables all drivers). A current-thread runtime advances
+/// its drivers only while its own `Runtime::block_on` runs somewhere, so a
+/// blocking call under a bare `rt.enter()` would hang on timers or IO; those
+/// callers get a private current-thread runtime instead.
+fn reusable_runtime() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .filter(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
+/// Blocking wrapper around [`check_async`]. A blocking caller on the
+/// multi-thread host runtime (such as a `spawn_blocking` task) reuses that
+/// runtime through [`reusable_runtime`]; callers with no runtime context, or
+/// only a current-thread runtime, get a private current-thread runtime.
+/// Must not be called from an async context: use [`check_async`] there.
+pub fn check(vendor: &Path, scripts: &Path, current: &str) -> Result<Option<Update>, String> {
+    if !scripts.join("update.cjs").is_file() {
+        return Err("update helper is missing".to_owned());
+    }
+    match reusable_runtime() {
+        Some(handle) => handle.block_on(check_async(vendor, scripts, current)),
+        None => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?
+            .block_on(check_async(vendor, scripts, current)),
+    }
 }
 
 /// A finished download: the verified artifact plus the release metadata.
@@ -85,46 +117,60 @@ pub struct Updated {
     pub file: PathBuf,
 }
 
-/// Downloads the latest release through the helper in the current directory.
+/// Downloads the latest release through the helper in the current directory,
+/// on the caller's Tokio runtime.
 ///
 /// The helper re-reads the latest manifest and fails closed on any size or
 /// hash mismatch, so only the artifact it reports back is published.
 #[must_use = "the downloaded file is published only after verification"]
-pub fn download(vendor: &Path, scripts: &Path, directory: &Path, current: &str) -> Option<Updated> {
+pub async fn download_async(
+    vendor: &Path,
+    scripts: &Path,
+    directory: &Path,
+    current: &str,
+) -> Option<Updated> {
     let node = vendor.join("vscode-server").join("node.exe");
     let script = scripts.join("update.cjs");
     if !script.is_file() {
         return None;
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let mut command = tokio::process::Command::new(&node);
+    command
+        .arg(&script)
+        .arg("download")
+        .arg("--current")
+        .arg(current)
+        .current_dir(directory)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let child = command.spawn().ok()?;
+    let output = tokio::time::timeout(DOWNLOAD_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
         .ok()?;
-    let directory = directory.to_owned();
-    let node = node.to_owned();
-    let current = current.to_owned();
-    runtime.block_on(async move {
-        let mut command = tokio::process::Command::new(&node);
-        command
-            .arg(&script)
-            .arg("download")
-            .arg("--current")
-            .arg(&current)
-            .current_dir(&directory)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let child = command.spawn().ok()?;
-        let output = tokio::time::timeout(DOWNLOAD_TIMEOUT, child.wait_with_output())
-            .await
+    if !output.status.success() {
+        return None;
+    }
+    parse_download(&String::from_utf8_lossy(&output.stdout), directory)
+}
+
+/// Blocking wrapper around [`download_async`]; see [`check`] for how the
+/// runtime is chosen. Must not be called from an async context.
+#[must_use = "the downloaded file is published only after verification"]
+pub fn download(vendor: &Path, scripts: &Path, directory: &Path, current: &str) -> Option<Updated> {
+    if !scripts.join("update.cjs").is_file() {
+        return None;
+    }
+    match reusable_runtime() {
+        Some(handle) => handle.block_on(download_async(vendor, scripts, directory, current)),
+        None => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .ok()?
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        parse_download(&String::from_utf8_lossy(&output.stdout), &directory)
-    })
+            .block_on(download_async(vendor, scripts, directory, current)),
+    }
 }
 
 /// Downloads the WSL Linux server payload of the latest release through the
@@ -873,6 +919,100 @@ mod tests {
             fs::read(plan.install_root.join("native-vscode.exe")).expect("exe"),
             b"old"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn async_update_calls_report_a_missing_helper() {
+        let root = scratch("update-missing-async");
+        let vendor = root.join("vendor");
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&vendor).expect("vendor");
+        fs::create_dir_all(&scripts).expect("scripts");
+        assert_eq!(
+            check_async(&vendor, &scripts, "0.4.1").await,
+            Err("update helper is missing".to_owned())
+        );
+        assert_eq!(
+            download_async(&vendor, &scripts, &root, "0.4.1").await,
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blocking_wrappers_report_a_missing_helper_without_a_runtime() {
+        let root = scratch("update-missing-blocking");
+        let vendor = root.join("vendor");
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&vendor).expect("vendor");
+        fs::create_dir_all(&scripts).expect("scripts");
+        assert_eq!(
+            check(&vendor, &scripts, "0.4.1"),
+            Err("update helper is missing".to_owned())
+        );
+        assert_eq!(download(&vendor, &scripts, &root, "0.4.1"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reusable_runtime_ignores_a_current_thread_runtime_entered_without_driving() {
+        assert!(reusable_runtime().is_none());
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let _entered = current.enter();
+        // try_current() does resolve to this runtime, but its drivers only
+        // advance while its own block_on runs: a blocking helper must not
+        // reuse it, or timers and IO would stall.
+        assert!(tokio::runtime::Handle::try_current().is_ok());
+        assert!(reusable_runtime().is_none());
+        // The wrappers fall back to a private enable_all() runtime and return
+        // instead of hanging on the undriven ambient one. The helper exists
+        // so they get past the missing-script exit; node.exe is absent, so
+        // the spawn itself fails without starting any process.
+        let root = scratch("update-current-thread-fallback");
+        let vendor = root.join("vendor");
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&vendor).expect("vendor");
+        fs::create_dir_all(&scripts).expect("scripts");
+        fs::write(scripts.join("update.cjs"), b"// not executed").expect("helper");
+        let message = check(&vendor, &scripts, "0.4.1").expect_err("missing node.exe must fail");
+        assert_ne!(message, "update helper is missing");
+        assert!(download(&vendor, &scripts, &root, "0.4.1").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_wrappers_reuse_the_host_runtime_from_its_blocking_pool() {
+        // Mirrors how the app calls blocking helpers: from the blocking pool
+        // of the long-lived multi-thread runtime; the selection must be that
+        // exact runtime, not a private one.
+        let host = tokio::runtime::Handle::current().id();
+        let picked = tokio::task::spawn_blocking(|| reusable_runtime().map(|handle| handle.id()))
+            .await
+            .expect("blocking task");
+        assert_eq!(picked, Some(host));
+        // The wrappers then run to completion on that reused handle.
+        let root = scratch("update-blocking-on-runtime");
+        let vendor = root.join("vendor");
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&vendor).expect("vendor");
+        fs::create_dir_all(&scripts).expect("scripts");
+        fs::write(scripts.join("update.cjs"), b"// not executed").expect("helper");
+        let task_root = root.clone();
+        let (checked, downloaded) = tokio::task::spawn_blocking(move || {
+            (
+                check(&vendor, &scripts, "0.4.1"),
+                download(&vendor, &scripts, &task_root, "0.4.1"),
+            )
+        })
+        .await
+        .expect("blocking task");
+        let message = checked.expect_err("missing node.exe must fail the check");
+        assert_ne!(message, "update helper is missing");
+        assert!(downloaded.is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

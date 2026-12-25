@@ -214,6 +214,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let events = event_loop.create_proxy();
     spawn_update_check(
+        &backend.runtime,
         events.clone(),
         update_vendor.clone(),
         update_scripts.clone(),
@@ -407,10 +408,13 @@ impl ApplicationHandler<AppEvent> for App {
                 // holding the gate forever.
                 self.restore_ready_remaining = self.pages.len() + usize::from(reattached);
                 let events = self.events.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(30));
+                // The fallback timer runs on the host runtime, so it is
+                // cancelled with the rest of its tasks when the backend stops.
+                // Dropping the JoinHandle detaches the timer task.
+                drop(self.backend.runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     let _ = events.send_event(AppEvent::RestoreSettled);
-                });
+                }));
             } else {
                 let url = windows
                     .into_iter()

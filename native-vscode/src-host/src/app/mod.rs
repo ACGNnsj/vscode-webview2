@@ -64,20 +64,15 @@ pub(crate) fn initial_window(
     );
     (size, position)
 }
-/// Reuses the saved geometry only when it still fits a connected monitor; a
-/// stale position from an unplugged screen would otherwise open an unreachable window.
-pub(crate) fn restored_window(
-    event_loop: &ActiveEventLoop,
-    data_root: &std::path::Path,
-) -> (PhysicalSize<u32>, PhysicalPosition<i32>, bool) {
-    resolve_window_geometry(event_loop, window_state::load(data_root))
-}
 /// Sanitizes one saved (or absent) window geometry against the connected
-/// monitors, so session restore and single-window startup share the same clamp.
-pub(crate) fn resolve_window_geometry(
+/// monitors, so session restore and single-window startup share the same
+/// clamp, and returns the full state so a new window can still cascade it
+/// before winit geometry is derived. A stale position from an unplugged
+/// screen is recentered instead of opening an unreachable window.
+pub(crate) fn resolve_window_state(
     event_loop: &ActiveEventLoop,
     saved: Option<WindowState>,
-) -> (PhysicalSize<u32>, PhysicalPosition<i32>, bool) {
+) -> WindowState {
     let (logical, position) = initial_window(event_loop);
     let scale = event_loop
         .primary_monitor()
@@ -100,12 +95,7 @@ pub(crate) fn resolve_window_geometry(
         y: position.y,
         maximized: false,
     };
-    let state = window_state::sanitize(saved, &monitors, fallback);
-    (
-        PhysicalSize::new(state.width, state.height),
-        PhysicalPosition::new(state.x, state.y),
-        state.maximized,
-    )
+    window_state::sanitize(saved, &monitors, fallback)
 }
 /// One window to open on cold start, with its restored geometry when known.
 #[derive(Clone, Debug)]

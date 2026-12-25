@@ -100,16 +100,25 @@ pub(crate) fn command(vendor: &Path, state: &Path, extensions: &Path) -> Command
     command
 }
 
+/// The ambient runtime when this blocking helper may drive work on it: only
+/// a multi-thread runtime qualifies (the host runtime, whose workers keep IO
+/// and timer drivers advancing while `Handle::block_on` waits here). A
+/// current-thread runtime advances its drivers only during its own
+/// `Runtime::block_on`, so `rt.enter()` callers and standalone tests get a
+/// private current-thread runtime instead of a stalled one.
+fn reusable_runtime() -> Option<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .filter(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
 pub(super) fn run_command(
     mut command: Command,
     mut stop: watch::Receiver<bool>,
     budget: Duration,
 ) -> io::Result<()> {
     let cancelled = || io::Error::new(ErrorKind::Interrupted, "extension CLI cancelled");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(async {
+    let run = async {
         if *stop.borrow() || stop.has_changed().is_err() {
             return Err(cancelled());
         }
@@ -120,8 +129,14 @@ pub(super) fn run_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = crate::process_tree::spawn(&mut command)?;
-        let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing CLI stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| io::Error::other("missing CLI stderr"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing CLI stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing CLI stderr"))?;
         let mut out = Output::default();
         let mut err = Output::default();
         let deadline = tokio::time::sleep(budget);
@@ -141,11 +156,31 @@ pub(super) fn run_command(
         };
         drop(child);
         result.map_err(|error| {
-            io::Error::new(error.kind(), format!("{error}\nstdout: {}\nstderr: {}", out.diagnostic(), err.diagnostic()))
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}\nstdout: {}\nstderr: {}",
+                    out.diagnostic(),
+                    err.diagnostic()
+                ),
+            )
         })
-    });
-    runtime.shutdown_background();
-    result
+    };
+    // Management RPCs reach this blocking call on the host runtime's blocking
+    // pool; reuse that long-lived multi-thread runtime there. Standalone
+    // callers and tests without such a runtime get a private current-thread
+    // runtime.
+    match reusable_runtime() {
+        Some(handle) => handle.block_on(run),
+        None => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(run);
+            runtime.shutdown_background();
+            result
+        }
+    }
 }
 
 #[derive(Default)]
@@ -174,5 +209,33 @@ impl Output {
             text.push_str("\n[truncated at 64 KiB]");
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusable_runtime_ignores_a_current_thread_runtime() {
+        assert!(reusable_runtime().is_none());
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let _entered = current.enter();
+        // try_current() resolves to this runtime, but it is not driven by
+        // another thread, so the blocking helper must not reuse it.
+        assert!(tokio::runtime::Handle::try_current().is_ok());
+        assert!(reusable_runtime().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reusable_runtime_picks_the_host_from_a_blocking_task() {
+        let host = tokio::runtime::Handle::current().id();
+        let picked = tokio::task::spawn_blocking(|| reusable_runtime().map(|handle| handle.id()))
+            .await
+            .expect("blocking task");
+        assert_eq!(picked, Some(host));
     }
 }
