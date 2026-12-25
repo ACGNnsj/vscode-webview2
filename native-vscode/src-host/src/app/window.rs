@@ -208,14 +208,23 @@ impl App {
     /// any other new window is offset when it would otherwise land on an
     /// existing window's origin. A window opened by another process while a
     /// restore is still settling counts as new and cascades normally.
+    /// Cascades a brand-new window diagonally away from the live ones.
+    /// Monitors are refreshed first: `self.monitors` is only updated on
+    /// `resumed()` and `WindowEvent::Resized`, so right after a hot-plug
+    /// (or unplug) it can be stale, and a window `resolve_window_state`
+    /// just placed on a newly connected monitor would find that monitor
+    /// missing from the stale list and skip the cascade entirely.
+    /// `monitor_scale_at` reads the event loop live, so refreshing here
+    /// keeps both the scale and the cascade bounds on the same monitor set.
     fn cascade_new_window(
-        &self,
+        &mut self,
         event_loop: &ActiveEventLoop,
         state: window_state::WindowState,
     ) -> window_state::WindowState {
         if state.maximized || self.pages.is_empty() {
             return state;
         }
+        self.refresh_monitors(event_loop);
         let existing: Vec<(i32, i32)> = self
             .pages
             .values()

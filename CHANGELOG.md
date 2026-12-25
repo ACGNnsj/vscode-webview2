@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote page requests that carry both a folder and a workspace now validate each path on its own; previously a valid folder let an invalid workspace through, even though the renderer prefers the workspace. Applies to both WSL and SSH page URLs.
 - SSH server installation streams the Linux server tarball instead of reading it whole into memory, and reports the remote exit status and stderr first when the remote side fails early, instead of surfacing a local `BrokenPipe` from the terminated stdin.
 - `~/.ssh/config` host listing now accepts case-insensitive `host` keywords and `=` separators (`host=dev`, `HOST = dev`), matching what OpenSSH itself accepts.
+- New-window cascade now refreshes the monitor list before placing the window. The cached list was only updated on event-loop resume and window resize, so right after hot-plugging a monitor a new window resolved onto the new screen could find that monitor missing from the stale list and skip the cascade entirely, landing on top of an existing window.
 
 ### Changed
 
