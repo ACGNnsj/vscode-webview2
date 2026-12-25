@@ -208,12 +208,24 @@ fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
 fn classify_path(req: &mut OpenRequest, arg: &std::ffi::OsString) -> Result<(), String> {
     let path = PathBuf::from(arg);
     if req.remote.is_some() {
-        // A positional path in a WSL window is a Linux folder: the Windows
-        // file system cannot classify it, and there is exactly one.
+        // A positional path in a remote window is a Linux path: the Windows
+        // file system cannot classify it (`is_dir()` would misread
+        // `/home/me/app.v2` as a file), so only the extension decides.
+        // `.code-workspace` opens as a multi-root workspace file; anything
+        // else is a folder. The two stay mutually exclusive.
         if !req.folders.is_empty() || req.workspace_file.is_some() {
-            return Err(format!("only one folder can open with --remote\n{USAGE}"));
+            return Err(format!(
+                "only one folder or workspace can open with --remote\n{USAGE}"
+            ));
         }
-        req.folders.push(path);
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("code-workspace"))
+        {
+            req.workspace_file = Some(path);
+        } else {
+            req.folders.push(path);
+        }
         return Ok(());
     }
     if path.is_dir() {
@@ -247,22 +259,19 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
         ));
     }
     if req.remote.is_some() {
-        // Phase 1 opens one remote folder; files, goto, diffs, workspace
-        // files and wait markers still assume Windows paths.
-        if req.workspace_file.is_some()
-            || !req.files.is_empty()
-            || req.goto.is_some()
-            || req.diff.is_some()
-            || req.wait
-        {
+        // Phase 1 opens one remote folder or `.code-workspace`; files,
+        // goto, diffs and wait markers still assume Windows paths.
+        if !req.files.is_empty() || req.goto.is_some() || req.diff.is_some() || req.wait {
             return Err(format!(
-                "--remote only opens a folder in this release\n{USAGE}"
+                "--remote only opens a folder or workspace in this release\n{USAGE}"
             ));
         }
-        let Some(folder) = req.folders.first() else {
-            return Err(format!("--remote needs a folder path\n{USAGE}"));
+        let Some(target) = req.workspace_file.as_ref().or_else(|| req.folders.first()) else {
+            return Err(format!(
+                "--remote needs a folder or workspace path\n{USAGE}"
+            ));
         };
-        crate::wsl::validate_linux_path(&folder.to_string_lossy())?;
+        crate::wsl::validate_linux_path(&target.to_string_lossy())?;
     }
     Ok(())
 }
@@ -1093,6 +1102,59 @@ mod tests {
         assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-g", "a.txt:1"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "relative/path"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-w"]).is_err());
+    }
+    #[test]
+    fn remote_requests_accept_code_workspace_files() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // The extension decides: Windows cannot classify a Linux path, so a
+        // `.code-workspace` positional becomes the workspace file, not a folder.
+        match parse(&["--remote", "wsl+Ubuntu", "/home/me/app.code-workspace"]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(req.folders, Vec::<PathBuf>::new());
+                assert_eq!(
+                    req.workspace_file,
+                    Some(PathBuf::from("/home/me/app.code-workspace"))
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse(&["--remote", "ssh-remote+dev", "/home/me/app.code-workspace"]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert_eq!(
+                    req.workspace_file,
+                    Some(PathBuf::from("/home/me/app.code-workspace"))
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Folder and workspace stay mutually exclusive under --remote.
+        assert!(parse(&[
+            "--remote",
+            "wsl+Ub",
+            "/home/me",
+            "/home/me/w.code-workspace"
+        ])
+        .is_err());
+        // A relative Linux workspace path is rejected like any remote path.
+        assert!(parse(&["--remote", "wsl+Ub", "w.code-workspace"]).is_err());
+        // Files, goto and diffs still assume Windows paths under --remote.
+        assert!(parse(&[
+            "--remote",
+            "wsl+Ub",
+            "/home/me/w.code-workspace",
+            "-g",
+            "/home/me/a.rs:1"
+        ])
+        .is_err());
+        // No target at all: neither a folder nor a workspace.
+        assert!(parse(&["--remote", "wsl+Ub"]).is_err());
     }
     #[test]
     fn positional_order_is_preserved_for_urls_and_paths() {

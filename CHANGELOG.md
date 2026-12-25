@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Remote `.code-workspace` files open over `--remote`: a `.code-workspace` positional under `--remote` is classified as the workspace file (Windows cannot `is_dir()` a Linux path, so the extension is the only signal) and validated with the same Linux path check as folders, on both WSL and SSH. Remote workspace URLs, cold-start history and the taskbar Jump List record the workspace path, and handoff `on_open` navigation already builds `wslWorkspace=`/`sshWorkspace=` URLs for them.
+
 ### Fixed
 
 - Remote page requests that carry both a folder and a workspace now validate each path on its own; previously a valid folder let an invalid workspace through, even though the renderer prefers the workspace. Applies to both WSL and SSH page URLs.

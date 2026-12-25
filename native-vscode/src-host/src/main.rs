@@ -171,8 +171,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
     }
     if let Some(remote) = req.remote.as_ref() {
-        if let Some(folder) = req.folders.first() {
-            let path = folder.to_string_lossy().into_owned();
+        if let Some(target) = req.workspace_file.as_ref().or_else(|| req.folders.first()) {
+            let path = target.to_string_lossy().into_owned();
             let entry = match remote {
                 cli::RemoteTarget::Wsl { distro } => {
                     native_vscode_host::workspace_state::RecentEntry::Wsl {
@@ -593,7 +593,15 @@ mod tests {
             ))
         );
         assert!(App::reusable_for(Some(&wsl("Ubuntu-26.04")), &signed));
-        assert_eq!(App::recent_entry_for_url(&signed, backend), None);
+        // The workspace URL records the workspace, not nothing: remote
+        // `.code-workspace` windows belong in the Recent list.
+        assert_eq!(
+            App::recent_entry_for_url(&signed, backend),
+            Some(native_vscode_host::workspace_state::RecentEntry::Wsl {
+                distro: "Ubuntu-26.04".into(),
+                path: "/home/me/my project.code-workspace".into(),
+            })
+        );
     }
 
     #[test]
@@ -975,6 +983,29 @@ mod tests {
             })
         );
         assert!(App::reusable_for(Some(&wsl("Ubuntu-26.04")), signed));
+    }
+
+    #[test]
+    fn signed_remote_workspace_url_records_a_remote_recent_entry() {
+        let backend = "http://localhost:51789/";
+        // A remote `.code-workspace` URL records the workspace, not a folder
+        // and not nothing: the early decline for workspace targets is gone.
+        let wsl_signed = "http://localhost:51789/?wsl=Ubuntu-26.04&wslKey=k&wslWorkspace=%2Fhome%2Fme%2Fapp.code-workspace";
+        assert_eq!(
+            App::recent_entry_for_url(wsl_signed, backend),
+            Some(native_vscode_host::workspace_state::RecentEntry::Wsl {
+                distro: "Ubuntu-26.04".into(),
+                path: "/home/me/app.code-workspace".into(),
+            })
+        );
+        let ssh_signed = "http://localhost:51789/?ssh=dev&sshKey=k&sshWorkspace=%2Fhome%2Fme%2Fapp.code-workspace";
+        assert_eq!(
+            App::recent_entry_for_url(ssh_signed, backend),
+            Some(native_vscode_host::workspace_state::RecentEntry::Ssh {
+                host: "dev".into(),
+                path: "/home/me/app.code-workspace".into(),
+            })
+        );
     }
 
     #[test]
