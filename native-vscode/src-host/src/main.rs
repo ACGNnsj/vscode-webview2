@@ -745,6 +745,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_requests_skip_the_windows_file_grant() {
+        // Remote requests name Linux paths. Registering them (or a matching
+        // Windows path) with the native file service would grant local file
+        // access nobody asked for, so the grant is skipped entirely.
+        // The user temp directory can be unwritable under a sandbox, so the
+        // fixture lives in the build tree instead.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("native-vscode-remote-grant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.rs");
+        std::fs::write(&file, b"fn main() {}\n").unwrap();
+        let native_io = NativeIo::new(&dir, "http://localhost:51789").unwrap();
+        let request = cli::OpenRequest {
+            folders: vec![PathBuf::from("/home/me/app")],
+            workspace_file: None,
+            files: vec![file],
+            goto: Some("/home/me/a.rs:3:1".into()),
+            diff: Some((
+                PathBuf::from("/home/me/a.rs"),
+                PathBuf::from("/home/me/b.rs"),
+            )),
+            profile: None,
+            remote: Some(cli::RemoteTarget::Wsl {
+                distro: "Ubuntu-26.04".into(),
+            }),
+            wait: false,
+            new_window: false,
+            reuse_window: false,
+        };
+        assert!(grant_request_files(&native_io, &request, "localhost:51789"));
+        assert!(native_io.external_files().lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn auxiliary_popup_requires_exact_about_blank() {
         assert!(allow_auxiliary_popup("about:blank"));
         for url in [

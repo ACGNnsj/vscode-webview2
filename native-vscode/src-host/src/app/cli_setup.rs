@@ -24,6 +24,13 @@ pub(crate) fn grant_request_files(
     request: &cli::OpenRequest,
     authority: &str,
 ) -> bool {
+    // A remote request names Linux paths: registering them with the Windows
+    // native file service would grant a matching Windows file access it was
+    // never asked for. The remote pages get their own transport, so there is
+    // nothing to grant here.
+    if request.remote.is_some() {
+        return true;
+    }
     let mut paths = request.files.clone();
     if let Some(spec) = &request.goto {
         if let Some((path, _, _)) = cli::parse_line_col(spec) {
