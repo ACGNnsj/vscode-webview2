@@ -4,7 +4,7 @@
 //! into their own Linux filesystem, so one verified download can serve all
 //! remote transports.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Resolves and caches the Linux server tarball matching `commit`.
 pub struct LinuxServerCache {
@@ -32,24 +32,20 @@ impl LinuxServerCache {
         {
             return Ok(PathBuf::from(path));
         }
-        // Two remotes started together must not both miss the cache and write
-        // the same payload; the second one finds the first one's sidecar.
-        let _download = self.download.lock().await;
         let directory = crate::update::download_directory(&self.state);
-        let (_, sidecar) = crate::update::wsl_server_paths(&directory, commit);
-        let probe = {
-            let directory = directory.clone();
-            let commit = commit.to_owned();
-            tokio::task::spawn_blocking(move || {
-                crate::update::cached_wsl_server(&directory, &commit)
-            })
-        };
-        if let Some(cached) = probe
-            .await
-            .map_err(|error| format!("Linux server cache check: {error}"))?
-        {
+        // Fast path: a warm cache is served without waiting for the download
+        // lock another transport may currently hold.
+        if let Some(cached) = self.cached(&directory, commit).await? {
             return Ok(cached);
         }
+        // Two remotes started together must not both miss the cache and write
+        // the same payload; the second one re-checks inside the lock and
+        // finds the first one's sidecar.
+        let _download = self.download.lock().await;
+        if let Some(cached) = self.cached(&directory, commit).await? {
+            return Ok(cached);
+        }
+        let (_, sidecar) = crate::update::wsl_server_paths(&directory, commit);
         tokio::fs::create_dir_all(&directory)
             .await
             .map_err(|error| format!("create {}: {error}", directory.display()))?;
@@ -80,5 +76,13 @@ impl LinuxServerCache {
         // space.
         crate::update::prune_wsl_server_cache(&directory, commit);
         Ok(updated.file)
+    }
+
+    async fn cached(&self, directory: &Path, commit: &str) -> Result<Option<PathBuf>, String> {
+        let directory = directory.to_path_buf();
+        let commit = commit.to_owned();
+        tokio::task::spawn_blocking(move || crate::update::cached_wsl_server(&directory, &commit))
+            .await
+            .map_err(|error| format!("Linux server cache check: {error}"))
     }
 }

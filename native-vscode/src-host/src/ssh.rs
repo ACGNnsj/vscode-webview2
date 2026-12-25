@@ -364,14 +364,14 @@ impl Drop for SshSession {
 /// Owns one Linux `code-server`, one local SSH port forward and one HTTP/WS
 /// proxy per SSH host.
 pub struct SshManager {
+    /// Unguessable marker for SSH page URLs, separate from `wslKey`.
+    key: String,
+    ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    sessions: Mutex<HashMap<String, Arc<SshSession>>>,
+    tokens: Mutex<HashMap<String, String>>,
     commit: String,
     allowed_origin: String,
     server_cache: Arc<LinuxServerCache>,
-    /// Unguessable marker for SSH page URLs, separate from `wslKey`.
-    key: String,
-    tokens: Mutex<HashMap<String, String>>,
-    sessions: Mutex<HashMap<String, Arc<SshSession>>>,
-    ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SshManager {
@@ -389,22 +389,22 @@ impl SshManager {
         )
     }
 
-    /// Shares one payload cache with the other remote backend so a cold start
-    /// downloads the Linux server once and both transports serialize on the
-    /// same download lock.
+    /// Builds the manager on a cache shared with the WSL backend. A cold
+    /// payload download is serialized across transports (see
+    /// `LinuxServerCache::ensure`); a warm cache bypasses that lock.
     pub fn new_with_cache(
         commit: String,
         allowed_origin: String,
         server_cache: Arc<LinuxServerCache>,
     ) -> Self {
         Self {
+            key: random_token(),
+            ensure: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
             commit,
             allowed_origin,
             server_cache,
-            key: random_token(),
-            tokens: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
-            ensure: Mutex::new(HashMap::new()),
         }
     }
 

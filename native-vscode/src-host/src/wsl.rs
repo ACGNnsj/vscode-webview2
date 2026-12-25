@@ -68,8 +68,10 @@ pub struct WslManager {
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<WslSession>>>,
     /// One initialization lock per distro: two page loads for the same distro
-    /// must not start two servers (the loser would kill the winner's), while
-    /// a slow download in one distro must not stall another window.
+    /// must not start two servers (the loser would kill the winner's). The
+    /// payload download goes through the cache shared with SSH, so a cold
+    /// download by either transport delays the other's first window; a warm
+    /// cache is served without waiting for that lock.
     ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
