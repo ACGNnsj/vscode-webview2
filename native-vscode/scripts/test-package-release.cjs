@@ -102,8 +102,10 @@ async function main() {
         [JSON.stringify({ file: 'x.tar.gz', bytes: 1, sha256: ['d'.repeat(64)] }), validArm64],
         [validX64, JSON.stringify({ file: 'x.tar.gz', bytes: 1, sha256: ['e'.repeat(64)] })],
         [validX64, undefined],
+        [undefined, undefined],
       ]) {
-        process.env.LINUX_SERVER_MANIFEST_X64 = x64;
+        if (x64 === undefined) delete process.env.LINUX_SERVER_MANIFEST_X64;
+        else process.env.LINUX_SERVER_MANIFEST_X64 = x64;
         if (arm64 === undefined) delete process.env.LINUX_SERVER_MANIFEST_ARM64;
         else process.env.LINUX_SERVER_MANIFEST_ARM64 = arm64;
         await assert.rejects(
@@ -117,9 +119,16 @@ async function main() {
       delete process.env.LINUX_SERVER_MANIFEST_X64;
       delete process.env.LINUX_SERVER_MANIFEST_ARM64;
     }
-    // A dirty tracked tree makes the recorded commit a lie.
-    await fs.appendFile(path.join(dist, 'native-vscode.exe'), 'dirty');
-    await assert.rejects(packageRelease({ dist, out, repo: scratch }), /tracked changes/);
+    // A dirty tracked tree makes the recorded commit a lie (checked with CI
+    // cleared so the descriptor guard does not run first).
+    const ciDuringDirty = process.env.CI;
+    delete process.env.CI;
+    try {
+      await fs.appendFile(path.join(dist, 'native-vscode.exe'), 'dirty');
+      await assert.rejects(packageRelease({ dist, out, repo: scratch }), /tracked changes/);
+    } finally {
+      if (ciDuringDirty !== undefined) process.env.CI = ciDuringDirty;
+    }
     const listed = spawnSync(build.TAR, ['-tf', result.zip], { encoding: 'utf8' });
     assert.equal(listed.status, 0, listed.stderr);
     const entries = listed.stdout.split(/\r?\n/).filter(Boolean);

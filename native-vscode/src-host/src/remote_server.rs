@@ -32,8 +32,9 @@ impl LinuxArch {
     }
 
     /// An explicit local tarball override for this architecture, if set.
-    /// The legacy `VSCODE_WSL_SERVER_TAR` only applies to X64 so an x64
-    /// override cannot hijack an ARM64 host.
+    /// Only the architecture-specific variable applies to ARM64: the shared
+    /// `VSCODE_LINUX_SERVER_TAR` and legacy `VSCODE_WSL_SERVER_TAR` are x64
+    /// overrides, so setting one for WSL cannot hijack an ARM64 host.
     pub fn env_override(self) -> Option<PathBuf> {
         Self::env_override_from(self, |name| std::env::var_os(name))
     }
@@ -47,10 +48,12 @@ impl LinuxArch {
             Self::Arm64 => "VSCODE_LINUX_SERVER_TAR_ARM64",
         };
         lookup(specific)
-            .or_else(|| lookup("VSCODE_LINUX_SERVER_TAR"))
             .or_else(|| {
                 (self == Self::X64)
-                    .then(|| lookup("VSCODE_WSL_SERVER_TAR"))
+                    .then(|| {
+                        lookup("VSCODE_LINUX_SERVER_TAR")
+                            .or_else(|| lookup("VSCODE_WSL_SERVER_TAR"))
+                    })
                     .flatten()
             })
             .map(PathBuf::from)
@@ -195,16 +198,12 @@ mod tests {
             "VSCODE_LINUX_SERVER_TAR" => Some("generic.tar.gz".into()),
             _ => None,
         };
-        // `VSCODE_LINUX_SERVER_TAR` outranks the legacy variable; the legacy
-        // variable itself must never hijack an ARM64 host.
+        // Legacy/shared x64 overrides must never hijack an ARM64 host.
         assert_eq!(
             LinuxArch::X64.env_override_from(lookup),
             Some(PathBuf::from("generic.tar.gz"))
         );
-        assert_eq!(
-            LinuxArch::Arm64.env_override_from(lookup),
-            Some(PathBuf::from("generic.tar.gz"))
-        );
+        assert_eq!(LinuxArch::Arm64.env_override_from(lookup), None);
         let lookup = |name: &str| match name {
             "VSCODE_WSL_SERVER_TAR" => Some("legacy-x64.tar.gz".into()),
             _ => None,

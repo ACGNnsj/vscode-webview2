@@ -232,8 +232,9 @@ async function wslServer(options) {
     : 'VSCODE_LINUX_SERVER_TAR_X64, VSCODE_WSL_SERVER_TAR or VSCODE_LINUX_SERVER_TAR';
   const release = await latestRelease(options);
   const manifest = await readManifest(release, options);
-  const meta = manifest.linuxServers?.[arch] ||
-    (arch === 'linux-x64' ? manifest.wslServer : undefined);
+  const meta = arch === 'linux-arm64'
+    ? manifest.linuxServers?.['linux-arm64']
+    : (manifest.linuxServers?.['linux-x64'] || manifest.wslServer);
   if (!meta || !/^[0-9a-f]{64}$/.test(String(meta.sha256)) ||
       !Number.isSafeInteger(meta.bytes) || meta.bytes <= 0 || typeof meta.file !== 'string') {
     throw new Error('this release carries no ' + arch + ' Linux server payload; set ' + envHint);

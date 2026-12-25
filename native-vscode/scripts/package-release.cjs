@@ -98,7 +98,7 @@ async function packageRelease(options = {}) {
 
   const x64Raw = process.env.LINUX_SERVER_MANIFEST_X64 || process.env.WSL_SERVER_MANIFEST;
   const arm64Raw = process.env.LINUX_SERVER_MANIFEST_ARM64;
-  if (process.env.CI && (x64Raw || arm64Raw) && (!x64Raw || !arm64Raw)) {
+  if (process.env.CI && (!x64Raw || !arm64Raw)) {
     throw new Error('CI requires both LINUX_SERVER_MANIFEST_X64 and LINUX_SERVER_MANIFEST_ARM64');
   }
   const linuxServers = {};
