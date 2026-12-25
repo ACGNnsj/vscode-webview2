@@ -1036,6 +1036,7 @@ fn spawn_tunnel_supervisor(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut attempt = 0usize;
+        let mut last_remote_dead = false;
         loop {
             unreachable.store(false, Ordering::Release);
             tokio::select! {
@@ -1051,11 +1052,16 @@ fn spawn_tunnel_supervisor(
             loop {
                 if attempt >= MAX_RECOVERY_ATTEMPTS {
                     eprintln!("SSH tunnel recovery gave up for {host} after {attempt} attempts");
-                    let name = {
-                        let guard = token_name.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.clone()
-                    };
-                    let _ = stop_remote_server(&exe, &host, &name).await;
+                    // Only stop the detached server when it was observed dead
+                    // or restarted by us; a purely unreachable local network
+                    // must leave a healthy remote code-server running.
+                    if last_remote_dead {
+                        let name = {
+                            let guard = token_name.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.clone()
+                        };
+                        let _ = stop_remote_server(&exe, &host, &name).await;
+                    }
                     return;
                 }
                 let notified = reconnect_now.notified();
@@ -1085,16 +1091,20 @@ fn spawn_tunnel_supervisor(
                     TunnelReconnect::Live(child) => {
                         tunnel_child = *child;
                         attempt = 0;
+                        last_remote_dead = false;
                         unreachable.store(false, Ordering::Release);
                         break;
                     }
                     // The local network is down: back off and retry without
                     // killing a healthy detached remote server.
                     TunnelReconnect::SshUnreachable => {
+                        last_remote_dead = false;
                         attempt += 1;
                         continue;
                     }
-                    TunnelReconnect::RemoteServerDead => {}
+                    TunnelReconnect::RemoteServerDead => {
+                        last_remote_dead = true;
+                    }
                 }
                 // Level 2: the remote machine rebooted or code-server died.
                 // Stop any old detached server before starting a replacement,
@@ -1118,6 +1128,7 @@ fn spawn_tunnel_supervisor(
                             TunnelReconnect::Live(child) => {
                                 tunnel_child = *child;
                                 attempt = 0;
+                                last_remote_dead = false;
                                 unreachable.store(false, Ordering::Release);
                                 break;
                             }

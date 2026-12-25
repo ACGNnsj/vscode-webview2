@@ -450,6 +450,7 @@ mod tests {
         tokio::task::yield_now().await;
         port.store(dead_port, Ordering::Release);
         assert!(get(proxy_port).await.starts_with("HTTP/1.1 502"));
+        assert!(unreachable.load(Ordering::Acquire));
         dead_server.await.unwrap();
         tokio::time::timeout(Duration::from_millis(500), waiting)
             .await
