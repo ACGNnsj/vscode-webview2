@@ -749,7 +749,7 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Carries the folder/workspace of an open window onto a remote request
-/// that names none (a bare `--goto`/`--diff` position). The incoming URL
+/// that names neither (a bare `--goto`/`--diff` position). The incoming URL
 /// already carries the transport and its key; the current window's
 /// `wslFolder`/`wslWorkspace` or `sshFolder`/`sshWorkspace` pairs are appended
 /// when the incoming URL lacks them. Returns `None` when the current window
@@ -767,10 +767,21 @@ fn carry_remote_target(incoming: &str, current: &str) -> Option<String> {
         Some((head, tail)) => (head, tail),
         None => return None,
     };
+    let query_tail = tail.split('#').next().unwrap_or(tail);
+    // A remote request that names its own folder OR workspace is switching
+    // targets, not inheriting one. Both kinds may appear on a URL and the
+    // renderer prefers workspace over folder, so carrying the opposite kind
+    // from the old window would silently reload the old target.
+    if query_tail.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(key, _)| key == folder_param || key == workspace_param)
+    }) {
+        return None;
+    }
     // The current window must be the very same remote: another transport,
     // another distro or host, or a local window never receives the remote
     // payload.
-    let incoming_value = query_value(tail, transport_param)?;
+    let incoming_value = query_value(query_tail, transport_param)?;
     let current_query = current.split_once('?')?.1.split('#').next()?;
     if query_value(current_query, transport_param) != Some(incoming_value) {
         return None;
