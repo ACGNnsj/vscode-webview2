@@ -177,6 +177,11 @@ async function main() {
     const legacyArm64 = await run(['wsl-server', '--arch', 'linux-arm64', '--repo', repo, '--api-base', base, '--upstream-commit', upstream, '--out', 'arm.tar.gz'], directory);
     assert.notEqual(legacyArm64.status, 0, 'arm64 is not in a legacy manifest');
     assert.match(legacyArm64.stderr, /linux-arm64.*VSCODE_LINUX_SERVER_TAR_ARM64/);
+    assert.equal(
+      legacyArm64.stderr.trim(),
+      'this release carries no linux-arm64 Linux server payload; set VSCODE_LINUX_SERVER_TAR_ARM64',
+      'the arm64 hint must not name the x64-only generic override'
+    );
     // Both architectures from the new linuxServers map.
     manifest = {
       version: good.version,

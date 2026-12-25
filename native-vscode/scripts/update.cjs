@@ -228,7 +228,7 @@ async function download(options) {
 async function wslServer(options) {
   const arch = options.arch || 'linux-x64';
   const envHint = arch === 'linux-arm64'
-    ? 'VSCODE_LINUX_SERVER_TAR_ARM64 or VSCODE_LINUX_SERVER_TAR'
+    ? 'VSCODE_LINUX_SERVER_TAR_ARM64'
     : 'VSCODE_LINUX_SERVER_TAR_X64, VSCODE_WSL_SERVER_TAR or VSCODE_LINUX_SERVER_TAR';
   const release = await latestRelease(options);
   const manifest = await readManifest(release, options);
