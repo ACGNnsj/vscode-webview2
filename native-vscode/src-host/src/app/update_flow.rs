@@ -313,6 +313,13 @@ pub(crate) fn apply_update_request(
         return Err("--apply-update needs a plan path".into());
     };
     let plan = PathBuf::from(plan);
+    // The updater copy runs before main() initializes host_log, so initialize
+    // it from the plan's state_dir to capture any metadata-sync warnings.
+    if let Ok(body) = std::fs::read_to_string(&plan) {
+        if let Ok(staged) = serde_json::from_str::<native_vscode_host::update::ApplyPlan>(&body) {
+            native_vscode_host::host_log::init(&staged.state_dir);
+        }
+    }
     native_vscode_host::update::apply_update(&plan)?;
     Ok(true)
 }

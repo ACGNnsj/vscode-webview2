@@ -26,6 +26,7 @@ fn same_install_location(reg_value: &str, install_root: &Path) -> bool {
         text.trim()
             .trim_matches('"')
             .trim()
+            .trim_start_matches(r"\\?\")
             .trim_end_matches(['\\', '/'])
     }
     let reg = normalize(reg_value);
@@ -280,6 +281,7 @@ mod tests {
             r"c:\apps\NATIVE-VSCODE/",
             r"  C:\Apps\native-vscode\  ",
             r#""C:\Apps\native-vscode\""#,
+            r"\\?\C:\Apps\native-vscode\",
         ] {
             assert!(same_install_location(value, root), "{value}");
         }
@@ -294,6 +296,10 @@ mod tests {
             assert!(!same_install_location(value, root), "{value}");
         }
         assert!(!same_install_location("", Path::new(r"C:\")));
+        assert!(same_install_location(
+            r"C:\Apps\native-vscode",
+            Path::new(r"\\?\C:\Apps\native-vscode")
+        ));
     }
 
     #[cfg(windows)]

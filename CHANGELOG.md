@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The installer ships a bilingual English / Simplified Chinese wizard (bundled official `ChineseSimplified.isl`, so CI does not depend on Chocolatey language packs), enables Explorer context menu and user PATH registration by default, and offers to delete `.srv-data` on interactive uninstall while leaving it untouched on silent uninstall.
 - After a successful in-place self-update of an installed copy, the host syncs `DisplayVersion` and `InstallDate` in the HKCU Inno Setup uninstall key (only when `InstallLocation` matches the updated install root; portable copies and mismatched installs are left untouched).
 
+### Fixed
+
+- Self-update uninstall metadata sync logs failures to `host.log` instead of discarding them, and `same_install_location` tolerates `\\?\` extended-length Windows path prefixes.
+
 ## [0.4.2] - 2026-12-26
 
 ### Added
