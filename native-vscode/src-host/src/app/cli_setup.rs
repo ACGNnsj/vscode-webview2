@@ -191,17 +191,28 @@ pub(crate) const DATA_ROOT_ENV: &str = "VSCODE_DATA";
 /// native dialog, not only as stderr.
 pub(crate) fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
     // Persist even a failure raised before VSCODE_DATA was set (e.g. a
-    // double-clicked GUI launch failing in runtime_root/install_root):
-    // data_root::root honours VSCODE_DATA and otherwise uses the default
-    // install-relative root.
-    let install =
-        native_vscode_host::desktop::install_root().unwrap_or_else(|_| PathBuf::from("."));
-    let data_root = native_vscode_host::data_root::root(&install);
-    native_vscode_host::host_log::append_if_uninitialized(
-        &data_root,
-        "ERROR",
-        &format!("native-vscode failed to start: {error}"),
-    );
+    // double-clicked GUI launch failing in runtime_root/install_root),
+    // but never create a cwd-relative log directory when the install root
+    // itself is unknown.
+    let root = std::env::var_os(DATA_ROOT_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            native_vscode_host::desktop::install_root()
+                .ok()
+                .map(|install| native_vscode_host::data_root::root(&install))
+        });
+    if let Some(root) = root {
+        native_vscode_host::host_log::append_if_uninitialized(
+            &root,
+            "ERROR",
+            &format!("native-vscode failed to start: {error}"),
+        );
+    } else {
+        native_vscode_host::host_log::write(
+            "ERROR",
+            &format!("native-vscode failed to start: {error}"),
+        );
+    }
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

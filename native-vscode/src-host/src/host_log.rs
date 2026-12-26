@@ -102,7 +102,9 @@ pub fn init(data_root: &Path) {
 }
 
 pub fn write(level: &str, message: &str) {
-    eprintln!("{message}");
+    // Never panic on a closed/broken stderr pipe (e.g. the installed panic
+    // hook firing while stderr is unavailable); the persistent log still runs.
+    let _ = writeln!(std::io::stderr(), "{message}");
     if let Some(logger) = LOGGER.get() {
         logger
             .lock()
@@ -111,23 +113,16 @@ pub fn write(level: &str, message: &str) {
     }
 }
 
-/// Fallback for startup errors raised before `init()` (append-only, no
-/// rotation).
+/// Fallback for startup errors raised before `init()` (bounded rotation, no
+/// global logger yet).
 pub fn append_if_uninitialized(data_root: &Path, level: &str, message: &str) {
     if LOGGER.get().is_some() {
         write(level, message);
         return;
     }
-    eprintln!("{message}");
+    let _ = writeln!(std::io::stderr(), "{message}");
     let dir = crate::data_root::host_logs(data_root);
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("host.log"))
-    {
-        let _ = file.write_all(format_line(level, message).as_bytes());
-    }
+    HostLogger::open(&dir, MAX_BYTES).write_line(level, message);
 }
 
 pub fn install_panic_hook() {
@@ -154,15 +149,28 @@ fn panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
 }
 
 /// Redacts query/URL secrets and strips control characters and overlines.
+/// Input is bounded before the redaction loop so a huge string of repeated
+/// sensitive keys cannot stall the global logger with quadratic replacements.
 pub fn sanitize(input: &str) -> String {
-    let mut out = input.to_owned();
+    // Everything beyond 2 x MAX_LINE_BYTES would be truncated anyway.
+    let mut out: String = input.chars().take(MAX_LINE_BYTES * 2).collect();
     for key in SENSITIVE_KEYS {
         let mut cursor = 0;
         while let Some(pos) = out[cursor..].find(key) {
             let val_start = cursor + pos + key.len();
-            let val_end = out[val_start..]
-                .find(['&', ' ', '\t', '\r', '\n', '"', '\'', ')'])
-                .map_or(out.len(), |i| val_start + i);
+            let rest = &out[val_start..];
+            // Quoted values start with a quote: redact through the matching
+            // closing quote (or the end of the input) instead of stopping at
+            // the opening quote.
+            let val_end =
+                if let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                    rest[quote.len_utf8()..].find(quote).map_or(out.len(), |i| {
+                        val_start + quote.len_utf8() + i + quote.len_utf8()
+                    })
+                } else {
+                    rest.find(['&', ' ', '\t', '\r', '\n', '"', '\'', ')'])
+                        .map_or(out.len(), |i| val_start + i)
+                };
             out.replace_range(val_start..val_end, "<redacted>");
             cursor = val_start + "<redacted>".len();
         }
@@ -261,6 +269,19 @@ mod tests {
         // Multi-byte characters near the cut must not panic.
         let multibyte = "汉".repeat(4000);
         assert!(sanitize(&multibyte).ends_with("...[truncated]"));
+        // Quoted secret values must be redacted too.
+        let quoted = sanitize("?tkn='secret'&sshKey=\"other\"&wslKey=plain");
+        assert!(
+            !quoted.contains("secret") && !quoted.contains("other") && !quoted.contains("plain"),
+            "{quoted}"
+        );
+        assert_eq!(quoted.matches("<redacted>").count(), 3);
+        // A huge adversarial string cannot stall the global logger.
+        let huge = "sshKey= ".repeat(256 * 1024);
+        let started = std::time::Instant::now();
+        let out = sanitize(&huge);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(out.len() <= MAX_LINE_BYTES + "...[truncated]".len());
     }
 
     #[test]
