@@ -412,10 +412,31 @@ const UPDATER_DIR: &str = "updater";
 /// Entries the updater never replaces and never accepts inside an archive.
 const PRESERVED_ENTRIES: &[&str] = &[".srv-data", "native-vscode.exe.webview2", ".update-tmp"];
 
-/// In-place updates need the standard portable layout: a development override
-/// or a read-only install directory falls back to the manual hint.
+/// Detects a Scoop-managed install (`<scoop>/apps/<app>/<version|current>`
+/// containing Scoop's `manifest.json` and `install.json`) so in-place self-update
+/// does not fight `scoop update`.
+fn is_scoop_managed(install_root: &Path) -> bool {
+    if !install_root.join("manifest.json").is_file()
+        || !install_root.join("install.json").is_file()
+    {
+        return false;
+    }
+    install_root
+        .parent()
+        .and_then(|app_dir| app_dir.parent())
+        .and_then(|apps_dir| apps_dir.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("apps"))
+}
+
+/// In-place updates need the standard portable layout: a development override,
+/// a Scoop-managed directory or a read-only install directory falls back to the
+/// manual hint.
 pub fn can_self_update(install_root: &Path) -> bool {
-    if std::env::var_os("VSCODE_VENDOR").is_some() || std::env::var_os("VSCODE_RUNTIME").is_some() {
+    if std::env::var_os("VSCODE_VENDOR").is_some()
+        || std::env::var_os("VSCODE_RUNTIME").is_some()
+        || is_scoop_managed(install_root)
+    {
         return false;
     }
     let probe = install_root.join(format!(".update-probe-{}", std::process::id()));
@@ -1135,6 +1156,25 @@ mod tests {
         let message = checked.expect_err("missing node.exe must fail the check");
         assert_ne!(message, "update helper is missing");
         assert!(downloaded.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scoop_managed_install_disables_in_place_self_update() {
+        let root = scratch("update-scoop-managed");
+        let scoop_app = root.join("apps").join("native-vscode").join("0.4.2");
+        fs::create_dir_all(&scoop_app).expect("scoop dir");
+        assert!(!is_scoop_managed(&scoop_app));
+        fs::write(scoop_app.join("manifest.json"), b"{}").expect("manifest");
+        fs::write(scoop_app.join("install.json"), b"{}").expect("install");
+        assert!(is_scoop_managed(&scoop_app));
+        assert!(!can_self_update(&scoop_app));
+
+        let plain = root.join("portable").join("native-vscode");
+        fs::create_dir_all(&plain).expect("plain dir");
+        fs::write(plain.join("manifest.json"), b"{}").expect("manifest");
+        fs::write(plain.join("install.json"), b"{}").expect("install");
+        assert!(!is_scoop_managed(&plain));
         let _ = fs::remove_dir_all(&root);
     }
 }
