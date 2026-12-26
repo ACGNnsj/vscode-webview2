@@ -103,9 +103,13 @@ pub fn init(data_root: &Path) {
 
 /// Returns the active `host.log` path once [`init`] has run.
 pub fn log_path() -> Option<PathBuf> {
-    LOGGER
-        .get()
-        .map(|logger| logger.lock().unwrap_or_else(|e| e.into_inner()).path.clone())
+    LOGGER.get().map(|logger| {
+        logger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .path
+            .clone()
+    })
 }
 
 pub fn write(level: &str, message: &str) {
