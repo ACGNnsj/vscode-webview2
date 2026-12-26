@@ -7,6 +7,8 @@ mod eh_frame;
 mod extensions;
 #[path = "../src/gallery.rs"]
 mod gallery;
+#[path = "../src/host_log.rs"]
+mod host_log;
 #[path = "../src/launch.rs"]
 mod launch;
 #[path = "../src/native_io.rs"]

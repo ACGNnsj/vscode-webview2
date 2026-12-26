@@ -64,6 +64,11 @@ pub fn eh_logs(vendor: &Path) -> PathBuf {
     root(vendor).join("eh-logs")
 }
 
+/// The host diagnostic log directory for a resolved data root.
+pub fn host_logs(data_root: &Path) -> PathBuf {
+    data_root.join("logs")
+}
+
 /// The WebView2 profile directory.
 pub fn webview2(vendor: &Path) -> PathBuf {
     root(vendor).join("webview2")

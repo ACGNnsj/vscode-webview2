@@ -183,9 +183,9 @@ impl App {
             }
         } else if action == "download" {
             if self.update_busy {
-                eprintln!("update download already in progress");
+                crate::host_log!("WARN", "update download already in progress");
             } else if self.update.is_none() {
-                eprintln!("update download requested with no available update");
+                crate::host_log!("WARN", "update download requested with no available update");
             } else {
                 self.update_busy = true;
                 let version = self

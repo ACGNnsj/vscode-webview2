@@ -69,7 +69,7 @@ pub async fn start_dynamic(
                 Err(error) => {
                     // Session liveness checks see this finished task and
                     // restart both the server and the proxy on the next request.
-                    eprintln!("remote proxy accept: {error}");
+                    crate::host_log!("ERROR", "remote proxy accept: {error}");
                     break;
                 }
             };

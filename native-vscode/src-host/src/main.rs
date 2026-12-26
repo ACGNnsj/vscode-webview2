@@ -13,6 +13,7 @@ use app::{
 };
 use native_vscode_host::{
     desktop::{default_reference, install_root, perf_init, perf_mark, runtime_root, Desktop},
+    host_log,
     launch::{self as cli},
     session_state,
     update::Update,
@@ -84,6 +85,14 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if handoff_to_running(&data_root, &vendor, &req) {
         return Ok(());
     }
+    native_vscode_host::host_log::init(&data_root);
+    native_vscode_host::host_log::install_panic_hook();
+    native_vscode_host::host_log!(
+        "INFO",
+        "native-vscode {} starting (data_root={})",
+        env!("CARGO_PKG_VERSION"),
+        data_root.display()
+    );
     // Only a cold start with no explicit target restores the multi-window
     // session (or the single saved workspace file as fallback). A request
     // handed to a running window keeps that window's shown workspace.

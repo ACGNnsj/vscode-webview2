@@ -111,7 +111,7 @@ pub fn save(vendor: &Path, windows: &[SessionWindow]) -> bool {
         return false;
     };
     if let Err(error) = data_root::write_atomic(&path(vendor), &text) {
-        eprintln!("save session state: {error}");
+        crate::host_log!("ERROR", "save session state: {error}");
         return false;
     }
     true

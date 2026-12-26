@@ -4,6 +4,8 @@
 mod data_root;
 #[path = "../src/extensions.rs"]
 mod extensions;
+#[path = "../src/host_log.rs"]
+mod host_log;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/remote_proxy.rs"]

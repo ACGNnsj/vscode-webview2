@@ -653,7 +653,10 @@ mod tests {
             std::env::var("VSCODE_WSL_TEST_PORT"),
             std::env::var("VSCODE_WSL_TEST_TOKEN"),
         ) else {
-            eprintln!("skipping: VSCODE_WSL_TEST_PORT / VSCODE_WSL_TEST_TOKEN not set");
+            crate::host_log!(
+                "WARN",
+                "skipping: VSCODE_WSL_TEST_PORT / VSCODE_WSL_TEST_TOKEN not set"
+            );
             return;
         };
         let port: u16 = port.parse().unwrap();
