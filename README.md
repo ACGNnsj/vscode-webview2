@@ -76,6 +76,14 @@ JS 协议测试与真机 UI 验收(需要调试端口与一次性工作区)见 [
 - [CHANGELOG.md](CHANGELOG.md):版本变更
 - [AGENTS.md](AGENTS.md):agent 约定
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Scope**: When signing is enabled for a release, official GitHub Release binaries built from this repository's source code (`native-vscode.exe` and the Windows installer `native-vscode-*-win32-x64-setup.exe`) are signed on GitHub-hosted runners; a release published without a configured signing certificate ships unsigned. Bundled upstream open-source runtime files inside the package are not re-signed. Signing uses a certificate from SignPath Foundation once the free open-source application is approved; the workflow currently signs with a configured certificate secret.
+- **Team roles**: Repository owner (`ACGNnsj`) acts as Committer, Reviewer, and Approver.
+- **Privacy**: `native-vscode` does not collect or transmit telemetry or usage analytics. Outbound network requests occur only for explicit user-initiated or documented features (checking/downloading releases from GitHub, installing extensions from the configured marketplace, or connecting to user-configured SSH/WSL remotes).
+
 ## 许可证
 
 本仓库代码为 MIT(见 [LICENSE](LICENSE))。内嵌的 VS Code Web/Server 产物为 MIT,但官方预编译 Server 的再分发条款另有限制,见 [docs/vscode-payload-license.md](docs/vscode-payload-license.md)。
