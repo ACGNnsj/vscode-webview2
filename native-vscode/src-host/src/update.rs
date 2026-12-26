@@ -416,8 +416,7 @@ const PRESERVED_ENTRIES: &[&str] = &[".srv-data", "native-vscode.exe.webview2", 
 /// containing Scoop's `manifest.json` and `install.json`) so in-place self-update
 /// does not fight `scoop update`.
 fn is_scoop_managed(install_root: &Path) -> bool {
-    if !install_root.join("manifest.json").is_file()
-        || !install_root.join("install.json").is_file()
+    if !install_root.join("manifest.json").is_file() || !install_root.join("install.json").is_file()
     {
         return false;
     }
