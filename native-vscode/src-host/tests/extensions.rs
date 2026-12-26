@@ -14,6 +14,8 @@ mod remote_proxy;
 mod remote_server;
 #[path = "../src/ssh.rs"]
 mod ssh;
+#[path = "../src/uninstall_metadata.rs"]
+mod uninstall_metadata;
 #[path = "../src/update.rs"]
 mod update;
 #[path = "../src/wsl.rs"]

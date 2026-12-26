@@ -51,6 +51,7 @@ PathError=native-vscode could not be added to PATH.
 PrettierError=The pinned Prettier extension could not be prepared. native-vscode still runs without it.
 UnregisterError=The [description] added by this installation could not be removed. Remove it manually if it is still present.
 UninstallDataPrompt=Remove native-vscode user data (.srv-data)? Choosing No keeps your settings and cached data.
+UninstallDataError=Some native-vscode user data (.srv-data) could not be deleted, for example because a file is in use. Remove it manually if you still want it gone.
 
 chinesesimplified.TaskShellContext=添加资源管理器右键菜单项（仅当前用户）
 chinesesimplified.TaskAddToPath=将 native-vscode 添加到 PATH（仅当前用户）
@@ -62,6 +63,7 @@ chinesesimplified.PathError=无法将 native-vscode 添加到 PATH。
 chinesesimplified.PrettierError=无法准备固定版本的 Prettier 扩展。native-vscode 仍可在没有该扩展的情况下运行。
 chinesesimplified.UnregisterError=本安装添加的[description]无法移除。如仍然存在，请手动删除。
 chinesesimplified.UninstallDataPrompt=是否删除 native-vscode 的用户数据（.srv-data）？选择“否”可保留设置和缓存数据。
+chinesesimplified.UninstallDataError=部分 native-vscode 用户数据（.srv-data）无法删除，例如文件正被占用。如需彻底清理，请手动删除。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
@@ -195,8 +197,9 @@ begin
     UnregisterOwned('--unregister-path', '.path-registered', 'DescriptionPath');
   end else if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then begin
     if DirExists(ExpandConstant('{app}\.srv-data')) and
-       (MsgBox(CustomMessage('UninstallDataPrompt'), mbConfirmation, MB_YESNO) = IDYES) then begin
-      DelTree(ExpandConstant('{app}\.srv-data'), True, True, True);
+       (MsgBox(CustomMessage('UninstallDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then begin
+      if not DelTree(ExpandConstant('{app}\.srv-data'), True, True, True) then
+        SuppressibleMsgBox(CustomMessage('UninstallDataError'), mbError, MB_OK, IDOK);
       RemoveDir(ExpandConstant('{app}'));
     end;
   end;

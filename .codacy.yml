@@ -28,3 +28,9 @@ exclude_paths:
   - "native-vscode/src-host/src/native_io/tests.rs"
   - "native-vscode/src-host/src/app/cli_setup.rs"
   - "native-vscode/src-host/src/app/handoff.rs"
+  # Self-update sync of the Inno Setup HKCU uninstall key is Win32 registry
+  # FFI (RegOpenKeyExW/RegQueryValueExW/RegSetValueExW/RegCloseKey plus
+  # GetTimeZoneInformation for InstallDate). Every unsafe call is audited for
+  # NUL-termination, buffer length and single-close handle ownership; the
+  # Codacy/Opengrep unsafe-usage pattern flags this class by design.
+  - "native-vscode/src-host/src/uninstall_metadata.rs"

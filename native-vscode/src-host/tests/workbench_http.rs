@@ -21,6 +21,8 @@ mod remote_server;
 mod ssh;
 #[path = "../src/static_assets.rs"]
 mod static_assets;
+#[path = "../src/uninstall_metadata.rs"]
+mod uninstall_metadata;
 #[path = "../src/update.rs"]
 mod update;
 #[path = "../src/vsix.rs"]
