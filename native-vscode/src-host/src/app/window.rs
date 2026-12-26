@@ -247,7 +247,8 @@ impl App {
         if !url.starts_with(&self.backend.url) {
             crate::host_log!(
                 "WARN",
-                "ignore new window request outside the Workbench: {url}"
+                "ignore new window request outside the Workbench: {}",
+                native_vscode_host::host_log::loggable_url(url)
             );
             return false;
         }
@@ -419,7 +420,11 @@ impl App {
                     let _ = ipc_events.send_event(AppEvent::Open(id, target.to_owned(), false));
                 } else if let Some(target) = body.strip_prefix("window:open-external ") {
                     match NativeIo::open_external(target) {
-                        Ok(()) => crate::host_log!("INFO", "open-external: {target}"),
+                        Ok(()) => crate::host_log!(
+                            "INFO",
+                            "open-external: {}",
+                            native_vscode_host::host_log::loggable_url(target)
+                        ),
                         Err(error) => crate::host_log!("ERROR", "open-external rejected: {error}"),
                     }
                 } else if let Some(command) = window_message(body) {

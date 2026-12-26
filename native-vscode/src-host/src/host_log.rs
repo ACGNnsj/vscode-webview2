@@ -68,6 +68,20 @@ impl HostLogger {
     }
 
     fn write_line(&mut self, level: &str, message: &str) {
+        // A transient reopen failure during rotation must not disable the
+        // persisted log for the rest of the process.
+        if self.file.is_none() {
+            self.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
+            self.written = self
+                .file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map_or(0, |m| m.len());
+        }
         let line = format_line(level, message);
         if self.written.saturating_add(line.len() as u64) > self.max_bytes {
             self.rotate();
@@ -168,6 +182,13 @@ pub fn sanitize(input: &str) -> String {
     cleaned
 }
 
+/// Strips query and fragment from a page-supplied URL before logging: URL
+/// parameters can carry OAuth codes, tokens or passwords that the fixed
+/// `SENSITIVE_KEYS` list cannot enumerate.
+pub fn loggable_url(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or("").to_owned()
+}
+
 fn format_line(level: &str, message: &str) -> String {
     format!(
         "{} [pid={}] [{}] {}\n",
@@ -263,7 +284,26 @@ mod tests {
         // A rotated log never exceeds the cap after each single write.
         assert!(fs::metadata(&logger.path).unwrap().len() <= 120);
         assert!(fs::metadata(&logger.backup).unwrap().len() <= 120);
+        // A failed reopen must not disable persisted logging permanently.
+        logger.file = None;
+        logger.write_line("WARN", "after reopen");
+        assert!(logger.file.is_some());
+        assert!(fs::read_to_string(&logger.path)
+            .unwrap()
+            .contains("after reopen"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loggable_url_drops_query_and_fragment() {
+        assert_eq!(
+            loggable_url("https://example.com/cb?code=secret&access_token=tok#frag"),
+            "https://example.com/cb"
+        );
+        assert_eq!(
+            loggable_url("vscode://file/D:/a.rs:42?tkn=abc"),
+            "vscode://file/D:/a.rs:42"
+        );
     }
 
     #[test]
