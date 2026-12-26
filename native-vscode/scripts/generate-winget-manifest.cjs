@@ -21,15 +21,18 @@ const PACKAGE_ID = 'ACGNnsj.NativeVSCode';
 const PRODUCT_CODE = '{7B0E4A52-6C9D-4E1B-9A3F-2D8C5F1E0B64}_is1';
 const MANIFEST_VERSION = '1.10.0';
 
+const ALLOWED_FLAGS = new Set(['version', 'setup-exe', 'setup-sha256', 'release-date', 'out-dir']);
+
 function parseArgs(argv) {
-  const opts = {};
+  const opts = new Map();
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (!arg.startsWith('--')) continue;
     const key = arg.slice(2);
+    assert.ok(ALLOWED_FLAGS.has(key), `unknown flag: --${key}`);
     const value = argv[i + 1];
     assert.ok(value !== undefined && !value.startsWith('--'), `missing value for --${key}`);
-    opts[key] = value;
+    opts.set(key, value);
     i += 1;
   }
   return opts;
@@ -157,19 +160,19 @@ function generateWingetManifests({ version, setupSha256, releaseDate, outDir }) 
 
 if (require.main === module) {
   const opts = parseArgs(process.argv.slice(2));
-  const version = opts.version || (() => {
+  const version = opts.get('version') || (() => {
     const manifestPath = path.join(REPO_ROOT, 'native-vscode/release/release-manifest.json');
     return JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version;
   })();
-  const setupSha256 = opts['setup-sha256'] || (() => {
-    const setupExe = opts['setup-exe']
-      ? path.resolve(opts['setup-exe'])
+  const setupSha256 = opts.get('setup-sha256') || (() => {
+    const setupExe = opts.get('setup-exe')
+      ? path.resolve(opts.get('setup-exe'))
       : path.join(REPO_ROOT, 'native-vscode/release', `native-vscode-${version}-win32-x64-setup.exe`);
     return sha256File(setupExe);
   })();
-  const releaseDate = opts['release-date'] || new Date().toISOString().slice(0, 10);
-  const outDir = opts['out-dir']
-    ? path.resolve(opts['out-dir'])
+  const releaseDate = opts.get('release-date') || new Date().toISOString().slice(0, 10);
+  const outDir = opts.get('out-dir')
+    ? path.resolve(opts.get('out-dir'))
     : path.join(REPO_ROOT, 'native-vscode/release/winget');
 
   const result = generateWingetManifests({ version, setupSha256, releaseDate, outDir });
