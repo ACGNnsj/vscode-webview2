@@ -175,3 +175,34 @@ jobs:
           } else {
             gh release create $env:TAG --title "native-vscode $($manifest.version)" --notes $notes $assets
           }
+
+  # Optional WinGet update PR after the release assets are public. Requires
+  # an initial ACGNnsj.NativeVSCode PR in microsoft/winget-pkgs, a fork under
+  # ACGNnsj/winget-pkgs and a classic PAT (public_repo + workflow) in
+  # WINGET_TOKEN; skipped cleanly when the secret is absent.
+  winget:
+    name: submit WinGet manifest (optional)
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check WinGet token
+        id: check
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -n "$WINGET_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No WINGET_TOKEN configured; skipping WinGet submission."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Submit WinGet update PR
+        if: steps.check.outputs.enabled == 'true'
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: ACGNnsj.NativeVSCode
+          release-tag: ${{ github.ref_name }}
+          installers-regex: '-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
