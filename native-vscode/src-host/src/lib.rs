@@ -17,6 +17,7 @@ pub mod extension_cli;
 pub mod extensions;
 #[cfg(windows)]
 pub mod gallery;
+pub mod host_log;
 #[cfg(windows)]
 pub mod jump_list;
 pub mod launch;

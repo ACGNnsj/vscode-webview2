@@ -120,7 +120,7 @@ where
                     {
                         Ok(response) => response,
                         Err(error) => {
-                            eprintln!("Workbench HTTP: {error}");
+                            crate::host_log!("ERROR", "Workbench HTTP: {error}");
                             reply(StatusCode::BAD_GATEWAY, "Workbench request failed")
                         }
                     };
@@ -173,7 +173,7 @@ async fn proxy(
                             return Ok(reply(StatusCode::FORBIDDEN, "remote page request refused"));
                         }
                         Err(WslPageError::Server(error)) => {
-                            eprintln!("remote server: {error}");
+                            crate::host_log!("ERROR", "remote server: {error}");
                             return Ok(reply_text(
                                 StatusCode::BAD_GATEWAY,
                                 format!("remote server unavailable: {error}"),
@@ -216,7 +216,7 @@ async fn proxy(
                             ));
                         }
                         Some(Err(WslPageError::Server(error))) => {
-                            eprintln!("remote payload: {error}");
+                            crate::host_log!("ERROR", "remote payload: {error}");
                             return Ok(reply_text(
                                 StatusCode::BAD_GATEWAY,
                                 format!("remote payload unavailable: {error}"),
@@ -246,14 +246,14 @@ async fn proxy(
                             head,
                         )),
                         Ok(Err(error)) => {
-                            eprintln!("Workbench page: {error}");
+                            crate::host_log!("ERROR", "Workbench page: {error}");
                             Ok(reply(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "Workbench page unavailable",
                             ))
                         }
                         Err(error) => {
-                            eprintln!("Workbench page task: {error}");
+                            crate::host_log!("ERROR", "Workbench page task: {error}");
                             Ok(reply(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "Workbench page unavailable",
@@ -726,14 +726,14 @@ async fn serve_built_asset(
                 let body = match read {
                     Ok(Ok(body)) => body,
                     Ok(Err(error)) => {
-                        eprintln!("Workbench bundle rejected: {error}");
+                        crate::host_log!("ERROR", "Workbench bundle rejected: {error}");
                         return reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "Workbench bundle unavailable",
                         );
                     }
                     Err(error) => {
-                        eprintln!("Workbench bundle read failed: {error}");
+                        crate::host_log!("ERROR", "Workbench bundle read failed: {error}");
                         return reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "Workbench bundle unavailable",

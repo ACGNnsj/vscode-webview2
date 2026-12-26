@@ -74,7 +74,7 @@ pub fn perf_mark(label: &str) {
         .get_or_init(|| std::env::var_os("VSCODE_PERF_TIMING").is_some_and(|value| value != "0"));
     if *on {
         if let Some(origin) = PERF_T0.get() {
-            eprintln!("[perf] {label} {}ms", origin.elapsed().as_millis());
+            crate::host_log!("INFO", "[perf] {label} {}ms", origin.elapsed().as_millis());
         }
     }
 }
@@ -220,8 +220,8 @@ impl Desktop {
         if let Some(thread) = self.thread.take() {
             match thread.join() {
                 Ok(Ok(())) => (),
-                Ok(Err(error)) => eprintln!("desktop shutdown: {error}"),
-                Err(_) => eprintln!("desktop backend panicked"),
+                Ok(Err(error)) => crate::host_log!("ERROR", "desktop shutdown: {error}"),
+                Err(_) => crate::host_log!("ERROR", "desktop backend panicked"),
             }
         }
     }

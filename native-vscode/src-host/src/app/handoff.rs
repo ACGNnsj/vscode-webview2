@@ -89,12 +89,13 @@ impl App {
         reply: std::sync::mpsc::Sender<cli::ControlReply>,
     ) {
         if let Some(missing) = Self::missing_handoff_target(&request) {
-            eprintln!("workspace does not exist: {}", missing.display());
+            crate::host_log!("WARN", "workspace does not exist: {}", missing.display());
             let _ = reply.send(cli::ControlReply::Reject);
             return;
         }
         if request.folders.len() > 1 {
-            eprintln!(
+            crate::host_log!(
+                "WARN",
                 "multiple folders handed off; only the first opens: {}",
                 request.folders[1..]
                     .iter()
@@ -293,7 +294,7 @@ impl App {
         let roots = match Self::roots_for_url(url, &backend_url) {
             Some(Ok(roots)) => Some(roots),
             Some(Err(error)) => {
-                eprintln!("read window workspace: {error}");
+                crate::host_log!("ERROR", "read window workspace: {error}");
                 return false;
             }
             None => None,
@@ -301,7 +302,7 @@ impl App {
         // Authorize before loading, so a refusal leaves the window unchanged.
         if let Some(roots) = &roots {
             if let Err(error) = page.service.allow_roots(roots) {
-                eprintln!("allow window roots: {error}");
+                crate::host_log!("ERROR", "allow window roots: {error}");
                 return false;
             }
         }
@@ -317,7 +318,7 @@ impl App {
                 .current_url
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = previous;
-            eprintln!("reuse window: {error}");
+            crate::host_log!("WARN", "reuse window: {error}");
             return false;
         }
         // Swap the roots only after the load started: a failed load must

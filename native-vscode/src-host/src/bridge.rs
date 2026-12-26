@@ -57,7 +57,7 @@ pub async fn run(
         tokio::select! {
             _ = &mut shutdown => break,
             result = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Err(error))=result { eprintln!("bridge task: {error}"); }
+                if let Some(Err(error))=result { crate::host_log!("ERROR", "bridge task: {error}"); }
             }
             accepted=listener.accept(), if tasks.len()<MAX_CONNECTIONS => {
                 let (io,_)=accepted?;
@@ -81,7 +81,7 @@ pub async fn run(
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
                             if *stopped.borrow() { return; }
-                            let Ok(_permit) = sessions.try_acquire_owned() else { eprintln!("bridge: WebSocket session limit reached"); return; };
+                            let Ok(_permit) = sessions.try_acquire_owned() else { crate::host_log!("WARN", "bridge: WebSocket session limit reached"); return; };
                             let addon=vendor.join("vscode-server/node_modules/vsda");
                             let helper=addon.is_dir().then(|| {
                                 let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
@@ -97,7 +97,7 @@ pub async fn run(
                                         management::serve_with_forward_listen(socket,move |channel,method,args| {
                                         // Telemetry pings arrive every few seconds; logging them buries real failures.
                                         if method != "ping" {
-                                            eprintln!("management {channel}.{method}");
+                                            crate::host_log!("INFO", "management {channel}.{method}");
                                         }
                                         data.route(channel,method,args)
                                     },move |channel,name,args,_id| listen_data.start_listen(channel,name,args), events, Some(terminal)).await
@@ -110,12 +110,12 @@ pub async fn run(
                                 result = connection => result,
                             };
                             if let Err(error)=result {
-                                if !is_client_gone(error.as_ref()) {eprintln!("bridge connection: {error}");let mut source=error.source();while let Some(cause)=source{eprintln!("  caused by: {cause}");source=cause.source();}}
+                                if !is_client_gone(error.as_ref()) {crate::host_log!("ERROR", "bridge connection: {error}");let mut source=error.source();while let Some(cause)=source{crate::host_log!("ERROR", "  caused by: {cause}");source=cause.source();}}
                             }
                         }
                     }).await;
                     if let Err(error)=result {
-                        if !is_client_gone(error.as_ref()) {eprintln!("bridge HTTP: {error}");}
+                        if !is_client_gone(error.as_ref()) {crate::host_log!("ERROR", "bridge HTTP: {error}");}
                     }
                 });
             }

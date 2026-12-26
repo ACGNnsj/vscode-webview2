@@ -141,7 +141,7 @@ impl LinuxServerCache {
             "arch": arch.tag(),
         });
         if let Err(error) = crate::data_root::write_atomic(&sidecar, &entry.to_string()) {
-            eprintln!("Linux server cache: {error}");
+            crate::host_log!("ERROR", "Linux server cache: {error}");
         }
         // One payload per pinned commit and architecture is useful; older
         // releases only take space. Never prune the other architecture.

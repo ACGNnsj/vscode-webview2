@@ -49,7 +49,7 @@ impl App {
                 "document.documentElement?.toggleAttribute('data-native-maximized', {maximized});"
             );
             if let Err(error) = page.webview.evaluate_script(&script) {
-                eprintln!("update native window controls: {error}");
+                crate::host_log!("ERROR", "update native window controls: {error}");
             }
         }
     }
@@ -80,7 +80,7 @@ impl App {
             _ => return,
         };
         if let Err(error) = result {
-            eprintln!("move or resize native window: {error}");
+            crate::host_log!("ERROR", "move or resize native window: {error}");
         }
     }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
@@ -245,12 +245,15 @@ impl App {
         saved_geometry: Option<window_state::WindowState>,
     ) -> bool {
         if !url.starts_with(&self.backend.url) {
-            eprintln!("ignore new window request outside the Workbench: {url}");
+            crate::host_log!(
+                "WARN",
+                "ignore new window request outside the Workbench: {url}"
+            );
             return false;
         }
         // ponytail: flat window cap; the Workbench itself only opens a handful.
         if self.pages.len() >= native_vscode_host::bridge::MAX_WINDOWS {
-            eprintln!("ignore new window request: window limit reached");
+            crate::host_log!("WARN", "ignore new window request: window limit reached");
             return false;
         }
         let state = match saved_geometry {
@@ -277,7 +280,7 @@ impl App {
         ) {
             Ok(window) => window,
             Err(error) => {
-                eprintln!("create native window: {error}");
+                crate::host_log!("ERROR", "create native window: {error}");
                 return false;
             }
         };
@@ -294,7 +297,7 @@ impl App {
         let source: wry::http::Uri = match self.backend.url.parse() {
             Ok(source) => source,
             Err(error) => {
-                eprintln!("Workbench URL: {error}");
+                crate::host_log!("ERROR", "Workbench URL: {error}");
                 return false;
             }
         };
@@ -318,7 +321,7 @@ impl App {
         // its localStorage and browser profile across upgrades.
         let profile = self.backend.data_root.join("webview2");
         if let Err(error) = std::fs::create_dir_all(&profile) {
-            eprintln!("create WebView2 profile {profile:?}: {error}");
+            crate::host_log!("ERROR", "create WebView2 profile {profile:?}: {error}");
             return false;
         }
         let mut context = wry::WebContext::new(Some(profile));
@@ -365,7 +368,7 @@ impl App {
                     // so WebView2 does not try to load the scheme itself.
                     if NativeIo::external_url_ok(&target) {
                         if let Err(error) = NativeIo::open_external(&target) {
-                            eprintln!("open-external rejected: {error}");
+                            crate::host_log!("ERROR", "open-external rejected: {error}");
                         }
                         return false;
                     }
@@ -416,8 +419,8 @@ impl App {
                     let _ = ipc_events.send_event(AppEvent::Open(id, target.to_owned(), false));
                 } else if let Some(target) = body.strip_prefix("window:open-external ") {
                     match NativeIo::open_external(target) {
-                        Ok(()) => eprintln!("open-external: {target}"),
-                        Err(error) => eprintln!("open-external rejected: {error}"),
+                        Ok(()) => crate::host_log!("INFO", "open-external: {target}"),
+                        Err(error) => crate::host_log!("ERROR", "open-external rejected: {error}"),
                     }
                 } else if let Some(command) = window_message(body) {
                     let _ = ipc_events.send_event(AppEvent::Chrome(id, command));
@@ -455,7 +458,7 @@ impl App {
         let roots = match Self::roots_for_url(url, &self.backend.url) {
             Some(Ok(roots)) => roots,
             Some(Err(error)) => {
-                eprintln!("read window workspace: {error}");
+                crate::host_log!("ERROR", "read window workspace: {error}");
                 return false;
             }
             None => Vec::new(),
@@ -463,14 +466,14 @@ impl App {
         let service = match self.backend.native_io.window(roots) {
             Ok(service) => service,
             Err(error) => {
-                eprintln!("native file service: {error}");
+                crate::host_log!("ERROR", "native file service: {error}");
                 return false;
             }
         };
         let webview = match service.register(builder).build(&window) {
             Ok(webview) => webview,
             Err(error) => {
-                eprintln!("create WebView2: {error}");
+                crate::host_log!("ERROR", "create WebView2: {error}");
                 // A double-clicked exe has no console; without this dialog a
                 // missing WebView2 runtime looks like nothing happened.
                 Self::show_message(
@@ -486,12 +489,12 @@ impl App {
         // Chromium would otherwise show its own permission prompt for APIs
         // such as the Local Font Access API and leave the page pending.
         if let Err(error) = native_vscode_host::permissions::install(&webview, origin) {
-            eprintln!("answer WebView2 permission requests: {error}");
+            crate::host_log!("ERROR", "answer WebView2 permission requests: {error}");
         }
         if let Err(error) = native_vscode_host::native_io::disable_browser_accelerators(&webview)
             .and_then(|()| native_vscode_host::native_io::enable_non_client_region(&webview))
         {
-            eprintln!("configure WebView2: {error}");
+            crate::host_log!("ERROR", "configure WebView2: {error}");
         }
         {
             // A beforeunload veto cancels the about:blank navigation; without
@@ -502,7 +505,7 @@ impl App {
                     let _ = events.send_event(AppEvent::CloseCancelled(id));
                 })
             {
-                eprintln!("watch Workbench navigation: {error}");
+                crate::host_log!("ERROR", "watch Workbench navigation: {error}");
             }
         }
         let native_io = match service.attach(
@@ -518,7 +521,7 @@ impl App {
                 move |request, options| {
                     if let Err(error) = events.send_event(AppEvent::OpenFiles(id, request, options))
                     {
-                        eprintln!("queue native file dialog: {error}");
+                        crate::host_log!("ERROR", "queue native file dialog: {error}");
                     }
                 }
             },
@@ -528,7 +531,7 @@ impl App {
                     if let Err(error) =
                         events.send_event(AppEvent::OpenFolder(id, request, options))
                     {
-                        eprintln!("queue native folder dialog: {error}");
+                        crate::host_log!("ERROR", "queue native folder dialog: {error}");
                     }
                 }
             },
@@ -536,7 +539,7 @@ impl App {
                 let events = self.events.clone();
                 move |request, options| {
                     if let Err(error) = events.send_event(AppEvent::Secret(id, request, options)) {
-                        eprintln!("queue secret request: {error}");
+                        crate::host_log!("ERROR", "queue secret request: {error}");
                     }
                 }
             },
@@ -558,7 +561,7 @@ impl App {
                 move |request, options| {
                     if let Err(error) = events.send_event(AppEvent::SaveFile(id, request, options))
                     {
-                        eprintln!("queue native save dialog: {error}");
+                        crate::host_log!("ERROR", "queue native save dialog: {error}");
                     }
                 }
             },
@@ -579,7 +582,7 @@ impl App {
         ) {
             Ok(registration) => registration,
             Err(error) => {
-                eprintln!("attach native I/O: {error}");
+                crate::host_log!("ERROR", "attach native I/O: {error}");
                 return false;
             }
         };
@@ -661,7 +664,7 @@ impl App {
                         .native_io
                         .answer_folder(request, None, Some(error.as_str()));
                 }
-                eprintln!("native folder dialog: {error}");
+                crate::host_log!("ERROR", "native folder dialog: {error}");
                 return;
             }
         };
@@ -709,7 +712,7 @@ impl App {
         page.closing = true;
         if let Err(error) = page.webview.load_url("about:blank") {
             page.closing = false;
-            eprintln!("close Workbench: {error}");
+            crate::host_log!("ERROR", "close Workbench: {error}");
         }
     }
 }

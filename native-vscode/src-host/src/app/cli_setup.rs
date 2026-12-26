@@ -190,8 +190,17 @@ pub(crate) const DATA_ROOT_ENV: &str = "VSCODE_DATA";
 /// A GUI launch has no console: a startup failure must reach the user as a
 /// native dialog, not only as stderr.
 pub(crate) fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)) {
-    // A console or CI run still gets the text on stderr.
-    eprintln!("native-vscode failed to start: {error}");
+    // A console or CI run still gets the text on stderr, and a GUI launch
+    // without a console persists it under the data root before the dialog.
+    if let Some(root) = std::env::var_os(DATA_ROOT_ENV) {
+        native_vscode_host::host_log::append_if_uninitialized(
+            &PathBuf::from(root),
+            "ERROR",
+            &format!("native-vscode failed to start: {error}"),
+        );
+    } else {
+        eprintln!("native-vscode failed to start: {error}");
+    }
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

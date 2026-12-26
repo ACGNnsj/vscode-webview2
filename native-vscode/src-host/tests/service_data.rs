@@ -10,6 +10,8 @@ mod extension_cli;
 mod extensions;
 #[path = "../src/gallery.rs"]
 mod gallery;
+#[path = "../src/host_log.rs"]
+mod host_log;
 #[path = "../src/management.rs"]
 mod management;
 #[path = "../src/native_io.rs"]

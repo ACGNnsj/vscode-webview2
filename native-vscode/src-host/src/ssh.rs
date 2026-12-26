@@ -1051,7 +1051,10 @@ fn spawn_tunnel_supervisor(
             unreachable.store(false, Ordering::Release);
             loop {
                 if attempt >= MAX_RECOVERY_ATTEMPTS {
-                    eprintln!("SSH tunnel recovery gave up for {host} after {attempt} attempts");
+                    crate::host_log!(
+                        "ERROR",
+                        "SSH tunnel recovery gave up for {host} after {attempt} attempts"
+                    );
                     // Only stop the detached server when it was observed dead
                     // or restarted by us; a purely unreachable local network
                     // must leave a healthy remote code-server running.
@@ -1136,7 +1139,9 @@ fn spawn_tunnel_supervisor(
                             }
                         }
                     }
-                    Err(error) => eprintln!("SSH server recovery for {host}: {error}"),
+                    Err(error) => {
+                        crate::host_log!("ERROR", "SSH server recovery for {host}: {error}")
+                    }
                 }
                 attempt += 1;
             }
