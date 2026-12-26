@@ -168,6 +168,7 @@ jobs:
           } elseif ($manifest.wslServer) {
             $notes += "`n`n- WSL Linux server: $($manifest.wslServer.file) ($($manifest.wslServer.bytes) bytes)`n- wsl sha256: $($manifest.wslServer.sha256)"
           }
+          $notes += "`n`n- Code signing policy: https://github.com/ACGNnsj/vscode-webview2#code-signing-policy"
           if (gh release view $env:TAG 2>$null) {
             gh release upload $env:TAG $assets --clobber
             gh release edit $env:TAG --title "native-vscode $($manifest.version)" --notes $notes

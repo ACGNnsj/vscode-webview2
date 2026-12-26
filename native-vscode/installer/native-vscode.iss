@@ -20,6 +20,7 @@ AppSupportURL=https://github.com/ACGNnsj/vscode-webview2/issues
 AppUpdatesURL=https://github.com/ACGNnsj/vscode-webview2/releases
 SetupIconFile=..\assets\native-vscode.ico
 VersionInfoVersion={#AppVersion}
+VersionInfoProductName=Native VS Code
 DefaultDirName={autopf}\native-vscode
 DefaultGroupName=native-vscode
 DisableProgramGroupPage=yes
