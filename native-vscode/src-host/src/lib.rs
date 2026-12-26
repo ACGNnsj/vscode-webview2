@@ -40,6 +40,7 @@ pub mod ssh;
 pub mod static_assets;
 #[cfg(windows)]
 pub mod terminal;
+pub mod uninstall_metadata;
 pub mod update;
 pub mod vsda;
 pub mod vsix;

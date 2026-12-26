@@ -26,6 +26,8 @@ mod remote_server;
 mod service_data;
 #[path = "../src/ssh.rs"]
 mod ssh;
+#[path = "../src/uninstall_metadata.rs"]
+mod uninstall_metadata;
 #[path = "../src/update.rs"]
 mod update;
 #[path = "../src/vsix.rs"]

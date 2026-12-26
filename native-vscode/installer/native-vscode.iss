@@ -14,7 +14,12 @@
 AppId={{7B0E4A52-6C9D-4E1B-9A3F-2D8C5F1E0B64}
 AppName=native-vscode
 AppVersion={#AppVersion}
-AppPublisher=native-vscode
+AppPublisher=ACGNnsj
+AppPublisherURL=https://github.com/ACGNnsj/vscode-webview2
+AppSupportURL=https://github.com/ACGNnsj/vscode-webview2/issues
+AppUpdatesURL=https://github.com/ACGNnsj/vscode-webview2/releases
+SetupIconFile=..\assets\native-vscode.ico
+VersionInfoVersion={#AppVersion}
 DefaultDirName={autopf}\native-vscode
 DefaultGroupName=native-vscode
 DisableProgramGroupPage=yes
@@ -31,11 +36,40 @@ UninstallDisplayIcon={app}\native-vscode.exe
 CloseApplications=yes
 RestartApplications=no
 
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
+
+[CustomMessages]
+TaskShellContext=Add Explorer context menu entries (current user)
+TaskAddToPath=Add native-vscode to PATH (current user)
+TaskPrettier=Install the pinned Prettier extension now (needs network)
+DescriptionShellContext=Explorer context menu entries
+DescriptionPath=PATH entry
+WebView2Prompt=native-vscode needs the Microsoft Edge WebView2 Runtime, which is not installed. Open the Microsoft download page now?
+PathError=native-vscode could not be added to PATH.
+PrettierError=The pinned Prettier extension could not be prepared. native-vscode still runs without it.
+UnregisterError=The [description] added by this installation could not be removed. Remove it manually if it is still present.
+UninstallDataPrompt=Remove native-vscode user data (.srv-data)? Choosing No keeps your settings and cached data.
+UninstallDataError=Some native-vscode user data (.srv-data) could not be deleted, for example because a file is in use. Remove it manually if you still want it gone.
+
+chinesesimplified.TaskShellContext=添加资源管理器右键菜单项（仅当前用户）
+chinesesimplified.TaskAddToPath=将 native-vscode 添加到 PATH（仅当前用户）
+chinesesimplified.TaskPrettier=立即安装固定版本的 Prettier 扩展（需要联网）
+chinesesimplified.DescriptionShellContext=资源管理器右键菜单项
+chinesesimplified.DescriptionPath=PATH 环境变量
+chinesesimplified.WebView2Prompt=native-vscode 需要 Microsoft Edge WebView2 运行时，但当前未安装。是否立即打开 Microsoft 下载页面？
+chinesesimplified.PathError=无法将 native-vscode 添加到 PATH。
+chinesesimplified.PrettierError=无法准备固定版本的 Prettier 扩展。native-vscode 仍可在没有该扩展的情况下运行。
+chinesesimplified.UnregisterError=本安装添加的[description]无法移除。如仍然存在，请手动删除。
+chinesesimplified.UninstallDataPrompt=是否删除 native-vscode 的用户数据（.srv-data）？选择“否”可保留设置和缓存数据。
+chinesesimplified.UninstallDataError=部分 native-vscode 用户数据（.srv-data）无法删除，例如文件正被占用。如需彻底清理，请手动删除。
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
-Name: "shellcontext"; Description: "Add Explorer context menu entries (current user)"; Flags: unchecked
-Name: "addtopath"; Description: "Add native-vscode to PATH (current user)"; Flags: unchecked
-Name: "prettier"; Description: "Install the pinned Prettier extension now (needs network)"; Flags: unchecked
+Name: "shellcontext"; Description: "{cm:TaskShellContext}"
+Name: "addtopath"; Description: "{cm:TaskAddToPath}"
+Name: "prettier"; Description: "{cm:TaskPrettier}"; Flags: unchecked
 
 [Files]
 ; The portable tree itself; per-machine state a dev run left behind stays out.
@@ -91,8 +125,7 @@ begin
   if WebView2RuntimeInstalled then
     exit;
   // SuppressibleMsgBox keeps silent installs non-interactive.
-  if SuppressibleMsgBox('native-vscode needs the Microsoft Edge WebView2 Runtime, which is not installed.' + #13#10 +
-      'Open the Microsoft download page now?', mbConfirmation, MB_YESNO, IDNO) = IDYES then
+  if SuppressibleMsgBox(CustomMessage('WebView2Prompt'), mbConfirmation, MB_YESNO, IDNO) = IDYES then
     ShellExec('open', WebView2Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
 
@@ -112,9 +145,9 @@ begin
       if ResultCode = 0 then
         SaveStringToFile(ExpandConstant('{app}\.path-registered'), '', False)
       else if ResultCode <> 3 then
-        SuppressibleMsgBox('native-vscode could not be added to PATH.', mbError, MB_OK, IDOK);
+        SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
     end else
-      SuppressibleMsgBox('native-vscode could not be added to PATH.', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
   end;
   if not WizardIsTaskSelected('prettier') then
     exit;
@@ -123,16 +156,17 @@ begin
   Parameters := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\prepare-runtime.ps1') +
     '" -RuntimeRoot "' + ExpandConstant('{app}') + '" -DataRoot "' + GetDataRoot('') + '"';
   if (not Exec('powershell.exe', Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
-    SuppressibleMsgBox('The pinned Prettier extension could not be prepared. native-vscode still runs without it.', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox(CustomMessage('PrettierError'), mbInformation, MB_OK, IDOK);
 end;
 
 // Removes one registration this installation owns, identified by its marker.
 // A marker cannot make a later retry possible (the uninstaller deletes the
 // executable afterwards), so a failure is reported to the user instead.
-procedure UnregisterOwned(Flag, Marker, Description: String);
+procedure UnregisterOwned(Flag, Marker, DescriptionKey: String);
 var
   Attempt, ResultCode: Integer;
   Removed: Boolean;
+  ErrorText: String;
 begin
   if not FileExists(ExpandConstant('{app}\' + Marker)) then
     exit;
@@ -147,17 +181,26 @@ begin
   end;
   if Removed then
     DeleteFile(ExpandConstant('{app}\' + Marker))
-  else
-    SuppressibleMsgBox('The ' + Description + ' added by this installation could not be removed. ' +
-      'Remove it manually if it is still present.', mbError, MB_OK, IDOK);
+  else begin
+    ErrorText := CustomMessage('UnregisterError');
+    StringChange(ErrorText, '[description]', CustomMessage(DescriptionKey));
+    SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep <> usUninstall then
-    exit;
-  // Only remove what this installation added: the markers are written only
-  // when the install actually created the registration.
-  UnregisterOwned('--unregister-shell', '.shell-registered', 'Explorer context menu');
-  UnregisterOwned('--unregister-path', '.path-registered', 'PATH entry');
+  if CurUninstallStep = usUninstall then begin
+    // Only remove what this installation added: the markers are written only
+    // when the install actually created the registration.
+    UnregisterOwned('--unregister-shell', '.shell-registered', 'DescriptionShellContext');
+    UnregisterOwned('--unregister-path', '.path-registered', 'DescriptionPath');
+  end else if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then begin
+    if DirExists(ExpandConstant('{app}\.srv-data')) and
+       (MsgBox(CustomMessage('UninstallDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then begin
+      if not DelTree(ExpandConstant('{app}\.srv-data'), True, True, True) then
+        SuppressibleMsgBox(CustomMessage('UninstallDataError'), mbError, MB_OK, IDOK);
+      RemoveDir(ExpandConstant('{app}'));
+    end;
+  end;
 end;

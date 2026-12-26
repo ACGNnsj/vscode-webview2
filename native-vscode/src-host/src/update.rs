@@ -401,6 +401,7 @@ pub struct ApplyPlan {
     pub staging_dir: PathBuf,
     pub backup_dir: PathBuf,
     pub state_dir: PathBuf,
+    #[serde(default)]
     pub target_version: String,
     pub managed_entries: Vec<String>,
     pub relaunch_args: Vec<String>,
@@ -578,6 +579,9 @@ pub fn apply_update(plan_path: &Path) -> Result<(), String> {
     // A failed attempt keeps the plan and the pending record so the user can
     // retry after the relaunched build reports the error.
     if result.is_ok() {
+        // Best effort: portable copies have no HKCU uninstall key, and a
+        // metadata failure must never undo a successful swap.
+        let _ = crate::uninstall_metadata::sync(&plan.install_root, &plan.target_version);
         let _ = fs::remove_file(pending_path(&plan.state_dir));
         let _ = fs::remove_dir_all(&plan.staging_dir);
         let _ = fs::remove_dir_all(&plan.backup_dir);
@@ -758,6 +762,24 @@ mod tests {
         assert!(parse(CURRENT).expect("answer").is_none());
         assert!(parse("not json").is_err());
         assert!(parse("{}").is_err());
+    }
+
+    #[test]
+    fn apply_plan_deserializes_with_and_without_target_version() {
+        let base = serde_json::json!({
+            "install_root": r"C:\Apps\native-vscode",
+            "staging_dir": r"C:\Apps\native-vscode\.update-tmp\staging",
+            "backup_dir": r"C:\Apps\native-vscode\.update-tmp\backup",
+            "state_dir": r"C:\Apps\native-vscode\.srv-data",
+            "managed_entries": ["native-vscode.exe"],
+            "relaunch_args": [],
+        });
+        let old: ApplyPlan = serde_json::from_value(base.clone()).expect("old plan");
+        assert_eq!(old.target_version, "");
+        let mut current = base;
+        current["target_version"] = serde_json::json!("0.4.3");
+        let plan: ApplyPlan = serde_json::from_value(current).expect("current plan");
+        assert_eq!(plan.target_version, "0.4.3");
     }
 
     #[test]

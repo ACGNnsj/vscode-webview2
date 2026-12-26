@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `native-vscode.exe` now embeds a multi-size application icon and `VERSIONINFO` metadata (`ProductName`, `FileDescription`, `CompanyName`, `FileVersion`/`ProductVersion` from the crate version) via `build.rs` and `winresource`. The per-user installer uses the same icon for `setup.exe`, the uninstall entry, and the Add/Remove Programs display.
+- The installer ships a bilingual English / Simplified Chinese wizard (bundled official `ChineseSimplified.isl`, so CI does not depend on Chocolatey language packs), enables Explorer context menu and user PATH registration by default, and offers to delete `.srv-data` on interactive uninstall while leaving it untouched on silent uninstall.
+- After a successful in-place self-update of an installed copy, the host syncs `DisplayVersion` and `InstallDate` in the HKCU Inno Setup uninstall key (only when `InstallLocation` matches the updated install root; portable copies and mismatched installs are left untouched).
+
 ## [0.4.2] - 2026-12-26
 
 ### Added
