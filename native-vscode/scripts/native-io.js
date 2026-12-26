@@ -139,6 +139,12 @@
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.checkForUpdate', () => {
         channel.postMessage(message('update-check'));
       }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openHostLog', () => {
+        channel.postMessage(message('open-host-log'));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openLogsFolder', () => {
+        channel.postMessage(message('open-logs-folder'));
+      }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.revealFileInOS', reveal));
       // Open Folder in WSL: the host owns wsl.exe, so it lists the distros and
       // opens the window; this side only asks the questions.
@@ -267,7 +273,8 @@
               matches(data, 'update-check') || matches(data, 'update-apply') ||
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
-              matches(data, 'ssh-list') || matches(data, 'open-ssh')) parent.postMessage(data, origin);
+              matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
+              matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
         };
       }
     };
@@ -521,6 +528,16 @@
     catch { /* Revealing is best effort. */ }
   };
 
+  globalThis.__nativeOpenHostLog = () => {
+    try { webview.postMessage(JSON.stringify(message('native-io-open-host-log'))); }
+    catch { /* Best effort. */ }
+  };
+
+  globalThis.__nativeOpenLogsFolder = () => {
+    try { webview.postMessage(JSON.stringify(message('native-io-open-logs-folder'))); }
+    catch { /* Best effort. */ }
+  };
+
   nativeDialog('__nativeOpenFolder', options => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     const fields = typeof options === 'object' && options
@@ -699,6 +716,8 @@
     if (matches(data, 'update-check')) return () => globalThis.__nativeUpdateCheck?.();
     if (matches(data, 'update-apply')) return () => globalThis.__nativeUpdateApply?.();
     if (matches(data, 'reveal')) return () => globalThis.__nativeReveal(data.path);
+    if (matches(data, 'open-host-log')) return () => globalThis.__nativeOpenHostLog?.();
+    if (matches(data, 'open-logs-folder')) return () => globalThis.__nativeOpenLogsFolder?.();
     if (matches(data, 'roots')) return () => applyRoots(data.roots);
     if (matches(data, 'wsl-list')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;

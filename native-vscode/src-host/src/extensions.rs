@@ -37,6 +37,12 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         }, {
             "command": "native-vscode.openSshFolder",
             "title": "Open Folder in SSH"
+        }, {
+            "command": "native-vscode.openHostLog",
+            "title": "Open native-vscode Host Log"
+        }, {
+            "command": "native-vscode.openLogsFolder",
+            "title": "Open native-vscode Logs Folder"
         }]),
     );
     contributes.insert(
@@ -678,6 +684,21 @@ mod tests {
         assert!(commands.iter().any(|command| {
             command["command"] == "native-vscode.openSshFolder"
                 && command["title"] == "Open Folder in SSH"
+        }));
+    }
+
+    #[test]
+    fn manifest_contributes_host_log_commands() {
+        let mut manifest = json!({});
+        native_reveal_contribution(&mut manifest);
+        let commands = manifest["contributes"]["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.openHostLog"
+                && command["title"] == "Open native-vscode Host Log"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.openLogsFolder"
+                && command["title"] == "Open native-vscode Logs Folder"
         }));
     }
 }

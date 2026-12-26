@@ -101,6 +101,13 @@ pub fn init(data_root: &Path) {
     let _ = LOGGER.set(Mutex::new(HostLogger::open(&dir, MAX_BYTES)));
 }
 
+/// Returns the active `host.log` path once [`init`] has run.
+pub fn log_path() -> Option<PathBuf> {
+    LOGGER
+        .get()
+        .map(|logger| logger.lock().unwrap_or_else(|e| e.into_inner()).path.clone())
+}
+
 pub fn write(level: &str, message: &str) {
     // Never panic on a closed/broken stderr pipe (e.g. the installed panic
     // hook firing while stderr is unavailable); the persistent log still runs.
