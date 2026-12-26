@@ -199,7 +199,10 @@ pub(crate) fn report_startup_error(error: &(dyn std::error::Error + Send + Sync)
         .or_else(|| {
             native_vscode_host::desktop::install_root()
                 .ok()
-                .map(|install| native_vscode_host::data_root::root(&install))
+                // install_root() is the install dir, not vendor: match
+                // main.rs's install.join(".srv-data") rather than passing it
+                // to data_root::root(vendor), which steps one parent up.
+                .map(|install| install.join(".srv-data"))
         });
     if let Some(root) = root {
         native_vscode_host::host_log::append_if_uninitialized(
