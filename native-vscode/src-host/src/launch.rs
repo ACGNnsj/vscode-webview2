@@ -531,10 +531,21 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
     if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let goto = line.map(|line| match col {
-        Some(col) => format!("{decoded}:{line}:{col}"),
-        None => format!("{decoded}:{line}"),
-    });
+    let goto = match line {
+        Some(line) => {
+            let formatted = match col {
+                Some(col) => format!("{decoded}:{line}:{col}"),
+                None => format!("{decoded}:{line}"),
+            };
+            // Reject encoded `:<digits>` filenames whose decoded goto string
+            // would be re-split at a different boundary by `parse_line_col`.
+            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
+                return None;
+            }
+            Some(formatted)
+        }
+        None => None,
+    };
     Some((PathBuf::from(decoded), goto))
 }
 
@@ -1189,9 +1200,17 @@ mod tests {
         assert!(vscode_url_request(&format!("vscode://file/D:/{}", "a".repeat(2100))).is_none());
     }
 
+    fn parse_open(args: &[&str]) -> Result<OpenRequest, String> {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        match parse_args(&raw)? {
+            LaunchArgs::Open(req) => Ok(*req),
+            LaunchArgs::Help => Err("unexpected help".into()),
+        }
+    }
+
     #[test]
     fn parses_vscode_remote_urls_for_wsl_and_ssh() {
-        let wsl = parse(&["vscode://vscode-remote/wsl+Ubuntu/home/me/app"]).unwrap();
+        let wsl = parse_open(&["vscode://vscode-remote/wsl+Ubuntu/home/me/app"]).unwrap();
         assert_eq!(
             wsl.remote,
             Some(RemoteTarget::Wsl {
@@ -1203,7 +1222,7 @@ mod tests {
         assert!(wsl.goto.is_none());
 
         let encoded_url = "VSCODE://VSCODE-REMOTE/wsl%2BUbuntu/home/me/my%20app?windowId=_blank";
-        let encoded = parse(&[encoded_url]).unwrap();
+        let encoded = parse_open(&[encoded_url]).unwrap();
         assert_eq!(
             encoded.remote,
             Some(RemoteTarget::Wsl {
@@ -1213,7 +1232,7 @@ mod tests {
         assert_eq!(encoded.folders, vec![PathBuf::from("/home/me/my app")]);
 
         let ws_url = "vscode://vscode-remote/ssh-remote+prod/srv/app/app.code-workspace";
-        let ws = parse(&[ws_url]).unwrap();
+        let ws = parse_open(&[ws_url]).unwrap();
         assert_eq!(
             ws.remote,
             Some(RemoteTarget::Ssh {
@@ -1227,7 +1246,7 @@ mod tests {
         assert!(ws.folders.is_empty());
 
         let goto_url = "vscode://vscode-remote/ssh-remote%2Bprod/srv/app/src/main.rs:42:7";
-        let goto = parse(&[goto_url]).unwrap();
+        let goto = parse_open(&[goto_url]).unwrap();
         assert_eq!(
             goto.remote,
             Some(RemoteTarget::Ssh {
@@ -1252,22 +1271,23 @@ mod tests {
             "vscode://vscode-remote/wsl+bad..distro/home/me",
             "vscode://vscode-remote/ssh-remote+-oProxyCommand/home/me",
             "vscode://vscode-remote/wsl+Ubuntu/home/me/a b.rs",
+            "vscode://vscode-remote/wsl+Ubuntu/srv/x%3A5:10",
         ] {
             assert!(vscode_remote_url_request(bad).is_none(), "{bad}");
-            assert!(parse(&[bad]).is_err(), "{bad}");
+            assert!(parse_open(&[bad]).is_err(), "{bad}");
         }
         let dup_remote = [
             "--remote",
             "wsl+Ubuntu",
             "vscode://vscode-remote/wsl+Ubuntu/home/me/app",
         ];
-        assert!(parse(&dup_remote).is_err());
+        assert!(parse_open(&dup_remote).is_err());
         let dup_goto = [
             "--goto",
             "/home/me/a.rs:1",
             "vscode://vscode-remote/wsl+Ubuntu/home/me/b.rs:2",
         ];
-        assert!(parse(&dup_goto).is_err());
+        assert!(parse_open(&dup_goto).is_err());
     }
     #[test]
     fn remote_uri_encodes_reserved_filename_characters() {
