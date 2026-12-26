@@ -294,6 +294,106 @@ impl NativeIo {
         Ok(())
     }
 
+    /// Opens the host's own `host.log` file in the OS default viewer. The path
+    /// comes strictly from `host_log::log_path()` rather than webview input.
+    pub(super) fn open_host_log() -> io::Result<()> {
+        let path = crate::host_log::log_path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host log not initialized"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if !path.is_file() {
+            OpenOptions::new().create(true).append(true).open(&path)?;
+        }
+        let shown = explorer_path(&path);
+        let mut target: Vec<u16> = shown.as_os_str().encode_wide().collect();
+        target.push(0);
+        // SAFETY: `target` is NUL-terminated and outlives the ShellExecuteW call.
+        let code = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(target.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        // SE_ERR_NOASSOC (31): fresh Windows installs often have no default
+        // handler for `.log`, so fall back to Notepad.
+        if code.0 as isize == 31 {
+            let mut quoted: Vec<u16> = vec!['"' as u16];
+            quoted.extend(shown.as_os_str().encode_wide());
+            quoted.push('"' as u16);
+            quoted.push(0);
+            // SAFETY: `quoted` is NUL-terminated and outlives the call.
+            let fallback = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("notepad.exe"),
+                    PCWSTR(quoted.as_ptr()),
+                    None,
+                    SW_SHOWNORMAL,
+                )
+            };
+            if fallback.0 as isize <= 32 {
+                return Err(io::Error::other(format!(
+                    "notepad.exe failed with {fallback:?}"
+                )));
+            }
+            return Ok(());
+        }
+        if code.0 as isize <= 32 {
+            return Err(io::Error::other(format!(
+                "ShellExecuteW failed with {code:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Opens the host logs directory in Explorer, selecting `host.log` when it
+    /// exists so `host.log`, `host.log.1` and `ext-host.log` are immediately visible.
+    pub(super) fn open_logs_folder() -> io::Result<()> {
+        let log = crate::host_log::log_path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host log not initialized"))?;
+        let dir = log
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host log has no parent"))?;
+        std::fs::create_dir_all(dir)?;
+        let mut argument: Vec<u16> = if log.is_file() {
+            let shown = explorer_path(&log);
+            let mut arg: Vec<u16> = "/select,\"".encode_utf16().collect();
+            arg.extend(shown.as_os_str().encode_wide());
+            arg.push('"' as u16);
+            arg
+        } else {
+            let shown = explorer_path(dir);
+            let mut arg: Vec<u16> = vec!['"' as u16];
+            arg.extend(shown.as_os_str().encode_wide());
+            arg.push('"' as u16);
+            arg
+        };
+        argument.push(0);
+        // SAFETY: `argument` is NUL-terminated and outlives the ShellExecuteW call.
+        let code = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("explorer.exe"),
+                PCWSTR(argument.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if code.0 as isize <= 32 {
+            return Err(io::Error::other(format!(
+                "explorer.exe failed with {code:?}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn drop_path(
         &self,
         path: &Path,

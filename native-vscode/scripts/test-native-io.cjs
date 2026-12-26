@@ -39,7 +39,7 @@ async function main() {
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [], rootUpdates = [], rootListeners = [];
   const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
-  const saveCalls = [], saveResults = [], revealed = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
+  const saveCalls = [], saveResults = [], revealed = [], hostLogActions = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -58,6 +58,7 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
+      if (data.kind === 'native-io-open-host-log' || data.kind === 'native-io-open-logs-folder') { hostLogActions.push(data.kind); return; }
       if (data.kind === 'native-io-wait-done') { waitDone.push(data.id); return; }
       if (data.kind === 'native-io-roots') {
         rootUpdates.push(data.roots);
@@ -437,6 +438,15 @@ async function main() {
   revealCommand[1]();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(revealed, [external.path, activeEditor.path]);
+  // Host log commands: both forward a parameterless message to the host.
+  const openHostLog = registered.findLast(([name]) => name === 'native-vscode.openHostLog');
+  const openLogsFolder = registered.findLast(([name]) => name === 'native-vscode.openLogsFolder');
+  assert(openHostLog, 'Open Host Log command must be registered');
+  assert(openLogsFolder, 'Open Logs Folder command must be registered');
+  openHostLog[1]();
+  openLogsFolder[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(hostLogActions, ['native-io-open-host-log', 'native-io-open-logs-folder']);
   // Open Folder in WSL: distro list from the host, then the chosen folder is
   // sent back as an open request.
   const openWsl = registered.findLast(([name]) => name === 'native-vscode.openWslFolder');

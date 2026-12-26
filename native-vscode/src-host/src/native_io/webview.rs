@@ -165,6 +165,18 @@ impl NativeIo {
                 Self::update_message(callbacks.update_request, &kind)
             }
             "native-io-reveal" => Self::reveal_message(state, data),
+            "native-io-open-host-log" => {
+                if let Err(error) = Self::open_host_log() {
+                    crate::host_log!("WARN", "open host log: {error}");
+                }
+                Ok(())
+            }
+            "native-io-open-logs-folder" => {
+                if let Err(error) = Self::open_logs_folder() {
+                    crate::host_log!("WARN", "open logs folder: {error}");
+                }
+                Ok(())
+            }
             "native-io-drop" => Self::drop_message(state, sender, args),
             "native-io-drop-uri" => Self::drop_uri_message(state, sender, data),
             "native-io-read-next" => Self::read_next_message(session_events, data),
