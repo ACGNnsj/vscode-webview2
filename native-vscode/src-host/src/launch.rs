@@ -1268,7 +1268,7 @@ mod tests {
             "vscode://vscode-remote/wsl+Ubuntu",
             "vscode://vscode-remote/wsl+Ubuntu/",
             "vscode://vscode-remote/dev-container+abc/workspace",
-            "vscode://vscode-remote/wsl+bad..distro/home/me",
+            "vscode://vscode-remote/wsl+bad$distro/home/me",
             "vscode://vscode-remote/ssh-remote+-oProxyCommand/home/me",
             "vscode://vscode-remote/wsl+Ubuntu/home/me/a b.rs",
             "vscode://vscode-remote/wsl+Ubuntu/srv/x%3A5:10",
