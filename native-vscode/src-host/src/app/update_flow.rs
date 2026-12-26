@@ -313,6 +313,16 @@ pub(crate) fn apply_update_request(
         return Err("--apply-update needs a plan path".into());
     };
     let plan = PathBuf::from(plan);
+    // The updater copy runs before main() initializes host_log. state_dir is
+    // `<data_root>/rust-host`, so its parent is the data root that writes to
+    // `<data_root>/logs/host.log` just like the main host.
+    if let Ok(body) = std::fs::read_to_string(&plan) {
+        if let Ok(staged) = serde_json::from_str::<native_vscode_host::update::ApplyPlan>(&body) {
+            if let Some(data_root) = staged.state_dir.parent() {
+                native_vscode_host::host_log::init(data_root);
+            }
+        }
+    }
     native_vscode_host::update::apply_update(&plan)?;
     Ok(true)
 }

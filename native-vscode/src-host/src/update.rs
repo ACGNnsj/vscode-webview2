@@ -581,7 +581,11 @@ pub fn apply_update(plan_path: &Path) -> Result<(), String> {
     if result.is_ok() {
         // Best effort: portable copies have no HKCU uninstall key, and a
         // metadata failure must never undo a successful swap.
-        let _ = crate::uninstall_metadata::sync(&plan.install_root, &plan.target_version);
+        if let Err(error) =
+            crate::uninstall_metadata::sync(&plan.install_root, &plan.target_version)
+        {
+            crate::host_log!("WARN", "sync uninstall metadata failed: {error}");
+        }
         let _ = fs::remove_file(pending_path(&plan.state_dir));
         let _ = fs::remove_dir_all(&plan.staging_dir);
         let _ = fs::remove_dir_all(&plan.backup_dir);
