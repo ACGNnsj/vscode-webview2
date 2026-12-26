@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added `vscode://vscode-remote/` protocol URI support (`wsl+<distro>` and `ssh-remote+<host>`, including percent-encoded authorities, `.code-workspace` targets, `:line[:col]` goto links, and `?query` stripping) in `launch.rs`.
+
 - Added Scoop bucket manifest (`bucket/native-vscode.json` with `.srv-data` persistence and `release-manifest.json` autoupdate), Scoop/WinGet manifest helper scripts (`update-scoop-manifest.cjs`, `generate-winget-manifest.cjs`), and Scoop install detection in `update::can_self_update` so in-app self-update defers to `scoop update`.
 
 - `native-vscode.exe` now embeds a multi-size application icon and `VERSIONINFO` metadata (`ProductName`, `FileDescription`, `CompanyName`, `FileVersion`/`ProductVersion` from the crate version) via `build.rs` and `winresource`. The per-user installer uses the same icon for `setup.exe`, the uninstall entry, and the Add/Remove Programs display.
