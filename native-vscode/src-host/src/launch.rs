@@ -112,6 +112,19 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         }
         i += 1;
     }
+    // Establish remote mode from any `vscode://vscode-remote/` link before
+    // classifying plain positional paths, so `/srv/app vscode://vscode-remote/...`
+    // behaves identically in either argument order.
+    for arg in &positionals {
+        let text = arg.to_string_lossy();
+        if text
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("vscode://"))
+            && is_vscode_remote_url(&text)
+        {
+            parse_vscode_url(&text, &mut req)?;
+        }
+    }
     // One ordered pass keeps the payload's file order identical to the line.
     for arg in &positionals {
         let text = arg.to_string_lossy();
@@ -122,7 +135,9 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             .get(..9)
             .is_some_and(|p| p.eq_ignore_ascii_case("vscode://"))
         {
-            parse_vscode_url(&text, &mut req)?;
+            if !is_vscode_remote_url(&text) {
+                parse_vscode_url(&text, &mut req)?;
+            }
         } else {
             classify_path(&mut req, arg)?;
         }
@@ -588,10 +603,21 @@ pub fn vscode_remote_url_request(spec: &str) -> Option<VscodeRemoteRequest> {
     let (raw_path, line, col) = parse_line_col(raw_path_with_loc)?;
     let decoded = percent_decode(&raw_path)?;
     crate::wsl::validate_linux_path(&decoded).ok()?;
-    let goto = line.map(|line| match col {
-        Some(col) => format!("{decoded}:{line}:{col}"),
-        None => format!("{decoded}:{line}"),
-    });
+    let goto = match line {
+        Some(line) => {
+            let formatted = match col {
+                Some(col) => format!("{decoded}:{line}:{col}"),
+                None => format!("{decoded}:{line}"),
+            };
+            // Reject encoded `:<digits>` filenames whose decoded goto string
+            // would be re-split at a different boundary by `parse_line_col`.
+            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
+                return None;
+            }
+            Some(formatted)
+        }
+        None => None,
+    };
     Some(VscodeRemoteRequest {
         remote,
         path: PathBuf::from(decoded),
@@ -1259,6 +1285,21 @@ mod tests {
         let payload = launch_payload("ignored", &goto).unwrap();
         assert!(payload.contains("vscode-remote://__native_remote__/srv/app/src/main.rs:42:7"));
         assert!(payload.contains("gotoLineMode"));
+
+        let ordered = parse_open(&[
+            "/srv/project",
+            "vscode://vscode-remote/wsl+Ubuntu/srv/project/a.rs:3",
+        ])
+        .unwrap();
+        assert_eq!(
+            ordered.remote,
+            Some(RemoteTarget::Wsl {
+                distro: "Ubuntu".into(),
+            })
+        );
+        assert_eq!(ordered.folders, vec![PathBuf::from("/srv/project")]);
+        assert_eq!(ordered.goto.as_deref(), Some("/srv/project/a.rs:3"));
+        assert!(ordered.files.is_empty());
     }
 
     #[test]
