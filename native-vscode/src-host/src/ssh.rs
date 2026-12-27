@@ -1633,7 +1633,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_port_and_stop_forward_validate_inputs() {
-        let dir = std::env::temp_dir();
+        let dir = std::path::PathBuf::from("test-unused");
         let mgr = SshManager::new(
             "abc123".to_owned(),
             "http://localhost:8015".to_owned(),

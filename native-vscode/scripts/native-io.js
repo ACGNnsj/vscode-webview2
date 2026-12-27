@@ -209,6 +209,28 @@
       // SSH port forwarding: the page owns sshKey and talks to the host's
       // authenticated /ssh/forwards endpoint on behalf of the extension host.
       const sshForwards = new Map();
+      let sshPortsItem;
+      const refreshSshPortsStatus = list => {
+        if (!Array.isArray(list) || list.length === 0) {
+          sshPortsItem?.hide();
+          return;
+        }
+        if (!sshPortsItem) {
+          sshPortsItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+          sshPortsItem.command = 'native-vscode.manageSshPorts';
+          context.subscriptions.push(sshPortsItem);
+        }
+        sshPortsItem.text = '$(plug) ' + list.length + (list.length === 1 ? ' port' : ' ports');
+        sshPortsItem.tooltip = list
+          .map(entry => 'localhost:' + entry.localPort + ' -> ' + entry.host + ':' + entry.remotePort)
+          .join('\n');
+        sshPortsItem.show();
+      };
+      const syncSshPortsStatus = () => {
+        void requestSshForward('ssh-forward-list').then(answer => {
+          if (answer && !answer.error) refreshSshPortsStatus(answer.forwards);
+        });
+      };
       const requestSshForward = (kind, fields = {}) => new Promise(resolve => {
         const id = crypto.randomUUID();
         const timer = setTimeout(() => {
@@ -254,12 +276,14 @@
         if (!parsed) return;
         const answer = await requestSshForward('ssh-forward-add', parsed);
         if (answer.error) { void vscode.window.showErrorMessage('SSH port forward: ' + answer.error); return; }
+        syncSshPortsStatus();
         await showForwardedActions(answer.host || 'SSH', answer.localPort, answer.remotePort);
       }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.manageSshPorts', async () => {
         const answer = await requestSshForward('ssh-forward-list');
         if (answer.error) { void vscode.window.showErrorMessage('SSH port forward: ' + answer.error); return; }
         const list = Array.isArray(answer.forwards) ? answer.forwards : [];
+        refreshSshPortsStatus(list);
         if (list.length === 0) {
           const action = await vscode.window.showInformationMessage('No active SSH port forwards.', 'Forward Port...');
           if (action === 'Forward Port...') {
@@ -303,8 +327,10 @@
           } else {
             void vscode.window.showInformationMessage('SSH port ' + chosen.entry.remotePort + ' was not actively forwarded.');
           }
+          syncSshPortsStatus();
         }
       }));
+      syncSshPortsStatus();
       channel.onmessage = ({ data }) => {
         if (matches(data, 'ssh-forward-result')) {
           sshForwards.get(data.id)?.(data);
