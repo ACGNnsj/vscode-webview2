@@ -1,6 +1,8 @@
 #![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/data_root.rs"]
 mod data_root;
+#[path = "../src/docker.rs"]
+mod docker;
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
 #[path = "../src/extensions.rs"]
@@ -58,6 +60,7 @@ async fn upgrades_only_the_workbench_origin() {
                 None,
                 None,
                 None,
+                None,
                 |_| async {},
             )
             .await
@@ -105,6 +108,7 @@ async fn accepts_only_local_worker_asset_hosts() {
                 None,
                 None,
                 Some(&assets),
+                None,
                 None,
                 None,
                 None,
@@ -191,6 +195,7 @@ async fn serves_only_files_inside_the_extension_resource_root() {
                 None,
                 Some(&root_for_server),
                 Some(&gallery()),
+                None,
                 None,
                 None,
                 None,
@@ -397,6 +402,7 @@ async fn serves_local_gallery() {
                 None,
                 None,
                 None,
+                None,
                 |_| async {},
             )
             .await
@@ -527,6 +533,7 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 None,
                 Some(&assets),
                 Some("native script"),
+                None,
                 None,
                 None,
                 |_| async {},
@@ -800,7 +807,7 @@ async fn ssh_page_requires_a_valid_ssh_key() {
             manager.key()
         ),
     ] {
-        match workbench_http::remote_override(None, Some(&manager), Some(&query)).await {
+        match workbench_http::remote_override(None, Some(&manager), None, Some(&query)).await {
             Err(workbench_http::WslPageError::Refused) => {}
             other => panic!("expected a refusal for {query}: {other:?}"),
         }

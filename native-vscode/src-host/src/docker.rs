@@ -10,10 +10,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        atomic::{AtomicU16, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::AtomicU16, Arc, Mutex},
     time::Duration,
 };
 
