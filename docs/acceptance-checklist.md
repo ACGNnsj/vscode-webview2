@@ -40,7 +40,7 @@
 - [ ] 多根:用 `.code-workspace` 启动,手工确认每个根都出现在 Explorer,且各根内的文件能打开、修改并保存
 - [ ] 外部修改同步:`watch`(在窗口外改磁盘文件,编辑器跟随)
 - [ ] 大文件:`large`(50 MB 经 SharedBuffer 读入,字节数与磁盘一致)
-- [ ] `format`(装 Prettier 时)、`task`、`terminal`、`preview`、`reload`、`window`
+- [ ] `format`(装 Prettier 时)、`task`、`terminal`、`preview`、`reload`、`window`、`debug`(F9 断点、F5 Node.js 命中并显示变量与调用栈)
 - [ ] `notebook`(可选:需 `VSCODE_NOTEBOOK_PYTHON` 与已装 Python/Jupyter 扩展)
 
 ## 4. 扩展
