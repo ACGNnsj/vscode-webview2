@@ -51,7 +51,7 @@ async function main() {
       const value = relative === 'vendor/vscode-web/package.json'
         ? JSON.stringify({ version: build.VERSION })
         : relative === 'vendor/vscode-server/product.json'
-          ? JSON.stringify({ version: build.VERSION, commit: build.COMMIT })
+          ? JSON.stringify({ version: build.VERSION, commit: build.COMMIT, extensionsGallery: build.OPEN_VSX_GALLERY })
           : relative === 'runtime-manifest.json'
             ? JSON.stringify({ upstream: { version: build.VERSION, commit: build.COMMIT }, prettier: { sha256: 'a'.repeat(64) } })
             : '';
@@ -103,6 +103,25 @@ async function main() {
     assert.equal(await fs.readFile(path.join(extracted, 'node.exe'), 'utf8'), 'fresh-node');
     assert.equal(await fs.readFile(path.join(extracted, 'lib/npm.js'), 'utf8'), 'fresh-npm');
     assert.equal(await fs.stat(path.join(nodeDestination, 'stale.txt')).catch(() => false), false);
+    const productFixture = path.join(root, 'product-open-vsx.json');
+    await fs.writeFile(productFixture, JSON.stringify({ version: build.VERSION, commit: build.COMMIT }));
+    const configured = await build.configureOpenVsxGallery(productFixture);
+    assert.deepEqual(configured.extensionsGallery, build.OPEN_VSX_GALLERY);
+    assert.deepEqual(configured.linkProtectionTrustedDomains, [build.OPEN_VSX_TRUSTED_DOMAIN]);
+    // Idempotent and preserves an explicit custom gallery.
+    // Re-running on an already-configured file must not duplicate the trusted domain.
+    const idempotent = await build.configureOpenVsxGallery(productFixture);
+    assert.deepEqual(idempotent.linkProtectionTrustedDomains, [build.OPEN_VSX_TRUSTED_DOMAIN]);
+    // An explicit custom gallery stays untouched without injecting Open VSX trust.
+    const customFixture = path.join(root, 'product-custom.json');
+    await fs.writeFile(customFixture, JSON.stringify({
+      extensionsGallery: { serviceUrl: 'https://registry.example/gallery' },
+      linkProtectionTrustedDomains: ['https://example.com'],
+    }));
+    const preserved = await build.configureOpenVsxGallery(customFixture);
+    assert.equal(preserved.extensionsGallery.serviceUrl, 'https://registry.example/gallery');
+    assert.deepEqual(preserved.linkProtectionTrustedDomains, ['https://example.com']);
+
     console.log('PASS build-native layout, node pin, extraction and rollback checks');
   } finally {
     await fs.rm(root, { recursive: true, force: true });

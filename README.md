@@ -6,7 +6,7 @@
 
 - 原生窗口:无边框、可拖动、最大化/还原、四边缩放,并记住窗口大小与位置。
 - 原生文件通道:工作区读写直接走 Rust;超过 64 KiB 的读取使用只读 SharedBuffer,单文件上限 64 MiB。
-- 官方扩展宿主:运行官方 Node Extension Host,支持扩展安装/卸载/版本切换、profile 和本地扩展市场。
+- 官方扩展宿主:运行官方 Node Extension Host,默认接入 Open VSX Registry 扩展市场(也支持本地离线 `.prepare/` 目录与 `.vsix` 安装),支持扩展安装/卸载/版本切换和 profile。
 - 集成终端:官方 pty 宿主,经原生通道转发。
 - 工作区监听:磁盘改动实时同步;`fileChange` 事件按窗口 session 隔离。
 - 多窗口:单实例交接,最多 16 个窗口;`vscode://` 链接交给已运行实例,已有其他 `vscode://` 注册时不覆盖。

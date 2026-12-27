@@ -32,7 +32,7 @@ fn rewrites_only_workbench_configuration() {
     let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
     assert_eq!(
         settings["productConfiguration"]["extensionsGallery"],
-        serde_json::json!({"serviceUrl":"http://localhost:8015/gallery","resourceUrlTemplate":"https://registry.example/{path}"})
+        serde_json::json!({"serviceUrl":"https://registry.example/gallery","resourceUrlTemplate":"https://registry.example/{path}"})
     );
     assert_eq!(
         settings["productConfiguration"]["extensionEnabledApiProposals"]["ms-toolsai.jupyter"],
@@ -235,4 +235,42 @@ fn a_remote_workspace_override_owns_the_remote_connection() {
         "/home/me/app.code-workspace"
     );
     assert!(config.get("folderUri").is_none());
+}
+
+#[test]
+fn defaults_missing_extensions_gallery_to_open_vsx() {
+    let html = r#"<div id="vscode-workbench-web-configuration" data-settings="{&quot;productConfiguration&quot;:{}}"></div>"#;
+    let product = serde_json::json!({"version": "1.151.1"});
+    let configured = workbench_html::rewrite_with_product(
+        html,
+        "localhost:8012",
+        "localhost:8015",
+        Some(&product),
+    )
+    .unwrap();
+    let raw = configured
+        .split("data-settings=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    let settings: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let gallery = &settings["productConfiguration"]["extensionsGallery"];
+    assert_eq!(gallery["serviceUrl"], workbench_html::OPEN_VSX_SERVICE_URL);
+    assert_eq!(gallery["itemUrl"], workbench_html::OPEN_VSX_ITEM_URL);
+    assert_eq!(
+        gallery["resourceUrlTemplate"],
+        workbench_html::OPEN_VSX_RESOURCE_URL_TEMPLATE
+    );
+    assert_eq!(
+        gallery["extensionUrlTemplate"],
+        workbench_html::OPEN_VSX_EXTENSION_URL_TEMPLATE
+    );
+    assert_eq!(
+        settings["productConfiguration"]["linkProtectionTrustedDomains"],
+        serde_json::json!([workbench_html::OPEN_VSX_TRUSTED_DOMAIN])
+    );
 }
