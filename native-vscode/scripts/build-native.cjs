@@ -25,6 +25,15 @@ const NODE = {
 // win-x64/node.exe, as pinned by upstream build/checksums/nodejs.txt.
 const NODE_EXE_SHA256 = '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6';
 const SERVER_FOLDER = 'vscode-reh-win32-x64';
+// Open VSX Registry implements the VS Code gallery API so self-built OSS
+// servers and the Web Workbench can search and install extensions online.
+const OPEN_VSX_GALLERY = {
+  serviceUrl: 'https://open-vsx.org/vscode/gallery',
+  itemUrl: 'https://open-vsx.org/vscode/item',
+  resourceUrlTemplate: 'https://open-vsx.org/vscode/unpkg/{publisher}/{name}/{version}/{path}',
+  extensionUrlTemplate: 'https://open-vsx.org/vscode/gallery/{publisher}/{name}/latest',
+};
+const OPEN_VSX_TRUSTED_DOMAIN = 'https://open-vsx.org';
 const WEB_FOLDER = 'vscode-web';
 // Dependency installs skip lifecycle scripts; compile only the native modules the
 // packaged server ships. Upstream's remote dev dependencies are not copied into it.
@@ -101,6 +110,11 @@ async function assertLayout(root) {
   assert.equal(web.version, VERSION);
   assert.equal(server.version, VERSION);
   assert.equal(server.commit, COMMIT);
+  assert.equal(
+    server.extensionsGallery && server.extensionsGallery.serviceUrl,
+    OPEN_VSX_GALLERY.serviceUrl,
+    'server product.json extensionsGallery.serviceUrl'
+  );
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'runtime-manifest.json'), 'utf8'));
   assert.equal(manifest.upstream.version, VERSION, 'runtime manifest upstream version');
   assert.equal(manifest.upstream.commit, COMMIT, 'runtime manifest upstream commit');
@@ -252,6 +266,27 @@ async function copy(source, destination) {
   await fs.cp(source, destination, { recursive: true });
 }
 
+async function configureOpenVsxGallery(productPath) {
+  const product = JSON.parse(await fs.readFile(productPath, 'utf8'));
+  const existing = product.extensionsGallery;
+  if (!existing || typeof existing !== 'object' || typeof existing.serviceUrl !== 'string' || !existing.serviceUrl.trim()) {
+    product.extensionsGallery = { ...OPEN_VSX_GALLERY };
+  }
+  const serviceUrl = String(product.extensionsGallery.serviceUrl || '');
+  const usesOpenVsx = serviceUrl === OPEN_VSX_TRUSTED_DOMAIN || serviceUrl.startsWith(OPEN_VSX_TRUSTED_DOMAIN + '/');
+  if (usesOpenVsx) {
+    const domains = Array.isArray(product.linkProtectionTrustedDomains)
+      ? product.linkProtectionTrustedDomains.filter(item => typeof item === 'string' && item.length > 0)
+      : [];
+    if (!domains.includes(OPEN_VSX_TRUSTED_DOMAIN)) {
+      domains.push(OPEN_VSX_TRUSTED_DOMAIN);
+    }
+    product.linkProtectionTrustedDomains = domains;
+  }
+  await fs.writeFile(productPath, JSON.stringify(product, null, '\t') + '\n');
+  return product;
+}
+
 async function buildNativeModules(buildNode, npxCli, source, work, env) {
   const nativeEnv = {
     ...env,
@@ -340,6 +375,7 @@ async function main() {
   await fs.mkdir(next, { recursive: true });
   await copy(web, path.join(next, 'vendor/vscode-web'));
   await copy(server, path.join(next, 'vendor/vscode-server'));
+  await configureOpenVsxGallery(path.join(next, 'vendor/vscode-server/product.json'));
   // Upstream's server packaging carries no license file, so we add ours to every payload root.
   for (const folder of ['', 'vendor/vscode-web', 'vendor/vscode-server']) {
     await copy(path.join(source, 'LICENSE.txt'), path.join(next, folder, 'LICENSE.txt'));
@@ -369,5 +405,5 @@ async function main() {
   console.log(JSON.stringify({ dist, version: VERSION, commit: COMMIT, referenceCommit: REFERENCE_COMMIT }));
 }
 
-module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, NODE_EXE_SHA256, NATIVE_MODULES, REQUIRED_FILES, sha256File, verifyArchive, assertLayout, assertNodeRuntime, replaceDirectory, extractArchive, fetchSource, buildNativeModules, TAR, main };
+module.exports = { VERSION, COMMIT, REFERENCE_COMMIT, NODE_EXE_SHA256, NATIVE_MODULES, REQUIRED_FILES, OPEN_VSX_GALLERY, OPEN_VSX_TRUSTED_DOMAIN, configureOpenVsxGallery, sha256File, verifyArchive, assertLayout, assertNodeRuntime, replaceDirectory, extractArchive, fetchSource, buildNativeModules, TAR, main };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

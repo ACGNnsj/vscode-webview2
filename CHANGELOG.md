@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `--status` CLI flag to print host version, upstream VS Code version, install kind (`Installer`/`Scoop`/`Portable`/`Development`), install/runtime/data/log paths, and installed extension count.
 - Added extension management CLI flags: `--list-extensions` (with `--show-versions`), `--install-extension <id[@version]|.vsix>` (with `--pre-release`), and `--uninstall-extension <id>`.
 - Added a `debug` mode to `native-vscode/scripts/test-native-workbench.cjs` that verifies `F9` breakpoints and `F5` (Node.js) pauses with scoped variables and a call stack in the bundled Web Workbench, and removed the outdated README limitation claiming breakpoint debugging was unavailable.
+- Configured Open VSX Registry (`https://open-vsx.org/vscode/gallery`) as the default extension marketplace for the Web Workbench, Windows server (`build-native.cjs`), and WSL/SSH Linux servers (`build-linux-server.cjs`), enabling online extension search and `--install-extension` out of the box while keeping `VSCODE_GALLERY_LOCAL=1` and local `.prepare/*.vsix` installs for offline use.
 
 ### Changed
 

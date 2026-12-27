@@ -45,7 +45,7 @@
 
 ## 4. 扩展
 
-- [ ] `VSCODE_EXTENSION_INDEX=<数据根>/extensions/extensions.json node native-vscode/scripts/test-native-extensions.cjs smoke`(只在带扩展市场的产物上跑;自建 OSS 产物用下面的 install/uninstall/vsix 代替)
+- [ ] `VSCODE_EXTENSION_INDEX=<数据根>/extensions/extensions.json node native-vscode/scripts/test-native-extensions.cjs smoke`(联网环境走默认 Open VSX Registry;离线环境可改用下面的 install/uninstall/vsix)
 - [ ] `test-native-extensions.cjs install <id>` / `uninstall <id>` / `version <id> <version>` 与 UI 一致
 - [ ] `test-native-activation.cjs`:Python、C++、Rust、Java、Notebook fixture 的十个扩展全部激活成功
 - [ ] `test-native-vsix.cjs <样本.vsix>`:真实命令面板与文件选择器安装、索引条目、重载后激活标记

@@ -15,7 +15,7 @@ async function fakeDist(root) {
     await fs.writeFile(file, '');
   }
   await fs.writeFile(path.join(root, 'vendor/vscode-web/package.json'), JSON.stringify({ version: build.VERSION }));
-  await fs.writeFile(path.join(root, 'vendor/vscode-server/product.json'), JSON.stringify({ version: build.VERSION, commit: build.COMMIT }));
+  await fs.writeFile(path.join(root, 'vendor/vscode-server/product.json'), JSON.stringify({ version: build.VERSION, commit: build.COMMIT, extensionsGallery: build.OPEN_VSX_GALLERY }));
   await fs.writeFile(path.join(root, 'runtime-manifest.json'), JSON.stringify({
     upstream: { version: build.VERSION, commit: build.COMMIT },
     prettier: { sha256: 'a'.repeat(64) }

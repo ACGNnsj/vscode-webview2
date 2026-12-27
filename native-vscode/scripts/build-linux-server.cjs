@@ -10,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { VERSION, COMMIT, fetchSource } = require('./build-native.cjs');
+const { VERSION, COMMIT, fetchSource, configureOpenVsxGallery } = require('./build-native.cjs');
 
 const PNPM_VERSION = '12.26.0';
 
@@ -112,6 +112,7 @@ async function main(options = {}) {
 
   const server = path.join(work, SERVER_FOLDER);
   fs.accessSync(path.join(server, 'product.json'));
+  await configureOpenVsxGallery(path.join(server, 'product.json'));
   // The OSS product names its launcher code-server-oss; the WSL install path
   // expects bin/code-server.
   const bin = path.join(server, 'bin');

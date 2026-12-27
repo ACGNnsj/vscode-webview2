@@ -14,16 +14,117 @@ pub fn rewrite_with_product(
     rewrite_native(html, upstream, authority, product, None)
 }
 
-/// The local gallery serves this host, so the vendor gallery config
-/// loses any upstream serviceUrl in favor of the loopback router.
-fn gallery_config(product: &serde_json::Value, authority: &str) -> serde_json::Value {
+/// Default Open VSX Registry gallery endpoints used when the vendor product
+/// configuration does not specify an extension gallery.
+pub const OPEN_VSX_SERVICE_URL: &str = "https://open-vsx.org/vscode/gallery";
+pub const OPEN_VSX_ITEM_URL: &str = "https://open-vsx.org/vscode/item";
+pub const OPEN_VSX_RESOURCE_URL_TEMPLATE: &str =
+    "https://open-vsx.org/vscode/unpkg/{publisher}/{name}/{version}/{path}";
+pub const OPEN_VSX_EXTENSION_URL_TEMPLATE: &str =
+    "https://open-vsx.org/vscode/gallery/{publisher}/{name}/latest";
+pub const OPEN_VSX_TRUSTED_DOMAIN: &str = "https://open-vsx.org";
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn default_open_vsx_gallery() -> serde_json::Value {
+    serde_json::json!({
+        "serviceUrl": OPEN_VSX_SERVICE_URL,
+        "itemUrl": OPEN_VSX_ITEM_URL,
+        "resourceUrlTemplate": OPEN_VSX_RESOURCE_URL_TEMPLATE,
+        "extensionUrlTemplate": OPEN_VSX_EXTENSION_URL_TEMPLATE,
+    })
+}
+
+/// Resolve the Workbench `extensionsGallery` configuration.
+///
+/// When `local_only` is true (`VSCODE_GALLERY_LOCAL=1`), the loopback `/gallery`
+/// router serves offline `.prepare/*.vsix` entries. Otherwise a configured
+/// `product["extensionsGallery"]` with a non-empty `serviceUrl` is preserved,
+/// and missing OSS gallery config falls back to Open VSX Registry.
+pub fn gallery_config_with_mode(
+    product: &serde_json::Value,
+    authority: &str,
+    local_only: bool,
+) -> serde_json::Value {
     let mut gallery = product["extensionsGallery"].clone();
-    if gallery.is_object() {
-        gallery["serviceUrl"] = serde_json::json!(format!("http://{authority}/gallery"));
-    } else {
-        gallery = serde_json::json!({ "serviceUrl": format!("http://{authority}/gallery") });
+    if local_only {
+        let local_url = format!("http://{authority}/gallery");
+        if gallery.is_object() {
+            gallery["serviceUrl"] = serde_json::json!(local_url);
+        } else {
+            gallery = serde_json::json!({ "serviceUrl": local_url });
+        }
+        return gallery;
     }
-    gallery
+    let has_service_url = gallery
+        .get("serviceUrl")
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| !value.trim().is_empty());
+    if has_service_url {
+        return gallery;
+    }
+    let mut defaults = default_open_vsx_gallery();
+    if let (Some(target), Some(existing)) = (defaults.as_object_mut(), gallery.as_object()) {
+        for (key, value) in existing {
+            if !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty()) {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    defaults
+}
+
+fn gallery_config(product: &serde_json::Value, authority: &str) -> serde_json::Value {
+    gallery_config_with_mode(product, authority, env_flag_enabled("VSCODE_GALLERY_LOCAL"))
+}
+
+fn is_open_vsx_url(url: &str) -> bool {
+    url == OPEN_VSX_TRUSTED_DOMAIN
+        || url
+            .strip_prefix(OPEN_VSX_TRUSTED_DOMAIN)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn merge_trusted_domains(
+    product_config: &mut serde_json::Value,
+    source: Option<&serde_json::Value>,
+    include_open_vsx: bool,
+) {
+    let mut domains: Vec<String> = product_config
+        .get("linkProtectionTrustedDomains")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut push_unique = |domain: &str| {
+        if !domain.is_empty() && !domains.iter().any(|existing| existing == domain) {
+            domains.push(domain.to_owned());
+        }
+    };
+    if let Some(items) = source.and_then(|value| value.as_array()) {
+        for item in items {
+            if let Some(domain) = item.as_str() {
+                push_unique(domain);
+            }
+        }
+    }
+    if include_open_vsx {
+        push_unique(OPEN_VSX_TRUSTED_DOMAIN);
+    }
+    if !domains.is_empty() {
+        product_config["linkProtectionTrustedDomains"] = serde_json::json!(domains);
+    }
 }
 
 pub fn rewrite_native(
@@ -111,7 +212,17 @@ pub fn configure(
     }
     if let Some(product) = product {
         let product_config = &mut config["productConfiguration"];
-        product_config["extensionsGallery"] = gallery_config(product, authority);
+        let gallery = gallery_config(product, authority);
+        let uses_open_vsx = gallery
+            .get("serviceUrl")
+            .and_then(|value| value.as_str())
+            .is_some_and(is_open_vsx_url);
+        product_config["extensionsGallery"] = gallery;
+        merge_trusted_domains(
+            product_config,
+            product.get("linkProtectionTrustedDomains"),
+            uses_open_vsx,
+        );
         // The About dialog and window titles should name this product, not the
         // upstream OSS build it embeds. Version stays the upstream VS Code one,
         // which extensions use for compatibility.
@@ -250,5 +361,35 @@ mod tests {
         assert_eq!(snippet.matches("</script>").count(), 1);
         assert!(snippet.contains(r"\u003c/script>"));
         assert!(snippet.contains(r"\u003cimg>"));
+    }
+
+    #[test]
+    fn gallery_config_defaults_to_open_vsx_and_supports_local_mode() {
+        let empty = serde_json::json!({});
+        let open_vsx = super::gallery_config_with_mode(&empty, "localhost:8015", false);
+        assert_eq!(open_vsx["serviceUrl"], super::OPEN_VSX_SERVICE_URL);
+        assert_eq!(open_vsx["itemUrl"], super::OPEN_VSX_ITEM_URL);
+        assert_eq!(open_vsx["resourceUrlTemplate"], super::OPEN_VSX_RESOURCE_URL_TEMPLATE);
+        assert_eq!(open_vsx["extensionUrlTemplate"], super::OPEN_VSX_EXTENSION_URL_TEMPLATE);
+
+        let local = super::gallery_config_with_mode(&empty, "localhost:8015", true);
+        assert_eq!(local, serde_json::json!({"serviceUrl": "http://localhost:8015/gallery"}));
+
+        let custom = serde_json::json!({
+            "extensionsGallery": {
+                "serviceUrl": "https://registry.example/gallery",
+                "resourceUrlTemplate": "https://registry.example/{path}"
+            }
+        });
+        let kept = super::gallery_config_with_mode(&custom, "localhost:8015", false);
+        assert_eq!(kept["serviceUrl"], "https://registry.example/gallery");
+        assert_eq!(kept["resourceUrlTemplate"], "https://registry.example/{path}");
+
+        let forced_local = super::gallery_config_with_mode(&custom, "localhost:8015", true);
+        assert_eq!(forced_local["serviceUrl"], "http://localhost:8015/gallery");
+        assert_eq!(forced_local["resourceUrlTemplate"], "https://registry.example/{path}");
+
+        assert!(super::is_open_vsx_url("https://open-vsx.org/vscode/gallery"));
+        assert!(!super::is_open_vsx_url("https://open-vsx.org.evil.example/vscode/gallery"));
     }
 }
