@@ -12,8 +12,8 @@ SSH / WSL 远程窗口会拉起多种子进程:`ssh -L` 隧道、用户端口转
 
 ## 要求
 
-1. **每个子进程都要有归属,并在所有退出路径上清理。** 本机子进程用 `kill_on_drop(true)` 并由会话 / `UserForward` / supervisor 持有;失败分支要先 `start_kill()` 再返回错误。脱离会话的远端 code-server 要记录 pid 文件,并在会话 `Drop`、替换旧会话、`shutdown_all`、以及启动途中失败(隧道或 proxy 起不来)时调用 `stop_remote_server`。恢复后如果换了 token 名或端口,会话和 supervisor 必须共享最新值(例如 `Arc<Mutex<_>>`),否则 `Drop` 停的是旧进程。替换转发时,新的启动成功后才能丢弃旧条目。
-2. **所有等待都要有期限。** `child.wait()`、读 stdout、`drain_stderr` 返回的 drain 句柄,都要放在 `tokio::time::timeout` 里或在超时分支 kill 之后再等;超时分支必须先 kill 子进程再等待它退出。ProxyCommand 的子孙进程可能一直持有 stderr 管道,kill 之后的 drain 也要限时(例如 2 秒)。
+1. **每个子进程都要有归属,并在所有退出路径上清理。** 本机子进程用 `kill_on_drop(true)` 并由会话 / `UserForward` / supervisor 持有;失败分支要先 `start_kill()` 再返回错误。脱离会话的远端 code-server 要记录 pid 文件,并在会话 `Drop`、替换旧会话、`shutdown_all`、以及启动途中失败时调用 `stop_remote_server`。启动途中失败包括 `start_remote_server` 自身失败:`nohup` 一旦执行,远端进程就可能已经存在,之后轮询日志超时、读 stdout 出错、等待 ssh 退出出错,都必须用本次尝试的 token 名清理(在 `start_remote_server` 内部或由调用方清理均可);隧道或 proxy 起不来时同理。恢复路径用新 token 名启动失败时,也要用这个新 token 名清理,因为它还没有发布到会话共享状态,`Drop` 找不到它。恢复后如果换了 token 名或端口,会话和 supervisor 必须共享最新值(例如 `Arc<Mutex<_>>`),否则 `Drop` 停的是旧进程。替换转发时,新的启动成功后才能丢弃旧条目。
+2. **所有等待都要有期限。** `child.wait()`、读 stdout、`drain_stderr` 返回的 drain 句柄,都要放在 `tokio::time::timeout` 里或在超时分支 kill 之后再等;超时分支必须先 kill 子进程再等待它退出。ProxyCommand 的子孙进程可能一直持有 stderr 管道,kill 之后的 drain 也要限时(例如 2 秒),并且超时后要 `abort()` 读取任务:`drain_stderr` 返回的是 `JoinHandle`,按值传给 `timeout` 时,超时只会丢弃句柄,读取任务脱离后继续运行,任务和管道会跨重试一直存活。所以要对 `&mut drain` 限时,并在超时分支调用 `drain.abort()`。
 3. **后台路径必须非交互。** supervisor 重连、端口探测等无人触发的调用,用 `ssh_command`(`BatchMode=yes`);只有用户主动发起的连接和转发才可以用 `ssh_interactive_command`(会弹 askpass 对话框)。
 4. **重连唤醒不能丢,也不能过期。** proxy 失败时先置位 `unreachable`(`AtomicBool`)再 `notify_waiters()`;supervisor 要先创建 `reconnect_now.notified()` 并 `enable()`,再 `swap` 检查 `unreachable`,然后才进入退避 `sleep`。只发通知不置位、或在 `enable()` 之前检查标志,失败就会落在空档里被丢掉,要白等完整退避。恢复成功后要清掉恢复期间积累的标志 / 唤醒,免得立刻拆掉新隧道。
 
@@ -31,12 +31,20 @@ Err(_) => {
 }
 ```
 
+错误:drain 虽有期限,但按值传入 `timeout`,超时后读取任务脱离运行,继续持有 stderr 管道。
+
+```rust
+let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+```
+
 正确:
 
 ```rust
 Err(_) => {
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut drain).await.is_err() {
+        drain.abort();
+    }
     Err(format!("SSH tunnel timed out ..."))
 }
 ```
@@ -48,13 +56,20 @@ let port = start_remote_server(exe, host, commit, arch, &token, &token_name).awa
 let (tunnel, local) = start_tunnel(exe, host, port).await?;
 ```
 
-正确:
+错误:`start_remote_server` 在 `nohup` 之后轮询端口超时、或读 stdout / 等待 ssh 出错时直接返回 `Err`,调用方用 `?` 传出,已经脱离会话的 code-server 同样无人回收。
+
+正确:无论失败发生在 `start_remote_server` 内部还是之后的隧道启动,都用本次尝试的 token 名清理(也可以把清理放进 `start_remote_server` 在 `nohup` 之后的每个错误分支)。
 
 ```rust
-let port = start_remote_server(exe, host, commit, arch, &token, &token_name).await?;
-let (tunnel, local) = match start_tunnel(exe, host, port).await {
+let started = async {
+    let port = start_remote_server(exe, host, commit, arch, &token, &token_name).await?;
+    start_tunnel(exe, host, port).await
+}
+.await;
+let (tunnel, local) = match started {
     Ok(ok) => ok,
     Err(error) => {
+        // start_remote_server 失败时,远端 code-server 也可能已经 detach。
         let _ = stop_remote_server(exe, host, &token_name).await;
         return Err(error);
     }
