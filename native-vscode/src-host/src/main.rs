@@ -740,14 +740,17 @@ mod tests {
             {"identifier":{"id":"ESBENP.prettier-vscode"},"version":"12.3.0"}
         ]"#;
         assert_eq!(
-            app::cli_setup::format_extension_list(raw, false),
+            app::cli_setup::format_extension_list(raw, false).unwrap(),
             vec!["esbenp.prettier-vscode", "ms-python.python"]
         );
         assert_eq!(
-            app::cli_setup::format_extension_list(raw, true),
-            vec!["esbenp.prettier-vscode@12.3.0", "ms-python.python@2026.10.0"]
+            app::cli_setup::format_extension_list(raw, true).unwrap(),
+            vec![
+                "esbenp.prettier-vscode@12.3.0",
+                "ms-python.python@2026.10.0"
+            ]
         );
-        assert!(app::cli_setup::format_extension_list("not json", true).is_empty());
+        assert!(app::cli_setup::format_extension_list("not json", true).is_err());
     }
 
     #[test]

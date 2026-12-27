@@ -79,16 +79,9 @@ impl RemoteTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionAction {
-    List {
-        show_versions: bool,
-    },
-    Install {
-        target: String,
-        pre_release: bool,
-    },
-    Uninstall {
-        id: String,
-    },
+    List { show_versions: bool },
+    Install { target: String, pre_release: bool },
+    Uninstall { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +145,14 @@ fn finish_extension_action(
                     "--show-versions requires --list-extensions\n{USAGE}"
                 ));
             }
+            let is_vsix = target
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("vsix"));
+            if pre_release && is_vsix {
+                return Err(format!(
+                    "--pre-release cannot be combined with a .vsix path\n{USAGE}"
+                ));
+            }
             Ok(Some(LaunchArgs::Extension(ExtensionAction::Install {
                 target,
                 pre_release,
@@ -168,7 +169,9 @@ fn finish_extension_action(
                     "--pre-release requires --install-extension\n{USAGE}"
                 ));
             }
-            Ok(Some(LaunchArgs::Extension(ExtensionAction::Uninstall { id })))
+            Ok(Some(LaunchArgs::Extension(ExtensionAction::Uninstall {
+                id,
+            })))
         }
     }
 }
@@ -1368,6 +1371,12 @@ mod tests {
         assert!(parse_args(&[std::ffi::OsString::from("--show-versions")]).is_err());
         assert!(parse_args(&[std::ffi::OsString::from("--pre-release")]).is_err());
         assert!(parse_args(&[std::ffi::OsString::from("--install-extension")]).is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--install-extension"),
+            std::ffi::OsString::from("sample.vsix"),
+            std::ffi::OsString::from("--pre-release"),
+        ])
+        .is_err());
         assert!(parse_args(&[
             std::ffi::OsString::from("--list-extensions"),
             std::ffi::OsString::from("--new-window"),

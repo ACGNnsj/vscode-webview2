@@ -847,13 +847,14 @@ fn status_report() -> String {
     format_status(&info)
 }
 
-pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Vec<String> {
-    let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(raw)
-    else {
-        return Vec::new();
+pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Result<Vec<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("invalid extensions.json: {error}"))?;
+    let Some(entries) = value.as_array() else {
+        return Err("invalid extensions.json: expected a JSON array".into());
     };
     let mut rows: Vec<(String, String)> = entries
-        .into_iter()
+        .iter()
         .filter_map(|entry| {
             let id = entry
                 .get("identifier")
@@ -873,7 +874,8 @@ pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Vec<Strin
         .collect();
     rows.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
     rows.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .map(|(id, version)| {
             if show_versions && !version.is_empty() {
                 format!("{id}@{version}")
@@ -881,7 +883,7 @@ pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Vec<Strin
                 id
             }
         })
-        .collect()
+        .collect())
 }
 
 fn run_extension_action(
@@ -897,9 +899,22 @@ fn run_extension_action(
     match action {
         ExtensionAction::List { show_versions } => {
             let index = extensions.join("extensions.json");
-            if let Ok(raw) = std::fs::read_to_string(index) {
-                for line in format_extension_list(&raw, show_versions) {
-                    println!("{line}");
+            match std::fs::read_to_string(&index) {
+                Ok(raw) => match format_extension_list(&raw, show_versions) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("list extensions ({}): {error}", index.display());
+                        std::process::exit(1);
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    eprintln!("list extensions ({}): {error}", index.display());
+                    std::process::exit(1);
                 }
             }
             Ok(())
