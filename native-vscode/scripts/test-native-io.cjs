@@ -464,6 +464,18 @@ async function main() {
   assert.deepEqual(
     sshOpened.map(({ host, folder }) => ({ host, folder })),
     [{ host: 'user@example.com', folder: '/home/me/project' }]);
+  // SSH port forwarding commands: registered and report when not in an SSH window.
+  const forwardSshPort = registered.findLast(([name]) => name === 'native-vscode.forwardSshPort');
+  const manageSshPorts = registered.findLast(([name]) => name === 'native-vscode.manageSshPorts');
+  assert(forwardSshPort, 'Forward SSH Port command must be registered');
+  assert(manageSshPorts, 'Manage Forwarded SSH Ports command must be registered');
+  const warningsBefore = warnings.length;
+  await manageSshPorts[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert(
+    warnings.slice(warningsBefore).some(msg => String(msg).includes('Open an SSH remote window first')),
+    'manageSshPorts outside an SSH window must tell the user to open an SSH window'
+  );
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

@@ -206,7 +206,111 @@
         if (!folder) return;
         channel.postMessage(message('open-ssh', { host, folder }));
       }));
+      // SSH port forwarding: the page owns sshKey and talks to the host's
+      // authenticated /ssh/forwards endpoint on behalf of the extension host.
+      const sshForwards = new Map();
+      const requestSshForward = (kind, fields = {}) => new Promise(resolve => {
+        const id = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          sshForwards.delete(id);
+          resolve({ error: 'the host did not answer' });
+        }, 30000);
+        sshForwards.set(id, value => { clearTimeout(timer); resolve(value); });
+        channel.postMessage(message(kind, { id, ...fields }));
+      });
+      const parsePortSpec = raw => {
+        const trimmed = String(raw || '').trim();
+        if (!trimmed) return null;
+        const parts = trimmed.split(':');
+        if (parts.length > 2) return null;
+        const validPort = text => /^\d{1,5}$/.test(text) && Number(text) >= 1 && Number(text) <= 65535;
+        if (parts.length === 1) {
+          return validPort(parts[0]) ? { localPort: null, remotePort: Number(parts[0]) } : null;
+        }
+        return validPort(parts[0]) && validPort(parts[1])
+          ? { localPort: Number(parts[0]), remotePort: Number(parts[1]) }
+          : null;
+      };
+      const showForwardedActions = async (host, localPort, remotePort) => {
+        const url = 'http://localhost:' + localPort;
+        const picked = await vscode.window.showInformationMessage(
+          'Forwarded SSH port ' + remotePort + ' on ' + host + ' to ' + url,
+          'Open in Browser',
+          'Copy URL'
+        );
+        if (picked === 'Open in Browser') {
+          await vscode.env.openExternal(vscode.Uri.parse(url));
+        } else if (picked === 'Copy URL') {
+          await vscode.env.clipboard.writeText(url);
+        }
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.forwardSshPort', async () => {
+        const spec = await vscode.window.showInputBox({
+          prompt: 'Remote port (e.g. 3000) or local:remote (e.g. 8080:3000)',
+          placeHolder: '3000',
+          validateInput: value => parsePortSpec(value) ? undefined : 'Enter a port (1-65535) or local:remote'
+        });
+        const parsed = parsePortSpec(spec);
+        if (!parsed) return;
+        const answer = await requestSshForward('ssh-forward-add', parsed);
+        if (answer.error) { void vscode.window.showErrorMessage('SSH port forward: ' + answer.error); return; }
+        await showForwardedActions(answer.host || 'SSH', answer.localPort, answer.remotePort);
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.manageSshPorts', async () => {
+        const answer = await requestSshForward('ssh-forward-list');
+        if (answer.error) { void vscode.window.showErrorMessage('SSH port forward: ' + answer.error); return; }
+        const list = Array.isArray(answer.forwards) ? answer.forwards : [];
+        if (list.length === 0) {
+          const action = await vscode.window.showInformationMessage('No active SSH port forwards.', 'Forward Port...');
+          if (action === 'Forward Port...') {
+            await vscode.commands.executeCommand('native-vscode.forwardSshPort');
+          }
+          return;
+        }
+        const items = [
+          ...list.map(entry => ({
+            label: '$(plug) localhost:' + entry.localPort + ' -> ' + entry.host + ':' + entry.remotePort,
+            description: 'http://localhost:' + entry.localPort,
+            entry
+          })),
+          { label: '$(add) Forward a New Port...', addNew: true }
+        ];
+        const chosen = await vscode.window.showQuickPick(items, { placeHolder: 'Select a forwarded SSH port' });
+        if (!chosen) return;
+        if (chosen.addNew) {
+          await vscode.commands.executeCommand('native-vscode.forwardSshPort');
+          return;
+        }
+        const url = 'http://localhost:' + chosen.entry.localPort;
+        const action = await vscode.window.showQuickPick(
+          [
+            { label: '$(link-external) Open in Browser', action: 'open' },
+            { label: '$(copy) Copy URL', description: url, action: 'copy' },
+            { label: '$(debug-disconnect) Stop Forwarding', action: 'stop' }
+          ],
+          { placeHolder: 'Action for localhost:' + chosen.entry.localPort + ' -> ' + chosen.entry.remotePort }
+        );
+        if (!action) return;
+        if (action.action === 'open') {
+          await vscode.env.openExternal(vscode.Uri.parse(url));
+        } else if (action.action === 'copy') {
+          await vscode.env.clipboard.writeText(url);
+        } else if (action.action === 'stop') {
+          const stopped = await requestSshForward('ssh-forward-stop', { remotePort: chosen.entry.remotePort });
+          if (stopped.error) { void vscode.window.showErrorMessage('SSH port forward: ' + stopped.error); return; }
+          if (stopped.stopped) {
+            void vscode.window.showInformationMessage('Stopped forwarding SSH port ' + chosen.entry.remotePort);
+          } else {
+            void vscode.window.showInformationMessage('SSH port ' + chosen.entry.remotePort + ' was not actively forwarded.');
+          }
+        }
+      }));
       channel.onmessage = ({ data }) => {
+        if (matches(data, 'ssh-forward-result')) {
+          sshForwards.get(data.id)?.(data);
+          sshForwards.delete(data.id);
+          return;
+        }
         if (matches(data, 'ssh-list-result')) {
           sshLists.get(data.id)?.({ hosts: Array.isArray(data.hosts) ? data.hosts : [], error: data.error });
           sshLists.delete(data.id);
@@ -274,6 +378,8 @@
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
+              matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
+              matches(data, 'ssh-forward-stop') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
         };
       }
@@ -285,7 +391,8 @@
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
             matches(event.data, 'update') || matches(event.data, 'update-progress') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
-            matches(event.data, 'ssh-list-result'))) return;
+            matches(event.data, 'ssh-list-result') ||
+            matches(event.data, 'ssh-forward-result'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
@@ -745,6 +852,48 @@
       request('ssh-list', '').then(
         value => answer({ hosts: value?.hosts }),
         error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') || matches(data, 'ssh-forward-stop')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = payload => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('ssh-forward-result', { id: data.id, ...payload }),
+            frame.target);
+        }
+      };
+      const params = new URL(location.href).searchParams;
+      const host = params.get('ssh');
+      const sshKey = params.get('sshKey');
+      if (!host || !sshKey) {
+        answer({ error: 'Open an SSH remote window first' });
+        return;
+      }
+      const isList = matches(data, 'ssh-forward-list');
+      const isStop = matches(data, 'ssh-forward-stop');
+      const url = origin + '/ssh/forwards' + (isList ? '?host=' + encodeURIComponent(host) : '');
+      const init = {
+        method: isList ? 'GET' : isStop ? 'DELETE' : 'POST',
+        headers: { 'X-Native-Ssh-Key': sshKey }
+      };
+      if (!isList) {
+        init.headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(
+          isStop
+            ? { host, remotePort: data.remotePort }
+            : { host, remotePort: data.remotePort, localPort: data.localPort ?? null }
+        );
+      }
+      fetch(url, init)
+        .then(async response => {
+          const json = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            answer({ error: json.error || ('HTTP ' + response.status) });
+            return;
+          }
+          answer(json);
+        })
+        .catch(error => answer({ error: String(error) }));
     };
     if (matches(data, 'open-ssh')) return () => {
       if (typeof data.host === 'string' && typeof data.folder === 'string') {

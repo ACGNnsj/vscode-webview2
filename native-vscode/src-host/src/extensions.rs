@@ -43,6 +43,12 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         }, {
             "command": "native-vscode.openLogsFolder",
             "title": "Open native-vscode Logs Folder"
+        }, {
+            "command": "native-vscode.forwardSshPort",
+            "title": "Forward SSH Port"
+        }, {
+            "command": "native-vscode.manageSshPorts",
+            "title": "Manage Forwarded SSH Ports"
         }]),
     );
     contributes.insert(
@@ -703,6 +709,21 @@ mod tests {
         assert!(commands.iter().any(|command| {
             command["command"] == "native-vscode.openLogsFolder"
                 && command["title"] == "Open native-vscode Logs Folder"
+        }));
+    }
+
+    #[test]
+    fn manifest_contributes_ssh_port_forward_commands() {
+        let mut manifest = json!({});
+        native_reveal_contribution(&mut manifest);
+        let commands = manifest["contributes"]["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.forwardSshPort"
+                && command["title"] == "Forward SSH Port"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.manageSshPorts"
+                && command["title"] == "Manage Forwarded SSH Ports"
         }));
     }
 }
