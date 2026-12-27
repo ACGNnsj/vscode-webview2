@@ -600,9 +600,7 @@ pub fn take_disable_extensions(args: &mut Vec<std::ffi::OsString>) -> bool {
 pub fn materialize_stdin(data_root: &Path, reader: &mut dyn Read) -> io::Result<PathBuf> {
     const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
-    reader
-        .take(MAX_STDIN_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(MAX_STDIN_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_STDIN_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1850,18 +1848,7 @@ mod tests {
     }
 
     fn empty_request() -> OpenRequest {
-        OpenRequest {
-            folders: vec![],
-            workspace_file: None,
-            files: vec![],
-            goto: None,
-            diff: None,
-            profile: None,
-            remote: None,
-            wait: false,
-            new_window: false,
-            reuse_window: false,
-        }
+        OpenRequest::default()
     }
 
     #[test]

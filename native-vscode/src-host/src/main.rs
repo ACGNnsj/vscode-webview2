@@ -844,6 +844,8 @@ mod tests {
             diff: None,
             profile: None,
             remote: None,
+            add: false,
+            read_stdin: false,
             wait: false,
             new_window: false,
             reuse_window: false,
@@ -885,6 +887,8 @@ mod tests {
             remote: Some(cli::RemoteTarget::Wsl {
                 distro: "Ubuntu-26.04".into(),
             }),
+            add: false,
+            read_stdin: false,
             wait: false,
             new_window: false,
             reuse_window: false,
