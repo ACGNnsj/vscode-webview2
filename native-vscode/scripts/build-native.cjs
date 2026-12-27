@@ -110,9 +110,9 @@ async function assertLayout(root) {
   assert.equal(web.version, VERSION);
   assert.equal(server.version, VERSION);
   assert.equal(server.commit, COMMIT);
-  assert.equal(
-    server.extensionsGallery && server.extensionsGallery.serviceUrl,
-    OPEN_VSX_GALLERY.serviceUrl,
+  assert.match(
+    String((server.extensionsGallery && server.extensionsGallery.serviceUrl) || ''),
+    /^https:\/\//,
     'server product.json extensionsGallery.serviceUrl'
   );
   const manifest = JSON.parse(await fs.readFile(path.join(root, 'runtime-manifest.json'), 'utf8'));

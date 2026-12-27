@@ -369,11 +369,20 @@ mod tests {
         let open_vsx = super::gallery_config_with_mode(&empty, "localhost:8015", false);
         assert_eq!(open_vsx["serviceUrl"], super::OPEN_VSX_SERVICE_URL);
         assert_eq!(open_vsx["itemUrl"], super::OPEN_VSX_ITEM_URL);
-        assert_eq!(open_vsx["resourceUrlTemplate"], super::OPEN_VSX_RESOURCE_URL_TEMPLATE);
-        assert_eq!(open_vsx["extensionUrlTemplate"], super::OPEN_VSX_EXTENSION_URL_TEMPLATE);
+        assert_eq!(
+            open_vsx["resourceUrlTemplate"],
+            super::OPEN_VSX_RESOURCE_URL_TEMPLATE
+        );
+        assert_eq!(
+            open_vsx["extensionUrlTemplate"],
+            super::OPEN_VSX_EXTENSION_URL_TEMPLATE
+        );
 
         let local = super::gallery_config_with_mode(&empty, "localhost:8015", true);
-        assert_eq!(local, serde_json::json!({"serviceUrl": "http://localhost:8015/gallery"}));
+        assert_eq!(
+            local,
+            serde_json::json!({"serviceUrl": "http://localhost:8015/gallery"})
+        );
 
         let custom = serde_json::json!({
             "extensionsGallery": {
@@ -383,13 +392,23 @@ mod tests {
         });
         let kept = super::gallery_config_with_mode(&custom, "localhost:8015", false);
         assert_eq!(kept["serviceUrl"], "https://registry.example/gallery");
-        assert_eq!(kept["resourceUrlTemplate"], "https://registry.example/{path}");
+        assert_eq!(
+            kept["resourceUrlTemplate"],
+            "https://registry.example/{path}"
+        );
 
         let forced_local = super::gallery_config_with_mode(&custom, "localhost:8015", true);
         assert_eq!(forced_local["serviceUrl"], "http://localhost:8015/gallery");
-        assert_eq!(forced_local["resourceUrlTemplate"], "https://registry.example/{path}");
+        assert_eq!(
+            forced_local["resourceUrlTemplate"],
+            "https://registry.example/{path}"
+        );
 
-        assert!(super::is_open_vsx_url("https://open-vsx.org/vscode/gallery"));
-        assert!(!super::is_open_vsx_url("https://open-vsx.org.evil.example/vscode/gallery"));
+        assert!(super::is_open_vsx_url(
+            "https://open-vsx.org/vscode/gallery"
+        ));
+        assert!(!super::is_open_vsx_url(
+            "https://open-vsx.org.evil.example/vscode/gallery"
+        ));
     }
 }

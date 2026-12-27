@@ -261,8 +261,14 @@ fn defaults_missing_extensions_gallery_to_open_vsx() {
     let gallery = &settings["productConfiguration"]["extensionsGallery"];
     assert_eq!(gallery["serviceUrl"], workbench_html::OPEN_VSX_SERVICE_URL);
     assert_eq!(gallery["itemUrl"], workbench_html::OPEN_VSX_ITEM_URL);
-    assert_eq!(gallery["resourceUrlTemplate"], workbench_html::OPEN_VSX_RESOURCE_URL_TEMPLATE);
-    assert_eq!(gallery["extensionUrlTemplate"], workbench_html::OPEN_VSX_EXTENSION_URL_TEMPLATE);
+    assert_eq!(
+        gallery["resourceUrlTemplate"],
+        workbench_html::OPEN_VSX_RESOURCE_URL_TEMPLATE
+    );
+    assert_eq!(
+        gallery["extensionUrlTemplate"],
+        workbench_html::OPEN_VSX_EXTENSION_URL_TEMPLATE
+    );
     assert_eq!(
         settings["productConfiguration"]["linkProtectionTrustedDomains"],
         serde_json::json!([workbench_html::OPEN_VSX_TRUSTED_DOMAIN])
