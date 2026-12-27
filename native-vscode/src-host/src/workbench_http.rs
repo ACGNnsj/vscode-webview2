@@ -1105,7 +1105,7 @@ async fn handle_ssh_detected_ports(
     let Some(host) = req
         .uri()
         .query()
-        .and_then(|q| query_param(q, "host"))
+        .and_then(|q| crate::ssh::query_param(q, "host"))
         .filter(|h| !h.is_empty())
     else {
         return json_reply(
