@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -78,10 +78,25 @@ impl RemoteTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionAction {
+    List {
+        show_versions: bool,
+    },
+    Install {
+        target: String,
+        pre_release: bool,
+    },
+    Uninstall {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchArgs {
     Help,
     Version,
     Status,
+    Extension(ExtensionAction),
     // Boxed: OpenRequest carries every launch option, and the enum is
     // returned by value on the hot startup path.
     Open(Box<OpenRequest>),
@@ -90,11 +105,83 @@ pub enum LaunchArgs {
 /// Parse the host command line. Positional paths are classified by `is_dir()`:
 /// directories become workspaces, `.code-workspace` files open as multi-root
 /// workspaces, and other files become payload `openFile` entries.
+enum PendingExtension {
+    List,
+    Install(String),
+    Uninstall(String),
+}
+
+fn finish_extension_action(
+    action: Option<PendingExtension>,
+    show_versions: bool,
+    pre_release: bool,
+    has_launch_args: bool,
+) -> Result<Option<LaunchArgs>, String> {
+    if action.is_none() {
+        if show_versions {
+            return Err(format!(
+                "--show-versions requires --list-extensions\n{USAGE}"
+            ));
+        }
+        if pre_release {
+            return Err(format!(
+                "--pre-release requires --install-extension\n{USAGE}"
+            ));
+        }
+        return Ok(None);
+    }
+    if has_launch_args {
+        return Err(format!(
+            "extension management flags cannot be combined with launch options\n{USAGE}"
+        ));
+    }
+    match action.unwrap() {
+        PendingExtension::List => {
+            if pre_release {
+                return Err(format!(
+                    "--pre-release requires --install-extension\n{USAGE}"
+                ));
+            }
+            Ok(Some(LaunchArgs::Extension(ExtensionAction::List {
+                show_versions,
+            })))
+        }
+        PendingExtension::Install(target) => {
+            if show_versions {
+                return Err(format!(
+                    "--show-versions requires --list-extensions\n{USAGE}"
+                ));
+            }
+            Ok(Some(LaunchArgs::Extension(ExtensionAction::Install {
+                target,
+                pre_release,
+            })))
+        }
+        PendingExtension::Uninstall(id) => {
+            if show_versions {
+                return Err(format!(
+                    "--show-versions requires --list-extensions\n{USAGE}"
+                ));
+            }
+            if pre_release {
+                return Err(format!(
+                    "--pre-release requires --install-extension\n{USAGE}"
+                ));
+            }
+            Ok(Some(LaunchArgs::Extension(ExtensionAction::Uninstall { id })))
+        }
+    }
+}
+
 pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     let mut req = OpenRequest::default();
     // Positionals wait until the loop ends: `--remote` decides whether they
     // are Linux folders or Windows paths, wherever it appears on the line.
     let mut positionals: Vec<std::ffi::OsString> = Vec::new();
+    let mut ext_action: Option<PendingExtension> = None;
+    let mut show_versions = false;
+    let mut pre_release = false;
+    let mut has_launch_flag = false;
     let mut i = 0;
     while i < args.len() {
         let text = args[i].to_string_lossy();
@@ -102,19 +189,82 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--help" | "-h" => return Ok(LaunchArgs::Help),
             "--version" | "-v" => return Ok(LaunchArgs::Version),
             "--status" => return Ok(LaunchArgs::Status),
-            "-g" | "--goto" => i += parse_goto(args, i, &mut req)?,
-            "-d" | "--diff" => i += parse_diff(args, i, &mut req)?,
-            "--profile" => i += parse_profile(args, i, &mut req)?,
-            "--remote" => i += parse_remote(args, i, &mut req)?,
-            "--wait" | "-w" => req.wait = true,
-            "--new-window" | "-n" => req.new_window = true,
-            "--reuse-window" | "-r" => req.reuse_window = true,
+            "--list-extensions" => {
+                if ext_action.is_some() {
+                    return Err(format!(
+                        "specify only one extension management action\n{USAGE}"
+                    ));
+                }
+                ext_action = Some(PendingExtension::List);
+            }
+            "--show-versions" => show_versions = true,
+            "--install-extension" => {
+                if ext_action.is_some() {
+                    return Err(format!(
+                        "specify only one extension management action\n{USAGE}"
+                    ));
+                }
+                let Some(target) = operand(args, i + 1) else {
+                    return Err(format!("--install-extension needs a value\n{USAGE}"));
+                };
+                ext_action = Some(PendingExtension::Install(target));
+                i += 1;
+            }
+            "--pre-release" => pre_release = true,
+            "--uninstall-extension" => {
+                if ext_action.is_some() {
+                    return Err(format!(
+                        "specify only one extension management action\n{USAGE}"
+                    ));
+                }
+                let Some(id) = operand(args, i + 1) else {
+                    return Err(format!("--uninstall-extension needs a value\n{USAGE}"));
+                };
+                ext_action = Some(PendingExtension::Uninstall(id));
+                i += 1;
+            }
+            "-g" | "--goto" => {
+                has_launch_flag = true;
+                i += parse_goto(args, i, &mut req)?;
+            }
+            "-d" | "--diff" => {
+                has_launch_flag = true;
+                i += parse_diff(args, i, &mut req)?;
+            }
+            "--profile" => {
+                has_launch_flag = true;
+                i += parse_profile(args, i, &mut req)?;
+            }
+            "--remote" => {
+                has_launch_flag = true;
+                i += parse_remote(args, i, &mut req)?;
+            }
+            "--wait" | "-w" => {
+                has_launch_flag = true;
+                req.wait = true;
+            }
+            "--new-window" | "-n" => {
+                has_launch_flag = true;
+                req.new_window = true;
+            }
+            "--reuse-window" | "-r" => {
+                has_launch_flag = true;
+                req.reuse_window = true;
+            }
             _ if text.starts_with(char::from(45)) => {
                 return Err(format!("unknown option: {text}\n{USAGE}"))
             }
             _ => positionals.push(args[i].clone()),
         }
         i += 1;
+    }
+    if let Some(ext) = finish_extension_action(
+        ext_action,
+        show_versions,
+        pre_release,
+        has_launch_flag || !positionals.is_empty(),
+    )? {
+        return Ok(ext);
     }
     // Establish remote mode from any `vscode://vscode-remote/` link before
     // classifying plain positional paths, so `/srv/app vscode://vscode-remote/...`
@@ -1183,6 +1333,46 @@ mod tests {
             parse_args(&[std::ffi::OsString::from("--status")]),
             Ok(LaunchArgs::Status)
         );
+        assert!(USAGE.contains("--list-extensions"));
+        assert!(USAGE.contains("--install-extension"));
+        assert!(USAGE.contains("--uninstall-extension"));
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--list-extensions"),
+                std::ffi::OsString::from("--show-versions"),
+            ]),
+            Ok(LaunchArgs::Extension(ExtensionAction::List {
+                show_versions: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--install-extension"),
+                std::ffi::OsString::from("esbenp.prettier-vscode@12.3.0"),
+                std::ffi::OsString::from("--pre-release"),
+            ]),
+            Ok(LaunchArgs::Extension(ExtensionAction::Install {
+                target: "esbenp.prettier-vscode@12.3.0".into(),
+                pre_release: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--uninstall-extension"),
+                std::ffi::OsString::from("esbenp.prettier-vscode"),
+            ]),
+            Ok(LaunchArgs::Extension(ExtensionAction::Uninstall {
+                id: "esbenp.prettier-vscode".into(),
+            }))
+        );
+        assert!(parse_args(&[std::ffi::OsString::from("--show-versions")]).is_err());
+        assert!(parse_args(&[std::ffi::OsString::from("--pre-release")]).is_err());
+        assert!(parse_args(&[std::ffi::OsString::from("--install-extension")]).is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--list-extensions"),
+            std::ffi::OsString::from("--new-window"),
+        ])
+        .is_err());
     }
     #[test]
     fn takes_the_data_root_out_of_the_arguments() {
@@ -1251,6 +1441,7 @@ mod tests {
             LaunchArgs::Help => Err("unexpected help".into()),
             LaunchArgs::Version => Err("unexpected version".into()),
             LaunchArgs::Status => Err("unexpected status".into()),
+            LaunchArgs::Extension(_) => Err("unexpected extension action".into()),
         }
     }
 

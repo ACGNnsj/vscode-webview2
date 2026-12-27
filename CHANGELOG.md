@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `-v` / `--version` CLI flag to print the `native-vscode` host version, architecture, and embedded upstream VS Code version/commit.
 - Added `--status` CLI flag to print host version, upstream VS Code version, install kind (`Installer`/`Scoop`/`Portable`/`Development`), install/runtime/data/log paths, and installed extension count.
+- Added extension management CLI flags: `--list-extensions` (with `--show-versions`), `--install-extension <id[@version]|.vsix>` (with `--pre-release`), and `--uninstall-extension <id>`.
 
 ### Changed
 

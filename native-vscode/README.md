@@ -51,7 +51,7 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 - `--register-path` / `--unregister-path` 把 `<安装目录>\bin` 加进/移出用户 PATH（只改 `HKCU\Environment`，保留原值的 `REG_SZ`/`REG_EXPAND_SZ` 类型并向新终端广播环境变更）；安装包里有独立勾选项。`bin/native-vscode.cmd` 只是转发到同级的 `native-vscode.exe`，不会把安装目录整个暴露到 PATH。
 - `--register-shell` 在 `.code-workspace` 还没有默认关联（HKCU 与 HKLM 都为空）时才把默认值设为本应用，卸载只清自己写的那一份；右键菜单与 ProgID 都带程序图标。
 - 任务栏 Jump List 显示最近打开的工作区（本地文件夹、`.code-workspace`、WSL/SSH 远程目录）和 New Window 任务；进程使用固定 `AppUserModelID`（`NativeVSCode.Desktop`），与安装包快捷方式一致，手动从列表移除的条目刷新后不会回来。
-- CLI 支持 `-v` / `--version`（输出宿主版本、架构与内置上游 VS Code 版本/commit）以及 `vscode://vscode-remote/wsl+<发行版>/...`、`vscode://vscode-remote/ssh-remote+<主机>/...` 协议链接。
+- CLI 支持 `-v` / `--version`（输出宿主版本、架构与内置上游 VS Code 版本/commit）、`--status`（输出安装方式、数据根与 `host.log` 状态、已安装扩展数）、扩展管理（`--list-extensions [--show-versions]`、`--install-extension <id[@version]|.vsix> [--pre-release]`、`--uninstall-extension <id>`）以及 `vscode://vscode-remote/wsl+<发行版>/...`、`vscode://vscode-remote/ssh-remote+<主机>/...` 协议链接。
 
 ## WSL 远程窗口
 

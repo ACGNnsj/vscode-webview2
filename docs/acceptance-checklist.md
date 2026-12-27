@@ -49,6 +49,7 @@
 - [ ] `test-native-extensions.cjs install <id>` / `uninstall <id>` / `version <id> <version>` 与 UI 一致
 - [ ] `test-native-activation.cjs`:Python、C++、Rust、Java、Notebook fixture 的十个扩展全部激活成功
 - [ ] `test-native-vsix.cjs <样本.vsix>`:真实命令面板与文件选择器安装、索引条目、重载后激活标记
+- [ ] CLI：`native-vscode --list-extensions --show-versions`、`--install-extension <id|vsix>`、`--uninstall-extension <id>` 与工作台内扩展索引一致
 - [ ] 手工:中文语言包、GitLens、Python、TypeScript、Prettier 逐个安装 → 重启后保留 → 升级 → 卸载
 
 ## 5. Shell 集成与协议
@@ -58,7 +59,9 @@
 - [ ] `cargo test shell_integration`(随第 0 节)
 - [ ] `native-vscode.exe --register-path` 后新开终端能运行 `native-vscode --help`；`--unregister-path` 后 PATH 恢复且不留空项
 - [ ] 无人认领 `.code-workspace` 时双击用本应用打开；已装官方 VS Code 关联时不被抢占
-- [ ] 固定到任务栏后 Jump List 显示最近本地/WSL 工作区与 New Window；手动移除的条目刷新后不回来
+- [ ] `native-vscode --version` 与 `native-vscode --status` 正确输出宿主版本、上游 commit、安装方式、数据根与 `host.log` 状态；命令面板 `Open native-vscode Host Log` / `Open native-vscode Logs Folder` 可正常打开
+- [ ] `vscode://vscode-remote/wsl+<发行版>/...` 与 `vscode://vscode-remote/ssh-remote+<主机>/...` 协议链接可打开对应远程工作区或定位文件
+- [ ] 固定到任务栏后 Jump List 显示最近本地/WSL/SSH 工作区与 New Window；手动移除的条目刷新后不回来
 
 ## 6. WSL 远程窗口
 
