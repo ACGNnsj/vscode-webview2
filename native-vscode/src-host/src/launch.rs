@@ -505,9 +505,7 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
             ));
         }
         if req.diff.is_some() {
-            return Err(format!(
-                "--diff cannot be combined with stdin (-)\n{USAGE}"
-            ));
+            return Err(format!("--diff cannot be combined with stdin (-)\n{USAGE}"));
         }
     }
     if req.remote.is_some() {
@@ -2221,8 +2219,8 @@ mod tests {
             _ => panic!("expected Open for stdin"),
         }
 
-        let root = std::path::PathBuf::from("target")
-            .join(format!("test-stdin-{}", std::process::id()));
+        let root =
+            std::path::PathBuf::from("target").join(format!("test-stdin-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut cursor = io::Cursor::new(b"hello from stdin\n");
         let file = materialize_stdin(&root, &mut cursor).unwrap();
