@@ -440,6 +440,12 @@ async fn proxy(
             }
         }
     }
+    let ssh_forwards = ssh
+        .filter(|_| public_host == authority)
+        .filter(|_| req.uri().path() == "/ssh/forwards");
+    if let Some(ssh) = ssh_forwards {
+        return Ok(handle_ssh_forwards(req, ssh).await);
+    }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -955,6 +961,117 @@ fn resource_relative_path(root: &Path, requested: &str) -> Option<PathBuf> {
         .components()
         .all(|component| matches!(component, Component::Normal(_)))
         .then(|| relative.to_owned())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn json_reply(status: StatusCode, body: serde_json::Value) -> Response<Body> {
+    let mut response = Response::new(full(serde_json::to_string(&body).unwrap_or_default()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+}
+
+async fn handle_ssh_forwards(
+    req: Request<Incoming>,
+    ssh: &crate::ssh::SshManager,
+) -> Response<Body> {
+    let supplied = req
+        .headers()
+        .get("x-native-ssh-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(supplied.as_bytes(), ssh.key().as_bytes()) {
+        return json_reply(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "SSH port forward request refused" }),
+        );
+    }
+    let method = req.method().clone();
+    if method == Method::GET {
+        let host = req
+            .uri()
+            .query()
+            .and_then(|q| crate::ssh::query_param(q, "host"));
+        let forwards = ssh.list_forwards(host.as_deref());
+        return json_reply(StatusCode::OK, serde_json::json!({ "forwards": forwards }));
+    }
+    if method != Method::POST && method != Method::DELETE {
+        return json_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "Method not allowed" }),
+        );
+    }
+    let (_parts, body) = req.into_parts();
+    let Ok(collected) = Limited::new(body, 16 * 1024).collect().await else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Invalid SSH forward payload" }),
+        );
+    };
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Invalid SSH forward JSON" }),
+        );
+    };
+    let Some(host) = payload["host"].as_str().filter(|h| !h.is_empty()) else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Missing SSH host" }),
+        );
+    };
+    let Some(remote_port) = payload["remotePort"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Invalid remote port (1-65535)" }),
+        );
+    };
+    if method == Method::DELETE {
+        return match ssh.stop_forward(host, remote_port) {
+            Ok(stopped) => json_reply(StatusCode::OK, serde_json::json!({ "stopped": stopped })),
+            Err(error) => json_reply(StatusCode::BAD_REQUEST, serde_json::json!({ "error": error })),
+        };
+    }
+    let local_port = match payload.get("localPort") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|p| u16::try_from(p).ok()) {
+            Some(port) if port > 0 => Some(port),
+            _ => {
+                return json_reply(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "Invalid local port (1-65535)" }),
+                );
+            }
+        },
+    };
+    match ssh.forward_port(host, remote_port, local_port).await {
+        Ok(forwarded) => json_reply(StatusCode::OK, serde_json::json!(forwarded)),
+        Err(error) => {
+            let status = if error.contains("invalid") || error.contains("must be between") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            json_reply(status, serde_json::json!({ "error": error }))
+        }
+    }
 }
 
 async fn serve_gallery_vsix(

@@ -399,14 +399,35 @@ impl Drop for SshSession {
     }
 }
 
+/// One user-requested local-to-remote SSH TCP port forward.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPort {
+    pub host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+}
+
+struct UserForward {
+    local_port: u16,
+    child: Child,
+}
+
+impl Drop for UserForward {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
 /// Owns one Linux `code-server`, one local SSH port forward and one HTTP/WS
-/// proxy per SSH host.
+/// proxy per SSH host, plus any user-requested SSH port forwards.
 pub struct SshManager {
     /// Unguessable marker for SSH page URLs, separate from `wslKey`.
     key: String,
     ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     sessions: Mutex<HashMap<String, Arc<SshSession>>>,
     tokens: Mutex<HashMap<String, String>>,
+    forwards: Mutex<HashMap<(String, u16), UserForward>>,
     commit: String,
     allowed_origin: String,
     server_cache: Arc<LinuxServerCache>,
@@ -440,6 +461,7 @@ impl SshManager {
             ensure: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
+            forwards: Mutex::new(HashMap::new()),
             commit,
             allowed_origin,
             server_cache,
@@ -448,6 +470,115 @@ impl SshManager {
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Forwards `127.0.0.1:<local_port>` to `127.0.0.1:<remote_port>` on `host`
+    /// via `ssh -N -L`. Reuses an existing live forward for the same
+    /// `(host, remote_port)` unless a different explicit `local_port` is asked.
+    pub async fn forward_port(
+        &self,
+        host: &str,
+        remote_port: u16,
+        local_port: Option<u16>,
+    ) -> Result<ForwardedPort, String> {
+        validate_ssh_host(host)?;
+        if remote_port == 0 {
+            return Err("remote port must be between 1 and 65535".to_owned());
+        }
+        if local_port == Some(0) {
+            return Err("local port must be between 1 and 65535".to_owned());
+        }
+        {
+            let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (host.to_owned(), remote_port);
+            if let Some(existing) = forwards.get_mut(&key) {
+                let alive = existing.child.try_wait().ok().flatten().is_none();
+                if alive && local_port.is_none_or(|want| want == existing.local_port) {
+                    return Ok(ForwardedPort {
+                        host: host.to_owned(),
+                        remote_port,
+                        local_port: existing.local_port,
+                    });
+                }
+                forwards.remove(&key);
+            }
+        }
+        let exe = ssh_exe()?;
+        let (child, bound_local) = start_user_forward(&exe, host, remote_port, local_port).await?;
+        let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (host.to_owned(), remote_port);
+        let duplicate = forwards.get_mut(&key).and_then(|existing| {
+            let alive = existing.child.try_wait().ok().flatten().is_none();
+            (alive && local_port.is_none_or(|want| want == existing.local_port))
+                .then_some(existing.local_port)
+        });
+        if let Some(existing_local) = duplicate {
+            let mut dup = child;
+            let _ = dup.start_kill();
+            return Ok(ForwardedPort {
+                host: host.to_owned(),
+                remote_port,
+                local_port: existing_local,
+            });
+        }
+        forwards.insert(
+            key,
+            UserForward {
+                local_port: bound_local,
+                child,
+            },
+        );
+        crate::host_log!(
+            "INFO",
+            "SSH port forward {host}: 127.0.0.1:{bound_local} -> 127.0.0.1:{remote_port}"
+        );
+        Ok(ForwardedPort {
+            host: host.to_owned(),
+            remote_port,
+            local_port: bound_local,
+        })
+    }
+
+    /// Lists live user-requested SSH port forwards, pruning any whose `ssh`
+    /// child has already exited.
+    pub fn list_forwards(&self, host: Option<&str>) -> Vec<ForwardedPort> {
+        let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+        forwards.retain(|_, fwd| fwd.child.try_wait().ok().flatten().is_none());
+        let mut list: Vec<ForwardedPort> = forwards
+            .iter()
+            .filter(|((entry_host, _), _)| host.is_none_or(|want| entry_host == want))
+            .map(|((entry_host, remote_port), fwd)| ForwardedPort {
+                host: entry_host.clone(),
+                remote_port: *remote_port,
+                local_port: fwd.local_port,
+            })
+            .collect();
+        list.sort_by(|a, b| a.host.cmp(&b.host).then(a.remote_port.cmp(&b.remote_port)));
+        list
+    }
+
+    /// Stops a user-requested SSH port forward for `(host, remote_port)`.
+    pub fn stop_forward(&self, host: &str, remote_port: u16) -> Result<bool, String> {
+        validate_ssh_host(host)?;
+        if remote_port == 0 {
+            return Err("remote port must be between 1 and 65535".to_owned());
+        }
+        let removed = self
+            .forwards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(host.to_owned(), remote_port));
+        if let Some(fwd) = removed {
+            crate::host_log!(
+                "INFO",
+                "stopped SSH port forward {host}: 127.0.0.1:{} -> 127.0.0.1:{remote_port}",
+                fwd.local_port
+            );
+            drop(fwd);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn token_for(&self, host: &str) -> String {
@@ -874,6 +1005,92 @@ async fn stop_remote_server(exe: &Path, host: &str, token_name: &str) -> Result<
     hide_window(&mut cmd);
     let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
     Ok(())
+}
+
+/// Reserves a loopback port for a user SSH forward: honors an explicit
+/// `preferred` port (failing if busy), otherwise tries `remote_port` first and
+/// falls back to an OS-assigned ephemeral port.
+async fn reserve_local_port(preferred: Option<u16>, remote_port: u16) -> Result<u16, String> {
+    if let Some(port) = preferred {
+        if port == 0 {
+            return Err("local port must be between 1 and 65535".to_owned());
+        }
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("local port {port} is unavailable: {e}"))?;
+        drop(listener);
+        return Ok(port);
+    }
+    if remote_port > 0 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", remote_port)).await {
+            drop(listener);
+            return Ok(remote_port);
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("reserve SSH forward port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("SSH forward local_addr: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+async fn start_user_forward(
+    exe: &Path,
+    host: &str,
+    remote_port: u16,
+    preferred_local: Option<u16>,
+) -> Result<(Child, u16), String> {
+    let local_port = reserve_local_port(preferred_local, remote_port).await?;
+    let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+    let mut client_args = vec!["-N", "-L", forward.as_str()];
+    client_args.extend_from_slice(TUNNEL_SSH_ARGS);
+    let mut cmd = Command::from(ssh_command(exe, host, &client_args, &[]));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    hide_window(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("start SSH port forward: {e}"))?;
+    let stderr_log = Arc::new(Mutex::new(String::new()));
+    let drain = remote_proxy::drain_stderr(child.stderr.take().unwrap(), stderr_log.clone(), 8192);
+    let result = tokio::time::timeout(TUNNEL_TIMEOUT, async {
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("SSH port forward exited early ({status})"));
+            }
+            if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Ok((child, local_port)),
+        Ok(Err(error)) => {
+            let _ = child.start_kill();
+            let _ = drain.await;
+            Err(format!(
+                "{error}; ssh stderr: {}",
+                remote_proxy::log_tail(&stderr_log)
+            ))
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = drain.await;
+            Err(format!(
+                "SSH port forward timed out after {}s for {host}:{remote_port}; ssh stderr: {}",
+                TUNNEL_TIMEOUT.as_secs(),
+                remote_proxy::log_tail(&stderr_log)
+            ))
+        }
+    }
 }
 
 /// Opens an explicit local-loopback forward to the remote code-server port and
@@ -1389,5 +1606,38 @@ mod tests {
         });
         assert!(!tunnel_reports_http(dead_port).await);
         dead_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserve_local_port_prefers_remote_port_and_falls_back_when_busy() {
+        let busy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        // Auto mode falls back to another free port when remote_port is busy.
+        let picked = reserve_local_port(None, busy_port).await.unwrap();
+        assert_ne!(picked, 0);
+        assert_ne!(picked, busy_port);
+        // Explicit preferred port fails cleanly when busy.
+        assert!(reserve_local_port(Some(busy_port), busy_port).await.is_err());
+        assert!(reserve_local_port(Some(0), 3000).await.is_err());
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn forward_port_and_stop_forward_validate_inputs() {
+        let dir = std::env::temp_dir();
+        let mgr = SshManager::new(
+            "abc123".to_owned(),
+            "http://localhost:8015".to_owned(),
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        assert!(mgr.list_forwards(None).is_empty());
+        assert!(mgr.forward_port("-badhost", 3000, None).await.is_err());
+        assert!(mgr.forward_port("example.com", 0, None).await.is_err());
+        assert!(mgr.forward_port("example.com", 3000, Some(0)).await.is_err());
+        assert!(mgr.stop_forward("-badhost", 3000).is_err());
+        assert!(mgr.stop_forward("example.com", 0).is_err());
+        assert!(!mgr.stop_forward("example.com", 3000).unwrap());
     }
 }
