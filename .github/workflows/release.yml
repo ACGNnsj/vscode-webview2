@@ -176,6 +176,49 @@ jobs:
             gh release create $env:TAG --title "native-vscode $($manifest.version)" --notes $notes $assets
           }
 
+  # Sync bucket/native-vscode.json on master after the release assets are
+  # published so `scoop update native-vscode` picks up stable releases
+  # automatically. Prerelease tags (e.g. v0.4.4-rc.1) are skipped.
+  scoop:
+    name: sync Scoop manifest
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: master
+          token: ${{ github.token }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.22.3"
+      - name: Download release-manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p native-vscode/release
+          gh release download "$TAG" -p release-manifest.json -O native-vscode/release/release-manifest.json
+      - name: Update bucket/native-vscode.json
+        run: |
+          node native-vscode/scripts/update-scoop-manifest.cjs
+      - name: Commit and push updated Scoop manifest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if git diff --quiet bucket/native-vscode.json; then
+            echo "bucket/native-vscode.json is already up to date."
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/native-vscode.json
+          git commit -m "chore(scoop): bump native-vscode manifest to ${VERSION}"
+          git push origin HEAD:master
+
   # Optional WinGet update PR after the release assets are public. Requires
   # an initial ACGNnsj.NativeVSCode PR in microsoft/winget-pkgs, a fork under
   # ACGNnsj/winget-pkgs and a classic PAT (public_repo + workflow) in
