@@ -199,10 +199,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release download "$TAG" -p release-manifest.json -O /tmp/release-manifest.json
+          mkdir -p native-vscode/release
+          gh release download "$TAG" -p release-manifest.json -O native-vscode/release/release-manifest.json
       - name: Update bucket/native-vscode.json
         run: |
-          node native-vscode/scripts/update-scoop-manifest.cjs /tmp/release-manifest.json
+          node native-vscode/scripts/update-scoop-manifest.cjs
       - name: Commit and push updated Scoop manifest
         env:
           TAG: ${{ github.ref_name }}

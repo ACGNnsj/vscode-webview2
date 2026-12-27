@@ -2,7 +2,7 @@
 // update-scoop-manifest.cjs
 // Syncs bucket/native-vscode.json from native-vscode/release/release-manifest.json.
 // Usage:
-//   node native-vscode/scripts/update-scoop-manifest.cjs [release-manifest.json] [bucket/native-vscode.json]
+//   node native-vscode/scripts/update-scoop-manifest.cjs
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -13,6 +13,15 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const DEFAULT_RELEASE_MANIFEST = path.join(REPO_ROOT, 'native-vscode/release/release-manifest.json');
 const SCOOP_MANIFEST = path.join(REPO_ROOT, 'bucket/native-vscode.json');
 const REPO_SLUG = 'ACGNnsj/vscode-webview2';
+
+function compareCoreVersion(a, b) {
+  const pa = a.split('-')[0].split('.').map(Number);
+  const pb = b.split('-')[0].split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
 
 function updateScoopManifest(releaseManifestPath = DEFAULT_RELEASE_MANIFEST, scoopManifestPath = SCOOP_MANIFEST) {
   const release = JSON.parse(fs.readFileSync(releaseManifestPath, 'utf8'));
@@ -26,6 +35,11 @@ function updateScoopManifest(releaseManifestPath = DEFAULT_RELEASE_MANIFEST, sco
   assert.match(sha256, /^[0-9a-f]{64}$/, `invalid sha256: ${sha256}`);
 
   const manifest = JSON.parse(fs.readFileSync(scoopManifestPath, 'utf8'));
+  const currentVersion = String(manifest.version || '').trim();
+  if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(currentVersion) && compareCoreVersion(version, currentVersion) < 0) {
+    return { version, file, sha256, skipped: true };
+  }
+
   manifest.version = version;
   manifest.architecture = manifest.architecture || {};
   manifest.architecture['64bit'] = {
@@ -34,14 +48,16 @@ function updateScoopManifest(releaseManifestPath = DEFAULT_RELEASE_MANIFEST, sco
   };
 
   fs.writeFileSync(scoopManifestPath, JSON.stringify(manifest, null, 4) + '\n', 'utf8');
-  return { version, file, sha256 };
+  return { version, file, sha256, skipped: false };
 }
 
 if (require.main === module) {
-  const releaseManifestPath = process.argv[2] ? path.resolve(process.argv[2]) : DEFAULT_RELEASE_MANIFEST;
-  const scoopManifestPath = process.argv[3] ? path.resolve(process.argv[3]) : SCOOP_MANIFEST;
-  const { version } = updateScoopManifest(releaseManifestPath, scoopManifestPath);
-  console.log(`Updated ${path.relative(REPO_ROOT, scoopManifestPath)} to ${version}`);
+  const result = updateScoopManifest();
+  if (result.skipped) {
+    console.log('Skipped bucket/native-vscode.json update (target version is older than current)');
+  } else {
+    console.log('Updated bucket/native-vscode.json');
+  }
 }
 
-module.exports = { updateScoopManifest };
+module.exports = { updateScoopManifest, compareCoreVersion };
