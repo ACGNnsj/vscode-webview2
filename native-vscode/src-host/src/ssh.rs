@@ -515,8 +515,7 @@ exit 1
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    Some(text.trim_end_matches(['', '
-']).to_owned())
+    Some(text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 #[cfg(not(windows))]
@@ -1957,7 +1956,11 @@ mod tests {
                 )
             })
             .collect();
-        assert!(envs.iter().any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v.as_deref() == Some("force")));
-        assert!(envs.iter().any(|(k, v)| k == ASKPASS_MODE_ENV && v.as_deref() == Some("1")));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v.as_deref() == Some("force")));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| k == ASKPASS_MODE_ENV && v.as_deref() == Some("1")));
     }
 }
