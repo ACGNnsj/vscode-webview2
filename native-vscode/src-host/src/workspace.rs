@@ -116,13 +116,13 @@ pub fn folders(file: &Path) -> io::Result<Vec<PathBuf>> {
             base.join(path)
         } else if let Some(uri) = entry["uri"].as_str() {
             let Some(rest) = uri.strip_prefix("file://") else {
-                eprintln!("skip unsupported workspace folder URI: {uri}");
+                crate::host_log!("WARN", "skip unsupported workspace folder URI: {uri}");
                 continue;
             };
             // A local file URI has an empty host (`file:///d:/work`); a named
             // host is a UNC share, which this host does not serve.
             if !rest.starts_with('/') {
-                eprintln!("skip unsupported workspace folder URI: {uri}");
+                crate::host_log!("WARN", "skip unsupported workspace folder URI: {uri}");
                 continue;
             }
             // Decode first: the drive colon may be percent-encoded.
@@ -137,15 +137,23 @@ pub fn folders(file: &Path) -> io::Result<Vec<PathBuf>> {
             continue;
         };
         if is_unc(&candidate) {
-            eprintln!("skip UNC workspace folder: {}", candidate.display());
+            crate::host_log!("WARN", "skip UNC workspace folder: {}", candidate.display());
             continue;
         }
         let Ok(folder) = candidate.canonicalize() else {
-            eprintln!("skip missing workspace folder: {}", candidate.display());
+            crate::host_log!(
+                "WARN",
+                "skip missing workspace folder: {}",
+                candidate.display()
+            );
             continue;
         };
         if !folder.is_dir() {
-            eprintln!("skip non-folder workspace entry: {}", folder.display());
+            crate::host_log!(
+                "WARN",
+                "skip non-folder workspace entry: {}",
+                folder.display()
+            );
             continue;
         }
         let folded = folder.to_string_lossy().to_lowercase();

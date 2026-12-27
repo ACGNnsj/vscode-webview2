@@ -331,7 +331,7 @@ impl Drop for Registration {
         }
         // SAFETY: registration removed on its owning UI thread before WebView drop.
         if let Err(error) = unsafe { self.core.remove_WebMessageReceived(self.token) } {
-            eprintln!("native I/O detach: {error}");
+            crate::host_log!("WARN", "native I/O detach: {error}");
         }
     }
 }

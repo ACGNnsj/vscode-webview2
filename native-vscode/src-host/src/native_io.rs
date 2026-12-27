@@ -412,7 +412,9 @@ impl NativeIo {
                     }
                 }) {
                     Ok(watch) => watches.push(watch),
-                    Err(error) => eprintln!("workspace watch unavailable: {error}"),
+                    Err(error) => {
+                        crate::host_log!("WARN", "workspace watch unavailable: {error}");
+                    }
                 }
             }
         }

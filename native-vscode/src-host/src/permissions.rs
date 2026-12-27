@@ -140,11 +140,14 @@ fn configured() -> Policy {
         Some(value) => match value.into_string() {
             Ok(value) => Policy::parse(&value).unwrap_or_else(|error| {
                 // Fail closed: a typo must never silently allow the sensitive kinds.
-                eprintln!("{ENV}: {error}; denying every permission");
+                crate::host_log!("WARN", "{ENV}: {error}; denying every permission");
                 Policy::Only(Vec::new())
             }),
             Err(_) => {
-                eprintln!("{ENV}: value is not valid Unicode; denying every permission");
+                crate::host_log!(
+                    "WARN",
+                    "{ENV}: value is not valid Unicode; denying every permission"
+                );
                 Policy::Only(Vec::new())
             }
         },

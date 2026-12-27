@@ -161,7 +161,7 @@ impl NativeIo {
         })();
         if result.is_err() {
             if let Err(error) = mark_delete(&staged) {
-                eprintln!("native write cleanup: {error}");
+                crate::host_log!("WARN", "native write cleanup: {error}");
             }
         }
         result.map(|()| created)

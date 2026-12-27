@@ -413,7 +413,9 @@ impl Extensions {
                 Ok(messages) => localize_manifest(&mut extension["manifest"], &messages),
                 Err(error) if error.kind() == ErrorKind::NotFound => (),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(error),
-                Err(error) => eprintln!("extension manifest localization: {error}"),
+                Err(error) => {
+                    crate::host_log!("WARN", "extension manifest localization: {error}");
+                }
             }
             result.push(extension);
         }
@@ -464,7 +466,9 @@ impl Extensions {
                 Ok(messages) => localize_manifest(&mut extension["manifest"], &messages),
                 Err(error) if error.kind() == ErrorKind::NotFound => (),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(error),
-                Err(error) => eprintln!("extension manifest localization: {error}"),
+                Err(error) => {
+                    crate::host_log!("WARN", "extension manifest localization: {error}");
+                }
             }
             result.push(extension);
         }

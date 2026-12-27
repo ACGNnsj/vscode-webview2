@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -81,6 +81,7 @@ impl RemoteTarget {
 pub enum LaunchArgs {
     Help,
     Version,
+    Status,
     // Boxed: OpenRequest carries every launch option, and the enum is
     // returned by value on the hot startup path.
     Open(Box<OpenRequest>),
@@ -100,6 +101,7 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         match text.as_ref() {
             "--help" | "-h" => return Ok(LaunchArgs::Help),
             "--version" | "-v" => return Ok(LaunchArgs::Version),
+            "--status" => return Ok(LaunchArgs::Status),
             "-g" | "--goto" => i += parse_goto(args, i, &mut req)?,
             "-d" | "--diff" => i += parse_diff(args, i, &mut req)?,
             "--profile" => i += parse_profile(args, i, &mut req)?,
@@ -1176,6 +1178,11 @@ mod tests {
             parse_args(&[std::ffi::OsString::from("--version")]),
             Ok(LaunchArgs::Version)
         );
+        assert!(USAGE.contains("--status"));
+        assert_eq!(
+            parse_args(&[std::ffi::OsString::from("--status")]),
+            Ok(LaunchArgs::Status)
+        );
     }
     #[test]
     fn takes_the_data_root_out_of_the_arguments() {
@@ -1243,6 +1250,7 @@ mod tests {
             LaunchArgs::Open(req) => Ok(*req),
             LaunchArgs::Help => Err("unexpected help".into()),
             LaunchArgs::Version => Err("unexpected version".into()),
+            LaunchArgs::Status => Err("unexpected status".into()),
         }
     }
 

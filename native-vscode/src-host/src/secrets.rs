@@ -215,22 +215,29 @@ impl Secrets {
                     // Malformed storage would be overwritten by the next
                     // save: keep it as a backup instead of starting empty.
                     let backup = path.with_extension("json.corrupt");
-                    eprintln!(
+                    crate::host_log!(
+                        "WARN",
                         "secret storage unreadable ({error}); moving it to {}",
                         backup.display()
                     );
                     if let Err(error) = std::fs::rename(&path, &backup) {
-                        eprintln!("secret storage backup failed: {error}");
+                        crate::host_log!("WARN", "secret storage backup failed: {error}");
                     }
                 } else {
-                    eprintln!("secret storage unreadable ({error}); leaving it in place");
+                    crate::host_log!(
+                        "WARN",
+                        "secret storage unreadable ({error}); leaving it in place"
+                    );
                 }
                 (BTreeMap::new(), None)
             }
             Err(error) => {
                 // A transient error (sharing violation, access denied) must
                 // not hide a valid file; leave it and retry on the next read.
-                eprintln!("secret storage unreadable ({error}); leaving it in place");
+                crate::host_log!(
+                    "WARN",
+                    "secret storage unreadable ({error}); leaving it in place"
+                );
                 (BTreeMap::new(), None)
             }
         };
