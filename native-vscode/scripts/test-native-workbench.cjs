@@ -78,7 +78,7 @@ function runAll() {
     process.env.VSCODE_HOST_PID = String(found.stdout || '').trim();
   }
   assert.match(process.env.VSCODE_HOST_PID, /^[0-9]+$/, 'Set VSCODE_HOST_PID to the disposable test host (no native-vscode window found)');
-  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'window', 'openfolder'];
+  const modes = ['prepare', 'smoke', 'format', 'drop', 'tabs', 'large', 'workspace', 'reload', 'watch', 'openfile', 'task', 'dirty-close', 'terminal', 'preview', 'window', 'debug', 'openfolder'];
   // The notebook mode needs an external kernel, so `all` only runs it when one
   // was configured; otherwise its skip would be counted as a pass.
   if (process.env.VSCODE_NOTEBOOK_PYTHON) modes.splice(modes.indexOf('openfolder'), 0, 'notebook');
@@ -358,6 +358,96 @@ async function main() {
       for (let i = 0; i < 20 && allPages().length > before; i++) await page.waitForTimeout(500);
       assert.equal(allPages().length, before, 'the new window did not close');
       console.log(JSON.stringify({ mode, before, errors }));
+      return;
+    }
+    if (mode === 'debug') {
+      // js-debug is bundled under vendor/vscode-server/extensions and the Web
+      // Workbench includes the debug contributions, so F9 must place a real
+      // breakpoint glyph and F5 (Node.js) must pause in hello() of the
+      // prepared test.js fixture with scoped variables and a call stack.
+      // Lines 2 and 4 are the same whether or not Prettier formatted it.
+      const normalize = text => text
+        .replace(/\u00a0/g, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/\s*=\s*/g, ' = ')
+        .trim();
+      const rows = () => page.locator('.debug-viewlet .monaco-list-row');
+      const rowTexts = async () => (await rows().allTextContents()).map(normalize);
+      const hasRow = async (pattern, timeout = 20000) => {
+        const deadline = Date.now() + timeout;
+        for (;;) {
+          if ((await rowTexts()).some(text => pattern.test(text))) return true;
+          if (Date.now() > deadline) return false;
+          await page.waitForTimeout(250);
+        }
+      };
+      const removeBreakpoints = async () => {
+        await page.keyboard.press('Escape');
+        await page.keyboard.press('Control+Shift+p');
+        const palette = page.locator('.quick-input-widget input:visible');
+        await palette.waitFor({ state: 'visible' });
+        await palette.fill('>Remove All Breakpoints');
+        const remove = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /^Remove All Breakpoints/ }).first();
+        await remove.waitFor({ state: 'visible' });
+        await remove.click();
+        await page.waitForTimeout(300);
+      };
+      const expand = async (label, values) => {
+        const row = rows().filter({ hasText: label }).first();
+        await row.waitFor({ state: 'visible' });
+        if ((await row.getAttribute('aria-expanded')) === 'false') await row.click();
+        for (const value of values) {
+          assert(await hasRow(value, 15000), 'debug variables missing ' + value + '; rows: ' + JSON.stringify(await rowTexts()));
+        }
+      };
+      const toolbar = page.locator('.debug-toolbar');
+      if (await toolbar.isVisible().catch(() => false)) {
+        await page.keyboard.press('Shift+F5');
+        await toolbar.waitFor({ state: 'hidden', timeout: 15000 });
+      }
+      // Breakpoints persist in workspace storage, so clear leftovers before F9.
+      await removeBreakpoints();
+      await open('test.js');
+      await editor.locator('.view-lines').first().click();
+      await page.keyboard.press('Control+g');
+      await page.keyboard.type('2');
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(500);
+      await page.keyboard.press('F9');
+      await page.waitForFunction(() => document.querySelectorAll('.monaco-editor .codicon-debug-breakpoint').length > 0, null, { timeout: 10000 });
+      await page.keyboard.press('F5');
+      // The first run offers "Select debugger"; later runs reuse the remembered
+      // Node.js choice and start straight away, so accept either outcome.
+      const node = page.locator('.quick-input-widget .monaco-list-row').filter({ hasText: /^Node\.js$/ }).first();
+      const continueButton = page.locator('.debug-toolbar .codicon-debug-continue');
+      const pickDeadline = Date.now() + 15000;
+      let launched = false;
+      while (Date.now() < pickDeadline && !launched) {
+        if (await node.isVisible().catch(() => false)) {
+          await node.click();
+          launched = true;
+        } else if (await continueButton.isVisible().catch(() => false)) {
+          launched = true;
+        } else {
+          await page.waitForTimeout(250);
+        }
+      }
+      assert(launched, 'F5 neither offered the Node.js debugger nor started a session');
+      await continueButton.waitFor({ state: 'visible', timeout: 30000 });
+      assert(await hasRow(/Paused on breakpoint/i, 30000), 'the debugger did not report a breakpoint pause: ' + JSON.stringify(await rowTexts()));
+      const topFrame = (await rowTexts()).find(text => text.includes('global.hello'));
+      assert(topFrame && /test\.js2:\d+$/.test(topFrame), 'top call stack frame is not hello() at test.js line 2: ' + JSON.stringify(await rowTexts()));
+      // js-debug delivers the caller frames a moment after the top frame.
+      assert(await hasRow(/<anonymous>.*test\.js4:\d+/, 15000), 'caller frame at test.js line 4 missing: ' + JSON.stringify(await rowTexts()));
+      await expand('Local: hello', [/^name = 'world'$/, /^this = global$/]);
+      // Stepping over the console.log call lands on the closing brace (line 3).
+      await page.keyboard.press('F10');
+      assert(await hasRow(/global\.hello.*test\.js3:\d+/, 15000), 'F10 did not step to test.js line 3: ' + JSON.stringify(await rowTexts()));
+      await page.keyboard.press('Shift+F5');
+      await toolbar.waitFor({ state: 'hidden', timeout: 15000 });
+      await removeBreakpoints();
+      await page.waitForFunction(() => document.querySelectorAll('.monaco-editor .codicon-debug-breakpoint').length === 0, null, { timeout: 10000 });
+      console.log(JSON.stringify({ mode, breakpoint: 'test.js:2', debugger: 'Node.js', frames: topFrame, variables: ["name = 'world'", 'this = global'], stepped: 'test.js:3', stopped: true, errors }));
       return;
     }
     if (mode === 'terminal') {
