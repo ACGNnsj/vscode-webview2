@@ -40,9 +40,12 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if std::env::var_os(native_vscode_host::ssh::ASKPASS_MODE_ENV).is_some() {
+        return native_vscode_host::ssh::run_askpass_helper(&args);
+    }
     // The taskbar identity must exist before the first window.
     native_vscode_host::jump_list::set_app_id();
-    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The detached updater copy only swaps the install tree and relaunches:
     // no window, instance lock or runtime setup.
     if apply_update_request(&args)? {

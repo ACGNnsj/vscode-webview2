@@ -26,8 +26,13 @@ use tokio::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
-const TUNNEL_TIMEOUT: Duration = Duration::from_secs(10);
+const TUNNEL_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTEN_PREFIX: &str = "Extension host agent listening on ";
+/// Environment marker passed to `native-vscode.exe` when OpenSSH invokes it as
+/// `SSH_ASKPASS` for host-key confirmation, passwords, or passphrases.
+pub const ASKPASS_MODE_ENV: &str = "NATIVE_VSCODE_SSH_ASKPASS_MODE";
+/// Forces legacy non-interactive `BatchMode=yes` for all SSH calls when `1`.
+pub const BATCH_MODE_ENV: &str = "VSCODE_SSH_BATCH_MODE";
 const COMMON_SSH_ARGS: &[&str] = &[
     "-T",
     "-o",
@@ -36,6 +41,15 @@ const COMMON_SSH_ARGS: &[&str] = &[
     "ConnectTimeout=15",
     "-o",
     "ExitOnForwardFailure=yes",
+];
+const INTERACTIVE_SSH_ARGS: &[&str] = &[
+    "-T",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "NumberOfPasswordPrompts=3",
 ];
 /// OpenSSH uses the first occurrence of a `-o` option, so the tunnel's
 /// keepalive values live here (ahead of `COMMON_SSH_ARGS` in the argument
@@ -313,15 +327,16 @@ fn posix_quote(script: &str) -> String {
 
 /// Local ssh client options come before `--`; remote command arguments come
 /// after `-- <host>` so `-c` is never parsed as an OpenSSH cipher option.
-fn ssh_command(
+fn build_ssh_command(
     exe: &Path,
     host: &str,
+    base_args: &[&str],
     client_args: &[&str],
     remote_args: &[&str],
 ) -> std::process::Command {
     let (dest, port) = split_host_port(host);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(COMMON_SSH_ARGS);
+    cmd.args(base_args);
     if !remote_args.is_empty() {
         // Only suppress config-file forwards for remote exec commands; the
         // tunnel's explicit -L must survive.
@@ -334,6 +349,179 @@ fn ssh_command(
     cmd.arg("--").arg(dest);
     cmd.args(remote_args);
     cmd
+}
+
+fn ssh_command(
+    exe: &Path,
+    host: &str,
+    client_args: &[&str],
+    remote_args: &[&str],
+) -> std::process::Command {
+    build_ssh_command(exe, host, COMMON_SSH_ARGS, client_args, remote_args)
+}
+
+/// Interactive variant used for user-initiated SSH connections and port
+/// forwards: wires `SSH_ASKPASS` back to this executable so OpenSSH can prompt
+/// for first-time host keys, passwords, passphrases, or 2FA codes.
+fn ssh_interactive_command(
+    exe: &Path,
+    host: &str,
+    client_args: &[&str],
+    remote_args: &[&str],
+) -> std::process::Command {
+    let force_batch = std::env::var(BATCH_MODE_ENV)
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if force_batch {
+        return ssh_command(exe, host, client_args, remote_args);
+    }
+    let Ok(askpass_exe) = std::env::current_exe() else {
+        return ssh_command(exe, host, client_args, remote_args);
+    };
+    let mut cmd = build_ssh_command(exe, host, INTERACTIVE_SSH_ARGS, client_args, remote_args);
+    cmd.env("SSH_ASKPASS", askpass_exe)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("DISPLAY", "native-vscode")
+        .env(ASKPASS_MODE_ENV, "1");
+    cmd
+}
+
+/// Classifies an OpenSSH `SSH_ASKPASS` prompt as a host-key yes/no confirmation
+/// versus a secret/text input prompt.
+pub(crate) fn is_host_key_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("(yes/no") || lower.contains("continue connecting")
+}
+
+/// Handles `SSH_ASKPASS` invocations when OpenSSH spawns `native-vscode.exe`
+/// with `NATIVE_VSCODE_SSH_ASKPASS_MODE=1`.
+pub fn run_askpass_helper(
+    args: &[std::ffi::OsString],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let prompt = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prompt = if prompt.trim().is_empty() {
+        "SSH authentication required:".to_owned()
+    } else {
+        prompt
+    };
+    if is_host_key_prompt(&prompt) {
+        if confirm_host_key(&prompt) {
+            println!("yes");
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+    if let Some(secret) = prompt_secret_input(&prompt) {
+        println!("{secret}");
+        return Ok(());
+    }
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+fn confirm_host_key(prompt: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+    let text: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "native-vscode — SSH Host Key Verification"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both UTF-16 buffers are NUL-terminated and live across the call.
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+#[cfg(not(windows))]
+fn confirm_host_key(_prompt: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn prompt_secret_input(prompt: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    const SCRIPT: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'native-vscode — SSH Authentication'
+$form.Width = 460
+$form.Height = 190
+$form.FormBorderStyle = 'FixedDialog'
+$form.StartPosition = 'CenterScreen'
+$form.MaximizeBox = $false
+$form.MinimizeBox = $false
+$form.TopMost = $true
+$label = New-Object System.Windows.Forms.Label
+$label.Left = 14
+$label.Top = 14
+$label.Width = 416
+$label.Height = 52
+$label.Text = $env:NATIVE_VSCODE_ASKPASS_PROMPT
+$form.Controls.Add($label)
+$box = New-Object System.Windows.Forms.TextBox
+$box.Left = 14
+$box.Top = 74
+$box.Width = 416
+$box.UseSystemPasswordChar = $true
+$form.Controls.Add($box)
+$ok = New-Object System.Windows.Forms.Button
+$ok.Text = 'OK'
+$ok.Left = 264
+$ok.Top = 112
+$ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+$form.AcceptButton = $ok
+$form.Controls.Add($ok)
+$cancel = New-Object System.Windows.Forms.Button
+$cancel.Text = 'Cancel'
+$cancel.Left = 350
+$cancel.Top = 112
+$cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+$form.CancelButton = $cancel
+$form.Controls.Add($cancel)
+$form.Add_Shown({ $form.Activate(); $box.Focus() })
+if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($box.Text)
+    exit 0
+}
+exit 1
+"#;
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT])
+        .env("NATIVE_VSCODE_ASKPASS_PROMPT", prompt)
+        .env_remove(ASKPASS_MODE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Some(text.trim_end_matches(['', '
+']).to_owned())
+}
+
+#[cfg(not(windows))]
+fn prompt_secret_input(_prompt: &str) -> Option<String> {
+    None
 }
 
 fn hide_window(cmd: &mut Command) {
@@ -816,7 +1004,7 @@ async fn probe_remote(exe: &Path, host: &str, commit: &str) -> Result<(LinuxArch
          if test -x \"$HOME/.native-vscode-server/bin/{commit}-linux-arm64/bin/code-server\"; then echo INSTALLED-linux-arm64; fi",
     );
     let remote = format!("sh -c {}", posix_quote(&script));
-    let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
+    let mut cmd = Command::from(ssh_interactive_command(exe, host, &[], &[remote.as_str()]));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -876,7 +1064,7 @@ async fn install_server(
          rm -rf \"$dir\"; mv \"$tmp\" \"$dir\""
     );
     let remote = format!("sh -c {}", posix_quote(&script));
-    let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
+    let mut cmd = Command::from(ssh_interactive_command(exe, host, &[], &[remote.as_str()]));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -970,7 +1158,7 @@ done
 tail -n 20 "{log}" >&2; echo 'SSH server start timed out' >&2; exit 1"#
     );
     let remote = format!("sh -c {}", posix_quote(&script));
-    let mut cmd = Command::from(ssh_command(exe, host, &[], &[remote.as_str()]));
+    let mut cmd = Command::from(ssh_interactive_command(exe, host, &[], &[remote.as_str()]));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1134,7 +1322,7 @@ async fn start_user_forward(
     let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
     let mut client_args = vec!["-N", "-L", forward.as_str()];
     client_args.extend_from_slice(TUNNEL_SSH_ARGS);
-    let mut cmd = Command::from(ssh_command(exe, host, &client_args, &[]));
+    let mut cmd = Command::from(ssh_interactive_command(exe, host, &client_args, &[]));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1193,7 +1381,7 @@ async fn start_tunnel(exe: &Path, host: &str, remote_port: u16) -> Result<(Child
     let forward = format!("127.0.0.1:{tunnel_port}:127.0.0.1:{remote_port}");
     let mut client_args = vec!["-N", "-L", forward.as_str()];
     client_args.extend_from_slice(TUNNEL_SSH_ARGS);
-    let mut cmd = Command::from(ssh_command(exe, host, &client_args, &[]));
+    let mut cmd = Command::from(ssh_interactive_command(exe, host, &client_args, &[]));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1743,5 +1931,33 @@ mod tests {
    5: 00000000000000000000000000000000:1F40 00000000000000000000000000000000:0000 0A 00:00 0:0 0 1000 0 105
 ";
         assert_eq!(parse_proc_net_tcp_listening(sample), vec![3000, 5173, 8000]);
+    }
+
+    #[test]
+    fn classifies_ssh_askpass_prompts_and_wires_env() {
+        assert!(is_host_key_prompt(
+            "The authenticity of host 'example.com' can't be established.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?"
+        ));
+        assert!(!is_host_key_prompt("user@example.com's password: "));
+        assert!(!is_host_key_prompt("Enter passphrase for key '/home/me/.ssh/id_ed25519': "));
+
+        let cmd = ssh_interactive_command(Path::new("ssh.exe"), "dev", &[], &["true"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "BatchMode=yes"));
+        assert!(args.iter().any(|a| a == "NumberOfPasswordPrompts=3"));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.iter().any(|(k, v)| k == "SSH_ASKPASS_REQUIRE" && v.as_deref() == Some("force")));
+        assert!(envs.iter().any(|(k, v)| k == ASKPASS_MODE_ENV && v.as_deref() == Some("1")));
     }
 }
