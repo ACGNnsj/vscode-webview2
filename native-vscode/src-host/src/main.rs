@@ -208,7 +208,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = match cli::bind_control() {
         Ok(l) => Some(l),
         Err(error) => {
-            eprintln!("control listener unavailable: {error}");
+            native_vscode_host::host_log!("WARN", "control listener unavailable: {error}");
             None
         }
     };
@@ -356,7 +356,11 @@ impl ApplicationHandler<AppEvent> for App {
                 let mut failed_payload = None;
                 for window in &windows {
                     if !self.open_new_with_geometry(event_loop, &window.url, window.geometry) {
-                        eprintln!("restore window failed: {}", window.url);
+                        native_vscode_host::host_log!(
+                            "WARN",
+                            "restore window failed: {}",
+                            host_log::loggable_url(&window.url)
+                        );
                         if let Some(payload) = payload_from_url(&window.url) {
                             failed_payload = Some(payload);
                         }
@@ -403,7 +407,10 @@ impl ApplicationHandler<AppEvent> for App {
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner()) = url.clone();
                             if let Err(error) = page.webview.load_url(&url) {
-                                eprintln!("reattach launch payload: {error}");
+                                native_vscode_host::host_log!(
+                                    "WARN",
+                                    "reattach launch payload: {error}"
+                                );
                             } else {
                                 reattached = true;
                             }
@@ -664,6 +671,10 @@ mod tests {
             parse_command(&[OsString::from("--version")]),
             Ok(LaunchArgs::Version)
         ));
+        assert!(matches!(
+            parse_command(&[OsString::from("--status")]),
+            Ok(LaunchArgs::Status)
+        ));
         assert!(parse_command(&[OsString::from("--bogus")]).is_err());
         assert!(parse_command(&[OsString::from("--goto")]).is_err());
         assert!(parse_command(&[
@@ -695,6 +706,30 @@ mod tests {
             app::cli_setup::format_version("0.4.3", "x86_64", Some("not json")),
             "native-vscode 0.4.3 (x86_64)"
         );
+    }
+
+    #[test]
+    fn format_status_renders_diagnostic_fields() {
+        let info = app::cli_setup::StatusInfo {
+            host_version: "0.4.3".into(),
+            arch: "x86_64".into(),
+            vscode_version: Some("1.151.1 (5333c1dd)".into()),
+            install_kind: "Scoop",
+            install_root: Some(PathBuf::from(r"C:\scoop\apps\native-vscode\0.4.3")),
+            runtime_root: Some(PathBuf::from(r"C:\scoop\apps\native-vscode\0.4.3")),
+            data_root: Some(PathBuf::from(r"C:\scoop\persist\native-vscode\.srv-data")),
+            host_log: Some((
+                PathBuf::from(r"C:\scoop\persist\native-vscode\.srv-data\logs\host.log"),
+                true,
+            )),
+            extensions_count: Some(4),
+        };
+        let rendered = app::cli_setup::format_status(&info);
+        assert!(rendered.contains("Version:      native-vscode 0.4.3 (x86_64)"));
+        assert!(rendered.contains("VS Code:      1.151.1 (5333c1dd)"));
+        assert!(rendered.contains("Install kind: Scoop"));
+        assert!(rendered.contains("host.log (exists)"));
+        assert!(rendered.contains("Extensions:   4 installed"));
     }
 
     #[test]

@@ -72,7 +72,7 @@ pub fn save(vendor: &Path, state: &WindowState) {
         "maximized": state.maximized,
     });
     if let Err(error) = crate::data_root::write_atomic(&path(vendor), &json.to_string()) {
-        eprintln!("save window state: {error}");
+        crate::host_log!("WARN", "save window state: {error}");
     }
 }
 

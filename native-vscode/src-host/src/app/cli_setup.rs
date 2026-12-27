@@ -735,7 +735,119 @@ fn version_banner() -> String {
     )
 }
 
-/// Parses the command line; None means --help or --version was printed.
+pub(crate) struct StatusInfo {
+    pub host_version: String,
+    pub arch: String,
+    pub vscode_version: Option<String>,
+    pub install_kind: &'static str,
+    pub install_root: Option<PathBuf>,
+    pub runtime_root: Option<PathBuf>,
+    pub data_root: Option<PathBuf>,
+    pub host_log: Option<(PathBuf, bool)>,
+    pub extensions_count: Option<usize>,
+}
+
+pub(crate) fn format_status(info: &StatusInfo) -> String {
+    let mut lines = vec![format!(
+        "Version:      native-vscode {} ({})",
+        info.host_version, info.arch
+    )];
+    if let Some(vscode) = &info.vscode_version {
+        lines.push(format!("VS Code:      {vscode}"));
+    }
+    lines.push(format!("Install kind: {}", info.install_kind));
+    if let Some(path) = &info.install_root {
+        lines.push(format!("Install root: {}", path.display()));
+    }
+    if let Some(path) = &info.runtime_root {
+        lines.push(format!("Runtime root: {}", path.display()));
+    }
+    if let Some(path) = &info.data_root {
+        lines.push(format!("Data root:    {}", path.display()));
+    }
+    if let Some((path, exists)) = &info.host_log {
+        let state = if *exists { "exists" } else { "not created yet" };
+        lines.push(format!("Host log:     {} ({state})", path.display()));
+    }
+    if let Some(count) = info.extensions_count {
+        lines.push(format!("Extensions:   {count} installed"));
+    }
+    lines.join("\n")
+}
+
+fn detect_install_kind(install: Option<&Path>) -> &'static str {
+    if std::env::var_os("VSCODE_VENDOR").is_some() || std::env::var_os("VSCODE_RUNTIME").is_some() {
+        return "Development";
+    }
+    let Some(install) = install else {
+        return "Portable";
+    };
+    if native_vscode_host::update::is_scoop_managed(install) {
+        "Scoop"
+    } else if install.join("unins000.exe").is_file() {
+        "Installer"
+    } else {
+        "Portable"
+    }
+}
+
+fn count_installed_extensions(data_root: &Path) -> Option<usize> {
+    let index = data_root.join("rust-host/extensions/extensions.json");
+    let raw = std::fs::read_to_string(index).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value.as_array().map(Vec::len)
+}
+
+fn status_report() -> String {
+    let install = install_root().ok();
+    let runtime = runtime_root().ok();
+    let vendor = runtime.as_ref().map(|root| {
+        std::env::var_os("VSCODE_VENDOR").map_or_else(|| root.join("vendor"), PathBuf::from)
+    });
+    let product = vendor
+        .as_ref()
+        .and_then(|v| std::fs::read_to_string(v.join("vscode-server/product.json")).ok());
+    let vscode_version = product.as_deref().and_then(|raw| {
+        let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let version = parsed
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        let commit = parsed
+            .get("commit")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        Some(match commit {
+            Some(commit) => format!("{version} ({commit})"),
+            None => version.to_string(),
+        })
+    });
+    let data_root = std::env::var_os(DATA_ROOT_ENV)
+        .map(PathBuf::from)
+        .or_else(|| install.as_ref().map(|root| root.join(".srv-data")));
+    let host_log = data_root.as_ref().map(|root| {
+        let path = root.join("logs/host.log");
+        let exists = path.is_file();
+        (path, exists)
+    });
+    let extensions_count = data_root.as_deref().and_then(count_installed_extensions);
+    let info = StatusInfo {
+        host_version: env!("CARGO_PKG_VERSION").to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        vscode_version,
+        install_kind: detect_install_kind(install.as_deref()),
+        install_root: install,
+        runtime_root: runtime,
+        data_root,
+        host_log,
+        extensions_count,
+    };
+    format_status(&info)
+}
+
+/// Parses the command line; None means --help, --version or --status was printed.
 pub(crate) fn launch_request(
     args: &[OsString],
 ) -> Result<Option<cli::OpenRequest>, Box<dyn std::error::Error + Send + Sync>> {
@@ -753,6 +865,10 @@ pub(crate) fn launch_request(
         }
         LaunchArgs::Version => {
             println!("{}", version_banner());
+            Ok(None)
+        }
+        LaunchArgs::Status => {
+            println!("{}", status_report());
             Ok(None)
         }
         LaunchArgs::Open(req) => Ok(Some(*req)),

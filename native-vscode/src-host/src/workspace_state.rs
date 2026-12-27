@@ -91,7 +91,7 @@ fn write_state(vendor: &Path, workspace: Option<PathBuf>, recent: &[RecentEntry]
     if let Err(error) =
         crate::data_root::write_atomic(&path(vendor), &serde_json::Value::Object(json).to_string())
     {
-        eprintln!("save workspace state: {error}");
+        crate::host_log!("WARN", "save workspace state: {error}");
     }
 }
 

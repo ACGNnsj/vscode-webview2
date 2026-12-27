@@ -9,7 +9,7 @@ impl App {
     pub(crate) fn on_read(&mut self, id: WindowId, read: LargeRead) {
         if let Some(page) = self.pages.get(&id) {
             if let Err(error) = page.native_io.deliver(read) {
-                eprintln!("native I/O delivery: {error}");
+                native_vscode_host::host_log!("WARN", "native I/O delivery: {error}");
             }
         }
     }
@@ -21,7 +21,7 @@ impl App {
     ) {
         if let Some(page) = self.pages.get(&id) {
             if let Err(error) = page.native_io.open_files(&request, options) {
-                eprintln!("native file dialog: {error}");
+                native_vscode_host::host_log!("WARN", "native file dialog: {error}");
             }
         }
     }
@@ -33,7 +33,7 @@ impl App {
     ) {
         if let Some(page) = self.pages.get(&id) {
             if let Err(error) = page.native_io.save_file(&request, &options) {
-                eprintln!("native save dialog: {error}");
+                native_vscode_host::host_log!("WARN", "native save dialog: {error}");
             }
         }
     }
@@ -53,12 +53,12 @@ impl App {
             let remote = match cli::RemoteTarget::parse(&format!("wsl+{distro}")) {
                 Ok(remote) => remote,
                 Err(error) => {
-                    eprintln!("open WSL folder: {error}");
+                    native_vscode_host::host_log!("WARN", "open WSL folder: {error}");
                     return;
                 }
             };
             if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
-                eprintln!("open WSL folder: {error}");
+                native_vscode_host::host_log!("WARN", "open WSL folder: {error}");
                 return;
             }
             let url = wsl_workbench_url(
@@ -68,7 +68,7 @@ impl App {
                 &self.backend.wsl,
             );
             if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
-                eprintln!("queue WSL window: {error}");
+                native_vscode_host::host_log!("WARN", "queue WSL window: {error}");
             }
             return;
         }
@@ -80,13 +80,13 @@ impl App {
             let remote = match cli::RemoteTarget::parse(&format!("ssh-remote+{host}")) {
                 Ok(remote) => remote,
                 Err(error) => {
-                    eprintln!("open SSH folder: {error}");
+                    native_vscode_host::host_log!("WARN", "open SSH folder: {error}");
                     App::show_message("Open Folder in SSH", &error);
                     return;
                 }
             };
             if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
-                eprintln!("open SSH folder: {error}");
+                native_vscode_host::host_log!("WARN", "open SSH folder: {error}");
                 App::show_message("Open Folder in SSH", &error);
                 return;
             }
@@ -97,7 +97,7 @@ impl App {
                 &self.backend.ssh,
             );
             if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
-                eprintln!("queue SSH window: {error}");
+                native_vscode_host::host_log!("WARN", "queue SSH window: {error}");
             }
             return;
         }
@@ -120,7 +120,7 @@ impl App {
                 None,
                 Some("secret worker unavailable".to_owned()),
             )) {
-                eprintln!("queue secret result: {error}");
+                native_vscode_host::host_log!("WARN", "queue secret result: {error}");
             }
         }
     }
@@ -139,7 +139,7 @@ impl App {
                 keys.as_deref(),
                 error.as_deref(),
             ) {
-                eprintln!("answer secret request: {error}");
+                native_vscode_host::host_log!("WARN", "answer secret request: {error}");
             }
         }
     }
@@ -151,7 +151,7 @@ impl App {
     ) {
         if let Some(page) = self.pages.get(&id) {
             if let Err(error) = page.native_io.deliver_changes(changes) {
-                eprintln!("workspace watch delivery: {error}");
+                native_vscode_host::host_log!("WARN", "workspace watch delivery: {error}");
             }
         }
         let _ = ack.send(());
@@ -164,7 +164,7 @@ impl App {
         }
         if let Some(page) = self.pages.get(&id) {
             if let Err(error) = page.native_io.answer_roots(&request, ok) {
-                eprintln!("answer roots request: {error}");
+                native_vscode_host::host_log!("WARN", "answer roots request: {error}");
             }
         }
     }
@@ -212,7 +212,7 @@ pub(crate) fn secret_queue(
                 if let Err(error) =
                     events.send_event(AppEvent::SecretDone(id, request, value, keys, error))
                 {
-                    eprintln!("queue secret result: {error}");
+                    native_vscode_host::host_log!("WARN", "queue secret result: {error}");
                 }
             }
         });
@@ -245,11 +245,11 @@ pub(crate) fn roots_queue(
             {
                 let result = native_io.set_roots(&roots);
                 if let Err(error) = &result {
-                    eprintln!("roots update rejected: {error}");
+                    native_vscode_host::host_log!("WARN", "roots update rejected: {error}");
                 }
                 let ok = result.is_ok();
                 if let Err(error) = events.send_event(AppEvent::RootsDone(id, request, ok)) {
-                    eprintln!("queue roots result: {error}");
+                    native_vscode_host::host_log!("WARN", "queue roots result: {error}");
                 }
             }
         });

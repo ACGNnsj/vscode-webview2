@@ -327,7 +327,7 @@ impl NativeIo {
             return Ok(());
         };
         if let Err(error) = state.reveal(path) {
-            eprintln!("reveal in explorer: {error}");
+            crate::host_log!("WARN", "reveal in explorer: {error}");
         }
 
         Ok(())
@@ -341,7 +341,7 @@ impl NativeIo {
         let result = state.drop_paths(&args).map(|(paths, resources)| json!({"kind": "native-io-drop", "channel": state.channel, "paths": paths, "resources": resources}));
         match result {
             Ok(value) => post(&sender, &value)?,
-            Err(e) => eprintln!("native drop: {e}"),
+            Err(e) => crate::host_log!("WARN", "native drop: {e}"),
         }
 
         Ok(())

@@ -71,7 +71,7 @@ impl Watch {
             .name("workspace-watch".into())
             .spawn(move || {
                 if let Err(error) = watch(&root, directory, event, recursive, &flag, deliver) {
-                    eprintln!("workspace watch stopped: {error}");
+                    crate::host_log!("WARN", "workspace watch stopped: {error}");
                 }
             })?;
         Ok(Self {
@@ -136,7 +136,9 @@ fn watch(
             // flat watch drops lost-change recovery and keeps live events.
             if recursive {
                 snapshot = Snapshot::scan(root, stop)
-                    .map_err(|error| eprintln!("workspace watch recovery unavailable: {error}"))
+                    .map_err(|error| {
+                        crate::host_log!("WARN", "workspace watch recovery unavailable: {error}");
+                    })
                     .ok();
             }
         }
@@ -169,7 +171,8 @@ fn watch(
             match snapshot.as_mut().map(|index| index.reconcile(root, stop)) {
                 Some(Ok(batch)) => batch,
                 result => {
-                    eprintln!(
+                    crate::host_log!(
+                        "WARN",
                         "workspace watch overflow; unable to recover changes: {:?}",
                         result.and_then(Result::err)
                     );
@@ -187,7 +190,7 @@ fn watch(
             );
             if let Some(index) = snapshot.as_mut() {
                 if let Err(error) = index.remember(root, stop, &batch) {
-                    eprintln!("workspace watch recovery unavailable: {error}");
+                    crate::host_log!("WARN", "workspace watch recovery unavailable: {error}");
                     snapshot = None;
                 }
             }

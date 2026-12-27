@@ -2275,7 +2275,7 @@ fn remove_profile(state: &Path, authority: &str, id: &str) -> Result<Value> {
     match delete_locked(&cache, true) {
         Ok(()) => (),
         Err(error) if error.kind() == ErrorKind::NotFound => (),
-        Err(error) => eprintln!("profile cache cleanup: {error}"),
+        Err(error) => crate::host_log!("WARN", "profile cache cleanup: {error}"),
     }
     Ok(profile)
 }

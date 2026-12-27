@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added `-v` / `--version` CLI flag to print the `native-vscode` host version, architecture, and embedded upstream VS Code version/commit.
+- Added `--status` CLI flag to print host version, upstream VS Code version, install kind (`Installer`/`Scoop`/`Portable`/`Development`), install/runtime/data/log paths, and installed extension count.
+
+### Changed
+
+- Routed remaining background `eprintln!` diagnostics across `main.rs`, `app/workers.rs`, `native_watch.rs`, `secrets.rs`, `permissions.rs`, `workspace.rs`, `workspace_state.rs`, `window_state.rs`, `extensions.rs`, `service_data.rs`, and `native_io` through `host_log!` so GUI launches persist them to `host.log`.
 
 ## [0.4.3] - 2026-12-27
 
