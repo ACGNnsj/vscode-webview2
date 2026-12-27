@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+/// Overrides the user extensions directory when set (via `--extensions-dir`).
+pub const EXTENSIONS_DIR_ENV: &str = "VSCODE_EXTENSIONS_DIR";
+/// Disables loading user-installed extensions when set to `1` or `true`.
+pub const DISABLE_EXTENSIONS_ENV: &str = "VSCODE_DISABLE_EXTENSIONS";
+
 /// Everything the host persists lives under one writable root: the bridge state,
 /// the extension host logs, the terminal state and the WebView2 profile.
 /// `VSCODE_DATA` overrides the default next to the runtime, so a portable install
@@ -57,6 +62,21 @@ pub fn state(vendor: &Path) -> PathBuf {
 /// The state directory for a data root already resolved.
 pub fn state_of(data_root: &Path) -> PathBuf {
     data_root.join("rust-host")
+}
+
+/// The user extensions directory, honoring `VSCODE_EXTENSIONS_DIR` when set.
+pub fn extensions_dir(state: &Path) -> PathBuf {
+    match std::env::var_os(EXTENSIONS_DIR_ENV) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => state.join("extensions"),
+    }
+}
+
+/// Whether user-installed extensions are disabled (`--disable-extensions`).
+pub fn extensions_disabled() -> bool {
+    std::env::var(DISABLE_EXTENSIONS_ENV)
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 /// The extension host log directory.

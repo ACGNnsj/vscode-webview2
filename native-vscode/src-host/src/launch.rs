@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --wait, -w                wait until the opened editor is closed\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --disable-extensions      disable all installed user extensions\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -35,6 +35,8 @@ pub struct OpenRequest {
     pub profile: Option<String>,
     /// Open the folder on another backend instead of this Windows host.
     pub remote: Option<RemoteTarget>,
+    pub add: bool,
+    pub read_stdin: bool,
     pub wait: bool,
     pub new_window: bool,
     pub reuse_window: bool,
@@ -241,6 +243,14 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--remote" => {
                 has_launch_flag = true;
                 i += parse_remote(args, i, &mut req)?;
+            }
+            "--add" | "-a" => {
+                has_launch_flag = true;
+                req.add = true;
+            }
+            "-" => {
+                has_launch_flag = true;
+                req.read_stdin = true;
             }
             "--wait" | "-w" => {
                 has_launch_flag = true;
@@ -473,6 +483,31 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
             "--new-window and --reuse-window are exclusive\n{USAGE}"
         ));
     }
+    if req.add {
+        if req.remote.is_some() {
+            return Err(format!(
+                "--add is only supported for local folders\n{USAGE}"
+            ));
+        }
+        if req.workspace_file.is_some() {
+            return Err(format!(
+                "--add cannot be combined with a .code-workspace file\n{USAGE}"
+            ));
+        }
+        if req.folders.is_empty() {
+            return Err(format!("--add needs at least one folder\n{USAGE}"));
+        }
+    }
+    if req.read_stdin {
+        if req.remote.is_some() {
+            return Err(format!(
+                "reading from stdin (-) is not supported with --remote\n{USAGE}"
+            ));
+        }
+        if req.diff.is_some() {
+            return Err(format!("--diff cannot be combined with stdin (-)\n{USAGE}"));
+        }
+    }
     if req.remote.is_some() {
         // A remote window opens one Linux folder or `.code-workspace`,
         // optionally with a --goto/--diff position; positional files and
@@ -512,14 +547,73 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
 /// so the registered command passes the instance data root explicitly. Remove
 /// `--data-root <path>` from the arguments before the normal parse; a flag
 /// without a value stays behind and is rejected as an unknown option.
-pub fn take_data_root(args: &mut Vec<std::ffi::OsString>) -> Option<PathBuf> {
-    let index = args.iter().position(|arg| arg == "--data-root")?;
-    if index + 1 >= args.len() {
-        return None;
+fn take_path_option(args: &mut Vec<std::ffi::OsString>, names: &[&str]) -> Option<PathBuf> {
+    for index in 0..args.len() {
+        let text = args[index].to_string_lossy();
+        for name in names {
+            if text == *name {
+                if index + 1 >= args.len() {
+                    return None;
+                }
+                let value = args.remove(index + 1);
+                args.remove(index);
+                let path = PathBuf::from(value);
+                return Some(resolve_cli_path(&path).unwrap_or(path));
+            }
+            if let Some(rest) = text
+                .strip_prefix(name)
+                .and_then(|tail| tail.strip_prefix('='))
+            {
+                if rest.is_empty() {
+                    return None;
+                }
+                let path = PathBuf::from(rest);
+                args.remove(index);
+                return Some(resolve_cli_path(&path).unwrap_or(path));
+            }
+        }
     }
-    let value = args.remove(index + 1);
-    args.remove(index);
-    Some(PathBuf::from(value))
+    None
+}
+
+pub fn take_data_root(args: &mut Vec<std::ffi::OsString>) -> Option<PathBuf> {
+    take_path_option(args, &["--data-root", "--user-data-dir"])
+}
+
+/// Removes `--extensions-dir <path>` (or `--extensions-dir=<path>`) before
+/// normal argument parsing and resolves relative paths against CWD.
+pub fn take_extensions_dir(args: &mut Vec<std::ffi::OsString>) -> Option<PathBuf> {
+    take_path_option(args, &["--extensions-dir"])
+}
+
+/// Removes `--disable-extensions` before normal argument parsing.
+pub fn take_disable_extensions(args: &mut Vec<std::ffi::OsString>) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != "--disable-extensions");
+    args.len() != before
+}
+
+/// Reads standard input (up to 16 MiB) into a temporary file under
+/// `<data_root>/stdin/` so `native-vscode -` can open it in the Workbench.
+pub fn materialize_stdin(data_root: &Path, reader: &mut dyn Read) -> io::Result<PathBuf> {
+    const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    reader.take(MAX_STDIN_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STDIN_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stdin input exceeds the 16 MiB limit",
+        ));
+    }
+    let dir = data_root.join("stdin");
+    fs::create_dir_all(&dir)?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("stdin-{}-{millis}.txt", std::process::id()));
+    fs::write(&path, &bytes)?;
+    Ok(path)
 }
 
 /// Resolve one CLI path against the invoking process CWD. The file does
@@ -1204,6 +1298,7 @@ pub fn encode_request(req: &OpenRequest) -> String {
         ]),
         "profile": req.profile,
         "remote": req.remote.as_ref().map(RemoteTarget::spec),
+        "add": req.add,
         "wait": req.wait,
         "new_window": req.new_window,
         "reuse_window": req.reuse_window,
@@ -1240,6 +1335,8 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
             Some(spec) => Some(RemoteTarget::parse(spec).ok()?),
             None => None,
         },
+        add: v["add"].as_bool().unwrap_or(false),
+        read_stdin: false,
         wait: v["wait"].as_bool().unwrap_or(false),
         new_window: v["new_window"].as_bool().unwrap_or(false),
         reuse_window: v["reuse_window"].as_bool().unwrap_or(false),
@@ -1749,18 +1846,7 @@ mod tests {
     }
 
     fn empty_request() -> OpenRequest {
-        OpenRequest {
-            folders: vec![],
-            workspace_file: None,
-            files: vec![],
-            goto: None,
-            diff: None,
-            profile: None,
-            remote: None,
-            wait: false,
-            new_window: false,
-            reuse_window: false,
-        }
+        OpenRequest::default()
     }
 
     #[test]
@@ -2088,5 +2174,57 @@ mod tests {
             })
         );
         assert_eq!(decode_request(r#"{"remote":"ssh-remote+-oBad=1"}"#), None);
+    }
+
+    #[test]
+    fn takes_user_data_extensions_dir_and_disable_extensions() {
+        let mut args = vec![
+            std::ffi::OsString::from("--user-data-dir"),
+            std::ffi::OsString::from("my-data"),
+            std::ffi::OsString::from("--extensions-dir=my-exts"),
+            std::ffi::OsString::from("--disable-extensions"),
+            std::ffi::OsString::from("--status"),
+        ];
+        let data = take_data_root(&mut args).unwrap();
+        assert!(data.ends_with("my-data"));
+        let exts = take_extensions_dir(&mut args).unwrap();
+        assert!(exts.ends_with("my-exts"));
+        assert!(take_disable_extensions(&mut args));
+        assert!(!take_disable_extensions(&mut args));
+        assert_eq!(args, vec![std::ffi::OsString::from("--status")]);
+    }
+
+    #[test]
+    fn parses_add_and_stdin_flags_and_materializes_stdin() {
+        let dir = std::env::current_dir().unwrap();
+        let parsed = parse_args(&[
+            std::ffi::OsString::from("--add"),
+            dir.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        match parsed {
+            LaunchArgs::Open(req) => {
+                assert!(req.add);
+                assert_eq!(req.folders, vec![dir.clone()]);
+                let decoded = decode_request(&encode_request(&req)).unwrap();
+                assert!(decoded.add);
+            }
+            _ => panic!("expected Open"),
+        }
+        assert!(parse_args(&[std::ffi::OsString::from("--add")]).is_err());
+
+        let stdin_req = parse_args(&[std::ffi::OsString::from("-")]).unwrap();
+        match stdin_req {
+            LaunchArgs::Open(req) => assert!(req.read_stdin),
+            _ => panic!("expected Open for stdin"),
+        }
+
+        let root =
+            std::path::PathBuf::from("target").join(format!("test-stdin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut cursor = io::Cursor::new(b"hello from stdin\n");
+        let file = materialize_stdin(&root, &mut cursor).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello from stdin\n");
+        let _ = fs::remove_dir_all(&root);
     }
 }

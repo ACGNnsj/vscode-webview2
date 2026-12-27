@@ -53,6 +53,12 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(root) = cli::take_data_root(&mut args) {
         std::env::set_var(DATA_ROOT_ENV, root);
     }
+    if let Some(exts) = cli::take_extensions_dir(&mut args) {
+        std::env::set_var(native_vscode_host::data_root::EXTENSIONS_DIR_ENV, exts);
+    }
+    if cli::take_disable_extensions(&mut args) {
+        std::env::set_var(native_vscode_host::data_root::DISABLE_EXTENSIONS_ENV, "1");
+    }
     // Explorer integration is an explicit one-shot action: a portable copy
     // must never modify the registry just by starting.
     if run_shell_registration(&mut args)? {
@@ -81,9 +87,20 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let update_vendor = vendor.clone();
     let update_scripts = runtime.join("scripts");
     let data_root = native_vscode_host::data_root::root(&vendor);
+    if req.read_stdin {
+        let mut stdin = std::io::stdin().lock();
+        let path = cli::materialize_stdin(&data_root, &mut stdin)?;
+        req.files.push(path);
+        req.read_stdin = false;
+    }
     // Second instance: hand the request to the first one and exit cleanly.
     if handoff_to_running(&data_root, &vendor, &req) {
         return Ok(());
+    }
+    if req.add && req.folders.len() >= 2 && req.workspace_file.is_none() {
+        let ws = native_vscode_host::workspace::write_untitled_workspace(&data_root, &req.folders)?;
+        req.workspace_file = Some(ws);
+        req.folders.clear();
     }
     native_vscode_host::host_log::init(&data_root);
     native_vscode_host::host_log::install_panic_hook();
@@ -827,6 +844,8 @@ mod tests {
             diff: None,
             profile: None,
             remote: None,
+            add: false,
+            read_stdin: false,
             wait: false,
             new_window: false,
             reuse_window: false,
@@ -868,6 +887,8 @@ mod tests {
             remote: Some(cli::RemoteTarget::Wsl {
                 distro: "Ubuntu-26.04".into(),
             }),
+            add: false,
+            read_stdin: false,
             wait: false,
             new_window: false,
             reuse_window: false,

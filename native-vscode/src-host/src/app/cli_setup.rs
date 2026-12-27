@@ -792,7 +792,8 @@ fn detect_install_kind(install: Option<&Path>) -> &'static str {
 }
 
 fn count_installed_extensions(data_root: &Path) -> Option<usize> {
-    let index = data_root.join("rust-host/extensions/extensions.json");
+    let index = native_vscode_host::data_root::extensions_dir(&data_root.join("rust-host"))
+        .join("extensions.json");
     let raw = std::fs::read_to_string(index).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     value.as_array().map(Vec::len)
@@ -894,7 +895,7 @@ fn run_extension_action(
         .map(PathBuf::from)
         .unwrap_or_else(|| install.join(".srv-data"));
     let state = data_root.join("rust-host");
-    let extensions = state.join("extensions");
+    let extensions = native_vscode_host::data_root::extensions_dir(&state);
 
     match action {
         ExtensionAction::List { show_versions } => {
