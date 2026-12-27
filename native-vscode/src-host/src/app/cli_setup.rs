@@ -724,8 +724,8 @@ pub(crate) fn format_version(host_version: &str, arch: &str, product_json: Optio
 
 fn version_banner() -> String {
     let product = runtime_root().ok().and_then(|runtime| {
-        let vendor = std::env::var_os("VSCODE_VENDOR")
-            .map_or_else(|| runtime.join("vendor"), PathBuf::from);
+        let vendor =
+            std::env::var_os("VSCODE_VENDOR").map_or_else(|| runtime.join("vendor"), PathBuf::from);
         std::fs::read_to_string(vendor.join("vscode-server/product.json")).ok()
     });
     format_version(
