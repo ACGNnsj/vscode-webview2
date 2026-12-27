@@ -1033,6 +1033,12 @@ async fn handle_ssh_forwards(
             serde_json::json!({ "error": "Missing SSH host" }),
         );
     };
+    if let Err(error) = crate::ssh::validate_ssh_host(host) {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": error }),
+        );
+    }
     let Some(remote_port) = payload["remotePort"]
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
@@ -1046,7 +1052,10 @@ async fn handle_ssh_forwards(
     if method == Method::DELETE {
         return match ssh.stop_forward(host, remote_port) {
             Ok(stopped) => json_reply(StatusCode::OK, serde_json::json!({ "stopped": stopped })),
-            Err(error) => json_reply(StatusCode::BAD_REQUEST, serde_json::json!({ "error": error })),
+            Err(error) => json_reply(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": error }),
+            ),
         };
     }
     let local_port = match payload.get("localPort") {
@@ -1063,14 +1072,10 @@ async fn handle_ssh_forwards(
     };
     match ssh.forward_port(host, remote_port, local_port).await {
         Ok(forwarded) => json_reply(StatusCode::OK, serde_json::json!(forwarded)),
-        Err(error) => {
-            let status = if error.contains("invalid") || error.contains("must be between") {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            json_reply(status, serde_json::json!({ "error": error }))
-        }
+        Err(error) => json_reply(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": error }),
+        ),
     }
 }
 

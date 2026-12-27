@@ -500,7 +500,9 @@ impl SshManager {
                         local_port: existing.local_port,
                     });
                 }
-                forwards.remove(&key);
+                if !alive {
+                    forwards.remove(&key);
+                }
             }
         }
         let exe = ssh_exe()?;
@@ -702,6 +704,11 @@ impl SshManager {
                 .into_values()
                 .collect();
         drop(sessions);
+        let forwards: Vec<_> =
+            std::mem::take(&mut *self.forwards.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_values()
+                .collect();
+        drop(forwards);
     }
 
     pub fn host_for_authority(&self, authority: &str) -> Option<String> {
@@ -1075,7 +1082,7 @@ async fn start_user_forward(
         Ok(Ok(())) => Ok((child, local_port)),
         Ok(Err(error)) => {
             let _ = child.start_kill();
-            let _ = drain.await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
             Err(format!(
                 "{error}; ssh stderr: {}",
                 remote_proxy::log_tail(&stderr_log)
@@ -1083,7 +1090,7 @@ async fn start_user_forward(
         }
         Err(_) => {
             let _ = child.start_kill();
-            let _ = drain.await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
             Err(format!(
                 "SSH port forward timed out after {}s for {host}:{remote_port}; ssh stderr: {}",
                 TUNNEL_TIMEOUT.as_secs(),
@@ -1617,7 +1624,9 @@ mod tests {
         assert_ne!(picked, 0);
         assert_ne!(picked, busy_port);
         // Explicit preferred port fails cleanly when busy.
-        assert!(reserve_local_port(Some(busy_port), busy_port).await.is_err());
+        assert!(reserve_local_port(Some(busy_port), busy_port)
+            .await
+            .is_err());
         assert!(reserve_local_port(Some(0), 3000).await.is_err());
         drop(busy);
     }
@@ -1635,7 +1644,10 @@ mod tests {
         assert!(mgr.list_forwards(None).is_empty());
         assert!(mgr.forward_port("-badhost", 3000, None).await.is_err());
         assert!(mgr.forward_port("example.com", 0, None).await.is_err());
-        assert!(mgr.forward_port("example.com", 3000, Some(0)).await.is_err());
+        assert!(mgr
+            .forward_port("example.com", 3000, Some(0))
+            .await
+            .is_err());
         assert!(mgr.stop_forward("-badhost", 3000).is_err());
         assert!(mgr.stop_forward("example.com", 0).is_err());
         assert!(!mgr.stop_forward("example.com", 3000).unwrap());

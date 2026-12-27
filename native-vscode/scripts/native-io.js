@@ -298,7 +298,11 @@
         } else if (action.action === 'stop') {
           const stopped = await requestSshForward('ssh-forward-stop', { remotePort: chosen.entry.remotePort });
           if (stopped.error) { void vscode.window.showErrorMessage('SSH port forward: ' + stopped.error); return; }
-          void vscode.window.showInformationMessage('Stopped forwarding SSH port ' + chosen.entry.remotePort);
+          if (stopped.stopped) {
+            void vscode.window.showInformationMessage('Stopped forwarding SSH port ' + chosen.entry.remotePort);
+          } else {
+            void vscode.window.showInformationMessage('SSH port ' + chosen.entry.remotePort + ' was not actively forwarded.');
+          }
         }
       }));
       channel.onmessage = ({ data }) => {
