@@ -14,13 +14,22 @@ const DEFAULT_RELEASE_MANIFEST = path.join(REPO_ROOT, 'native-vscode/release/rel
 const SCOOP_MANIFEST = path.join(REPO_ROOT, 'bucket/native-vscode.json');
 const REPO_SLUG = 'ACGNnsj/vscode-webview2';
 
+function parseCoreVersion(value) {
+  const parts = String(value || '').trim().split('-')[0].split('.');
+  if (parts.length !== 3) return null;
+  const nums = parts.map(part => (/^\d+$/.test(part) ? Number(part) : NaN));
+  return nums.every(Number.isInteger) ? nums : null;
+}
+
 function compareCoreVersion(a, b) {
-  const pa = a.split('-')[0].split('.').map(Number);
-  const pb = b.split('-')[0].split('.').map(Number);
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] !== pb[i]) return pa[i] - pb[i];
-  }
-  return 0;
+  const pa = parseCoreVersion(a);
+  const pb = parseCoreVersion(b);
+  if (!pa || !pb) return 0;
+  const [aMaj, aMin, aPatch] = pa;
+  const [bMaj, bMin, bPatch] = pb;
+  if (aMaj !== bMaj) return aMaj - bMaj;
+  if (aMin !== bMin) return aMin - bMin;
+  return aPatch - bPatch;
 }
 
 function updateScoopManifest(releaseManifestPath = DEFAULT_RELEASE_MANIFEST, scoopManifestPath = SCOOP_MANIFEST) {
@@ -36,7 +45,7 @@ function updateScoopManifest(releaseManifestPath = DEFAULT_RELEASE_MANIFEST, sco
 
   const manifest = JSON.parse(fs.readFileSync(scoopManifestPath, 'utf8'));
   const currentVersion = String(manifest.version || '').trim();
-  if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(currentVersion) && compareCoreVersion(version, currentVersion) < 0) {
+  if (parseCoreVersion(currentVersion) && compareCoreVersion(version, currentVersion) < 0) {
     return { version, file, sha256, skipped: true };
   }
 
