@@ -2,6 +2,8 @@
 #![allow(dead_code)] // host modules are included by path; this target exercises only part of them
 #[path = "../src/data_root.rs"]
 mod data_root;
+#[path = "../src/docker.rs"]
+mod docker;
 #[path = "../src/eh_frame.rs"]
 mod eh_frame;
 #[path = "../src/extension_cli.rs"]
@@ -24,8 +26,6 @@ mod remote_proxy;
 mod remote_server;
 #[path = "../src/service_data.rs"]
 mod service_data;
-#[path = "../src/docker.rs"]
-mod docker;
 #[path = "../src/ssh.rs"]
 mod ssh;
 #[path = "../src/uninstall_metadata.rs"]
