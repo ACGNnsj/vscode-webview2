@@ -2,7 +2,7 @@
 // update-scoop-manifest.cjs
 // Syncs bucket/native-vscode.json from native-vscode/release/release-manifest.json.
 // Usage:
-//   node native-vscode/scripts/update-scoop-manifest.cjs
+//   node native-vscode/scripts/update-scoop-manifest.cjs [release-manifest.json] [bucket/native-vscode.json]
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -38,8 +38,10 @@ function updateScoopManifest(releaseManifestPath = DEFAULT_RELEASE_MANIFEST, sco
 }
 
 if (require.main === module) {
-  updateScoopManifest();
-  console.log('Updated bucket/native-vscode.json');
+  const releaseManifestPath = process.argv[2] ? path.resolve(process.argv[2]) : DEFAULT_RELEASE_MANIFEST;
+  const scoopManifestPath = process.argv[3] ? path.resolve(process.argv[3]) : SCOOP_MANIFEST;
+  const { version } = updateScoopManifest(releaseManifestPath, scoopManifestPath);
+  console.log(`Updated ${path.relative(REPO_ROOT, scoopManifestPath)} to ${version}`);
 }
 
 module.exports = { updateScoopManifest };
