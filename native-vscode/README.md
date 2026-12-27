@@ -50,7 +50,8 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 - `--register-path` / `--unregister-path` 把 `<安装目录>\bin` 加进/移出用户 PATH（只改 `HKCU\Environment`，保留原值的 `REG_SZ`/`REG_EXPAND_SZ` 类型并向新终端广播环境变更）；安装包里有独立勾选项。`bin/native-vscode.cmd` 只是转发到同级的 `native-vscode.exe`，不会把安装目录整个暴露到 PATH。
 - `--register-shell` 在 `.code-workspace` 还没有默认关联（HKCU 与 HKLM 都为空）时才把默认值设为本应用，卸载只清自己写的那一份；右键菜单与 ProgID 都带程序图标。
-- 任务栏 Jump List 显示最近打开的工作区（本地文件夹、`.code-workspace`、WSL 目录）和 New Window 任务；进程使用固定 `AppUserModelID`（`NativeVSCode.Desktop`），与安装包快捷方式一致，手动从列表移除的条目刷新后不会回来。
+- 任务栏 Jump List 显示最近打开的工作区（本地文件夹、`.code-workspace`、WSL/SSH 远程目录）和 New Window 任务；进程使用固定 `AppUserModelID`（`NativeVSCode.Desktop`），与安装包快捷方式一致，手动从列表移除的条目刷新后不会回来。
+- CLI 支持 `-v` / `--version`（输出宿主版本、架构与内置上游 VS Code 版本/commit）以及 `vscode://vscode-remote/wsl+<发行版>/...`、`vscode://vscode-remote/ssh-remote+<主机>/...` 协议链接。
 
 ## WSL 远程窗口
 
@@ -69,6 +70,7 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 
 - `VSCODE_DATA`：显式指定数据根；未设置时默认用程序目录（EXE 同级）下的 `.srv-data`（便携目录即 `native-vscode/dist/.srv-data`）。数据根跟着程序走，不跟着 runtime 走。
 - `<数据根>/rust-host`：官方 Server 的数据目录（`User`、`workspaceStorage`、`globalStorage`、`profiles`、`extensions`、`cache`、`localHistory`、`tmp`、`logs/exthost`）、扩展宿主日志与终端日志。
+- `<数据根>/logs/host.log`：宿主自身的持久化诊断日志（单文件上限 1 MiB、最多保留 2 份并自动脱敏），可在工作台命令面板通过 `Open native-vscode Host Log` 直接打开，或用 `Open native-vscode Logs Folder` 在资源管理器中定位日志目录。
 - `<数据根>/eh-logs`：扩展宿主通道的日志。
 - `<数据根>/webview2`：WebView2 用户数据目录（浏览器 profile 与 localStorage），不再落在 EXE 旁。
 

@@ -61,7 +61,7 @@ pub fn sync_async(exe: PathBuf, vendor: PathBuf, data_root: PathBuf) {
         // The stored list is read under the state lock inside, so a queued
         // refresh never commits an older snapshot than the one before it.
         if let Err(error) = sync(&exe, &data_root, &vendor) {
-            eprintln!("update taskbar jump list: {error}");
+            crate::host_log!("WARN", "update taskbar jump list: {error}");
         }
     });
 }
