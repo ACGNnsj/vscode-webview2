@@ -405,7 +405,7 @@ mod tests {
         let b = root.join("beta");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        let ws = write_untitled_workspace(&root, &[a.clone(), b.clone(), a]).unwrap();
+        let ws = super::write_untitled_workspace(&root, &[a.clone(), b.clone(), a]).unwrap();
         assert!(ws.is_file());
         let parsed = folders(&ws).unwrap();
         assert_eq!(parsed.len(), 2);
