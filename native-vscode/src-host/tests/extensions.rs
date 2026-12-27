@@ -12,6 +12,8 @@ mod native_io;
 mod remote_proxy;
 #[path = "../src/remote_server.rs"]
 mod remote_server;
+#[path = "../src/docker.rs"]
+mod docker;
 #[path = "../src/ssh.rs"]
 mod ssh;
 #[path = "../src/uninstall_metadata.rs"]

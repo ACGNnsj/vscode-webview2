@@ -24,6 +24,8 @@ mod remote_proxy;
 mod remote_server;
 #[path = "../src/service_data.rs"]
 mod service_data;
+#[path = "../src/docker.rs"]
+mod docker;
 #[path = "../src/ssh.rs"]
 mod ssh;
 #[path = "../src/uninstall_metadata.rs"]
