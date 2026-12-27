@@ -442,12 +442,14 @@ pub(crate) fn should_restore_session(req: &cli::OpenRequest) -> bool {
 /// command line carried file/goto/diff arguments without a workspace, their
 /// payload attaches to the entry marked active in the snapshot, or to the
 /// last valid window when that active entry was skipped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_session_windows(
     req: &cli::OpenRequest,
     backend_url: &str,
     authority: &str,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
     windows: Vec<session_state::SessionWindow>,
     register_external: impl Fn(&Path, &str),
 ) -> Vec<InitialWindow> {
@@ -516,6 +518,34 @@ pub(crate) fn resolve_session_windows(
                     ssh_workbench_url(backend_url, &remote, None, ssh)
                 }
             }
+            session_state::SessionTarget::Container {
+                container,
+                folder,
+                workspace,
+            } => {
+                if native_vscode_host::docker::validate_container(&container).is_err() {
+                    continue;
+                }
+                let remote = cli::RemoteTarget::Container { container };
+                if let Some(workspace) = workspace {
+                    if native_vscode_host::wsl::validate_linux_path(&workspace).is_err() {
+                        continue;
+                    }
+                    container_workbench_workspace_url(
+                        backend_url,
+                        &remote,
+                        Path::new(&workspace),
+                        docker,
+                    )
+                } else if let Some(folder) = folder {
+                    if native_vscode_host::wsl::validate_linux_path(&folder).is_err() {
+                        continue;
+                    }
+                    container_workbench_url(backend_url, &remote, Some(Path::new(&folder)), docker)
+                } else {
+                    container_workbench_url(backend_url, &remote, None, docker)
+                }
+            }
             session_state::SessionTarget::Empty => backend_url.to_owned(),
         };
         if was_active {
@@ -535,6 +565,7 @@ pub(crate) fn resolve_session_windows(
     resolved
 }
 /// The URL the first window opens: the resolved target plus the CLI payload.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn initial_workbench_url(
     authority: &str,
     backend: &str,
@@ -542,9 +573,10 @@ pub(crate) fn initial_workbench_url(
     target: Option<&native_vscode_host::workspace::WorkspaceTarget>,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
 ) -> String {
     if let Some(remote) = &req.remote {
-        let url = remote_request_url(backend, remote, req, wsl, ssh);
+        let url = remote_request_url(backend, remote, req, wsl, ssh, docker);
         // Only the profile can survive here: files, goto and diffs are
         // refused together with --remote.
         let payload = cli::launch_payload(authority, req);
@@ -585,8 +617,17 @@ pub(crate) fn remote_workbench_url(
     folder: Option<&Path>,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, folder, None, Some(wsl), Some(ssh))
+    remote_workbench_target_url(
+        backend,
+        remote,
+        folder,
+        None,
+        Some(wsl),
+        Some(ssh),
+        Some(docker),
+    )
 }
 pub(crate) fn remote_workbench_workspace_url(
     backend: &str,
@@ -594,8 +635,17 @@ pub(crate) fn remote_workbench_workspace_url(
     workspace: &Path,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), Some(ssh))
+    remote_workbench_target_url(
+        backend,
+        remote,
+        None,
+        Some(workspace),
+        Some(wsl),
+        Some(ssh),
+        Some(docker),
+    )
 }
 /// The Workbench URL for one remote request, dispatching on whether it
 /// opens a `.code-workspace` file or a folder, so every caller builds the
@@ -606,15 +656,19 @@ pub(crate) fn remote_request_url(
     request: &cli::OpenRequest,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
 ) -> String {
     match request.workspace_file.as_ref() {
-        Some(workspace) => remote_workbench_workspace_url(backend, remote, workspace, wsl, ssh),
+        Some(workspace) => {
+            remote_workbench_workspace_url(backend, remote, workspace, wsl, ssh, docker)
+        }
         None => remote_workbench_url(
             backend,
             remote,
             request.folders.first().map(PathBuf::as_path),
             wsl,
             ssh,
+            docker,
         ),
     }
 }
@@ -625,7 +679,7 @@ pub(crate) fn wsl_workbench_url(
     folder: Option<&Path>,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, folder, None, Some(wsl), None)
+    remote_workbench_target_url(backend, remote, folder, None, Some(wsl), None, None)
 }
 /// The Workbench URL for a WSL `.code-workspace` file.
 pub(crate) fn wsl_workbench_workspace_url(
@@ -634,7 +688,7 @@ pub(crate) fn wsl_workbench_workspace_url(
     workspace: &Path,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), None)
+    remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), None, None)
 }
 /// The Workbench URL for an SSH window (`?ssh=&sshKey=`).
 pub(crate) fn ssh_workbench_url(
@@ -643,7 +697,7 @@ pub(crate) fn ssh_workbench_url(
     folder: Option<&Path>,
     ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, folder, None, None, Some(ssh))
+    remote_workbench_target_url(backend, remote, folder, None, None, Some(ssh), None)
 }
 pub(crate) fn ssh_workbench_workspace_url(
     backend: &str,
@@ -651,8 +705,34 @@ pub(crate) fn ssh_workbench_workspace_url(
     workspace: &Path,
     ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, None, Some(workspace), None, Some(ssh))
+    remote_workbench_target_url(backend, remote, None, Some(workspace), None, Some(ssh), None)
 }
+/// The Workbench URL for a Docker container window (`?container=&containerKey=`).
+pub(crate) fn container_workbench_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    folder: Option<&Path>,
+    docker: &native_vscode_host::docker::DockerManager,
+) -> String {
+    remote_workbench_target_url(backend, remote, folder, None, None, None, Some(docker))
+}
+pub(crate) fn container_workbench_workspace_url(
+    backend: &str,
+    remote: &cli::RemoteTarget,
+    workspace: &Path,
+    docker: &native_vscode_host::docker::DockerManager,
+) -> String {
+    remote_workbench_target_url(
+        backend,
+        remote,
+        None,
+        Some(workspace),
+        None,
+        None,
+        Some(docker),
+    )
+}
+#[allow(clippy::too_many_arguments)]
 fn remote_workbench_target_url(
     backend: &str,
     remote: &cli::RemoteTarget,
@@ -660,6 +740,7 @@ fn remote_workbench_target_url(
     workspace: Option<&Path>,
     wsl: Option<&native_vscode_host::wsl::WslManager>,
     ssh: Option<&native_vscode_host::ssh::SshManager>,
+    docker: Option<&native_vscode_host::docker::DockerManager>,
 ) -> String {
     let (param, value, key_param, key, key_name) = match remote {
         cli::RemoteTarget::Wsl { distro } => (
@@ -675,6 +756,13 @@ fn remote_workbench_target_url(
             "sshKey",
             cli::url_encode(ssh.expect("SSH manager required").key()),
             "SSH",
+        ),
+        cli::RemoteTarget::Container { container } => (
+            "container",
+            cli::url_encode(container),
+            "containerKey",
+            cli::url_encode(docker.expect("Docker manager required").key()),
+            "Container",
         ),
     };
     let _ = key_name;

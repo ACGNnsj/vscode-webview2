@@ -87,6 +87,8 @@ pub struct Desktop {
     pub wsl: std::sync::Arc<crate::wsl::WslManager>,
     /// Per-host SSH servers, forwards and proxies; empty until an SSH window asks.
     pub ssh: std::sync::Arc<crate::ssh::SshManager>,
+    /// Per-container Docker servers and proxies; empty until a container window asks.
+    pub docker: std::sync::Arc<crate::docker::DockerManager>,
     /// Handle to the one long-lived multi-thread runtime that serves the
     /// bridge. Background window work spawns onto it instead of creating
     /// private runtimes or one-off threads; its tasks are cancelled when the
@@ -159,11 +161,23 @@ impl Desktop {
                 let ssh = std::sync::Arc::new(crate::ssh::SshManager::new_with_cache(
                     server_commit.clone(),
                     format!("http://{authority}"),
+                    server_cache.clone(),
+                ));
+                let docker = std::sync::Arc::new(crate::docker::DockerManager::new_with_cache(
+                    server_commit.clone(),
+                    format!("http://{authority}"),
                     server_cache,
                 ));
                 perf_mark("P3 bridge-ready");
                 ready
-                    .send(Ok((url, native_io, wsl.clone(), ssh.clone(), handle)))
+                    .send(Ok((
+                        url,
+                        native_io,
+                        wsl.clone(),
+                        ssh.clone(),
+                        docker.clone(),
+                        handle,
+                    )))
                     .map_err(|_| io::Error::other("desktop startup cancelled"))?;
                 let result = crate::bridge::run(
                     listener,
@@ -176,6 +190,7 @@ impl Desktop {
                     external,
                     wsl,
                     ssh,
+                    docker,
                     stopped,
                 )
                 .await;
@@ -188,13 +203,14 @@ impl Desktop {
             result
         });
         match received.recv_timeout(Duration::from_secs(12)) {
-            Ok(Ok((url, native_io, wsl, ssh, runtime))) => Ok(Self {
+            Ok(Ok((url, native_io, wsl, ssh, docker, runtime))) => Ok(Self {
                 url,
                 native_io,
                 connection_token,
                 data_root,
                 wsl,
                 ssh,
+                docker,
                 runtime,
                 shutdown: Some(shutdown),
                 thread: Some(thread),
@@ -214,6 +230,7 @@ impl Desktop {
 
     /// Stops the backend thread, freeing the fixed origin port for a replacement.
     pub fn stop(&mut self) {
+        self.docker.shutdown_all();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }

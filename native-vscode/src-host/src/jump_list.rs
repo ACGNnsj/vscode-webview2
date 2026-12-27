@@ -97,7 +97,12 @@ fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()
         !removed_by_user(
             &removed_args,
             &args,
-            matches!(item, RecentEntry::Wsl { .. } | RecentEntry::Ssh { .. }),
+            matches!(
+                item,
+                RecentEntry::Wsl { .. }
+                    | RecentEntry::Ssh { .. }
+                    | RecentEntry::Container { .. }
+            ),
         )
     });
 
@@ -275,6 +280,21 @@ pub fn format_item(item: &RecentEntry, data_root: &Path) -> (String, String, Str
                 "--data-root {} --remote ssh-remote+{} {}",
                 quote(data_root),
                 host,
+                quote(Path::new(path))
+            );
+            (title, tooltip, args)
+        }
+        RecentEntry::Container { container, path } => {
+            let base = path
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(path);
+            let title = format!("{base} [Container: {container}]");
+            let tooltip = format!("Container ({container}): {path}");
+            let args = format!(
+                "--data-root {} --remote attached-container+{} {}",
+                quote(data_root),
+                container,
                 quote(Path::new(path))
             );
             (title, tooltip, args)

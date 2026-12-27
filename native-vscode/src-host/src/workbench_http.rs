@@ -62,6 +62,7 @@ pub async fn serve(io: TcpStream, authority: &str) -> Result<(), ErrorBox> {
         None,
         None,
         None,
+        None,
         |_| async {},
     )
     .await
@@ -78,6 +79,7 @@ pub async fn serve_with_upgrade<F, Fut>(
     extension: Option<&str>,
     wsl: Option<&crate::wsl::WslManager>,
     ssh: Option<&crate::ssh::SshManager>,
+    docker: Option<&crate::docker::DockerManager>,
     handler: F,
 ) -> Result<(), ErrorBox>
 where
@@ -115,6 +117,7 @@ where
                         extension,
                         wsl,
                         ssh,
+                        docker,
                     )
                     .await
                     {
@@ -144,6 +147,7 @@ async fn proxy(
     extension: Option<&str>,
     wsl: Option<&crate::wsl::WslManager>,
     ssh: Option<&crate::ssh::SshManager>,
+    docker: Option<&crate::docker::DockerManager>,
 ) -> Result<Response<Body>, ErrorBox> {
     let public_host = req
         .headers()
@@ -167,7 +171,7 @@ async fn proxy(
             let head = *req.method() == Method::HEAD;
             match path {
                 "/" => {
-                    let remote = match remote_override(wsl, ssh, req.uri().query()).await {
+                    let remote = match remote_override(wsl, ssh, docker, req.uri().query()).await {
                         Ok(remote) => remote,
                         Err(WslPageError::Refused) => {
                             return Ok(reply(StatusCode::FORBIDDEN, "remote page request refused"));
@@ -549,11 +553,37 @@ pub(crate) fn rewrite_remote_payload(
 pub(crate) async fn remote_override(
     wsl: Option<&crate::wsl::WslManager>,
     ssh: Option<&crate::ssh::SshManager>,
+    docker: Option<&crate::docker::DockerManager>,
     query: Option<&str>,
 ) -> Result<Option<crate::workbench_html::RemoteOverride>, WslPageError> {
     let Some(query) = query else {
         return Ok(None);
     };
+    if let (Some(manager), Ok(Some(target))) = (docker, crate::docker::container_query_full(query))
+    {
+        let crate::docker::DockerQuery {
+            container,
+            folder,
+            workspace,
+        } = target;
+        crate::docker::validate_container(&container).map_err(|_| WslPageError::Refused)?;
+        if crate::docker::query_param(query, "containerKey").as_deref() != Some(manager.key()) {
+            return Err(WslPageError::Refused);
+        }
+        validate_remote_paths(folder.as_deref(), workspace.as_deref())?;
+        let endpoint = manager
+            .ensure_session(&container)
+            .await
+            .map_err(WslPageError::Server)?;
+        return Ok(Some(crate::workbench_html::RemoteOverride {
+            authority: endpoint.proxy_authority(),
+            signing_key: endpoint.signing_key,
+            label: format!("$(remote) Container: {container}"),
+            tooltip: format!("Editing in Docker container: {container}"),
+            folder,
+            workspace,
+        }));
+    }
     if let (Some(manager), Ok(Some(target))) = (ssh, crate::ssh::ssh_query_full(query)) {
         let crate::ssh::SshHosts {
             host,
@@ -620,7 +650,7 @@ pub(crate) async fn wsl_remote(
     wsl: Option<&crate::wsl::WslManager>,
     query: Option<&str>,
 ) -> Result<Option<crate::workbench_html::RemoteOverride>, WslPageError> {
-    remote_override(wsl, None, query).await
+    remote_override(wsl, None, None, query).await
 }
 
 /// A response the Rust host generated itself, carrying the headers the

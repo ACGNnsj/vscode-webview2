@@ -206,6 +206,43 @@
         if (!folder) return;
         channel.postMessage(message('open-ssh', { host, folder }));
       }));
+      // Attach to Running Container: the host runs `docker ps` and owns `docker exec`.
+      const containerLists = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.attachContainer', async () => {
+        const id = crypto.randomUUID();
+        const answer = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            containerLists.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          containerLists.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('container-list', { id }));
+        });
+        if (answer.error) { void vscode.window.showErrorMessage('Docker: ' + answer.error); return; }
+        const containers = Array.isArray(answer.containers) ? answer.containers : [];
+        if (containers.length === 0) {
+          void vscode.window.showInformationMessage('No running Docker containers found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          containers.map(c => ({
+            label: c.name,
+            description: c.image || '',
+            detail: c.status ? (c.id + ' · ' + c.status) : c.id,
+            container: c.name
+          })),
+          { placeHolder: 'Select a running Docker container' }
+        );
+        if (!choice) return;
+        const folder = (await vscode.window.showInputBox({
+          prompt: 'Linux folder in container ' + choice.container,
+          value: '/',
+          placeHolder: '/workspace',
+          validateInput: value => !value || !value.startsWith('/') ? 'Use an absolute Linux path' : undefined
+        }))?.trim();
+        if (!folder) return;
+        channel.postMessage(message('open-container', { container: choice.container, folder }));
+      }));
       // SSH port forwarding: the page owns sshKey and talks to the host's
       // authenticated /ssh/forwards endpoint on behalf of the extension host.
       const sshForwards = new Map();
@@ -401,6 +438,11 @@
           sshLists.delete(data.id);
           return;
         }
+        if (matches(data, 'container-list-result')) {
+          containerLists.get(data.id)?.({ containers: Array.isArray(data.containers) ? data.containers : [], error: data.error });
+          containerLists.delete(data.id);
+          return;
+        }
         if (matches(data, 'wsl-list-result')) {
           wslLists.get(data.id)?.({ distros: Array.isArray(data.distros) ? data.distros : [], error: data.error });
           wslLists.delete(data.id);
@@ -463,6 +505,7 @@
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
+              matches(data, 'container-list') || matches(data, 'open-container') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
@@ -477,6 +520,7 @@
             matches(event.data, 'update') || matches(event.data, 'update-progress') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
             matches(event.data, 'ssh-list-result') ||
+            matches(event.data, 'container-list-result') ||
             matches(event.data, 'ssh-forward-result'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
@@ -938,6 +982,19 @@
         value => answer({ hosts: value?.hosts }),
         error => answer({ error: String(error) }));
     };
+    if (matches(data, 'container-list')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = result => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('container-list-result', { id: data.id, containers: result.containers, error: result.error }),
+            frame.target);
+        }
+      };
+      request('container-list', '').then(
+        value => answer({ containers: value?.containers }),
+        error => answer({ error: String(error) }));
+    };
     if (matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') || matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
       const answer = payload => {
@@ -986,6 +1043,11 @@
     if (matches(data, 'open-ssh')) return () => {
       if (typeof data.host === 'string' && typeof data.folder === 'string') {
         webview.postMessage(JSON.stringify(message('native-io-open-ssh', { host: data.host, folder: data.folder })));
+      }
+    };
+    if (matches(data, 'open-container')) return () => {
+      if (typeof data.container === 'string' && typeof data.folder === 'string') {
+        webview.postMessage(JSON.stringify(message('native-io-open-container', { container: data.container, folder: data.folder })));
       }
     };
     if (matches(data, 'open-wsl')) return () => {

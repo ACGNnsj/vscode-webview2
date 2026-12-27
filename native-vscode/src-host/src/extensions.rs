@@ -38,6 +38,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "command": "native-vscode.openSshFolder",
             "title": "Open Folder in SSH"
         }, {
+            "command": "native-vscode.attachContainer",
+            "title": "Attach to Running Container"
+        }, {
             "command": "native-vscode.openHostLog",
             "title": "Open native-vscode Host Log"
         }, {
@@ -701,6 +704,10 @@ mod tests {
         assert!(commands.iter().any(|command| {
             command["command"] == "native-vscode.openSshFolder"
                 && command["title"] == "Open Folder in SSH"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.attachContainer"
+                && command["title"] == "Attach to Running Container"
         }));
     }
 

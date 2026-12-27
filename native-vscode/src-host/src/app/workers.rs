@@ -2,7 +2,7 @@
 //! message handlers that feed them. Jobs run on dedicated threads so the
 //! WebView2 message thread stays free.
 
-use super::cli_setup::{ssh_workbench_url, wsl_workbench_url};
+use super::cli_setup::{container_workbench_url, ssh_workbench_url, wsl_workbench_url};
 use super::*;
 use native_vscode_host::launch::{self as cli};
 impl App {
@@ -98,6 +98,34 @@ impl App {
             );
             if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
                 native_vscode_host::host_log!("WARN", "queue SSH window: {error}");
+            }
+            return;
+        }
+        if let (Some(container), Some(folder)) = (
+            options["containerName"].as_str(),
+            options["containerFolder"].as_str(),
+        ) {
+            let remote = match cli::RemoteTarget::parse(&format!("attached-container+{container}")) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    native_vscode_host::host_log!("WARN", "attach container: {error}");
+                    App::show_message("Attach to Running Container", &error);
+                    return;
+                }
+            };
+            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
+                native_vscode_host::host_log!("WARN", "attach container: {error}");
+                App::show_message("Attach to Running Container", &error);
+                return;
+            }
+            let url = container_workbench_url(
+                &self.backend.url,
+                &remote,
+                Some(Path::new(folder)),
+                &self.backend.docker,
+            );
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
+                native_vscode_host::host_log!("WARN", "queue container window: {error}");
             }
             return;
         }

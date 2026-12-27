@@ -161,6 +161,7 @@ impl App {
             &request,
             &self.backend.wsl,
             &self.backend.ssh,
+            &self.backend.docker,
         );
         let wait_id = Self::wait_marker(&request);
         let url = match &wait_id {
@@ -219,6 +220,9 @@ impl App {
                     .unwrap_or_else(|error| error.into_inner());
                 let query = current.split_once('?')?.1.split('#').next()?;
                 match &source_remote {
+                    Some(cli::RemoteTarget::Container { .. }) => {
+                        native_vscode_host::docker::query_param(query, "containerKey")
+                    }
                     Some(cli::RemoteTarget::Ssh { .. }) => {
                         native_vscode_host::ssh::query_param(query, "sshKey")
                     }
@@ -227,6 +231,7 @@ impl App {
             })
             .as_deref()
             == Some(match &source_remote {
+                Some(cli::RemoteTarget::Container { .. }) => self.backend.docker.key(),
                 Some(cli::RemoteTarget::Ssh { .. }) => self.backend.ssh.key(),
                 _ => self.backend.wsl.key(),
             });
@@ -237,6 +242,7 @@ impl App {
             source_signed,
             &self.backend.wsl,
             &self.backend.ssh,
+            &self.backend.docker,
         ) {
             Ok(Some((is_workspace, remote, linux_path))) => {
                 let path = Path::new(&linux_path);
@@ -247,6 +253,7 @@ impl App {
                         path,
                         &self.backend.wsl,
                         &self.backend.ssh,
+                        &self.backend.docker,
                     )
                 } else {
                     remote_workbench_url(
@@ -255,6 +262,7 @@ impl App {
                         Some(path),
                         &self.backend.wsl,
                         &self.backend.ssh,
+                        &self.backend.docker,
                     )
                 }
             }
@@ -383,8 +391,12 @@ impl App {
     /// initialization script is fixed at creation and carries the connection
     /// token of that first target, so only the same remote target may reuse it.
     pub(crate) fn reusable_for(page_remote: Option<&cli::RemoteTarget>, url: &str) -> bool {
-        let target_remote = native_vscode_host::ssh::ssh_target(url)
-            .map(|(host, _)| cli::RemoteTarget::Ssh { host })
+        let target_remote = native_vscode_host::docker::container_target(url)
+            .map(|(container, _)| cli::RemoteTarget::Container { container })
+            .or_else(|| {
+                native_vscode_host::ssh::ssh_target(url)
+                    .map(|(host, _)| cli::RemoteTarget::Ssh { host })
+            })
             .or_else(|| {
                 native_vscode_host::wsl::wsl_target(url)
                     .map(|(distro, _)| cli::RemoteTarget::Wsl { distro })
@@ -579,6 +591,7 @@ impl App {
     ) -> Option<std::io::Result<Vec<PathBuf>>> {
         if native_vscode_host::wsl::wsl_target(url).is_some()
             || native_vscode_host::ssh::ssh_target(url).is_some()
+            || native_vscode_host::docker::container_target(url).is_some()
         {
             return Some(Ok(Vec::new()));
         }
@@ -606,6 +619,13 @@ impl App {
         url: &str,
         backend_url: &str,
     ) -> Option<native_vscode_host::workspace_state::RecentEntry> {
+        if let Some((container, folder)) = native_vscode_host::docker::container_target(url) {
+            let workspace = native_vscode_host::docker::container_workspace_target(url)
+                .and_then(|(_, workspace)| workspace);
+            return workspace.or(folder).map(|path| {
+                native_vscode_host::workspace_state::RecentEntry::Container { container, path }
+            });
+        }
         if let Some((host, folder)) = native_vscode_host::ssh::ssh_target(url) {
             let workspace = native_vscode_host::ssh::ssh_workspace_target(url)
                 .and_then(|(_, workspace)| workspace);
@@ -744,6 +764,7 @@ pub(crate) fn translation_distro(
 /// an ephemeral proxy port can be reused by another backend after restart, so
 /// binding the target to the source's remote prevents opening one backend's
 /// Linux path in another.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn translate_remote_open_url(
     url: &str,
     backend_url: &str,
@@ -751,6 +772,7 @@ pub(crate) fn translate_remote_open_url(
     source_signed: bool,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
 ) -> Result<Option<(bool, cli::RemoteTarget, String)>, RemoteTranslationError> {
     let remote = App::remote_open_url_target(url, backend_url)
         .map_err(|_| RemoteTranslationError::Malformed)?;
@@ -761,6 +783,11 @@ pub(crate) fn translate_remote_open_url(
             .or_else(|| {
                 ssh.host_for_authority(&authority)
                     .map(|host| cli::RemoteTarget::Ssh { host })
+            })
+            .or_else(|| {
+                docker
+                    .host_for_authority(&authority)
+                    .map(|container| cli::RemoteTarget::Container { container })
             });
         let target = translation_distro(source_remote, source_signed, active.as_ref())?;
         if native_vscode_host::wsl::validate_linux_path(&linux_path).is_err() {
@@ -804,6 +831,8 @@ fn carry_remote_target(incoming: &str, current: &str) -> Option<String> {
             ("wsl", "wslFolder", "wslWorkspace")
         } else if native_vscode_host::ssh::ssh_target(incoming).is_some() {
             ("ssh", "sshFolder", "sshWorkspace")
+        } else if native_vscode_host::docker::container_target(incoming).is_some() {
+            ("container", "containerFolder", "containerWorkspace")
         } else {
             return None;
         };
@@ -879,6 +908,7 @@ pub(crate) fn carry_window_target(incoming: &str, current: &str) -> Option<Strin
     }
     if native_vscode_host::wsl::wsl_target(incoming).is_some()
         || native_vscode_host::ssh::ssh_target(incoming).is_some()
+        || native_vscode_host::docker::container_target(incoming).is_some()
     {
         return None;
     }
@@ -911,9 +941,10 @@ pub(crate) fn request_url(
     request: &cli::OpenRequest,
     wsl: &native_vscode_host::wsl::WslManager,
     ssh: &native_vscode_host::ssh::SshManager,
+    docker: &native_vscode_host::docker::DockerManager,
 ) -> String {
     if let Some(remote) = &request.remote {
-        let url = remote_request_url(base, remote, request, wsl, ssh);
+        let url = remote_request_url(base, remote, request, wsl, ssh, docker);
         let payload = cli::launch_payload(authority, request);
         return cli::with_payload(&url, payload.as_deref());
     }
@@ -950,6 +981,12 @@ pub(crate) fn recent_entry(
                     path,
                 })
             }
+            cli::RemoteTarget::Container { container } => Some(
+                native_vscode_host::workspace_state::RecentEntry::Container {
+                    container: container.clone(),
+                    path,
+                },
+            ),
         };
     }
     request

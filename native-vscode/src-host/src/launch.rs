@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --disable-extensions      disable all installed user extensions\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --disable-extensions      disable all installed user extensions\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -42,16 +42,17 @@ pub struct OpenRequest {
     pub reuse_window: bool,
 }
 
-/// The backend a request targets: WSL distro or SSH host.
+/// The backend a request targets: WSL distro, SSH host, or Docker container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteTarget {
     Wsl { distro: String },
     Ssh { host: String },
+    Container { container: String },
 }
 
 impl RemoteTarget {
-    /// Parse the official `--remote` authority syntax (`wsl+<distro>` or
-    /// `ssh-remote+<host>`).
+    /// Parse the official `--remote` authority syntax (`wsl+<distro>`,
+    /// `ssh-remote+<host>`, or `attached-container+<name|hex>`).
     pub fn parse(spec: &str) -> Result<Self, String> {
         if let Some(distro) = spec.strip_prefix("wsl+") {
             crate::wsl::validate_distro(distro)?;
@@ -65,8 +66,12 @@ impl RemoteTarget {
                 host: host.to_owned(),
             });
         }
+        if let Some(raw) = spec.strip_prefix("attached-container+") {
+            let container = crate::docker::parse_attached_container_authority(raw)?;
+            return Ok(Self::Container { container });
+        }
         Err(format!(
-            "unsupported remote authority: {spec} (only wsl+<distro> and ssh-remote+<host> are supported)"
+            "unsupported remote authority: {spec} (only wsl+<distro>, ssh-remote+<host>, and attached-container+<name|hex> are supported)"
         ))
     }
 
@@ -75,6 +80,7 @@ impl RemoteTarget {
         match self {
             Self::Wsl { distro } => format!("wsl+{distro}"),
             Self::Ssh { host } => format!("ssh-remote+{host}"),
+            Self::Container { container } => format!("attached-container+{container}"),
         }
     }
 }
@@ -2163,6 +2169,25 @@ mod tests {
         assert_eq!(remote.spec(), "ssh-remote+user@example.com");
         assert!(RemoteTarget::parse("ssh-remote+-oProxyCommand=calc").is_err());
         assert!(RemoteTarget::parse("ssh+example.com").is_err());
+        let plain = RemoteTarget::parse("attached-container+dev-box").unwrap();
+        assert_eq!(
+            plain,
+            RemoteTarget::Container {
+                container: "dev-box".to_owned(),
+            }
+        );
+        assert_eq!(plain.spec(), "attached-container+dev-box");
+        let hex = RemoteTarget::parse(
+            "attached-container+7b22636f6e7461696e65724e616d65223a222f6d792d646576227d",
+        )
+        .unwrap();
+        assert_eq!(
+            hex,
+            RemoteTarget::Container {
+                container: "my-dev".to_owned(),
+            }
+        );
+        assert!(RemoteTarget::parse("attached-container+-flag").is_err());
         assert_eq!(
             decode_request(
                 r#"{"remote":"ssh-remote+user@example.com","folders":["/home/me/app"]}"#

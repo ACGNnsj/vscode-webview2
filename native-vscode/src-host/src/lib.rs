@@ -8,6 +8,7 @@ pub mod bridge_ws;
 pub mod data_root;
 #[cfg(windows)]
 pub mod desktop;
+pub mod docker;
 pub mod eh_frame;
 #[cfg(windows)]
 pub mod eh_pipe;

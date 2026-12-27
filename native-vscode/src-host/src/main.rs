@@ -149,6 +149,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             authority,
             &backend.wsl,
             &backend.ssh,
+            &backend.docker,
             saved,
             |file, authority| {
                 let _ = backend.native_io.register_external_file(file, authority);
@@ -167,6 +168,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     workspace_target.as_ref(),
                     &backend.wsl,
                     &backend.ssh,
+                    &backend.docker,
                 ),
                 geometry: None,
             }]
@@ -182,6 +184,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 workspace_target.as_ref(),
                 &backend.wsl,
                 &backend.ssh,
+                &backend.docker,
             ),
             geometry: None,
         }]
@@ -212,6 +215,12 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cli::RemoteTarget::Ssh { host } => {
                     native_vscode_host::workspace_state::RecentEntry::Ssh {
                         host: host.clone(),
+                        path,
+                    }
+                }
+                cli::RemoteTarget::Container { container } => {
+                    native_vscode_host::workspace_state::RecentEntry::Container {
+                        container: container.clone(),
                         path,
                     }
                 }
@@ -555,6 +564,16 @@ mod tests {
 
     fn test_ssh_manager() -> native_vscode_host::ssh::SshManager {
         native_vscode_host::ssh::SshManager::new(
+            String::new(),
+            String::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        )
+    }
+
+    fn test_docker_manager() -> native_vscode_host::docker::DockerManager {
+        native_vscode_host::docker::DockerManager::new(
             String::new(),
             String::new(),
             PathBuf::new(),
@@ -1019,7 +1038,7 @@ mod tests {
         );
         let remote = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fme%2FprojB";
         assert_eq!(
-            translate_remote_open_url(remote, backend, None, true, &manager, &test_ssh_manager()),
+            translate_remote_open_url(remote, backend, None, true, &manager, &test_ssh_manager(), &test_docker_manager()),
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(
@@ -1029,7 +1048,8 @@ mod tests {
                 Some(&wsl("Ubuntu-26.04")),
                 true,
                 &manager,
-                &test_ssh_manager()
+                &test_ssh_manager(),
+                &test_docker_manager()
             ),
             Err(RemoteTranslationError::StaleAuthority)
         );
@@ -1040,7 +1060,8 @@ mod tests {
                 Some(&wsl("Ubuntu-26.04")),
                 false,
                 &manager,
-                &test_ssh_manager()
+                &test_ssh_manager(),
+                &test_docker_manager()
             ),
             Err(RemoteTranslationError::UnsignedSource)
         );
@@ -1054,7 +1075,8 @@ mod tests {
                 Some(&wsl("Ubuntu-26.04")),
                 true,
                 &manager,
-                &test_ssh_manager()
+                &test_ssh_manager(),
+                &test_docker_manager()
             ),
             Ok(Some((false, wsl("Ubuntu-26.04"), "/home/me/projB".into())))
         );
@@ -1065,7 +1087,8 @@ mod tests {
                 Some(&wsl("Ubuntu-26.04")),
                 false,
                 &manager,
-                &test_ssh_manager()
+                &test_ssh_manager(),
+                &test_docker_manager()
             ),
             Ok(None)
         );
@@ -1077,7 +1100,8 @@ mod tests {
                 Some(&wsl("Ubuntu-26.04")),
                 true,
                 &manager,
-                &test_ssh_manager()
+                &test_ssh_manager(),
+                &test_docker_manager()
             ),
             Ok(None)
         );
@@ -1089,6 +1113,7 @@ mod tests {
                 true,
                 &manager,
                 &test_ssh_manager(),
+                &test_docker_manager(),
             ),
             Err(RemoteTranslationError::Malformed)
         );
@@ -1408,6 +1433,7 @@ mod tests {
             authority,
             &manager,
             &test_ssh_manager(),
+            &test_docker_manager(),
             windows,
             |path, _| registered.borrow_mut().push(path.to_path_buf()),
         );
@@ -1467,6 +1493,7 @@ mod tests {
             "localhost:51789",
             &manager,
             &test_ssh_manager(),
+            &test_docker_manager(),
             windows,
             |_, _| panic!("no external file should be registered"),
         );
@@ -1611,6 +1638,7 @@ mod tests {
             authority,
             &manager,
             &test_ssh_manager(),
+            &test_docker_manager(),
             vec![
                 entry(a.clone(), false),
                 entry(b.clone(), true),
@@ -1628,6 +1656,7 @@ mod tests {
             authority,
             &manager,
             &test_ssh_manager(),
+            &test_docker_manager(),
             vec![
                 entry(a.clone(), false),
                 entry(b.clone(), false),
