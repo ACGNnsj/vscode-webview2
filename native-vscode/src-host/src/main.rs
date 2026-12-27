@@ -656,6 +656,14 @@ mod tests {
             parse_command(&[OsString::from("--help")]),
             Ok(LaunchArgs::Help)
         ));
+        assert!(matches!(
+            parse_command(&[OsString::from("-v")]),
+            Ok(LaunchArgs::Version)
+        ));
+        assert!(matches!(
+            parse_command(&[OsString::from("--version")]),
+            Ok(LaunchArgs::Version)
+        ));
         assert!(parse_command(&[OsString::from("--bogus")]).is_err());
         assert!(parse_command(&[OsString::from("--goto")]).is_err());
         assert!(parse_command(&[
@@ -663,6 +671,30 @@ mod tests {
             OsString::from("--reuse-window")
         ])
         .is_err());
+    }
+
+    #[test]
+    fn format_version_includes_upstream_metadata_when_present() {
+        assert_eq!(
+            app::cli_setup::format_version("0.4.3", "x86_64", None),
+            "native-vscode 0.4.3 (x86_64)"
+        );
+        assert_eq!(
+            app::cli_setup::format_version(
+                "0.4.3",
+                "x86_64",
+                Some(r#"{"version":"1.151.1","commit":"5333c1dd"}"#),
+            ),
+            "native-vscode 0.4.3 (x86_64)\nVS Code 1.151.1 (5333c1dd)"
+        );
+        assert_eq!(
+            app::cli_setup::format_version("0.4.3", "x86_64", Some(r#"{"version":"1.151.1"}"#)),
+            "native-vscode 0.4.3 (x86_64)\nVS Code 1.151.1"
+        );
+        assert_eq!(
+            app::cli_setup::format_version("0.4.3", "x86_64", Some("not json")),
+            "native-vscode 0.4.3 (x86_64)"
+        );
     }
 
     #[test]

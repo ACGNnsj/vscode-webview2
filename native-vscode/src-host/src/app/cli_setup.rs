@@ -692,7 +692,50 @@ fn remote_workbench_target_url(
     }
     url
 }
-/// Parses the command line; None means --help was printed.
+/// Formats the `-v`/`--version` banner from the host version, architecture and
+/// optional upstream `vscode-server/product.json` contents.
+pub(crate) fn format_version(host_version: &str, arch: &str, product_json: Option<&str>) -> String {
+    let mut out = format!("native-vscode {host_version} ({arch})");
+    let Some(raw) = product_json else {
+        return out;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return out;
+    };
+    let version = parsed
+        .get("version")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let commit = parsed
+        .get("commit")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(version) = version {
+        out.push('\n');
+        match commit {
+            Some(commit) => out.push_str(&format!("VS Code {version} ({commit})")),
+            None => out.push_str(&format!("VS Code {version}")),
+        }
+    }
+    out
+}
+
+fn version_banner() -> String {
+    let product = runtime_root().ok().and_then(|runtime| {
+        let vendor = std::env::var_os("VSCODE_VENDOR")
+            .map_or_else(|| runtime.join("vendor"), PathBuf::from);
+        std::fs::read_to_string(vendor.join("vscode-server/product.json")).ok()
+    });
+    format_version(
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        product.as_deref(),
+    )
+}
+
+/// Parses the command line; None means --help or --version was printed.
 pub(crate) fn launch_request(
     args: &[OsString],
 ) -> Result<Option<cli::OpenRequest>, Box<dyn std::error::Error + Send + Sync>> {
@@ -706,6 +749,10 @@ pub(crate) fn launch_request(
     match command {
         LaunchArgs::Help => {
             println!("{}", cli::USAGE);
+            Ok(None)
+        }
+        LaunchArgs::Version => {
+            println!("{}", version_banner());
             Ok(None)
         }
         LaunchArgs::Open(req) => Ok(Some(*req)),
