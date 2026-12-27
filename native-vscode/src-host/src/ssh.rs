@@ -583,10 +583,7 @@ impl SshManager {
             .map_err(|_| format!("SSH port detection timed out for {host}"))?
             .map_err(|e| format!("SSH port detection failed: {e}"))?;
         if !output.status.success() {
-            return Err(format!(
-                "SSH port detection exited with {}",
-                output.status
-            ));
+            return Err(format!("SSH port detection exited with {}", output.status));
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let mut ports = parse_proc_net_tcp_listening(&text);
