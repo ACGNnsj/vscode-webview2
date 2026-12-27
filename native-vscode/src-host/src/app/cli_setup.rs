@@ -872,7 +872,7 @@ pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Result<Ve
             Some((id, version))
         })
         .collect();
-    rows.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    rows.sort_by_key(|a| a.0.to_ascii_lowercase());
     rows.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     Ok(rows
         .into_iter()
