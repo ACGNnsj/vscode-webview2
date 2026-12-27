@@ -440,11 +440,13 @@ async fn proxy(
             }
         }
     }
-    let ssh_forwards = ssh
-        .filter(|_| public_host == authority)
-        .filter(|_| req.uri().path() == "/ssh/forwards");
-    if let Some(ssh) = ssh_forwards {
-        return Ok(handle_ssh_forwards(req, ssh).await);
+    if let Some(ssh) = ssh.filter(|_| public_host == authority) {
+        if req.uri().path() == "/ssh/forwards" {
+            return Ok(handle_ssh_forwards(req, ssh).await);
+        }
+        if req.uri().path() == "/ssh/detected-ports" {
+            return Ok(handle_ssh_detected_ports(req, ssh).await);
+        }
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return Ok(reply(
@@ -1072,6 +1074,56 @@ async fn handle_ssh_forwards(
     };
     match ssh.forward_port(host, remote_port, local_port).await {
         Ok(forwarded) => json_reply(StatusCode::OK, serde_json::json!(forwarded)),
+        Err(error) => json_reply(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": error }),
+        ),
+    }
+}
+
+async fn handle_ssh_detected_ports(
+    req: Request<Incoming>,
+    ssh: &crate::ssh::SshManager,
+) -> Response<Body> {
+    let provided = req
+        .headers()
+        .get("x-native-ssh-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(provided.as_bytes(), ssh.key().as_bytes()) {
+        return json_reply(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "Invalid SSH forward key" }),
+        );
+    }
+    if *req.method() != Method::GET {
+        return json_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "Method not allowed" }),
+        );
+    }
+    let Some(host) = req
+        .uri()
+        .query()
+        .and_then(|q| query_param(q, "host"))
+        .filter(|h| !h.is_empty())
+    else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Missing SSH host" }),
+        );
+    };
+    if let Err(error) = crate::ssh::validate_ssh_host(&host) {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": error }),
+        );
+    }
+    match ssh.detect_listening_ports(&host).await {
+        Ok(ports) => json_reply(
+            StatusCode::OK,
+            serde_json::json!({ "host": host, "ports": ports }),
+        ),
         Err(error) => json_reply(
             StatusCode::BAD_GATEWAY,
             serde_json::json!({ "error": error }),

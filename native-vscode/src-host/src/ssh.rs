@@ -377,6 +377,8 @@ struct SshSession {
     /// Current detached server identity, shared with the supervisor so a
     /// level-2 restart is stopped when the session is eventually dropped.
     token_name: Arc<Mutex<String>>,
+    /// Remote code-server port so port auto-detection excludes it.
+    remote_server_port: u16,
 }
 
 impl Drop for SshSession {
@@ -559,6 +561,50 @@ impl SshManager {
         list
     }
 
+    /// Detects unforwarded listening user TCP ports (>= 1024) on `host` by
+    /// inspecting `/proc/net/tcp` and `/proc/net/tcp6`, excluding the active
+    /// code-server port and already-forwarded ports.
+    pub async fn detect_listening_ports(&self, host: &str) -> Result<Vec<u16>, String> {
+        validate_ssh_host(host)?;
+        let exe = ssh_exe()?;
+        let mut cmd = Command::from(ssh_command(
+            &exe,
+            host,
+            &[],
+            &["cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true"],
+        ));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        hide_window(&mut cmd);
+        let output = tokio::time::timeout(Duration::from_secs(6), cmd.output())
+            .await
+            .map_err(|_| format!("SSH port detection timed out for {host}"))?
+            .map_err(|e| format!("SSH port detection failed: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "SSH port detection exited with {}",
+                output.status
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut ports = parse_proc_net_tcp_listening(&text);
+        let server_port = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .map(|session| session.remote_server_port);
+        let active: std::collections::HashSet<u16> = self
+            .list_forwards(Some(host))
+            .into_iter()
+            .map(|fwd| fwd.remote_port)
+            .collect();
+        ports.retain(|port| Some(*port) != server_port && !active.contains(port));
+        Ok(ports)
+    }
+
     /// Stops a user-requested SSH port forward for `(host, remote_port)`.
     pub fn stop_forward(&self, host: &str, remote_port: u16) -> Result<bool, String> {
         validate_ssh_host(host)?;
@@ -688,6 +734,7 @@ impl SshManager {
             exe,
             host: host.to_owned(),
             token_name: shared_token_name,
+            remote_server_port: remote_port,
         });
         let previous = self
             .sessions
@@ -1017,6 +1064,41 @@ async fn stop_remote_server(exe: &Path, host: &str, token_name: &str) -> Result<
 /// Reserves a loopback port for a user SSH forward: honors an explicit
 /// `preferred` port (failing if busy), otherwise tries `remote_port` first and
 /// falls back to an OS-assigned ephemeral port.
+/// Parses `/proc/net/tcp` and `/proc/net/tcp6` output for TCP_LISTEN (`0A`)
+/// sockets bound on loopback or wildcard addresses with unprivileged ports
+/// (`>= 1024`).
+pub(crate) fn parse_proc_net_tcp_listening(content: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in content.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(_sl) = cols.next() else { continue };
+        let Some(local) = cols.next() else { continue };
+        let Some(_remote) = cols.next() else { continue };
+        let Some(state) = cols.next() else { continue };
+        if !state.eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((addr, port_hex)) = local.split_once(':') else {
+            continue;
+        };
+        let is_loopback_or_any = addr.eq_ignore_ascii_case("0100007F")
+            || addr == "00000000"
+            || addr.eq_ignore_ascii_case("00000000000000000000000001000000")
+            || addr == "00000000000000000000000000000000";
+        if !is_loopback_or_any {
+            continue;
+        }
+        if let Ok(port) = u16::from_str_radix(port_hex, 16) {
+            if port >= 1024 {
+                ports.push(port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 async fn reserve_local_port(preferred: Option<u16>, remote_port: u16) -> Result<u16, String> {
     if let Some(port) = preferred {
         if port == 0 {
@@ -1651,5 +1733,18 @@ mod tests {
         assert!(mgr.stop_forward("-badhost", 3000).is_err());
         assert!(mgr.stop_forward("example.com", 0).is_err());
         assert!(!mgr.stop_forward("example.com", 3000).unwrap());
+    }
+
+    #[test]
+    fn parses_proc_net_tcp_listening_ports() {
+        let sample = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100
+   1: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 101
+   2: 00000000:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 102
+   3: 0100007F:1F90 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 103
+   4: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00:00 0:0 0 1000 0 104
+   5: 00000000000000000000000000000000:1F40 00000000000000000000000000000000:0000 0A 00:00 0:0 0 1000 0 105
+";
+        assert_eq!(parse_proc_net_tcp_listening(sample), vec![3000, 5173, 8000]);
     }
 }

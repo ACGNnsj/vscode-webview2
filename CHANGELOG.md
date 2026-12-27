@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added SSH listening port auto-detection: active SSH windows periodically inspect remote `/proc/net/tcp` and `/proc/net/tcp6` (via `/ssh/detected-ports`), filter out the internal code-server port and already-forwarded ports, toast newly listening ports with **Forward & Open** / **Forward**, and list them in `Manage Forwarded SSH Ports`.
 - Added CLI & workspace flags: `--add` / `-a` (append local folders into an untitled multi-root `.code-workspace`), `--disable-extensions`, `--user-data-dir <dir>`, `--extensions-dir <dir>`, and `-` (read stdin up to 16 MiB into a new editor).
 
 ## [0.4.4] - 2026-12-27
