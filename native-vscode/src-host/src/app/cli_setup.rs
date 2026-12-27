@@ -5,7 +5,7 @@
 use super::*;
 use native_vscode_host::{
     desktop::{install_root, runtime_root},
-    launch::{self as cli, LaunchArgs},
+    launch::{self as cli, ExtensionAction, LaunchArgs},
 };
 use std::ffi::OsString;
 use windows::core::PCWSTR;
@@ -847,7 +847,154 @@ fn status_report() -> String {
     format_status(&info)
 }
 
-/// Parses the command line; None means --help, --version or --status was printed.
+pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Result<Vec<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("invalid extensions.json: {error}"))?;
+    let Some(entries) = value.as_array() else {
+        return Err("invalid extensions.json: expected a JSON array".into());
+    };
+    let mut rows: Vec<(String, String)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry
+                .get("identifier")
+                .and_then(|ident| ident.get("id"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?
+                .to_string();
+            let version = entry
+                .get("version")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            Some((id, version))
+        })
+        .collect();
+    rows.sort_by_key(|a| a.0.to_ascii_lowercase());
+    rows.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    Ok(rows
+        .into_iter()
+        .map(|(id, version)| {
+            if show_versions && !version.is_empty() {
+                format!("{id}@{version}")
+            } else {
+                id
+            }
+        })
+        .collect())
+}
+
+fn run_extension_action(
+    action: ExtensionAction,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let install = install_root()?;
+    let data_root = std::env::var_os(DATA_ROOT_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| install.join(".srv-data"));
+    let state = data_root.join("rust-host");
+    let extensions = state.join("extensions");
+
+    match action {
+        ExtensionAction::List { show_versions } => {
+            let index = extensions.join("extensions.json");
+            match std::fs::read_to_string(&index) {
+                Ok(raw) => match format_extension_list(&raw, show_versions) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("list extensions ({}): {error}", index.display());
+                        std::process::exit(1);
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    eprintln!("list extensions ({}): {error}", index.display());
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
+        ExtensionAction::Install {
+            target,
+            pre_release,
+        } => {
+            let runtime = runtime_root()?;
+            let vendor = std::env::var_os("VSCODE_VENDOR")
+                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+                .canonicalize()?;
+            std::fs::create_dir_all(&extensions)?;
+            let (_tx, stop) = tokio::sync::watch::channel(false);
+            let is_vsix = target
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("vsix"));
+            let outcome = if is_vsix {
+                let mut vsix = PathBuf::from(&target);
+                if vsix.is_relative() {
+                    if let Ok(cwd) = std::env::current_dir() {
+                        vsix = cwd.join(vsix);
+                    }
+                }
+                native_vscode_host::extension_cli::install_vsix(
+                    &vendor,
+                    &state,
+                    &extensions,
+                    &vsix,
+                    stop,
+                )
+            } else {
+                let (id, version) = match target.split_once('@') {
+                    Some((id, version)) => (id, Some(version)),
+                    None => (target.as_str(), None),
+                };
+                native_vscode_host::extension_cli::run(
+                    &vendor,
+                    &state,
+                    &extensions,
+                    "install",
+                    id,
+                    version,
+                    pre_release,
+                    stop,
+                )
+            };
+            if let Err(error) = outcome {
+                eprintln!("install extension: {error}");
+                std::process::exit(1);
+            }
+            println!("Installed {target}");
+            Ok(())
+        }
+        ExtensionAction::Uninstall { id } => {
+            let runtime = runtime_root()?;
+            let vendor = std::env::var_os("VSCODE_VENDOR")
+                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+                .canonicalize()?;
+            let (_tx, stop) = tokio::sync::watch::channel(false);
+            if let Err(error) = native_vscode_host::extension_cli::run(
+                &vendor,
+                &state,
+                &extensions,
+                "uninstall",
+                &id,
+                None,
+                false,
+                stop,
+            ) {
+                eprintln!("uninstall extension: {error}");
+                std::process::exit(1);
+            }
+            println!("Uninstalled {id}");
+            Ok(())
+        }
+    }
+}
+
+/// Parses the command line; None means a one-shot CLI action completed.
 pub(crate) fn launch_request(
     args: &[OsString],
 ) -> Result<Option<cli::OpenRequest>, Box<dyn std::error::Error + Send + Sync>> {
@@ -869,6 +1016,10 @@ pub(crate) fn launch_request(
         }
         LaunchArgs::Status => {
             println!("{}", status_report());
+            Ok(None)
+        }
+        LaunchArgs::Extension(action) => {
+            run_extension_action(action)?;
             Ok(None)
         }
         LaunchArgs::Open(req) => Ok(Some(*req)),

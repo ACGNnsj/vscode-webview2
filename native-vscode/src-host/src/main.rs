@@ -733,6 +733,27 @@ mod tests {
     }
 
     #[test]
+    fn format_extension_list_sorts_dedupes_and_handles_versions() {
+        let raw = r#"[
+            {"identifier":{"id":"ms-python.python"},"version":"2026.10.0"},
+            {"identifier":{"id":"esbenp.prettier-vscode"},"version":"12.3.0"},
+            {"identifier":{"id":"ESBENP.prettier-vscode"},"version":"12.3.0"}
+        ]"#;
+        assert_eq!(
+            app::cli_setup::format_extension_list(raw, false).unwrap(),
+            vec!["esbenp.prettier-vscode", "ms-python.python"]
+        );
+        assert_eq!(
+            app::cli_setup::format_extension_list(raw, true).unwrap(),
+            vec![
+                "esbenp.prettier-vscode@12.3.0",
+                "ms-python.python@2026.10.0"
+            ]
+        );
+        assert!(app::cli_setup::format_extension_list("not json", true).is_err());
+    }
+
+    #[test]
     fn a_recent_entry_whose_folder_is_gone_does_not_navigate() {
         // The Workbench keeps a recent list in localStorage, so an entry can
         // outlive its folder. Navigating there would load a workspace the
