@@ -1938,7 +1938,9 @@ mod tests {
             "The authenticity of host 'example.com' can't be established.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?"
         ));
         assert!(!is_host_key_prompt("user@example.com's password: "));
-        assert!(!is_host_key_prompt("Enter passphrase for key '/home/me/.ssh/id_ed25519': "));
+        assert!(!is_host_key_prompt(
+            "Enter passphrase for key '/home/me/.ssh/id_ed25519': "
+        ));
 
         let cmd = ssh_interactive_command(Path::new("ssh.exe"), "dev", &[], &["true"]);
         let args: Vec<String> = cmd
