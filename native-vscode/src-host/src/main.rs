@@ -1038,7 +1038,15 @@ mod tests {
         );
         let remote = "http://localhost:51789/?folder=vscode-remote%3A%2F%2Flocalhost%3A5290%2Fhome%2Fme%2FprojB";
         assert_eq!(
-            translate_remote_open_url(remote, backend, None, true, &manager, &test_ssh_manager(), &test_docker_manager()),
+            translate_remote_open_url(
+                remote,
+                backend,
+                None,
+                true,
+                &manager,
+                &test_ssh_manager(),
+                &test_docker_manager()
+            ),
             Err(RemoteTranslationError::StaleAuthority)
         );
         assert_eq!(

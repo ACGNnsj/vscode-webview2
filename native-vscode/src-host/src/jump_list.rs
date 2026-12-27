@@ -99,9 +99,7 @@ fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()
             &args,
             matches!(
                 item,
-                RecentEntry::Wsl { .. }
-                    | RecentEntry::Ssh { .. }
-                    | RecentEntry::Container { .. }
+                RecentEntry::Wsl { .. } | RecentEntry::Ssh { .. } | RecentEntry::Container { .. }
             ),
         )
     });

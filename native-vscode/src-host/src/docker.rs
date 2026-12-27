@@ -242,10 +242,14 @@ pub(crate) fn parse_docker_ps_output(output: &str) -> Vec<DockerContainer> {
 /// Lists currently running Docker containers via `docker ps`.
 pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
     let mut cmd = std::process::Command::new("docker");
-    cmd.args(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args([
+        "ps",
+        "--format",
+        "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     hide_window_std(&mut cmd);
     let output = cmd
         .output()

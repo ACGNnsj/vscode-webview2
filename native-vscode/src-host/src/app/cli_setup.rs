@@ -688,7 +688,15 @@ pub(crate) fn wsl_workbench_workspace_url(
     workspace: &Path,
     wsl: &native_vscode_host::wsl::WslManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, None, Some(workspace), Some(wsl), None, None)
+    remote_workbench_target_url(
+        backend,
+        remote,
+        None,
+        Some(workspace),
+        Some(wsl),
+        None,
+        None,
+    )
 }
 /// The Workbench URL for an SSH window (`?ssh=&sshKey=`).
 pub(crate) fn ssh_workbench_url(
@@ -705,7 +713,15 @@ pub(crate) fn ssh_workbench_workspace_url(
     workspace: &Path,
     ssh: &native_vscode_host::ssh::SshManager,
 ) -> String {
-    remote_workbench_target_url(backend, remote, None, Some(workspace), None, Some(ssh), None)
+    remote_workbench_target_url(
+        backend,
+        remote,
+        None,
+        Some(workspace),
+        None,
+        Some(ssh),
+        None,
+    )
 }
 /// The Workbench URL for a Docker container window (`?container=&containerKey=`).
 pub(crate) fn container_workbench_url(

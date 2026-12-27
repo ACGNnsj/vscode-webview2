@@ -105,7 +105,8 @@ impl App {
             options["containerName"].as_str(),
             options["containerFolder"].as_str(),
         ) {
-            let remote = match cli::RemoteTarget::parse(&format!("attached-container+{container}")) {
+            let remote = match cli::RemoteTarget::parse(&format!("attached-container+{container}"))
+            {
                 Ok(remote) => remote,
                 Err(error) => {
                     native_vscode_host::host_log!("WARN", "attach container: {error}");
