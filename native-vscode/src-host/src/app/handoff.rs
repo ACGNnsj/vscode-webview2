@@ -75,6 +75,13 @@ impl App {
                 return Some(folder.to_path_buf());
             }
         }
+        if request.add {
+            return request
+                .folders
+                .iter()
+                .find(|folder| !folder.is_dir())
+                .cloned();
+        }
         request
             .folders
             .first()
@@ -85,13 +92,49 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         mode: cli::HandoffMode,
-        request: cli::OpenRequest,
+        mut request: cli::OpenRequest,
         reply: std::sync::mpsc::Sender<cli::ControlReply>,
     ) {
         if let Some(missing) = Self::missing_handoff_target(&request) {
             crate::host_log!("WARN", "workspace does not exist: {}", missing.display());
             let _ = reply.send(cli::ControlReply::Reject);
             return;
+        }
+        if request.add && request.remote.is_none() && !request.folders.is_empty() {
+            let mut combined: Vec<PathBuf> = self
+                .active_window
+                .or_else(|| self.pages.keys().next().copied())
+                .and_then(|id| self.pages.get(&id))
+                .filter(|page| page.remote.is_none())
+                .and_then(|page| {
+                    let current = page
+                        .current_url
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    Self::roots_for_url(&current, &self.backend.url)
+                })
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            combined.extend(request.folders.iter().cloned());
+            if combined.len() >= 2 {
+                match native_vscode_host::workspace::write_untitled_workspace(
+                    &self.backend.data_root,
+                    &combined,
+                ) {
+                    Ok(ws) => {
+                        request.workspace_file = Some(ws);
+                        request.folders.clear();
+                    }
+                    Err(error) => {
+                        crate::host_log!("WARN", "failed to write untitled workspace: {error}");
+                        let _ = reply.send(cli::ControlReply::Reject);
+                        return;
+                    }
+                }
+            } else {
+                request.folders = combined;
+            }
         }
         if request.folders.len() > 1 {
             crate::host_log!(

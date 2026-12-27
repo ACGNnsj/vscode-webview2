@@ -168,6 +168,51 @@ pub fn folders(file: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(folders)
 }
 
+/// Writes a deterministic untitled `.code-workspace` file under
+/// `<data_root>/workspaces/` listing the deduplicated local `folders`.
+pub fn write_untitled_workspace(data_root: &Path, folders: &[PathBuf]) -> io::Result<PathBuf> {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for folder in folders {
+        let normalized = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let folded = normalized.to_string_lossy().to_lowercase();
+        if unique
+            .iter()
+            .any(|existing| existing.to_string_lossy().to_lowercase() == folded)
+        {
+            continue;
+        }
+        for byte in folded.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(0x100000001b3);
+        unique.push(normalized);
+    }
+    if unique.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace requires at least one folder",
+        ));
+    }
+    let entries: Vec<serde_json::Value> = unique
+        .iter()
+        .map(|folder| {
+            let text = folder.to_string_lossy();
+            let clean = text.strip_prefix("\\\\?\\").unwrap_or(&text);
+            serde_json::json!({ "path": clean })
+        })
+        .collect();
+    let body = serde_json::to_string_pretty(&serde_json::json!({ "folders": entries }))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let path = data_root
+        .join("workspaces")
+        .join(format!("untitled-{hash:016x}.code-workspace"));
+    crate::data_root::write_atomic(&path, &body)?;
+    Ok(path)
+}
+
 /// Remove `//` and `/* */` comments and trailing commas, leaving string
 /// contents untouched.
 fn strip_jsonc(text: &str) -> String {
@@ -350,6 +395,20 @@ mod tests {
             WorkspaceTarget::Folder(folder) => assert_eq!(folder, root),
             WorkspaceTarget::File { .. } => panic!("expected a folder"),
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn untitled_workspace_dedupes_and_round_trips() {
+        let root = scratch("native-workspace-untitled");
+        let a = root.join("alpha");
+        let b = root.join("beta");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let ws = write_untitled_workspace(&root, &[a.clone(), b.clone(), a]).unwrap();
+        assert!(ws.is_file());
+        let parsed = folders(&ws).unwrap();
+        assert_eq!(parsed.len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

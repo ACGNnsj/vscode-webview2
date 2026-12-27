@@ -76,7 +76,7 @@ pub struct Extensions {
 impl Extensions {
     pub fn new(vendor: &Path, state: &Path, authority: &str) -> io::Result<Self> {
         Ok(Self {
-            directory: std::path::absolute(state)?.join("extensions"),
+            directory: std::path::absolute(crate::data_root::extensions_dir(state))?,
             builtin: vendor.join("vscode-server/extensions"),
             authority: authority.to_owned(),
         })
@@ -87,6 +87,9 @@ impl Extensions {
     }
 
     pub fn installed_in(&self, directory: &Path) -> io::Result<Value> {
+        if crate::data_root::extensions_disabled() {
+            return Ok(Value::Array(Vec::new()));
+        }
         Ok(Value::Array(self.inventory(directory)?))
     }
 
@@ -323,7 +326,11 @@ impl Extensions {
     /// collisions. This is the untyped `getInstalled` answer upstream
     /// sends, and the base list `scanned_in` reshapes into manifests.
     pub fn installed_all_in(&self, directory: &Path) -> io::Result<Value> {
-        let mut result = self.inventory(directory)?;
+        let mut result = if crate::data_root::extensions_disabled() {
+            Vec::new()
+        } else {
+            self.inventory(directory)?
+        };
         let user_ids: HashSet<String> = result
             .iter()
             .filter_map(|extension| extension["identifier"]["id"].as_str().map(str::to_owned))
