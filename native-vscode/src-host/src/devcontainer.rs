@@ -75,9 +75,9 @@ impl ShutdownRegistry {
         remaining_containers: &[&str],
     ) -> Option<ShutdownTarget> {
         let target = self.targets.get(closed_container)?.clone();
-        let still_in_use = remaining_containers.iter().any(|name| {
-            *name == closed_container || self.targets.get(*name) == Some(&target)
-        });
+        let still_in_use = remaining_containers
+            .iter()
+            .any(|name| *name == closed_container || self.targets.get(*name) == Some(&target));
         if still_in_use {
             return None;
         }
@@ -833,12 +833,14 @@ pub fn resolve_shutdown_target(
     match action {
         ShutdownAction::None => None,
         ShutdownAction::StopContainer => Some(ShutdownTarget::StopContainer(container.to_owned())),
-        ShutdownAction::StopCompose => compose.map(|(project_name, compose_files)| {
-            ShutdownTarget::StopCompose {
-                project_name: project_name.to_owned(),
-                compose_files: compose_files.to_vec(),
-            }
-        }),
+        ShutdownAction::StopCompose => {
+            compose.map(
+                |(project_name, compose_files)| ShutdownTarget::StopCompose {
+                    project_name: project_name.to_owned(),
+                    compose_files: compose_files.to_vec(),
+                },
+            )
+        }
     }
 }
 
@@ -2531,11 +2533,7 @@ pub fn build_shutdown_args(target: &ShutdownTarget) -> Vec<String> {
             project_name,
             compose_files,
         } => {
-            let mut args = vec![
-                "compose".to_owned(),
-                "-p".to_owned(),
-                project_name.clone(),
-            ];
+            let mut args = vec!["compose".to_owned(), "-p".to_owned(), project_name.clone()];
             for f in compose_files {
                 args.push("-f".to_owned());
                 args.push(normalize_host_bind_path(f));
