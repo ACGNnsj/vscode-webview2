@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- Added Dev Containers (`devcontainer.json`) support (`Dev Containers: Reopen in Container` command + automatic local workspace prompt): parses `.devcontainer/devcontainer.json` or `.devcontainer.json` (JSONC with comments and trailing commas), deterministically labels and reuses/restarts containers, builds images from `build.dockerfile` with workspace path containment checks, passes `containerEnv` via a temporary `--env-file` (blocking reserved Docker/OS/proxy keys), separates `containerUser` from `remoteUser` and propagates `remoteUser` into `DockerManager`, runs `postCreateCommand` (cleaning up failed containers so retry works), auto-forwards declared `forwardPorts`, and installs declared `customizations.vscode.extensions` (#256).
+- Added Docker container port auto-detection and one-click local TCP forwarding (`/docker/forwards`, `/docker/detected-ports`) with IPv4/IPv6 loopback fallback and bounded relay shutdown, plus WSL2 listening port auto-detection (`/wsl/detected-ports`) with one-click **Open in Browser** notifications (#255).
+- Added SSH and Docker lifecycle regression tests covering `upstream_port` offline-before-drain ordering, strict `container_query_full` validation, and remote access key header log redaction (#254, #255).
+
+### Fixed
+
+- Kept authenticated SSH starter cleanup active until both the SSH tunnel and loopback proxy are ready, with bounded process/stderr drain, remote watchdog cleanup, and taking `upstream_port` offline before tunnel shutdown (#253, #254).
+- Fixed `host_log::sanitize` to redact `x-native-wsl-key:`, `x-native-ssh-key:`, and `x-native-container-key:` headers with or without whitespace after the colon (#255).
+
 ## [0.4.5] - 2026-12-28
 
 ### Added
