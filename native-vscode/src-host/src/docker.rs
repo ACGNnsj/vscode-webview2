@@ -1391,7 +1391,7 @@ mod tests {
 
         let a = random_token();
         let b = random_token();
-        assert_eq!(a.len(), 32);
+        assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
     }
