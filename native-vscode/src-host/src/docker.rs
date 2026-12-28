@@ -586,11 +586,7 @@ impl DockerManager {
 
     /// Associates a Dev Container's `portsAttributes` with `container` so
     /// `/docker/detected-ports` can expose port labels and auto-forward policies.
-    pub fn set_ports_attributes(
-        &self,
-        container: &str,
-        attrs: &BTreeMap<u16, PortAttributes>,
-    ) {
+    pub fn set_ports_attributes(&self, container: &str, attrs: &BTreeMap<u16, PortAttributes>) {
         let mut map = self
             .ports_attributes
             .lock()
@@ -602,10 +598,7 @@ impl DockerManager {
         }
     }
 
-    pub fn ports_attributes(
-        &self,
-        container: &str,
-    ) -> BTreeMap<u16, PortAttributes> {
+    pub fn ports_attributes(&self, container: &str) -> BTreeMap<u16, PortAttributes> {
         self.ports_attributes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
