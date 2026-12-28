@@ -25,9 +25,16 @@ const LABEL_ID: &str = "native-vscode.devcontainer.id";
 const LABEL_WORKSPACE: &str = "native-vscode.devcontainer.workspace";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookCommand {
+    Shell(String),
+    Args(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostCreateCommand {
     Shell(String),
     Args(Vec<String>),
+    Parallel(BTreeMap<String, HookCommand>),
 }
 
 pub use crate::docker::PortAttributes;
@@ -48,10 +55,20 @@ pub struct DevContainerConfig {
     pub mounts: Vec<String>,
     pub forward_ports: Vec<u16>,
     pub ports_attributes: BTreeMap<u16, PortAttributes>,
+    pub other_ports_attributes: Option<PortAttributes>,
+    pub cap_add: Vec<String>,
+    pub security_opt: Vec<String>,
+    pub privileged: bool,
+    pub init: bool,
+    pub override_command: bool,
+    pub run_args: Vec<String>,
     pub container_user: Option<String>,
     pub remote_user: Option<String>,
     pub container_env: BTreeMap<String, String>,
     pub remote_env: BTreeMap<String, String>,
+    pub initialize_command: Option<PostCreateCommand>,
+    pub on_create_command: Option<PostCreateCommand>,
+    pub update_content_command: Option<PostCreateCommand>,
     pub post_create_command: Option<PostCreateCommand>,
     pub post_start_command: Option<PostCreateCommand>,
     pub post_attach_command: Option<PostCreateCommand>,
@@ -65,6 +82,7 @@ pub struct DevContainerReady {
     pub workspace_folder: String,
     pub forward_ports: Vec<u16>,
     pub ports_attributes: BTreeMap<u16, PortAttributes>,
+    pub other_ports_attributes: Option<PortAttributes>,
     pub remote_user: Option<String>,
     pub remote_env: BTreeMap<String, String>,
     pub extensions: Vec<String>,
@@ -284,13 +302,97 @@ fn parse_local_forward_port(item: &Value) -> Option<u16> {
     // Only forward loopback/local entries; skip host-qualified service entries like "db:5432".
     if let Some((host, port_str)) = raw.rsplit_once(':') {
         let h = host.trim();
-        if matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+        if matches!(h, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]") {
             if let Ok(port) = port_str.trim().parse::<u16>() {
                 return (port > 0).then_some(port);
             }
         }
     }
     None
+}
+
+fn parse_port_attributes_entry(value: &Value) -> Option<PortAttributes> {
+    let attr_obj = value.as_object()?;
+    let label = attr_obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let on_auto_forward = attr_obj
+        .get("onAutoForward")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mode| matches!(*mode, "notify" | "openBrowser" | "silent" | "ignore"))
+        .map(ToOwned::to_owned);
+    if label.is_some() || on_auto_forward.is_some() {
+        Some(PortAttributes {
+            label,
+            on_auto_forward,
+        })
+    } else {
+        None
+    }
+}
+
+fn validate_cap_add(cap: &str) -> Result<(), String> {
+    if cap.is_empty() || !cap.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!("invalid capAdd entry '{cap}' in devcontainer.json"));
+    }
+    Ok(())
+}
+
+fn is_blocked_run_arg(arg: &str) -> bool {
+    let flag = arg.split('=').next().unwrap_or(arg);
+    matches!(
+        flag,
+        "--name"
+            | "--label"
+            | "-l"
+            | "--env-file"
+            | "--mount"
+            | "-v"
+            | "--volume"
+            | "-w"
+            | "--workdir"
+            | "--rm"
+            | "-d"
+            | "--detach"
+            | "--entrypoint"
+    )
+}
+
+fn validate_run_args(args: &[String]) -> Result<(), String> {
+    for arg in args {
+        if arg.is_empty() || arg.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("invalid control character in runArgs in devcontainer.json".to_owned());
+        }
+        if is_blocked_run_arg(arg) {
+            return Err(format!(
+                "disallowed runArgs flag '{arg}' in devcontainer.json"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_hook_command(val: &Value) -> Option<HookCommand> {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(HookCommand::Shell(s.trim().to_owned())),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(HookCommand::Args(parts))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn parse_lifecycle_command(val: Option<&Value>) -> Option<PostCreateCommand> {
@@ -308,6 +410,19 @@ fn parse_lifecycle_command(val: Option<&Value>) -> Option<PostCreateCommand> {
                 None
             } else {
                 Some(PostCreateCommand::Args(parts))
+            }
+        }
+        Some(Value::Object(map)) => {
+            let mut parallel = BTreeMap::new();
+            for (k, v) in map {
+                if let Some(cmd) = parse_hook_command(v) {
+                    parallel.insert(k.clone(), cmd);
+                }
+            }
+            if parallel.is_empty() {
+                None
+            } else {
+                Some(PostCreateCommand::Parallel(parallel))
             }
         }
         _ => None,
@@ -519,33 +634,55 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
             if port == 0 {
                 continue;
             }
-            let Some(attr_obj) = value.as_object() else {
-                continue;
-            };
-            let label = attr_obj
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let on_auto_forward = attr_obj
-                .get("onAutoForward")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|mode| matches!(*mode, "notify" | "openBrowser" | "silent" | "ignore"))
-                .map(ToOwned::to_owned);
-            if label.is_some() || on_auto_forward.is_some() {
-                ports_attributes.insert(
-                    port,
-                    PortAttributes {
-                        label,
-                        on_auto_forward,
-                    },
-                );
+            if let Some(attr) = parse_port_attributes_entry(value) {
+                ports_attributes.insert(port, attr);
             }
         }
     }
+    let other_ports_attributes = obj
+        .get("otherPortsAttributes")
+        .and_then(parse_port_attributes_entry);
 
+    let mut cap_add = Vec::new();
+    if let Some(arr) = obj.get("capAdd").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(cap) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_cap_add(cap)?;
+                cap_add.push(cap.to_owned());
+            }
+        }
+    }
+    let mut security_opt = Vec::new();
+    if let Some(arr) = obj.get("securityOpt").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(opt) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_safe_token(opt, "securityOpt")?;
+                security_opt.push(opt.to_owned());
+            }
+        }
+    }
+    let privileged = obj
+        .get("privileged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let init = obj.get("init").and_then(Value::as_bool).unwrap_or(false);
+    let override_command = obj
+        .get("overrideCommand")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut run_args = Vec::new();
+    if let Some(arr) = obj.get("runArgs").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(arg) = item.as_str() {
+                run_args.push(expand_vars(arg, workspace_basename, &workspace_folder));
+            }
+        }
+    }
+    validate_run_args(&run_args)?;
+
+    let initialize_command = parse_lifecycle_command(obj.get("initializeCommand"));
+    let on_create_command = parse_lifecycle_command(obj.get("onCreateCommand"));
+    let update_content_command = parse_lifecycle_command(obj.get("updateContentCommand"));
     let post_create_command = parse_lifecycle_command(obj.get("postCreateCommand"));
     let post_start_command = parse_lifecycle_command(obj.get("postStartCommand"));
     let post_attach_command = parse_lifecycle_command(obj.get("postAttachCommand"));
@@ -591,10 +728,20 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         mounts,
         forward_ports,
         ports_attributes,
+        other_ports_attributes,
+        cap_add,
+        security_opt,
+        privileged,
+        init,
+        override_command,
+        run_args,
         container_user,
         remote_user,
         container_env,
         remote_env,
+        initialize_command,
+        on_create_command,
+        update_content_command,
         post_create_command,
         post_start_command,
         post_attach_command,
@@ -870,6 +1017,21 @@ pub fn build_run_args(
         args.push("--env-file".to_owned());
         args.push(normalize_host_bind_path(path));
     }
+    if config.init {
+        args.push("--init".to_owned());
+    }
+    if config.privileged {
+        args.push("--privileged".to_owned());
+    }
+    for cap in &config.cap_add {
+        args.push("--cap-add".to_owned());
+        args.push(cap.clone());
+    }
+    for opt in &config.security_opt {
+        args.push("--security-opt".to_owned());
+        args.push(opt.clone());
+    }
+    args.extend(config.run_args.iter().cloned());
     if let Some(ref user) = config.container_user {
         args.push("-u".to_owned());
         args.push(user.clone());
@@ -877,8 +1039,10 @@ pub fn build_run_args(
     args.push("-w".to_owned());
     args.push(config.workspace_folder.clone());
     args.push(image_tag.to_owned());
-    args.push("sleep".to_owned());
-    args.push("infinity".to_owned());
+    if config.override_command {
+        args.push("sleep".to_owned());
+        args.push("infinity".to_owned());
+    }
     args
 }
 
@@ -977,12 +1141,12 @@ fn truncate_log_line(line: &str) -> &str {
     &line[..end]
 }
 
-async fn run_lifecycle_hook(
+async fn run_single_container_hook(
     container: &str,
     exec_user: Option<&str>,
     workspace_folder: &str,
-    hook_name: &str,
-    cmd: &PostCreateCommand,
+    label: &str,
+    cmd: &HookCommand,
     on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Result<(), String> {
     let mut exec_args = vec!["exec".to_owned()];
@@ -994,24 +1158,216 @@ async fn run_lifecycle_hook(
     exec_args.push(workspace_folder.to_owned());
     exec_args.push(container.to_owned());
     match cmd {
-        PostCreateCommand::Shell(script) => {
+        HookCommand::Shell(script) => {
             exec_args.push("sh".to_owned());
             exec_args.push("-c".to_owned());
             exec_args.push(script.clone());
         }
-        PostCreateCommand::Args(parts) => {
+        HookCommand::Args(parts) => {
             exec_args.extend(parts.iter().cloned());
         }
     }
     run_docker_streaming(
         &exec_args,
         None,
-        &format!("run {hook_name} in {container}"),
+        &format!("run {label} in {container}"),
         POST_CREATE_TIMEOUT,
         on_log,
     )
     .await?;
     Ok(())
+}
+
+async fn run_lifecycle_hook(
+    container: &str,
+    exec_user: Option<&str>,
+    workspace_folder: &str,
+    hook_name: &str,
+    cmd: &PostCreateCommand,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<(), String> {
+    match cmd {
+        PostCreateCommand::Shell(script) => {
+            run_single_container_hook(
+                container,
+                exec_user,
+                workspace_folder,
+                hook_name,
+                &HookCommand::Shell(script.clone()),
+                on_log,
+            )
+            .await
+        }
+        PostCreateCommand::Args(parts) => {
+            run_single_container_hook(
+                container,
+                exec_user,
+                workspace_folder,
+                hook_name,
+                &HookCommand::Args(parts.clone()),
+                on_log,
+            )
+            .await
+        }
+        PostCreateCommand::Parallel(tasks) => {
+            let futs = tasks.iter().map(|(task_name, task_cmd)| {
+                let label = format!("{hook_name}[{task_name}]");
+                async move {
+                    run_single_container_hook(
+                        container,
+                        exec_user,
+                        workspace_folder,
+                        &label,
+                        task_cmd,
+                        on_log,
+                    )
+                    .await
+                }
+            });
+            futures_util::future::try_join_all(futs).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn run_single_host_hook(
+    workspace: &Path,
+    label: &str,
+    cmd: &HookCommand,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<(), String> {
+    let mut process = match cmd {
+        HookCommand::Shell(script) => {
+            let mut c = Command::new("cmd");
+            c.args(["/C", script]);
+            c
+        }
+        HookCommand::Args(parts) => {
+            let (program, rest) = parts
+                .split_first()
+                .ok_or_else(|| format!("empty {label} command"))?;
+            let mut c = Command::new(program);
+            c.args(rest);
+            c
+        }
+    };
+    process
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if on_log.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
+    remote_proxy::hide_window_tokio(&mut process);
+    let mut child = process.spawn().map_err(|e| format!("run {label}: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take();
+    let result = tokio::time::timeout(POST_CREATE_TIMEOUT, async {
+        if let Some(log_fn) = on_log {
+            use tokio::io::AsyncBufReadExt;
+            let mut out_reader = tokio::io::BufReader::new(stdout);
+            let mut err_reader = stderr.map(tokio::io::BufReader::new);
+            let mut out_line = Vec::new();
+            let mut err_line = Vec::new();
+            let mut out_done = false;
+            let mut err_done = err_reader.is_none();
+            while !out_done || !err_done {
+                tokio::select! {
+                    res = out_reader.read_until(b'\n', &mut out_line), if !out_done => {
+                        let eof = matches!(res, Ok(0) | Err(_));
+                        if !out_line.is_empty() {
+                            let raw = String::from_utf8_lossy(&out_line);
+                            let text = raw.trim_end_matches(['\r', '\n']);
+                            log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
+                            out_line.clear();
+                        }
+                        if eof {
+                            out_done = true;
+                        }
+                    }
+                    res = async {
+                        match err_reader.as_mut() {
+                            Some(r) => r.read_until(b'\n', &mut err_line).await,
+                            None => Ok(0),
+                        }
+                    }, if !err_done => {
+                        let eof = matches!(res, Ok(0) | Err(_));
+                        if !err_line.is_empty() {
+                            let raw = String::from_utf8_lossy(&err_line);
+                            let text = raw.trim_end_matches(['\r', '\n']);
+                            log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
+                            err_line.clear();
+                        }
+                        if eof {
+                            err_done = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut stdout = stdout;
+            let mut sink = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut sink).await;
+        }
+        child.wait().await
+    })
+    .await;
+    match result {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(format!("run {label} failed ({status})")),
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(format!("waiting for {label}: {e}"))
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(format!(
+                "run {label} timed out after {}s",
+                POST_CREATE_TIMEOUT.as_secs()
+            ))
+        }
+    }
+}
+
+async fn run_host_lifecycle_hook(
+    workspace: &Path,
+    hook_name: &str,
+    cmd: &PostCreateCommand,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<(), String> {
+    match cmd {
+        PostCreateCommand::Shell(script) => {
+            run_single_host_hook(
+                workspace,
+                hook_name,
+                &HookCommand::Shell(script.clone()),
+                on_log,
+            )
+            .await
+        }
+        PostCreateCommand::Args(parts) => {
+            run_single_host_hook(
+                workspace,
+                hook_name,
+                &HookCommand::Args(parts.clone()),
+                on_log,
+            )
+            .await
+        }
+        PostCreateCommand::Parallel(tasks) => {
+            let futs = tasks.iter().map(|(task_name, task_cmd)| {
+                let label = format!("{hook_name}[{task_name}]");
+                async move { run_single_host_hook(workspace, &label, task_cmd, on_log).await }
+            });
+            futures_util::future::try_join_all(futs).await?;
+            Ok(())
+        }
+    }
 }
 
 async fn run_docker_bounded(
@@ -1304,6 +1660,17 @@ where
         .clone()
         .or_else(|| config.container_user.clone());
 
+    if let Some(ref init_cmd) = config.initialize_command {
+        report("Running initializeCommand on host...");
+        run_host_lifecycle_hook(
+            &loaded.canonical_ws,
+            "initializeCommand",
+            init_cmd,
+            Some(log_cb),
+        )
+        .await?;
+    }
+
     if !loaded.compose_files.is_empty() {
         return reopen_compose_container(
             &config,
@@ -1391,6 +1758,7 @@ where
                     workspace_folder: config.workspace_folder,
                     forward_ports: config.forward_ports,
                     ports_attributes: config.ports_attributes,
+                    other_ports_attributes: config.other_ports_attributes,
                     remote_user: exec_user,
                     remote_env: config.remote_env,
                     extensions: config.extensions,
@@ -1462,31 +1830,49 @@ where
         return Err(error);
     }
 
-    if let Some(ref post_cmd) = config.post_create_command {
-        report("Running postCreateCommand...");
-        crate::host_log!(
-            "INFO",
-            "devcontainer: running postCreateCommand in {container_name}"
-        );
-        if let Err(error) = run_lifecycle_hook(
-            &container_name,
-            exec_user.as_deref(),
-            &config.workspace_folder,
+    for (hook_name, stage_label, hook_cmd) in [
+        (
+            "onCreateCommand",
+            "Running onCreateCommand...",
+            config.on_create_command.as_ref(),
+        ),
+        (
+            "updateContentCommand",
+            "Running updateContentCommand...",
+            config.update_content_command.as_ref(),
+        ),
+        (
             "postCreateCommand",
-            post_cmd,
-            Some(log_cb),
-        )
-        .await
-        {
-            let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
-            let _ = run_docker_bounded(
-                &rm_args,
-                None,
-                "remove failed dev container",
-                DOCKER_RUN_TIMEOUT,
+            "Running postCreateCommand...",
+            config.post_create_command.as_ref(),
+        ),
+    ] {
+        if let Some(cmd) = hook_cmd {
+            report(stage_label);
+            crate::host_log!(
+                "INFO",
+                "devcontainer: running {hook_name} in {container_name}"
+            );
+            if let Err(error) = run_lifecycle_hook(
+                &container_name,
+                exec_user.as_deref(),
+                &config.workspace_folder,
+                hook_name,
+                cmd,
+                Some(log_cb),
             )
-            .await;
-            return Err(error);
+            .await
+            {
+                let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
+                let _ = run_docker_bounded(
+                    &rm_args,
+                    None,
+                    "remove failed dev container",
+                    DOCKER_RUN_TIMEOUT,
+                )
+                .await;
+                return Err(error);
+            }
         }
     }
     if let Some(ref start_cmd) = config.post_start_command {
@@ -1517,6 +1903,7 @@ where
         workspace_folder: config.workspace_folder,
         forward_ports: config.forward_ports,
         ports_attributes: config.ports_attributes,
+        other_ports_attributes: config.other_ports_attributes,
         remote_user: exec_user,
         remote_env: config.remote_env,
         extensions: config.extensions,
@@ -1703,33 +2090,53 @@ async fn reopen_compose_container<F: FnMut(&str)>(
     let started_now = created_or_replaced || !was_running;
     let reused = !needs_init;
 
-    if let (true, Some(post_cmd)) = (needs_init, config.post_create_command.as_ref()) {
-        on_progress("Running postCreateCommand...");
-        if let Err(error) = run_lifecycle_hook(
-            &container_name,
-            exec_user.as_deref(),
-            &config.workspace_folder,
-            "postCreateCommand",
-            post_cmd,
-            Some(on_log),
-        )
-        .await
-        {
-            if created_or_replaced {
-                let mut rm_args = compose_base;
-                rm_args.push("rm".to_owned());
-                rm_args.push("-f".to_owned());
-                rm_args.push("-s".to_owned());
-                rm_args.push(service.to_owned());
-                let _ = run_docker_bounded(
-                    &rm_args,
-                    None,
-                    "remove failed compose dev container",
-                    DOCKER_RUN_TIMEOUT,
+    if needs_init {
+        for (hook_name, stage_label, hook_cmd) in [
+            (
+                "onCreateCommand",
+                "Running onCreateCommand...",
+                config.on_create_command.as_ref(),
+            ),
+            (
+                "updateContentCommand",
+                "Running updateContentCommand...",
+                config.update_content_command.as_ref(),
+            ),
+            (
+                "postCreateCommand",
+                "Running postCreateCommand...",
+                config.post_create_command.as_ref(),
+            ),
+        ] {
+            if let Some(cmd) = hook_cmd {
+                on_progress(stage_label);
+                if let Err(error) = run_lifecycle_hook(
+                    &container_name,
+                    exec_user.as_deref(),
+                    &config.workspace_folder,
+                    hook_name,
+                    cmd,
+                    Some(on_log),
                 )
-                .await;
+                .await
+                {
+                    if created_or_replaced {
+                        let mut rm_args = compose_base.clone();
+                        rm_args.push("rm".to_owned());
+                        rm_args.push("-f".to_owned());
+                        rm_args.push("-s".to_owned());
+                        rm_args.push(service.to_owned());
+                        let _ = run_docker_bounded(
+                            &rm_args,
+                            None,
+                            "remove failed compose dev container",
+                            DOCKER_RUN_TIMEOUT,
+                        )
+                        .await;
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
         }
     }
     if needs_init {
@@ -1779,6 +2186,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         workspace_folder: config.workspace_folder.clone(),
         forward_ports: config.forward_ports.clone(),
         ports_attributes: config.ports_attributes.clone(),
+        other_ports_attributes: config.other_ports_attributes.clone(),
         remote_user: exec_user,
         remote_env: config.remote_env.clone(),
         extensions: config.extensions.clone(),
@@ -2336,5 +2744,77 @@ mod tests {
             "app"
         )
         .is_err());
+    }
+
+    #[test]
+    fn parses_runtime_flags_parallel_hooks_and_other_ports_attributes() {
+        let raw = r#"{
+            "image": "ubuntu:24.04",
+            "capAdd": ["SYS_PTRACE"],
+            "securityOpt": ["seccomp=unconfined"],
+            "privileged": true,
+            "init": true,
+            "overrideCommand": false,
+            "runArgs": ["--shm-size=2g", "--add-host=host.docker.internal:host-gateway"],
+            "forwardPorts": ["0.0.0.0:8080", "localhost:3000"],
+            "otherPortsAttributes": { "onAutoForward": "silent", "label": "Service" },
+            "initializeCommand": "echo init",
+            "onCreateCommand": { "deps": "npm ci", "lint": ["npm", "run", "lint"] },
+            "updateContentCommand": ["echo", "updated"]
+        }"#;
+        let cfg = parse_config(raw, "demo").unwrap();
+        assert_eq!(cfg.cap_add, vec!["SYS_PTRACE"]);
+        assert_eq!(cfg.security_opt, vec!["seccomp=unconfined"]);
+        assert!(cfg.privileged);
+        assert!(cfg.init);
+        assert!(!cfg.override_command);
+        assert_eq!(cfg.forward_ports, vec![8080, 3000]);
+        assert_eq!(
+            cfg.other_ports_attributes,
+            Some(PortAttributes {
+                label: Some("Service".to_owned()),
+                on_auto_forward: Some("silent".to_owned()),
+            })
+        );
+        assert_eq!(
+            cfg.initialize_command,
+            Some(PostCreateCommand::Shell("echo init".to_owned()))
+        );
+        assert!(matches!(
+            cfg.on_create_command,
+            Some(PostCreateCommand::Parallel(ref map)) if map.len() == 2
+        ));
+        assert_eq!(
+            cfg.update_content_command,
+            Some(PostCreateCommand::Args(vec![
+                "echo".to_owned(),
+                "updated".to_owned()
+            ]))
+        );
+
+        let args = build_run_args(
+            &cfg,
+            "nvsc-dev-demo",
+            "id123",
+            Path::new(r"C:\work\demo"),
+            "ubuntu:24.04",
+            None,
+        );
+        assert!(args.contains(&"--init".to_owned()));
+        assert!(args.contains(&"--privileged".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["--cap-add", "SYS_PTRACE"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--security-opt", "seccomp=unconfined"]));
+        assert!(args.contains(&"--shm-size=2g".to_owned()));
+        assert!(!args.contains(&"infinity".to_owned()));
+    }
+
+    #[test]
+    fn rejects_disallowed_run_args_and_invalid_cap_add() {
+        let bad_run = r#"{ "image": "ubuntu:24.04", "runArgs": ["--volume=/:/host"] }"#;
+        assert!(parse_config(bad_run, "demo").is_err());
+        let bad_cap = r#"{ "image": "ubuntu:24.04", "capAdd": ["--bad"] }"#;
+        assert!(parse_config(bad_cap, "demo").is_err());
     }
 }
