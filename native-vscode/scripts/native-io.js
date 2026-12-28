@@ -243,6 +243,38 @@
         if (!folder) return;
         channel.postMessage(message('open-container', { container: choice.container, folder }));
       }));
+      // Dev Containers: Reopen local workspace in its configured devcontainer.json container.
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenInContainer', async () => {
+        const folders = vscode.workspace.workspaceFolders || [];
+        if (folders.length === 0) {
+          void vscode.window.showInformationMessage('Open a local folder with .devcontainer/devcontainer.json first.');
+          return;
+        }
+        void vscode.window.showInformationMessage('Starting Dev Container...');
+        channel.postMessage(message('reopen-devcontainer', {}));
+      }));
+      // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
+      void (async () => {
+        const first = (vscode.workspace.workspaceFolders || [])[0];
+        if (!first || /^(wsl|ssh-remote|attached-container)\+/i.test(first.uri.authority || '')) return;
+        const candidates = [
+          vscode.Uri.joinPath(first.uri, '.devcontainer', 'devcontainer.json'),
+          vscode.Uri.joinPath(first.uri, '.devcontainer.json')
+        ];
+        for (const candidate of candidates) {
+          try {
+            await vscode.workspace.fs.stat(candidate);
+            const action = await vscode.window.showInformationMessage(
+              'Folder contains a Dev Container configuration file. Reopen folder to develop in a container.',
+              'Reopen in Container'
+            );
+            if (action === 'Reopen in Container') {
+              await vscode.commands.executeCommand('native-vscode.reopenInContainer');
+            }
+            return;
+          } catch {}
+        }
+      })();
       // SSH port forwarding: the page owns sshKey and talks to the host's
       // authenticated /ssh/forwards endpoint on behalf of the extension host.
       const sshForwards = new Map();
@@ -519,6 +551,7 @@
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
               matches(data, 'container-list') || matches(data, 'open-container') ||
+              matches(data, 'reopen-devcontainer') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
@@ -1099,6 +1132,9 @@
       if (typeof data.container === 'string' && typeof data.folder === 'string') {
         webview.postMessage(JSON.stringify(message('native-io-open-container', { container: data.container, folder: data.folder })));
       }
+    };
+    if (matches(data, 'reopen-devcontainer')) return () => {
+      webview.postMessage(JSON.stringify(message('native-io-reopen-devcontainer', {})));
     };
     if (matches(data, 'open-wsl')) return () => {
       if (typeof data.distro === 'string' && typeof data.folder === 'string') {

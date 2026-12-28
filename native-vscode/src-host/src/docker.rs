@@ -359,7 +359,7 @@ pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
     Ok(parse_docker_ps_output(&stdout))
 }
 
-fn spawn_container_cleanup(container: String, token_name: String) {
+fn spawn_container_cleanup(container: String, user: Option<String>, token_name: String) {
     let _ = std::thread::spawn(move || {
         let script = format!(
             "root=\"$HOME/.vscode-server-native\"; \
@@ -368,7 +368,11 @@ fn spawn_container_cleanup(container: String, token_name: String) {
              rm -f \"$f\" \"$root/.token-{token_name}\" \"$root/.log-{token_name}\""
         );
         let mut cmd = std::process::Command::new("docker");
-        cmd.args(["exec", &container, "sh", "-c", &script])
+        cmd.arg("exec");
+        if let Some(ref u) = user {
+            cmd.args(["-u", u]);
+        }
+        cmd.args([&container, "sh", "-c", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -391,14 +395,16 @@ fn spawn_container_cleanup(container: String, token_name: String) {
 /// startup begins until transferred into a live `ContainerSession`.
 struct ContainerServerGuard {
     container: String,
+    user: Option<String>,
     token_name: String,
     armed: bool,
 }
 
 impl ContainerServerGuard {
-    fn new(container: String, token_name: String) -> Self {
+    fn new(container: String, user: Option<String>, token_name: String) -> Self {
         Self {
             container,
+            user,
             token_name,
             armed: true,
         }
@@ -412,7 +418,11 @@ impl ContainerServerGuard {
 impl Drop for ContainerServerGuard {
     fn drop(&mut self) {
         if self.armed {
-            spawn_container_cleanup(self.container.clone(), self.token_name.clone());
+            spawn_container_cleanup(
+                self.container.clone(),
+                self.user.clone(),
+                self.token_name.clone(),
+            );
         }
     }
 }
@@ -472,6 +482,7 @@ pub struct DockerManager {
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<ContainerSession>>>,
     forwards: Mutex<HashMap<(String, u16), ContainerForward>>,
+    container_users: Mutex<HashMap<String, String>>,
     start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -503,12 +514,38 @@ impl DockerManager {
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             forwards: Mutex::new(HashMap::new()),
+            container_users: Mutex::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Associates a Dev Container's configured `remoteUser` with `container`
+    /// so `code-server` installation, startup, and cleanup run under that account.
+    pub fn set_container_user(&self, container: &str, user: Option<&str>) {
+        let mut users = self
+            .container_users
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match user {
+            Some(u) if !u.is_empty() && !u.starts_with('-') => {
+                users.insert(container.to_owned(), u.to_owned());
+            }
+            _ => {
+                users.remove(container);
+            }
+        }
+    }
+
+    fn container_user(&self, container: &str) -> Option<String> {
+        self.container_users
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(container)
+            .cloned()
     }
 
     pub fn token_for(&self, container: &str) -> String {
@@ -699,8 +736,9 @@ impl DockerManager {
         validate_container(container)?;
         let lock = self.container_lock(container);
         let _guard = lock.lock().await;
+        let user = self.container_user(container);
         if let Some((endpoint, token_name)) = self.live_session(container) {
-            if probe_container_server_alive(container, &token_name).await {
+            if probe_container_server_alive(container, user.as_deref(), &token_name).await {
                 return Ok(endpoint);
             }
             let stale = self
@@ -710,16 +748,25 @@ impl DockerManager {
                 .remove(container);
             drop(stale);
         }
-        let (arch, installed) = probe_container(container, &self.commit).await?;
+        let (arch, installed) = probe_container(container, user.as_deref(), &self.commit).await?;
         if !installed {
             let tarball = self.server_cache.ensure(&self.commit, arch).await?;
-            install_container_server(container, &self.commit, arch, &tarball).await?;
+            install_container_server(container, user.as_deref(), &self.commit, arch, &tarball)
+                .await?;
         }
         let token = self.token_for(container);
         let token_name = random_token();
-        let cleanup_guard = ContainerServerGuard::new(container.to_owned(), token_name.clone());
-        let (remote_port, node_path) =
-            start_container_server(container, &self.commit, arch, &token, &token_name).await?;
+        let cleanup_guard =
+            ContainerServerGuard::new(container.to_owned(), user.clone(), token_name.clone());
+        let (remote_port, node_path) = start_container_server(
+            container,
+            user.as_deref(),
+            &self.commit,
+            arch,
+            &token,
+            &token_name,
+        )
+        .await?;
         let alive = Arc::new(AtomicBool::new(true));
         let (bridge_port, bridge_task) = start_container_tcp_bridge(
             container.to_owned(),
@@ -787,13 +834,30 @@ impl DockerManager {
     }
 }
 
-async fn probe_container_server_alive(container: &str, token_name: &str) -> bool {
+fn docker_exec_cmd(container: &str, user: Option<&str>, interactive: bool) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.arg("exec");
+    if interactive {
+        cmd.arg("-i");
+    }
+    if let Some(u) = user {
+        cmd.args(["-u", u]);
+    }
+    cmd.arg(container);
+    cmd
+}
+
+async fn probe_container_server_alive(
+    container: &str,
+    user: Option<&str>,
+    token_name: &str,
+) -> bool {
     let script = format!(
         "f=\"$HOME/.vscode-server-native/.pid-{token_name}\"; \
          [ -f \"$f\" ] && kill -0 \"$(cat \"$f\")\" 2>/dev/null"
     );
-    let mut cmd = Command::new("docker");
-    cmd.args(["exec", container, "sh", "-c", &script])
+    let mut cmd = docker_exec_cmd(container, user, false);
+    cmd.args(["sh", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -805,15 +869,19 @@ async fn probe_container_server_alive(container: &str, token_name: &str) -> bool
     )
 }
 
-async fn probe_container(container: &str, commit: &str) -> Result<(LinuxArch, bool), String> {
+async fn probe_container(
+    container: &str,
+    user: Option<&str>,
+    commit: &str,
+) -> Result<(LinuxArch, bool), String> {
     let script = format!(
         "LC_ALL=C uname -s -m; \
          for a in linux-x64 linux-arm64; do \
            if [ -x \"$HOME/.vscode-server-native/{commit}-$a/bin/code-server\" ]; then echo \"INSTALLED:$a\"; fi; \
          done"
     );
-    let mut cmd = Command::new("docker");
-    cmd.args(["exec", container, "sh", "-c", &script])
+    let mut cmd = docker_exec_cmd(container, user, false);
+    cmd.args(["sh", "-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -856,6 +924,7 @@ async fn probe_container(container: &str, commit: &str) -> Result<(LinuxArch, bo
 
 async fn install_container_server(
     container: &str,
+    user: Option<&str>,
     commit: &str,
     arch: LinuxArch,
     tarball: &Path,
@@ -866,8 +935,8 @@ async fn install_container_server(
          tar -xzf - --strip-components=1 -C \"$tmp\"; \
          rm -rf \"{dir}\"; mv \"$tmp\" \"{dir}\""
     );
-    let mut cmd = Command::new("docker");
-    cmd.args(["exec", "-i", container, "sh", "-c", &script])
+    let mut cmd = docker_exec_cmd(container, user, true);
+    cmd.args(["sh", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -909,6 +978,7 @@ async fn install_container_server(
 
 async fn start_container_server(
     container: &str,
+    user: Option<&str>,
     commit: &str,
     arch: LinuxArch,
     token: &str,
@@ -936,8 +1006,8 @@ async fn start_container_server(
          done; \
          cat \"$logf\" >&2; cleanup; exit 1"
     );
-    let mut cmd = Command::new("docker");
-    cmd.args(["exec", "-i", container, "sh", "-c", &script])
+    let mut cmd = docker_exec_cmd(container, user, true);
+    cmd.args(["sh", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -242,6 +242,15 @@ impl Drop for Permit {
 }
 
 impl NativeIo {
+    /// Returns the primary (first) host filesystem root for this window, if any.
+    pub fn primary_root(&self) -> Option<PathBuf> {
+        self.roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .map(|root| root.path.clone())
+    }
+
     pub fn new(workspace: impl AsRef<Path>, origin: &str) -> io::Result<Self> {
         Self::with_roots([workspace.as_ref().to_path_buf()], origin)
     }

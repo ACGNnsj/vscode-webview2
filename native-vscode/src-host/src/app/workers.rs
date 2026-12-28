@@ -131,6 +131,97 @@ impl App {
             }
             return;
         }
+        if options["reopenDevContainer"].as_bool() == Some(true) {
+            let workspace_root = self.pages.get(&id).and_then(|page| {
+                if page.remote.is_some() {
+                    None
+                } else {
+                    page.service.primary_root()
+                }
+            });
+            let Some(workspace_root) = workspace_root else {
+                App::show_message(
+                    "Reopen in Container",
+                    "Open a local folder with .devcontainer/devcontainer.json first.",
+                );
+                return;
+            };
+            let backend_url = self.backend.url.clone();
+            let docker = self.backend.docker.clone();
+            let events = self.events.clone();
+            let runtime = self.backend.runtime.clone();
+            drop(self.backend.runtime.spawn(async move {
+                let ready =
+                    match native_vscode_host::devcontainer::reopen_in_container(&workspace_root)
+                        .await
+                    {
+                        Ok(ready) => ready,
+                        Err(error) => {
+                            native_vscode_host::host_log!("WARN", "reopen in container: {error}");
+                            App::show_message("Reopen in Container", &error);
+                            return;
+                        }
+                    };
+                let remote = match cli::RemoteTarget::parse(&format!(
+                    "attached-container+{}",
+                    ready.container
+                )) {
+                    Ok(remote) => remote,
+                    Err(error) => {
+                        native_vscode_host::host_log!("WARN", "reopen in container: {error}");
+                        App::show_message("Reopen in Container", &error);
+                        return;
+                    }
+                };
+                docker.set_container_user(&ready.container, ready.remote_user.as_deref());
+                let url = container_workbench_url(
+                    &backend_url,
+                    &remote,
+                    Some(Path::new(&ready.workspace_folder)),
+                    &docker,
+                );
+                if let Err(error) = events.send_event(AppEvent::Open(id, url, true)) {
+                    native_vscode_host::host_log!("WARN", "queue devcontainer window: {error}");
+                    return;
+                }
+                let extensions = if ready.reused {
+                    Vec::new()
+                } else {
+                    ready.extensions
+                };
+                if !ready.forward_ports.is_empty() || !extensions.is_empty() {
+                    let container = ready.container.clone();
+                    let ports = ready.forward_ports;
+                    let remote_user = ready.remote_user;
+                    drop(runtime.spawn(async move {
+                        if let Err(error) = docker.ensure_session(&container).await {
+                            native_vscode_host::host_log!(
+                                "WARN",
+                                "devcontainer post-attach setup ({container}): {error}"
+                            );
+                            return;
+                        }
+                        for port in ports {
+                            if let Err(error) = docker.forward_port(&container, port, None).await {
+                                native_vscode_host::host_log!(
+                                    "WARN",
+                                    "devcontainer auto-forward {container}:{port}: {error}"
+                                );
+                            }
+                        }
+                        if !extensions.is_empty() {
+                            native_vscode_host::devcontainer::install_extensions(
+                                &container,
+                                remote_user.as_deref(),
+                                &extensions,
+                            )
+                            .await;
+                        }
+                    }));
+                }
+            }));
+            return;
+        }
         self.open_folder(id, &request, &options);
     }
     pub(crate) fn on_secret(&mut self, id: WindowId, request: String, data: serde_json::Value) {
