@@ -1038,7 +1038,7 @@ fn authorize_remote_key(
     header_name: &str,
     expected_key: &str,
     error_msg: &str,
-) -> Result<(), Response<Body>> {
+) -> Result<(), Box<Response<Body>>> {
     let provided = req
         .headers()
         .get(header_name)
@@ -1047,10 +1047,10 @@ fn authorize_remote_key(
     if constant_time_eq(provided.as_bytes(), expected_key.as_bytes()) {
         Ok(())
     } else {
-        Err(json_reply(
+        Err(Box::new(json_reply(
             StatusCode::FORBIDDEN,
             serde_json::json!({ "error": error_msg }),
-        ))
+        )))
     }
 }
 
@@ -1060,13 +1060,13 @@ fn parse_detected_ports_target(
     expected_key: &str,
     query_name: &str,
     validate: fn(&str) -> Result<(), String>,
-) -> Result<String, Response<Body>> {
+) -> Result<String, Box<Response<Body>>> {
     authorize_remote_key(req, header_name, expected_key, "Remote key refused")?;
     if *req.method() != Method::GET {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::METHOD_NOT_ALLOWED,
             serde_json::json!({ "error": "Method not allowed" }),
-        ));
+        )));
     }
     let Some(target) = req
         .uri()
@@ -1074,88 +1074,112 @@ fn parse_detected_ports_target(
         .and_then(|q| crate::ssh::query_param(q, query_name))
         .filter(|v| !v.is_empty())
     else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": format!("Missing {query_name}") }),
-        ));
+        )));
     };
     if let Err(error) = validate(&target) {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": error }),
-        ));
+        )));
     }
     Ok(target)
 }
 
 async fn parse_forward_payload(
     body: Incoming,
-) -> Result<(String, u16, Option<u16>), Response<Body>> {
+) -> Result<(String, u16, Option<u16>), Box<Response<Body>>> {
     let Ok(collected) = Limited::new(body, 16 * 1024).collect().await else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": "Invalid forward payload" }),
-        ));
+        )));
     };
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": "Invalid forward JSON" }),
-        ));
+        )));
     };
     let Some(target) = payload["host"].as_str().filter(|h| !h.is_empty()) else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": "Missing forward target" }),
-        ));
+        )));
     };
     let Some(remote_port) = payload["remotePort"]
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p > 0)
     else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": "Invalid remote port (1-65535)" }),
-        ));
+        )));
     };
     let local_port = match payload.get("localPort") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => match value.as_u64().and_then(|p| u16::try_from(p).ok()) {
             Some(port) if port > 0 => Some(port),
             _ => {
-                return Err(json_reply(
+                return Err(Box::new(json_reply(
                     StatusCode::BAD_REQUEST,
                     serde_json::json!({ "error": "Invalid local port (1-65535)" }),
-                ));
+                )));
             }
         },
     };
     Ok((target.to_owned(), remote_port, local_port))
 }
 
-async fn handle_ssh_forwards(
+enum ForwardBackend<'a> {
+    Ssh(&'a crate::ssh::SshManager),
+    Docker(&'a crate::docker::DockerManager),
+}
+
+async fn handle_remote_forwards(
     req: Request<Incoming>,
-    ssh: &crate::ssh::SshManager,
+    backend: ForwardBackend<'_>,
 ) -> Response<Body> {
-    if let Err(resp) = authorize_remote_key(
-        &req,
-        "x-native-ssh-key",
-        ssh.key(),
-        "SSH port forward request refused",
-    ) {
-        return resp;
+    let (header_name, expected_key, refused_msg) = match backend {
+        ForwardBackend::Ssh(ssh) => (
+            "x-native-ssh-key",
+            ssh.key(),
+            "SSH port forward request refused",
+        ),
+        ForwardBackend::Docker(docker) => (
+            "x-native-container-key",
+            docker.key(),
+            "Docker port forward request refused",
+        ),
+    };
+    if let Err(resp) = authorize_remote_key(&req, header_name, expected_key, refused_msg) {
+        return *resp;
     }
     let method = req.method().clone();
     if method == Method::GET {
-        let host = req
-            .uri()
-            .query()
-            .and_then(|q| crate::ssh::query_param(q, "host"));
-        return json_reply(
-            StatusCode::OK,
-            serde_json::json!({ "forwards": ssh.list_forwards(host.as_deref()) }),
-        );
+        let query = req.uri().query();
+        return match backend {
+            ForwardBackend::Ssh(ssh) => {
+                let host = query.and_then(|q| crate::ssh::query_param(q, "host"));
+                json_reply(
+                    StatusCode::OK,
+                    serde_json::json!({ "forwards": ssh.list_forwards(host.as_deref()) }),
+                )
+            }
+            ForwardBackend::Docker(docker) => {
+                let container = query.and_then(|q| crate::docker::query_param(q, "container"));
+                json_reply(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "backend": "docker",
+                        "forwards": docker.list_forwards(container.as_deref())
+                    }),
+                )
+            }
+        };
     }
     if method != Method::POST && method != Method::DELETE {
         return json_reply(
@@ -1164,18 +1188,26 @@ async fn handle_ssh_forwards(
         );
     }
     let (_parts, body) = req.into_parts();
-    let (host, remote_port, local_port) = match parse_forward_payload(body).await {
+    let (target, remote_port, local_port) = match parse_forward_payload(body).await {
         Ok(parts) => parts,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
-    if let Err(error) = crate::ssh::validate_ssh_host(&host) {
+    let validation = match backend {
+        ForwardBackend::Ssh(_) => crate::ssh::validate_ssh_host(&target),
+        ForwardBackend::Docker(_) => crate::docker::validate_container(&target),
+    };
+    if let Err(error) = validation {
         return json_reply(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": error }),
         );
     }
     if method == Method::DELETE {
-        return match ssh.stop_forward(&host, remote_port) {
+        let stopped = match backend {
+            ForwardBackend::Ssh(ssh) => ssh.stop_forward(&target, remote_port),
+            ForwardBackend::Docker(docker) => docker.stop_forward(&target, remote_port),
+        };
+        return match stopped {
             Ok(stopped) => json_reply(StatusCode::OK, serde_json::json!({ "stopped": stopped })),
             Err(error) => json_reply(
                 StatusCode::BAD_REQUEST,
@@ -1183,13 +1215,37 @@ async fn handle_ssh_forwards(
             ),
         };
     }
-    match ssh.forward_port(&host, remote_port, local_port).await {
-        Ok(forwarded) => json_reply(StatusCode::OK, serde_json::json!(forwarded)),
+    let forwarded = match backend {
+        ForwardBackend::Ssh(ssh) => ssh
+            .forward_port(&target, remote_port, local_port)
+            .await
+            .map(|f| serde_json::json!(f)),
+        ForwardBackend::Docker(docker) => docker
+            .forward_port(&target, remote_port, local_port)
+            .await
+            .map(|f| serde_json::json!(f)),
+    };
+    match forwarded {
+        Ok(payload) => json_reply(StatusCode::OK, payload),
         Err(error) => json_reply(
             StatusCode::BAD_GATEWAY,
             serde_json::json!({ "error": error }),
         ),
     }
+}
+
+async fn handle_ssh_forwards(
+    req: Request<Incoming>,
+    ssh: &crate::ssh::SshManager,
+) -> Response<Body> {
+    handle_remote_forwards(req, ForwardBackend::Ssh(ssh)).await
+}
+
+async fn handle_docker_forwards(
+    req: Request<Incoming>,
+    docker: &crate::docker::DockerManager,
+) -> Response<Body> {
+    handle_remote_forwards(req, ForwardBackend::Docker(docker)).await
 }
 
 async fn handle_ssh_detected_ports(
@@ -1204,82 +1260,9 @@ async fn handle_ssh_detected_ports(
         crate::ssh::validate_ssh_host,
     ) {
         Ok(target) => target,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
-    match ssh.detect_listening_ports(&host).await {
-        Ok(ports) => json_reply(
-            StatusCode::OK,
-            serde_json::json!({ "host": host, "ports": ports }),
-        ),
-        Err(error) => json_reply(
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({ "error": error }),
-        ),
-    }
-}
-
-async fn handle_docker_forwards(
-    req: Request<Incoming>,
-    docker: &crate::docker::DockerManager,
-) -> Response<Body> {
-    if let Err(resp) = authorize_remote_key(
-        &req,
-        "x-native-container-key",
-        docker.key(),
-        "Docker port forward request refused",
-    ) {
-        return resp;
-    }
-    let method = req.method().clone();
-    if method == Method::GET {
-        let container = req
-            .uri()
-            .query()
-            .and_then(|q| crate::docker::query_param(q, "container"));
-        return json_reply(
-            StatusCode::OK,
-            serde_json::json!({
-                "backend": "docker",
-                "forwards": docker.list_forwards(container.as_deref())
-            }),
-        );
-    }
-    if method != Method::POST && method != Method::DELETE {
-        return json_reply(
-            StatusCode::METHOD_NOT_ALLOWED,
-            serde_json::json!({ "error": "Method not allowed" }),
-        );
-    }
-    let (_parts, body) = req.into_parts();
-    let (container, remote_port, local_port) = match parse_forward_payload(body).await {
-        Ok(parts) => parts,
-        Err(resp) => return resp,
-    };
-    if let Err(error) = crate::docker::validate_container(&container) {
-        return json_reply(
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({ "error": error }),
-        );
-    }
-    if method == Method::DELETE {
-        return match docker.stop_forward(&container, remote_port) {
-            Ok(stopped) => json_reply(StatusCode::OK, serde_json::json!({ "stopped": stopped })),
-            Err(error) => json_reply(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": error }),
-            ),
-        };
-    }
-    match docker
-        .forward_port(&container, remote_port, local_port)
-        .await
-    {
-        Ok(forwarded) => json_reply(StatusCode::OK, serde_json::json!(forwarded)),
-        Err(error) => json_reply(
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({ "error": error }),
-        ),
-    }
+    detected_ports_reply(None, &host, ssh.detect_listening_ports(&host).await)
 }
 
 async fn handle_docker_detected_ports(
@@ -1294,18 +1277,13 @@ async fn handle_docker_detected_ports(
         crate::docker::validate_container,
     ) {
         Ok(target) => target,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
-    match docker.detect_listening_ports(&container).await {
-        Ok(ports) => json_reply(
-            StatusCode::OK,
-            serde_json::json!({ "backend": "docker", "host": container, "ports": ports }),
-        ),
-        Err(error) => json_reply(
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({ "error": error }),
-        ),
-    }
+    detected_ports_reply(
+        Some("docker"),
+        &container,
+        docker.detect_listening_ports(&container).await,
+    )
 }
 
 async fn handle_wsl_detected_ports(
@@ -1320,13 +1298,28 @@ async fn handle_wsl_detected_ports(
         crate::wsl::validate_distro,
     ) {
         Ok(target) => target,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
-    match wsl.detect_listening_ports(&distro).await {
-        Ok(ports) => json_reply(
-            StatusCode::OK,
-            serde_json::json!({ "backend": "wsl", "host": distro, "ports": ports }),
-        ),
+    detected_ports_reply(
+        Some("wsl"),
+        &distro,
+        wsl.detect_listening_ports(&distro).await,
+    )
+}
+
+fn detected_ports_reply(
+    backend: Option<&str>,
+    host: &str,
+    result: Result<Vec<u16>, String>,
+) -> Response<Body> {
+    match result {
+        Ok(ports) => {
+            let payload = match backend {
+                Some(name) => serde_json::json!({ "backend": name, "host": host, "ports": ports }),
+                None => serde_json::json!({ "host": host, "ports": ports }),
+            };
+            json_reply(StatusCode::OK, payload)
+        }
         Err(error) => json_reply(
             StatusCode::BAD_GATEWAY,
             serde_json::json!({ "error": error }),

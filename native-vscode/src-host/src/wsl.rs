@@ -435,6 +435,8 @@ impl WslManager {
                 ));
             }
             Ok((_, Err(e))) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 return Err(format!(
                     "waiting for port detection in WSL distro {distro}: {e}"
                 ));
