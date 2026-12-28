@@ -1384,7 +1384,10 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(interactive_args, vec!["exec", "-i", "-u", "vscode", "dev-box"]);
+        assert_eq!(
+            interactive_args,
+            vec!["exec", "-i", "-u", "vscode", "dev-box"]
+        );
 
         let a = random_token();
         let b = random_token();
