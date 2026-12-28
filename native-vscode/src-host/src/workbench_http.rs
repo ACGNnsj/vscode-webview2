@@ -1279,11 +1279,32 @@ async fn handle_docker_detected_ports(
         Ok(target) => target,
         Err(resp) => return *resp,
     };
-    detected_ports_reply(
-        Some("docker"),
-        &container,
-        docker.detect_listening_ports(&container).await,
-    )
+    match docker.detect_listening_ports(&container).await {
+        Ok(ports) => {
+            let attrs = docker.ports_attributes(&container);
+            let mut payload = serde_json::json!({
+                "backend": "docker",
+                "host": container,
+                "ports": ports,
+            });
+            if !attrs.is_empty() {
+                let serialized: serde_json::Map<String, serde_json::Value> = attrs
+                    .into_iter()
+                    .filter_map(|(port, attr)| {
+                        serde_json::to_value(attr)
+                            .ok()
+                            .map(|v| (port.to_string(), v))
+                    })
+                    .collect();
+                payload["portAttributes"] = serde_json::Value::Object(serialized);
+            }
+            json_reply(StatusCode::OK, payload)
+        }
+        Err(error) => json_reply(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": error }),
+        ),
+    }
 }
 
 async fn handle_wsl_detected_ports(
