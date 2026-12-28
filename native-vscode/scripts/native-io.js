@@ -262,6 +262,14 @@
         void vscode.window.showInformationMessage('Rebuilding Dev Container (no cache)...');
         channel.postMessage(message('rebuild-devcontainer', {}));
       }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenLocally', async () => {
+        const first = (vscode.workspace.workspaceFolders || [])[0];
+        if (!first || !/^attached-container\+/i.test(first.uri.authority || '')) {
+          void vscode.window.showInformationMessage('Current window is not connected to a Dev Container.');
+          return;
+        }
+        channel.postMessage(message('reopen-locally', {}));
+      }));
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
       void (async () => {
         const first = (vscode.workspace.workspaceFolders || [])[0];

@@ -1547,6 +1547,73 @@ async fn reopen_compose_container(
     })
 }
 
+/// Resolves the local host workspace folder from container labels
+/// (`native-vscode.devcontainer.workspace` or `com.docker.compose.project.working_dir`).
+pub fn resolve_local_workspace_from_labels(
+    workspace_label: &str,
+    compose_working_dir: &str,
+) -> Result<PathBuf, String> {
+    let ws = workspace_label.trim();
+    if !ws.is_empty() {
+        return Ok(PathBuf::from(ws));
+    }
+    let compose = compose_working_dir.trim();
+    if !compose.is_empty() {
+        let path = PathBuf::from(compose);
+        let is_dc_dir = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(".devcontainer"));
+        if let (true, Some(parent)) = (
+            is_dc_dir,
+            path.parent().filter(|p| !p.as_os_str().is_empty()),
+        ) {
+            return Ok(parent.to_path_buf());
+        }
+        return Ok(path);
+    }
+    Err("This container does not record a local Dev Container workspace folder.".to_owned())
+}
+
+/// Inspects a running Dev Container's Docker labels to locate its local host workspace folder.
+pub async fn local_workspace_for_container(container: &str) -> Result<PathBuf, String> {
+    crate::docker::validate_container(container)?;
+    let fmt = format!(
+        concat!(
+            "{{{{index .Config.Labels \"{ws}\"}}}}\t",
+            "{{{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}}}"
+        ),
+        ws = LABEL_WORKSPACE
+    );
+    let args = vec![
+        "inspect".to_owned(),
+        "--format".to_owned(),
+        fmt,
+        container.to_owned(),
+    ];
+    let raw = run_docker_bounded(
+        &args,
+        None,
+        &format!("inspect local workspace for {container}"),
+        DOCKER_LIST_TIMEOUT,
+    )
+    .await?;
+    let line = raw.lines().next().unwrap_or("");
+    let (ws_label, compose_dir) = line.split_once('\t').unwrap_or((line, ""));
+    let path = resolve_local_workspace_from_labels(ws_label, compose_dir)?;
+    let check_path = path.clone();
+    let is_dir = tokio::task::spawn_blocking(move || check_path.is_dir())
+        .await
+        .map_err(|e| format!("verify local workspace: {e}"))?;
+    if !is_dir {
+        return Err(format!(
+            "Local workspace folder no longer exists: {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 /// Installs declared `customizations.vscode.extensions` inside a running container
 /// using the remote `code-server` binary installed by `DockerManager::ensure_session`.
 pub async fn install_extensions(container: &str, remote_user: Option<&str>, extensions: &[String]) {
@@ -1851,5 +1918,22 @@ mod tests {
 
         // dockerComposeFile without service must be rejected.
         assert!(parse_config(r#"{"dockerComposeFile": "docker-compose.yml"}"#, "stack").is_err());
+    }
+
+    #[test]
+    fn resolve_local_workspace_from_labels_handles_direct_and_compose() {
+        assert_eq!(
+            resolve_local_workspace_from_labels(r"D:\Work\app", "").unwrap(),
+            PathBuf::from(r"D:\Work\app")
+        );
+        assert_eq!(
+            resolve_local_workspace_from_labels("", "/home/dev/proj/.devcontainer").unwrap(),
+            PathBuf::from("/home/dev/proj")
+        );
+        assert_eq!(
+            resolve_local_workspace_from_labels("", "/home/dev/proj").unwrap(),
+            PathBuf::from("/home/dev/proj")
+        );
+        assert!(resolve_local_workspace_from_labels("", "").is_err());
     }
 }

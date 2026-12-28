@@ -47,6 +47,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "command": "native-vscode.rebuildContainer",
             "title": "Dev Containers: Rebuild Container"
         }, {
+            "command": "native-vscode.reopenLocally",
+            "title": "Dev Containers: Reopen Folder Locally"
+        }, {
             "command": "native-vscode.openHostLog",
             "title": "Open native-vscode Host Log"
         }, {
@@ -54,10 +57,10 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "title": "Open native-vscode Logs Folder"
         }, {
             "command": "native-vscode.forwardSshPort",
-            "title": "Forward SSH Port"
+            "title": "Forward Port"
         }, {
             "command": "native-vscode.manageSshPorts",
-            "title": "Manage Forwarded SSH Ports"
+            "title": "Manage Forwarded Ports"
         }]),
     );
     contributes.insert(
