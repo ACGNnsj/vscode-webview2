@@ -126,7 +126,31 @@ impl App {
                 self.save_session();
             }
         }
-        self.pages.remove(&id);
+        let closed_remote = self.pages.remove(&id).and_then(|page| page.remote);
+        if let Some(cli::RemoteTarget::Container { name }) = closed_remote {
+            let remaining: Vec<&str> = self
+                .pages
+                .values()
+                .filter_map(|page| match page.remote.as_ref() {
+                    Some(cli::RemoteTarget::Container { name }) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(target) = self
+                .devcontainer_shutdowns
+                .release_if_unused(&name, &remaining)
+            {
+                if self.pages.is_empty() {
+                    native_vscode_host::devcontainer::spawn_detached_shutdown(&target);
+                } else {
+                    drop(
+                        self.backend
+                            .runtime
+                            .spawn(native_vscode_host::devcontainer::execute_shutdown(target)),
+                    );
+                }
+            }
+        }
         if self.pending_apply.is_none() && !self.pages.is_empty() {
             // Explicitly closing one of several windows drops it from the
             // snapshot, matching the desktop VS Code behavior.

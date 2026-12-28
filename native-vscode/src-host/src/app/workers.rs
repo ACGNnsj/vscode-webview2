@@ -198,6 +198,12 @@ impl App {
                     &ready.container,
                     ready.other_ports_attributes.as_ref(),
                 );
+                if let Some(target) = ready.shutdown_target {
+                    let _ = events.send_event(AppEvent::RegisterDevContainerShutdown(
+                        ready.container.clone(),
+                        target,
+                    ));
+                }
                 let url = container_workbench_url(
                     &backend_url,
                     &remote,
@@ -225,43 +231,49 @@ impl App {
                             != Some("ignore")
                     })
                     .collect();
-                if !ports.is_empty() || !extensions.is_empty() || !settings.is_empty() {
-                    let container = ready.container.clone();
-                    let remote_user = ready.remote_user;
-                    drop(runtime.spawn(async move {
-                        if let Err(error) = docker.ensure_session(&container).await {
+                let container = ready.container.clone();
+                let remote_user = ready.remote_user;
+                drop(runtime.spawn(async move {
+                    native_vscode_host::devcontainer::sync_gitconfig(
+                        &container,
+                        remote_user.as_deref(),
+                    )
+                    .await;
+                    if ports.is_empty() && extensions.is_empty() && settings.is_empty() {
+                        return;
+                    }
+                    if let Err(error) = docker.ensure_session(&container).await {
+                        native_vscode_host::host_log!(
+                            "WARN",
+                            "devcontainer post-attach setup ({container}): {error}"
+                        );
+                        return;
+                    }
+                    if !settings.is_empty() {
+                        native_vscode_host::devcontainer::apply_machine_settings(
+                            &container,
+                            remote_user.as_deref(),
+                            &settings,
+                        )
+                        .await;
+                    }
+                    for port in ports {
+                        if let Err(error) = docker.forward_port(&container, port, None).await {
                             native_vscode_host::host_log!(
                                 "WARN",
-                                "devcontainer post-attach setup ({container}): {error}"
+                                "devcontainer auto-forward {container}:{port}: {error}"
                             );
-                            return;
                         }
-                        if !settings.is_empty() {
-                            native_vscode_host::devcontainer::apply_machine_settings(
-                                &container,
-                                remote_user.as_deref(),
-                                &settings,
-                            )
-                            .await;
-                        }
-                        for port in ports {
-                            if let Err(error) = docker.forward_port(&container, port, None).await {
-                                native_vscode_host::host_log!(
-                                    "WARN",
-                                    "devcontainer auto-forward {container}:{port}: {error}"
-                                );
-                            }
-                        }
-                        if !extensions.is_empty() {
-                            native_vscode_host::devcontainer::install_extensions(
-                                &container,
-                                remote_user.as_deref(),
-                                &extensions,
-                            )
-                            .await;
-                        }
-                    }));
-                }
+                    }
+                    if !extensions.is_empty() {
+                        native_vscode_host::devcontainer::install_extensions(
+                            &container,
+                            remote_user.as_deref(),
+                            &extensions,
+                        )
+                        .await;
+                    }
+                }));
             }));
             return;
         }

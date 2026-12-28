@@ -7,7 +7,7 @@ use crate::remote_proxy;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -16,7 +16,9 @@ use std::{
 use tokio::process::Command;
 
 const MAX_CONFIG_BYTES: u64 = 512 * 1024;
+const MAX_GITCONFIG_BYTES: u64 = 64 * 1024;
 const DOCKER_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 const DOCKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const POST_CREATE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -38,6 +40,51 @@ pub enum PostCreateCommand {
 }
 
 pub use crate::docker::PortAttributes;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownAction {
+    None,
+    StopContainer,
+    StopCompose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShutdownTarget {
+    StopContainer(String),
+    StopCompose {
+        project_name: String,
+        compose_files: Vec<PathBuf>,
+    },
+}
+
+/// Tracks active Dev Container shutdown policies keyed by container name so
+/// closing the last window attached to a container or Compose project stops it.
+#[derive(Debug, Default)]
+pub struct ShutdownRegistry {
+    targets: HashMap<String, ShutdownTarget>,
+}
+
+impl ShutdownRegistry {
+    pub fn register(&mut self, container: String, target: ShutdownTarget) {
+        self.targets.insert(container, target);
+    }
+
+    pub fn release_if_unused(
+        &mut self,
+        closed_container: &str,
+        remaining_containers: &[&str],
+    ) -> Option<ShutdownTarget> {
+        let target = self.targets.get(closed_container)?.clone();
+        let still_in_use = remaining_containers.iter().any(|name| {
+            *name == closed_container || self.targets.get(*name) == Some(&target)
+        });
+        if still_in_use {
+            return None;
+        }
+        self.targets.retain(|_, v| v != &target);
+        Some(target)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevContainerConfig {
@@ -74,6 +121,7 @@ pub struct DevContainerConfig {
     pub post_attach_command: Option<PostCreateCommand>,
     pub extensions: Vec<String>,
     pub settings: serde_json::Map<String, Value>,
+    pub shutdown_action: ShutdownAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +136,7 @@ pub struct DevContainerReady {
     pub extensions: Vec<String>,
     pub settings: serde_json::Map<String, Value>,
     pub reused: bool,
+    pub shutdown_target: Option<ShutdownTarget>,
 }
 
 /// Locates `.devcontainer/devcontainer.json` or `.devcontainer.json` in `workspace`.
@@ -713,6 +762,31 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         .cloned()
         .unwrap_or_default();
 
+    let default_shutdown = if docker_compose_files.is_empty() {
+        ShutdownAction::StopContainer
+    } else {
+        ShutdownAction::StopCompose
+    };
+    let shutdown_action = match obj.get("shutdownAction") {
+        None | Some(Value::Null) => default_shutdown,
+        Some(Value::String(s)) => match s.trim() {
+            "none" => ShutdownAction::None,
+            "stopContainer" => ShutdownAction::StopContainer,
+            "stopCompose" => ShutdownAction::StopCompose,
+            _ => {
+                return Err(
+                    "invalid shutdownAction in devcontainer.json; expected \"none\", \"stopContainer\", or \"stopCompose\""
+                        .to_owned(),
+                );
+            }
+        },
+        Some(_) => {
+            return Err(
+                "invalid shutdownAction in devcontainer.json; expected a string".to_owned(),
+            );
+        }
+    };
+
     Ok(DevContainerConfig {
         name,
         image,
@@ -747,7 +821,72 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         post_attach_command,
         extensions,
         settings,
+        shutdown_action,
     })
+}
+
+pub fn resolve_shutdown_target(
+    action: ShutdownAction,
+    container: &str,
+    compose: Option<(&str, &[PathBuf])>,
+) -> Option<ShutdownTarget> {
+    match action {
+        ShutdownAction::None => None,
+        ShutdownAction::StopContainer => Some(ShutdownTarget::StopContainer(container.to_owned())),
+        ShutdownAction::StopCompose => compose.map(|(project_name, compose_files)| {
+            ShutdownTarget::StopCompose {
+                project_name: project_name.to_owned(),
+                compose_files: compose_files.to_vec(),
+            }
+        }),
+    }
+}
+
+/// Augments `remoteEnv` with host `SSH_AUTH_SOCK` when it is a valid Unix
+/// socket path (starting with `/`) and not already configured by the user.
+pub fn augment_remote_env(
+    remote_env: &BTreeMap<String, String>,
+    host_ssh_auth_sock: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut out = remote_env.clone();
+    if !out.contains_key("SSH_AUTH_SOCK") {
+        if let Some(sock) = host_ssh_auth_sock.map(str::trim) {
+            if sock.starts_with('/') && !sock.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                out.insert("SSH_AUTH_SOCK".to_owned(), sock.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes CRLF line endings to LF for copying host `.gitconfig` into Linux containers.
+pub fn prepare_gitconfig_content(raw: &str) -> Vec<u8> {
+    let mut normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if !normalized.is_empty() && !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    normalized.into_bytes()
+}
+
+fn read_host_gitconfig() -> Option<Vec<u8>> {
+    let path = std::env::var_os("GIT_CONFIG_GLOBAL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".gitconfig"))
+        })?;
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_GITCONFIG_BYTES {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(prepare_gitconfig_content(&raw))
 }
 
 fn expand_container_env_refs(input: &str, container_env: &BTreeMap<String, String>) -> String {
@@ -1690,6 +1829,10 @@ where
                     )
                     .await?;
                 }
+                let shutdown_target =
+                    resolve_shutdown_target(config.shutdown_action, &existing_name, None);
+                let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
+                let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref());
                 return Ok(DevContainerReady {
                     container: existing_name,
                     workspace_folder: config.workspace_folder,
@@ -1697,10 +1840,11 @@ where
                     ports_attributes: config.ports_attributes,
                     other_ports_attributes: config.other_ports_attributes,
                     remote_user: exec_user,
-                    remote_env: config.remote_env,
+                    remote_env,
                     extensions: config.extensions,
                     settings: config.settings,
                     reused: true,
+                    shutdown_target,
                 });
             }
         }
@@ -1835,6 +1979,9 @@ where
         .await?;
     }
 
+    let shutdown_target = resolve_shutdown_target(config.shutdown_action, &container_name, None);
+    let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
+    let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref());
     Ok(DevContainerReady {
         container: container_name,
         workspace_folder: config.workspace_folder,
@@ -1842,10 +1989,11 @@ where
         ports_attributes: config.ports_attributes,
         other_ports_attributes: config.other_ports_attributes,
         remote_user: exec_user,
-        remote_env: config.remote_env,
+        remote_env,
         extensions: config.extensions,
         settings: config.settings,
         reused: false,
+        shutdown_target,
     })
 }
 
@@ -2118,6 +2266,13 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         .await?;
     }
 
+    let shutdown_target = resolve_shutdown_target(
+        config.shutdown_action,
+        &container_name,
+        Some((project_name, compose_files)),
+    );
+    let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
+    let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref());
     Ok(DevContainerReady {
         container: container_name,
         workspace_folder: config.workspace_folder.clone(),
@@ -2125,10 +2280,11 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         ports_attributes: config.ports_attributes.clone(),
         other_ports_attributes: config.other_ports_attributes.clone(),
         remote_user: exec_user,
-        remote_env: config.remote_env.clone(),
+        remote_env,
         extensions: config.extensions.clone(),
         settings: config.settings.clone(),
         reused,
+        shutdown_target,
     })
 }
 
@@ -2279,6 +2435,23 @@ pub async fn apply_machine_settings(
         "fs.mkdirSync(dir,{recursive:true});",
         "fs.writeFileSync(file,JSON.stringify(cur,null,2)+\"\\n\");'"
     );
+    exec_docker_with_stdin(
+        container,
+        remote_user,
+        script,
+        &payload,
+        "devcontainer machine settings",
+    )
+    .await;
+}
+
+async fn exec_docker_with_stdin(
+    container: &str,
+    remote_user: Option<&str>,
+    script: &str,
+    payload: &[u8],
+    label: &str,
+) {
     let mut cmd = Command::new("docker");
     cmd.arg("exec").arg("-i");
     if let Some(user) = remote_user {
@@ -2299,7 +2472,7 @@ pub async fn apply_machine_settings(
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let _ = tokio::time::timeout(DOCKER_LIST_TIMEOUT, async {
-            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.write_all(payload).await;
             let _ = stdin.shutdown().await;
         })
         .await;
@@ -2307,24 +2480,116 @@ pub async fn apply_machine_settings(
     match tokio::time::timeout(DOCKER_LIST_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) if output.status.success() => {}
         Ok(Ok(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            crate::host_log!(
-                "WARN",
-                "devcontainer machine settings ({container}): {stderr}"
-            );
+            let stderr = crate::host_log::sanitize(String::from_utf8_lossy(&output.stderr).trim());
+            crate::host_log!("WARN", "{label} ({container}): {stderr}");
         }
         Ok(Err(error)) => {
-            crate::host_log!(
-                "WARN",
-                "devcontainer machine settings ({container}): {error}"
-            );
+            crate::host_log!("WARN", "{label} ({container}): {error}");
         }
         Err(_) => {
-            crate::host_log!(
-                "WARN",
-                "devcontainer machine settings ({container}) timed out"
-            );
+            crate::host_log!("WARN", "{label} ({container}) timed out");
         }
+    }
+}
+
+/// Non-destructively copies the host's `~/.gitconfig` into the container's
+/// `$HOME/.gitconfig` when present on the host and absent in the container.
+pub async fn sync_gitconfig(container: &str, remote_user: Option<&str>) {
+    if crate::docker::validate_container(container).is_err() {
+        return;
+    }
+    let Ok(Some(payload)) = tokio::task::spawn_blocking(read_host_gitconfig).await else {
+        return;
+    };
+    let script = concat!(
+        "target=\"${HOME:-/root}/.gitconfig\"; ",
+        "[ -e \"$target\" ] && exit 0; ",
+        "umask 077; cat > \"$target\""
+    );
+    exec_docker_with_stdin(
+        container,
+        remote_user,
+        script,
+        &payload,
+        "devcontainer gitconfig sync",
+    )
+    .await;
+}
+
+/// Builds the `docker` CLI arguments to execute a `ShutdownTarget`.
+pub fn build_shutdown_args(target: &ShutdownTarget) -> Vec<String> {
+    match target {
+        ShutdownTarget::StopContainer(container) => {
+            vec![
+                "stop".to_owned(),
+                "-t".to_owned(),
+                "5".to_owned(),
+                container.clone(),
+            ]
+        }
+        ShutdownTarget::StopCompose {
+            project_name,
+            compose_files,
+        } => {
+            let mut args = vec![
+                "compose".to_owned(),
+                "-p".to_owned(),
+                project_name.clone(),
+            ];
+            for f in compose_files {
+                args.push("-f".to_owned());
+                args.push(normalize_host_bind_path(f));
+            }
+            args.push("stop".to_owned());
+            args.push("-t".to_owned());
+            args.push("5".to_owned());
+            args
+        }
+    }
+}
+
+/// Runs a Dev Container `shutdownAction` asynchronously with a bounded timeout.
+pub async fn execute_shutdown(target: ShutdownTarget) {
+    if let ShutdownTarget::StopContainer(ref container) = target {
+        if crate::docker::validate_container(container).is_err() {
+            return;
+        }
+    }
+    let args = build_shutdown_args(&target);
+    let label = match &target {
+        ShutdownTarget::StopContainer(c) => format!("stop dev container {c}"),
+        ShutdownTarget::StopCompose { project_name, .. } => {
+            format!("stop compose project {project_name}")
+        }
+    };
+    crate::host_log!("INFO", "devcontainer shutdownAction: {label}");
+    if let Err(error) = run_docker_bounded(&args, None, &label, DOCKER_STOP_TIMEOUT).await {
+        crate::host_log!("WARN", "devcontainer shutdownAction ({label}): {error}");
+    }
+}
+
+/// Spawns a detached `docker stop` / `docker compose stop` when the host is
+/// exiting after its final window closes so shutdown completes without hanging exit.
+pub fn spawn_detached_shutdown(target: &ShutdownTarget) {
+    if let ShutdownTarget::StopContainer(ref container) = target {
+        if crate::docker::validate_container(container).is_err() {
+            return;
+        }
+    }
+    let args = build_shutdown_args(target);
+    let mut cmd = std::process::Command::new("docker");
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Err(error) = cmd.spawn() {
+        crate::host_log!("WARN", "devcontainer detached shutdown spawn: {error}");
     }
 }
 
@@ -2753,5 +3018,119 @@ mod tests {
         assert!(parse_config(bad_run, "demo").is_err());
         let bad_cap = r#"{ "image": "ubuntu:24.04", "capAdd": ["--bad"] }"#;
         assert!(parse_config(bad_cap, "demo").is_err());
+    }
+
+    #[test]
+    fn parse_config_defaults_and_validates_shutdown_action() {
+        let img_cfg = parse_config(r#"{"image": "alpine:3"}"#, "app").unwrap();
+        assert_eq!(img_cfg.shutdown_action, ShutdownAction::StopContainer);
+
+        let compose_cfg = parse_config(
+            r#"{"dockerComposeFile": "docker-compose.yml", "service": "web"}"#,
+            "app",
+        )
+        .unwrap();
+        assert_eq!(compose_cfg.shutdown_action, ShutdownAction::StopCompose);
+
+        let none_cfg =
+            parse_config(r#"{"image": "alpine:3", "shutdownAction": "none"}"#, "app").unwrap();
+        assert_eq!(none_cfg.shutdown_action, ShutdownAction::None);
+
+        let override_cfg = parse_config(
+            r#"{"dockerComposeFile": "dc.yml", "service": "web", "shutdownAction": "stopContainer"}"#,
+            "app",
+        )
+        .unwrap();
+        assert_eq!(override_cfg.shutdown_action, ShutdownAction::StopContainer);
+
+        assert!(parse_config(r#"{"image": "alpine:3", "shutdownAction": "rm"}"#, "app").is_err());
+    }
+
+    #[test]
+    fn shutdown_registry_waits_for_last_window_before_releasing() {
+        let mut reg = ShutdownRegistry::default();
+        let target = ShutdownTarget::StopContainer("nvsc-dev-app-123".to_owned());
+        reg.register("nvsc-dev-app-123".to_owned(), target.clone());
+
+        // Another window on the same container keeps it alive.
+        assert_eq!(
+            reg.release_if_unused("nvsc-dev-app-123", &["nvsc-dev-app-123", "other"]),
+            None
+        );
+        // Closing the last window for that container releases the target once.
+        assert_eq!(
+            reg.release_if_unused("nvsc-dev-app-123", &["other"]),
+            Some(target)
+        );
+        assert_eq!(reg.release_if_unused("nvsc-dev-app-123", &[]), None);
+    }
+
+    #[test]
+    fn shutdown_registry_tracks_compose_projects_across_containers() {
+        let mut reg = ShutdownRegistry::default();
+        let target = ShutdownTarget::StopCompose {
+            project_name: "nvsc-compose-app-abc".to_owned(),
+            compose_files: vec![PathBuf::from("docker-compose.yml")],
+        };
+        reg.register("app-web-1".to_owned(), target.clone());
+        reg.register("app-worker-1".to_owned(), target.clone());
+
+        assert_eq!(reg.release_if_unused("app-web-1", &["app-worker-1"]), None);
+        assert_eq!(reg.release_if_unused("app-worker-1", &[]), Some(target));
+    }
+
+    #[test]
+    fn build_shutdown_args_formats_container_and_compose_stop() {
+        let c_args = build_shutdown_args(&ShutdownTarget::StopContainer("nvsc-dev-a".to_owned()));
+        assert_eq!(c_args, vec!["stop", "-t", "5", "nvsc-dev-a"]);
+
+        let compose_args = build_shutdown_args(&ShutdownTarget::StopCompose {
+            project_name: "nvsc-compose-a".to_owned(),
+            compose_files: vec![PathBuf::from("docker-compose.yml")],
+        });
+        assert_eq!(
+            compose_args,
+            vec![
+                "compose",
+                "-p",
+                "nvsc-compose-a",
+                "-f",
+                "docker-compose.yml",
+                "stop",
+                "-t",
+                "5"
+            ]
+        );
+    }
+
+    #[test]
+    fn augment_remote_env_forwards_unix_ssh_agent_without_overwriting() {
+        let mut base = BTreeMap::new();
+        base.insert("FOO".to_owned(), "bar".to_owned());
+
+        let forwarded = augment_remote_env(&base, Some("/tmp/ssh-agent.sock"));
+        assert_eq!(
+            forwarded.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/ssh-agent.sock")
+        );
+
+        // Windows named pipes are ignored; only Unix socket paths are forwarded.
+        let win_pipe = augment_remote_env(&base, Some(r"\\.\pipe\openssh-ssh-agent"));
+        assert!(!win_pipe.contains_key("SSH_AUTH_SOCK"));
+
+        // Explicit remoteEnv SSH_AUTH_SOCK is never overwritten.
+        base.insert("SSH_AUTH_SOCK".to_owned(), "/custom/agent.sock".to_owned());
+        let kept = augment_remote_env(&base, Some("/tmp/ssh-agent.sock"));
+        assert_eq!(
+            kept.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/custom/agent.sock")
+        );
+    }
+
+    #[test]
+    fn prepare_gitconfig_content_normalizes_crlf_and_trailing_newline() {
+        let out = prepare_gitconfig_content("[user]\r\n\tname = Alice\r\n\temail = a@b.c");
+        assert_eq!(out, b"[user]\n\tname = Alice\n\temail = a@b.c\n");
+        assert!(prepare_gitconfig_content("").is_empty());
     }
 }

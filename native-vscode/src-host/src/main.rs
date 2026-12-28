@@ -294,6 +294,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         update_vendor,
         update_scripts,
         monitors: Vec::new(),
+        devcontainer_shutdowns: native_vscode_host::devcontainer::ShutdownRegistry::default(),
     };
     event_loop.run_app(&mut app)?;
     // Kill WSL servers and proxies while their tokio runtime is still alive.
@@ -367,6 +368,9 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(page) = self.pages.get(&id) {
                     let _ = page.native_io.notify_devcontainer_log(&line);
                 }
+            }
+            AppEvent::RegisterDevContainerShutdown(container, target) => {
+                self.devcontainer_shutdowns.register(container, target);
             }
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
