@@ -44,6 +44,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "command": "native-vscode.reopenInContainer",
             "title": "Dev Containers: Reopen in Container"
         }, {
+            "command": "native-vscode.rebuildContainer",
+            "title": "Dev Containers: Rebuild Container"
+        }, {
             "command": "native-vscode.openHostLog",
             "title": "Open native-vscode Host Log"
         }, {
@@ -715,6 +718,10 @@ mod tests {
         assert!(commands.iter().any(|command| {
             command["command"] == "native-vscode.reopenInContainer"
                 && command["title"] == "Dev Containers: Reopen in Container"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.rebuildContainer"
+                && command["title"] == "Dev Containers: Rebuild Container"
         }));
     }
 

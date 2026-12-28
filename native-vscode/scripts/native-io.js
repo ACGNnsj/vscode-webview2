@@ -253,6 +253,15 @@
         void vscode.window.showInformationMessage('Starting Dev Container...');
         channel.postMessage(message('reopen-devcontainer', {}));
       }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.rebuildContainer', async () => {
+        const folders = vscode.workspace.workspaceFolders || [];
+        if (folders.length === 0) {
+          void vscode.window.showInformationMessage('Open a local folder with .devcontainer/devcontainer.json first.');
+          return;
+        }
+        void vscode.window.showInformationMessage('Rebuilding Dev Container (no cache)...');
+        channel.postMessage(message('rebuild-devcontainer', {}));
+      }));
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
       void (async () => {
         const first = (vscode.workspace.workspaceFolders || [])[0];
@@ -551,7 +560,7 @@
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
               matches(data, 'container-list') || matches(data, 'open-container') ||
-              matches(data, 'reopen-devcontainer') ||
+              matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
@@ -1135,6 +1144,9 @@
     };
     if (matches(data, 'reopen-devcontainer')) return () => {
       webview.postMessage(JSON.stringify(message('native-io-reopen-devcontainer', {})));
+    };
+    if (matches(data, 'rebuild-devcontainer')) return () => {
+      webview.postMessage(JSON.stringify(message('native-io-rebuild-devcontainer', {})));
     };
     if (matches(data, 'open-wsl')) return () => {
       if (typeof data.distro === 'string' && typeof data.folder === 'string') {
