@@ -9,6 +9,7 @@ pub enum RecentEntry {
     Local { path: PathBuf },
     Wsl { distro: String, path: String },
     Ssh { host: String, path: String },
+    Container { container: String, path: String },
 }
 
 pub fn path(vendor: &Path) -> PathBuf {
@@ -138,6 +139,15 @@ pub fn load_recent(vendor: &Path) -> Vec<RecentEntry> {
 
 fn recent_from_json(value: &serde_json::Value) -> Option<RecentEntry> {
     let path = value.get("path")?.as_str()?;
+    if let Some(container) = value.get("container").and_then(|c| c.as_str()) {
+        if crate::docker::validate_container(container).is_err() || !path.starts_with('/') {
+            return None;
+        }
+        return Some(RecentEntry::Container {
+            container: container.to_owned(),
+            path: path.to_owned(),
+        });
+    }
     if let Some(host) = value.get("ssh").and_then(|host| host.as_str()) {
         if crate::ssh::validate_ssh_host(host).is_err() || !path.starts_with('/') {
             return None;
@@ -176,6 +186,9 @@ fn recent_json(recent: &[RecentEntry]) -> Vec<serde_json::Value> {
             }
             RecentEntry::Ssh { host, path } => {
                 serde_json::json!({ "ssh": host, "path": path })
+            }
+            RecentEntry::Container { container, path } => {
+                serde_json::json!({ "container": container, "path": path })
             }
         })
         .collect()

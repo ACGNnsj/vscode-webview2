@@ -30,6 +30,11 @@ pub enum SessionTarget {
         folder: Option<String>,
         workspace: Option<String>,
     },
+    Container {
+        container: String,
+        folder: Option<String>,
+        workspace: Option<String>,
+    },
     Empty,
 }
 
@@ -50,6 +55,11 @@ impl SessionTarget {
                 folder,
                 workspace,
             } => format!("ssh:{host}:{folder:?}:{workspace:?}"),
+            Self::Container {
+                container,
+                folder,
+                workspace,
+            } => format!("container:{container}:{folder:?}:{workspace:?}"),
             Self::Empty => String::new(),
         }
     }
@@ -94,6 +104,9 @@ pub fn load(vendor: &Path) -> Vec<SessionWindow> {
         .filter(|window| match &window.target {
             SessionTarget::Wsl { distro, .. } => crate::wsl::validate_distro(distro).is_ok(),
             SessionTarget::Ssh { host, .. } => crate::ssh::validate_ssh_host(host).is_ok(),
+            SessionTarget::Container { container, .. } => {
+                crate::docker::validate_container(container).is_ok()
+            }
             _ => true,
         })
         .collect()
@@ -221,10 +234,31 @@ mod tests {
                 500,
                 false,
             ),
+            window(
+                SessionTarget::Container {
+                    container: "dev-box".into(),
+                    folder: Some("/workspace".into()),
+                    workspace: None,
+                },
+                600,
+                false,
+            ),
         ];
         let (base, _env) = test_env();
         assert!(save(&base, &windows));
         assert_eq!(load(&base), windows);
+        // Invalid container names saved on disk are skipped by load().
+        let bad = vec![window(
+            SessionTarget::Container {
+                container: "-flag".into(),
+                folder: Some("/workspace".into()),
+                workspace: None,
+            },
+            700,
+            false,
+        )];
+        assert!(save(&base, &bad));
+        assert!(load(&base).is_empty());
         cleanup(&base);
     }
 

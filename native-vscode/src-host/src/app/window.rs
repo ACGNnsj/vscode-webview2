@@ -328,10 +328,16 @@ impl App {
         let mut context = wry::WebContext::new(Some(profile));
         // A remote window must sign with its Linux server's token, not this
         // host's; the page origin is the same either way.
-        // Match remote_override's SSH-first order: a URL carrying both remote
-        // schemes loads SSH, so its token and page record must be SSH too.
+        // Match remote_override's Docker-first, then SSH, then WSL order: a URL
+        // carrying multiple remote schemes loads the highest-precedence one, so
+        // its token and page record must match.
         let (native_token, remote_page) =
-            if let Some((host, _)) = native_vscode_host::ssh::ssh_target(url) {
+            if let Some((container, _)) = native_vscode_host::docker::container_target(url) {
+                (
+                    self.backend.docker.token_for(&container),
+                    Some(cli::RemoteTarget::Container { container }),
+                )
+            } else if let Some((host, _)) = native_vscode_host::ssh::ssh_target(url) {
                 (
                     self.backend.ssh.token_for(&host),
                     Some(cli::RemoteTarget::Ssh { host }),
@@ -730,6 +736,13 @@ pub(crate) fn session_target_from_url(
         .split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(q))
     {
+        if let Ok(Some(target)) = native_vscode_host::docker::container_query_full(query) {
+            return session_state::SessionTarget::Container {
+                container: target.container,
+                folder: target.folder,
+                workspace: target.workspace,
+            };
+        }
         if let Ok(Some(target)) = native_vscode_host::ssh::ssh_query_full(query) {
             return session_state::SessionTarget::Ssh {
                 host: target.host,

@@ -12,7 +12,13 @@ use std::{
 
 const MAX_BYTES: u64 = 1024 * 1024; // 1 MiB x 2 files = 2 MiB cap
 const MAX_LINE_BYTES: usize = 8 * 1024;
-const SENSITIVE_KEYS: &[&str] = &["wslKey=", "sshKey=", "tkn=", "connectionToken="];
+const SENSITIVE_KEYS: &[&str] = &[
+    "wslKey=",
+    "sshKey=",
+    "containerKey=",
+    "tkn=",
+    "connectionToken=",
+];
 
 static LOGGER: OnceLock<Mutex<HostLogger>> = OnceLock::new();
 
@@ -336,6 +342,9 @@ mod tests {
             loggable_url("vscode://file/D:/a.rs:42?tkn=abc"),
             "vscode://file/D:/a.rs:42"
         );
+        let redacted = sanitize("http://localhost:51789/?container=dev&containerKey=secret123&x=1");
+        assert!(!redacted.contains("secret123"), "{redacted}");
+        assert!(redacted.contains("containerKey=<redacted>"), "{redacted}");
     }
 
     #[test]

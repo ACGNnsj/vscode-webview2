@@ -156,6 +156,7 @@ impl NativeIo {
             "native-io-open-folder" => Self::open_folder_message(callbacks.open_folder, data),
             "native-io-open-wsl" => Self::open_wsl_message(callbacks.open_folder, data),
             "native-io-open-ssh" => Self::open_ssh_message(callbacks.open_folder, data),
+            "native-io-open-container" => Self::open_container_message(callbacks.open_folder, data),
             _ if kind.starts_with("native-io-secret-") => {
                 Self::secret_message(callbacks.secret, data)
             }
@@ -252,6 +253,20 @@ impl NativeIo {
             serde_json::json!({
                 "sshHost": data["host"],
                 "sshFolder": data["folder"],
+            }),
+        );
+        Ok(())
+    }
+
+    pub(super) fn open_container_message(
+        open_folder: &dyn Fn(String, Value),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        open_folder(
+            String::new(),
+            serde_json::json!({
+                "containerName": data["container"],
+                "containerFolder": data["folder"],
             }),
         );
         Ok(())

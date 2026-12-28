@@ -251,6 +251,17 @@ impl NativeIo {
                 "application/json",
             );
         }
+        if op == Some("container-list") && !binary {
+            return match crate::docker::list_running_containers() {
+                Ok(containers) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "containers": containers }))
+                        .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+            };
+        }
         if binary != (op == Some("write")) || data["path"].as_str().is_none() {
             return error(StatusCode::BAD_REQUEST, "invalid native operation or path");
         }
