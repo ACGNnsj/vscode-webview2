@@ -1852,5 +1852,4 @@ mod tests {
         // dockerComposeFile without service must be rejected.
         assert!(parse_config(r#"{"dockerComposeFile": "docker-compose.yml"}"#, "stack").is_err());
     }
-
 }
