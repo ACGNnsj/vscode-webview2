@@ -482,12 +482,17 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
     })
 }
 
-/// Computes a deterministic 16-hex-char identifier from the workspace path and raw config.
-pub fn config_id(workspace: &Path, raw_config: &str) -> String {
+/// Computes a deterministic 16-hex-char identifier from the workspace path,
+/// raw `devcontainer.json`, and optional `Dockerfile` contents.
+pub fn config_id(workspace: &Path, raw_config: &str, dockerfile_raw: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(workspace.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     hasher.update(raw_config.as_bytes());
+    if let Some(df) = dockerfile_raw {
+        hasher.update(b"\0");
+        hasher.update(df.as_bytes());
+    }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for byte in &digest[..8] {
@@ -528,6 +533,49 @@ pub fn resolve_contained_path(
         return Err(format!("{label} ({rel}) escapes the workspace root"));
     }
     Ok(canonical_target)
+}
+
+/// Validates a Docker `--mount` spec so `type=bind` (or default bind) mounts
+/// cannot bind arbitrary host paths outside `canonical_ws`. Named volumes
+/// (`type=volume`) and `type=tmpfs` are allowed.
+pub fn validate_mount_spec(
+    spec: &str,
+    workspace: &Path,
+    canonical_ws: &Path,
+) -> Result<(), String> {
+    let host_ws = normalize_host_bind_path(workspace);
+    let expanded = spec.replace("${localWorkspaceFolder}", &host_ws);
+    let mut mount_type = "bind";
+    let mut source: Option<&str> = None;
+    for part in expanded.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "type" => mount_type = v.trim(),
+            "source" | "src" => source = Some(v.trim()),
+            _ => {}
+        }
+    }
+    if mount_type.eq_ignore_ascii_case("volume") || mount_type.eq_ignore_ascii_case("tmpfs") {
+        return Ok(());
+    }
+    if !mount_type.eq_ignore_ascii_case("bind") {
+        return Err(format!(
+            "unsupported mount type '{mount_type}' in devcontainer.json"
+        ));
+    }
+    let Some(src) = source.filter(|s| !s.is_empty()) else {
+        return Err("bind mount in devcontainer.json must specify a source".to_owned());
+    };
+    let canonical_src =
+        fs::canonicalize(src).map_err(|e| format!("resolve bind mount source ({src}): {e}"))?;
+    if !canonical_src.starts_with(canonical_ws) {
+        return Err(format!(
+            "bind mount source ({src}) escapes the workspace root"
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_host_bind_path(workspace: &Path) -> String {
@@ -688,10 +736,14 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
     let config = parse_config(&raw, basename)?;
-    let id = config_id(&workspace, &raw);
-    let container_name = container_name_for(basename, &id);
+    if let Some(ref wm) = config.workspace_mount {
+        validate_mount_spec(wm, &workspace, &canonical_ws)?;
+    }
+    for m in &config.mounts {
+        validate_mount_spec(m, &workspace, &canonical_ws)?;
+    }
 
-    let dockerfile_and_context = if config.image.is_none() {
+    let (dockerfile_and_context, dockerfile_raw) = if config.image.is_none() {
         let df_rel = config
             .dockerfile
             .as_deref()
@@ -700,10 +752,19 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         let dockerfile_path = resolve_contained_path(&workspace, base_dir, df_rel, "dockerfile")?;
         let ctx_rel = config.context.as_deref().unwrap_or(".");
         let context_path = resolve_contained_path(&workspace, base_dir, ctx_rel, "build.context")?;
-        Some((dockerfile_path, context_path))
+        let df_meta = fs::metadata(&dockerfile_path)
+            .map_err(|e| format!("read {}: {e}", dockerfile_path.display()))?;
+        if df_meta.len() > MAX_CONFIG_BYTES {
+            return Err("Dockerfile exceeds the 512 KiB size limit".to_owned());
+        }
+        let df_raw = fs::read_to_string(&dockerfile_path)
+            .map_err(|e| format!("read {}: {e}", dockerfile_path.display()))?;
+        (Some((dockerfile_path, context_path)), Some(df_raw))
     } else {
-        None
+        (None, None)
     };
+    let id = config_id(&workspace, &raw, dockerfile_raw.as_deref());
+    let container_name = container_name_for(basename, &id);
 
     Ok(LoadedDevContainer {
         config,
@@ -713,7 +774,8 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
     })
 }
 
-fn write_temp_env_file(id: &str, env_map: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+fn write_temp_env_file(env_map: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+    use std::io::Write as _;
     let mut body = String::new();
     for (k, v) in env_map {
         if v.contains('\n') || v.contains('\r') || v.contains('\0') {
@@ -724,8 +786,22 @@ fn write_temp_env_file(id: &str, env_map: &BTreeMap<String, String>) -> Result<P
         body.push_str(v);
         body.push('\n');
     }
-    let path = std::env::temp_dir().join(format!("nvsc-dev-env-{}-{id}.env", std::process::id()));
-    fs::write(&path, body).map_err(|e| format!("write devcontainer env file: {e}"))?;
+    let nonce = crate::docker::random_token();
+    let path = std::env::temp_dir().join(format!("nvsc-dev-env-{nonce}.env"));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("create devcontainer env file: {e}"))?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+        let _ = fs::remove_file(&path);
+        return Err(format!("write devcontainer env file: {e}"));
+    }
     Ok(path)
 }
 
@@ -807,8 +883,7 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         None
     } else {
         let env_map = config.container_env.clone();
-        let file_id = id.clone();
-        let path = tokio::task::spawn_blocking(move || write_temp_env_file(&file_id, &env_map))
+        let path = tokio::task::spawn_blocking(move || write_temp_env_file(&env_map))
             .await
             .map_err(|e| format!("create devcontainer env file: {e}"))??;
         Some(path)
@@ -831,7 +906,18 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
     if let Some(path) = env_file {
         let _ = tokio::task::spawn_blocking(move || fs::remove_file(path)).await;
     }
-    run_result?;
+    if let Err(error) = run_result {
+        // Remove any container Docker created before failing to start it.
+        let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
+        let _ = run_docker_bounded(
+            &rm_args,
+            None,
+            "remove failed dev container",
+            DOCKER_RUN_TIMEOUT,
+        )
+        .await;
+        return Err(error);
+    }
 
     if let Some(ref post_cmd) = config.post_create_command {
         let mut exec_args = vec!["exec".to_owned()];
@@ -1021,7 +1107,8 @@ mod tests {
         }"#;
         let cfg = parse_config(raw, "my-repo").unwrap();
         let ws = Path::new(r"\\?\D:\Work\my-repo");
-        let id = config_id(ws, raw);
+        let id = config_id(ws, raw, Some("FROM node:22\n"));
+        assert_ne!(id, config_id(ws, raw, Some("FROM node:24\n")));
         let cname = container_name_for("my-repo", &id);
         assert!(cname.starts_with("nvsc-dev-my-repo-"));
         assert!(crate::docker::validate_container(&cname).is_ok());
@@ -1070,6 +1157,32 @@ mod tests {
         assert!(resolve_contained_path(&ws, &dc, "Dockerfile", "dockerfile").is_ok());
         assert!(resolve_contained_path(&ws, &dc, "..", "build.context").is_ok());
         assert!(resolve_contained_path(&ws, &dc, "../../secret.txt", "dockerfile").is_err());
+
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        assert!(validate_mount_spec(
+            "source=${localWorkspaceFolder},target=/workspaces/ws,type=bind",
+            &ws,
+            &canonical_ws
+        )
+        .is_ok());
+        assert!(validate_mount_spec(
+            "source=my-cache-vol,target=/cache,type=volume",
+            &ws,
+            &canonical_ws
+        )
+        .is_ok());
+        assert!(validate_mount_spec(
+            &format!("source={},target=/escape,type=bind", outside.display()),
+            &ws,
+            &canonical_ws
+        )
+        .is_err());
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("TOKEN".to_owned(), "abc123".to_owned());
+        let env_file = write_temp_env_file(&env_map).unwrap();
+        assert_eq!(fs::read_to_string(&env_file).unwrap(), "TOKEN=abc123\n");
+        let _ = fs::remove_file(&env_file);
 
         let _ = fs::remove_dir_all(&base);
     }
