@@ -309,7 +309,16 @@ impl NativeIo {
             )?)),
             Some("rename") => self.rename_entry(root_index, path, &entry, data),
             Some("delete") => {
-                delete_locked(&entry.path, flag("recursive")?)?;
+                let recursive = flag("recursive")?;
+                let use_trash = data
+                    .get("useTrash")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if use_trash {
+                    trash_locked(&entry.path, recursive)?;
+                } else {
+                    delete_locked(&entry.path, recursive)?;
+                }
                 Ok(Value::Null)
             }
             _ => Err(io::ErrorKind::InvalidInput.into()),
@@ -779,6 +788,67 @@ pub(crate) fn delete_locked(path: &Path, recursive: bool) -> io::Result<()> {
         }
     }
     mark_delete(&file)
+}
+
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> OsString {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let unc_prefix: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    if raw.starts_with(&unc_prefix) {
+        let mut out = Vec::with_capacity(raw.len() - 6);
+        out.push(b'\\' as u16);
+        out.push(b'\\' as u16);
+        out.extend_from_slice(&raw[8..]);
+        return OsString::from_wide(&out);
+    }
+    let dos_prefix: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if raw.starts_with(&dos_prefix) {
+        return OsString::from_wide(&raw[4..]);
+    }
+    path.as_os_str().to_os_string()
+}
+
+/// Moves a verified leaf file or directory into the Windows Recycle Bin.
+pub(crate) fn trash_locked(path: &Path, recursive: bool) -> io::Result<()> {
+    let file = open_for_change(path)?;
+    let is_dir = file.metadata()?.is_dir();
+    if is_dir && !recursive && fs::read_dir(path)?.next().is_some() {
+        return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+    }
+    // Release the leaf handle before Shell moves it to the Recycle Bin.
+    drop(file);
+    let display_path = strip_verbatim_prefix(path);
+    let mut wide: Vec<u16> = display_path.encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid path for Recycle Bin",
+        ));
+    }
+    wide.push(0);
+    wide.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        ..Default::default()
+    };
+    // SAFETY: `wide` is double-NUL-terminated UTF-16 and lives across the synchronous call.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted.as_bool() {
+        return Err(io::Error::other(format!(
+            "failed to move item to Recycle Bin (code {code})"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn mark_delete(file: &File) -> io::Result<()> {

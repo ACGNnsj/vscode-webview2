@@ -308,6 +308,17 @@
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenLocally', async () => {
         channel.postMessage(message('reopen-locally', {}));
       }));
+      let devContainerLogChannel;
+      const getDevContainerLogChannel = () => {
+        if (!devContainerLogChannel && typeof vscode.window.createOutputChannel === 'function') {
+          devContainerLogChannel = vscode.window.createOutputChannel('Dev Containers');
+          context.subscriptions.push(devContainerLogChannel);
+        }
+        return devContainerLogChannel;
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.showDevContainerLog', () => {
+        getDevContainerLogChannel()?.show(true);
+      }));
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
       void (async () => {
         const first = (vscode.workspace.workspaceFolders || [])[0];
@@ -676,6 +687,10 @@
           vscode.window.setStatusBarMessage?.('$(sync~spin) Dev Container: ' + data.stage, 30000);
           return;
         }
+        if (matches(data, 'devcontainer-log') && typeof data.line === 'string') {
+          getDevContainerLogChannel()?.appendLine(data.line);
+          return;
+        }
         if (!matches(data, 'drop')) return;
         if (data.error) { void vscode.window.showWarningMessage(data.error); return; }
         const resources = Array.isArray(data.resources) ? data.resources : [];
@@ -732,7 +747,7 @@
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
-            matches(event.data, 'update') || matches(event.data, 'update-progress') || matches(event.data, 'devcontainer-progress') ||
+            matches(event.data, 'update') || matches(event.data, 'update-progress') || matches(event.data, 'devcontainer-progress') || matches(event.data, 'devcontainer-log') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
             matches(event.data, 'ssh-list-result') ||
             matches(event.data, 'container-list-result') ||
@@ -861,6 +876,11 @@
       const progress = message('devcontainer-progress', { stage: String(data.stage || '') });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(progress, dropRelay.target);
+    }
+    if (matches(data, 'native-io-devcontainer-log')) {
+      const logMsg = message('devcontainer-log', { line: String(data.line || '') });
+      if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
+      if (dropRelay) dropRelay.source.postMessage(logMsg, dropRelay.target);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {
@@ -1111,7 +1131,7 @@
       emit([{ resource: uri, type: typeof type === 'function' ? type(result) : type }]);
     };
     return {
-      capabilities: 2, // FileReadWrite: reads must use the native SharedBuffer path, including large files.
+      capabilities: 2 | (1 << 12), // FileReadWrite | Trash: reads use SharedBuffer; delete supports Windows Recycle Bin.
       dispose() {
         if (disposed) return;
         disposed = true;
@@ -1153,7 +1173,9 @@
       mkdir(uri) { const target = resolve(uri); return target ? mutate('mkdir', uri, {}, 1) : original.mkdir(uri); },
       delete(uri, options) {
         const target = resolve(uri);
-        return target ? mutate('delete', uri, { recursive: options.recursive }, 2) : original.delete(uri, options);
+        return target
+          ? mutate('delete', uri, { recursive: options.recursive, useTrash: Boolean(options && options.useTrash) }, 2)
+          : original.delete(uri, options);
       },
       async rename(from, to, options) {
         const source = resolve(from), target = resolve(to);

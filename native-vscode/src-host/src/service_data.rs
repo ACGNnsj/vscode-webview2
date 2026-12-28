@@ -2,7 +2,7 @@ use crate::{
     management::{Event, Value as WireValue},
     native_io::{
         decode_percent, delete_locked, leaf_metadata, open_for_change, open_no_follow,
-        rename_handle, uri, validate_name, ExternalFiles, LockedPath, NativeIo,
+        rename_handle, trash_locked, uri, validate_name, ExternalFiles, LockedPath, NativeIo,
     },
 };
 use serde_json::{json, Value};
@@ -1973,13 +1973,16 @@ impl Data {
             "delete" => {
                 let options = args[1].json()?;
                 let recursive = boolean(options, "recursive")?;
-                // An atomic delete only renames aside first; the end state is the
-                // same deletion, so accept it. Trash moves are still unsupported.
-                if options["useTrash"] == true {
-                    return Err(unsupported());
-                }
+                let use_trash = options
+                    .get("useTrash")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let _guard = locked()?;
-                delete_locked(&path, recursive)?;
+                if use_trash {
+                    trash_locked(&path, recursive)?;
+                } else {
+                    delete_locked(&path, recursive)?;
+                }
                 return Ok(None);
             }
             _ => return Err(unsupported()),

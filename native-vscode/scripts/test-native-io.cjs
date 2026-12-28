@@ -198,7 +198,7 @@ async function main() {
   });
   const uri = path => ({ ...root, path: root.path + path });
   const subscription = provider.onDidChangeFile(value => events.push(...value));
-  assert.equal(provider.capabilities, 2);
+  assert.equal(provider.capabilities, 2 | (1 << 12));
   assert.equal(provider.readFileStream, undefined);
   assert.deepEqual(await provider.readFile(uri('/test.bin')), bytes);
   assert.equal((await provider.readFile(uri('/large.bin')))[65536], 255);
@@ -325,7 +325,7 @@ async function main() {
   await new Promise(queueMicrotask);
   assert.deepEqual(opened, []);
   const module = { exports: {} };
-  const fromCalls = [], parsed = [], infos = [], statusItems = [], statusMessages = [], openedExternally = [], copied = [];
+  const fromCalls = [], parsed = [], infos = [], statusItems = [], statusMessages = [], outputChannels = [], openedExternally = [], copied = [];
   let updateChoice = 'Download';
   const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }), parse(value) { parsed.push(value); return value; } },
     commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); },
@@ -338,6 +338,11 @@ async function main() {
       showInputBox() { return Promise.resolve('/home/me/project'); },
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
       setStatusBarMessage(text) { statusMessages.push(text); return { dispose() {} }; },
+      createOutputChannel(name) {
+        const ch = { name, lines: [], shown: 0, appendLine(l) { this.lines.push(l); }, show() { this.shown += 1; }, dispose() {} };
+        outputChannels.push(ch);
+        return ch;
+      },
       createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
       tabGroups },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); },
@@ -519,6 +524,15 @@ async function main() {
     webviewListeners.message({ data: { kind: 'native-io-devcontainer-progress', channel, stage: 'Building Dev Container image...' } });
     for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
     assert(statusMessages.includes('$(sync~spin) Dev Container: Building Dev Container image...'), 'devcontainer-progress must update the status bar');
+    webviewListeners.message({ data: { kind: 'native-io-devcontainer-log', channel, line: 'Step 1/3 : FROM ubuntu:24.04' } });
+    for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(outputChannels.length, 1, 'Dev Containers output channel must be created');
+    assert.equal(outputChannels[0].name, 'Dev Containers');
+    assert(outputChannels[0].lines.includes('Step 1/3 : FROM ubuntu:24.04'), 'devcontainer-log must append to output channel');
+    const showLogCmd = registered.findLast(([name]) => name === 'native-vscode.showDevContainerLog');
+    assert(showLogCmd, 'Dev Containers: Show Container Log must be registered');
+    showLogCmd[1]();
+    assert.equal(outputChannels[0].shown, 1, 'showDevContainerLog must reveal the output channel');
   } finally {
     workspaceFolders.push(...savedFolders);
   }

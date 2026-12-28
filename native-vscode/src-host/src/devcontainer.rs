@@ -964,12 +964,26 @@ pub fn build_compose_up_args(
     args
 }
 
+const MAX_LOG_LINE_BYTES: usize = 4096;
+
+fn truncate_log_line(line: &str) -> &str {
+    if line.len() <= MAX_LOG_LINE_BYTES {
+        return line;
+    }
+    let mut end = MAX_LOG_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
 async fn run_lifecycle_hook(
     container: &str,
     exec_user: Option<&str>,
     workspace_folder: &str,
     hook_name: &str,
     cmd: &PostCreateCommand,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Result<(), String> {
     let mut exec_args = vec!["exec".to_owned()];
     if let Some(user) = exec_user {
@@ -989,11 +1003,12 @@ async fn run_lifecycle_hook(
             exec_args.extend(parts.iter().cloned());
         }
     }
-    run_docker_bounded(
+    run_docker_streaming(
         &exec_args,
         None,
         &format!("run {hook_name} in {container}"),
         POST_CREATE_TIMEOUT,
+        on_log,
     )
     .await?;
     Ok(())
@@ -1005,11 +1020,25 @@ async fn run_docker_bounded(
     label: &str,
     timeout: Duration,
 ) -> Result<String, String> {
+    run_docker_streaming(args, extra_env, label, timeout, None).await
+}
+
+async fn run_docker_streaming(
+    args: &[String],
+    extra_env: Option<&BTreeMap<String, String>>,
+    label: &str,
+    timeout: Duration,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<String, String> {
     let mut cmd = Command::new("docker");
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if on_log.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true);
     if let Some(env_map) = extra_env {
         for (k, v) in env_map {
@@ -1018,20 +1047,69 @@ async fn run_docker_bounded(
     }
     remote_proxy::hide_window_tokio(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("{label}: {e}"))?;
-    let mut stdout = child.stdout.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take();
     let output = tokio::time::timeout(timeout, async {
-        let mut out_buf = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out_buf).await;
+        let mut out_text = String::new();
+        let mut last_err = String::new();
+        if let Some(log_fn) = on_log {
+            let mut out_lines =
+                tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stdout));
+            let mut err_lines = stderr
+                .map(|s| tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(s)));
+            let mut out_done = false;
+            let mut err_done = err_lines.is_none();
+            while !out_done || !err_done {
+                tokio::select! {
+                    line = out_lines.next_line(), if !out_done => {
+                        match line {
+                            Ok(Some(text)) => {
+                                out_text.push_str(&text);
+                                out_text.push('\n');
+                                log_fn(truncate_log_line(&text));
+                            }
+                            _ => out_done = true,
+                        }
+                    }
+                    line = async {
+                        match err_lines.as_mut() {
+                            Some(reader) => reader.next_line().await,
+                            None => Ok(None),
+                        }
+                    }, if !err_done => {
+                        match line {
+                            Ok(Some(text)) => {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    last_err = truncate_log_line(trimmed).to_owned();
+                                }
+                                log_fn(truncate_log_line(&text));
+                            }
+                            _ => err_done = true,
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut stdout = stdout;
+            let mut out_buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out_buf).await;
+            out_text = String::from_utf8_lossy(&out_buf).into_owned();
+        }
         let status = child.wait().await;
-        (out_buf, status)
+        (out_text, last_err, status)
     })
     .await;
     match output {
-        Ok((out_buf, Ok(status))) if status.success() => {
-            Ok(String::from_utf8_lossy(&out_buf).into_owned())
+        Ok((out_text, _, Ok(status))) if status.success() => Ok(out_text),
+        Ok((_, last_err, Ok(status))) => {
+            if last_err.is_empty() {
+                Err(format!("{label} failed ({status})"))
+            } else {
+                Err(format!("{label} failed ({status}): {last_err}"))
+            }
         }
-        Ok((_, Ok(status))) => Err(format!("{label} failed ({status})")),
-        Ok((_, Err(e))) => {
+        Ok((_, _, Err(e))) => {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             Err(format!("waiting for {label}: {e}"))
@@ -1190,12 +1268,32 @@ pub async fn reopen_in_container_with_options(
 pub async fn reopen_in_container_with_progress<F>(
     workspace: &Path,
     rebuild: bool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<DevContainerReady, String>
 where
     F: FnMut(&str),
 {
-    on_progress("Loading devcontainer.json...");
+    reopen_in_container_with_callbacks(workspace, rebuild, on_progress, |_| {}).await
+}
+
+/// Same as [`reopen_in_container_with_progress`], also streaming container
+/// build, compose, startup, and lifecycle hook output lines to `on_log`.
+pub async fn reopen_in_container_with_callbacks<P, L>(
+    workspace: &Path,
+    rebuild: bool,
+    mut on_progress: P,
+    on_log: L,
+) -> Result<DevContainerReady, String>
+where
+    P: FnMut(&str),
+    L: Fn(&str) + Send + Sync,
+{
+    let log_cb: &(dyn Fn(&str) + Send + Sync) = &on_log;
+    let mut report = |stage: &str| {
+        on_progress(stage);
+        log_cb(&format!("[stage] {stage}"));
+    };
+    report("Loading devcontainer.json...");
     let ws_owned = workspace.to_path_buf();
     let loaded = tokio::task::spawn_blocking(move || load_workspace_config(ws_owned))
         .await
@@ -1217,7 +1315,8 @@ where
             &loaded.canonical_ws,
             exec_user,
             rebuild,
-            &mut on_progress,
+            &mut report,
+            log_cb,
         )
         .await;
     }
@@ -1256,33 +1355,36 @@ where
                 let was_stopped = !state.eq_ignore_ascii_case("running");
                 if was_stopped {
                     let start_args = vec!["start".to_owned(), existing_name.clone()];
-                    run_docker_bounded(
+                    run_docker_streaming(
                         &start_args,
                         None,
                         &format!("start dev container {existing_name}"),
                         DOCKER_RUN_TIMEOUT,
+                        Some(log_cb),
                     )
                     .await?;
                     if let Some(ref start_cmd) = config.post_start_command {
-                        on_progress("Running postStartCommand...");
+                        report("Running postStartCommand...");
                         run_lifecycle_hook(
                             &existing_name,
                             exec_user.as_deref(),
                             &config.workspace_folder,
                             "postStartCommand",
                             start_cmd,
+                            Some(log_cb),
                         )
                         .await?;
                     }
                 }
                 if let Some(ref attach_cmd) = config.post_attach_command {
-                    on_progress("Running postAttachCommand...");
+                    report("Running postAttachCommand...");
                     run_lifecycle_hook(
                         &existing_name,
                         exec_user.as_deref(),
                         &config.workspace_folder,
                         "postAttachCommand",
                         attach_cmd,
+                        Some(log_cb),
                     )
                     .await?;
                 }
@@ -1338,11 +1440,12 @@ where
         env_file.as_deref(),
     );
     crate::host_log!("INFO", "devcontainer: starting container {container_name}");
-    let run_result = run_docker_bounded(
+    let run_result = run_docker_streaming(
         &run_args,
         None,
         &format!("start dev container {container_name}"),
         DOCKER_RUN_TIMEOUT,
+        Some(log_cb),
     )
     .await;
     if let Some(path) = env_file {
@@ -1361,7 +1464,7 @@ where
     }
 
     if let Some(ref post_cmd) = config.post_create_command {
-        on_progress("Running postCreateCommand...");
+        report("Running postCreateCommand...");
         crate::host_log!(
             "INFO",
             "devcontainer: running postCreateCommand in {container_name}"
@@ -1372,6 +1475,7 @@ where
             &config.workspace_folder,
             "postCreateCommand",
             post_cmd,
+            Some(log_cb),
         )
         .await
         {
@@ -1393,6 +1497,7 @@ where
             &config.workspace_folder,
             "postStartCommand",
             start_cmd,
+            Some(log_cb),
         )
         .await?;
     }
@@ -1403,6 +1508,7 @@ where
             &config.workspace_folder,
             "postAttachCommand",
             attach_cmd,
+            Some(log_cb),
         )
         .await?;
     }
@@ -1430,6 +1536,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
     exec_user: Option<String>,
     rebuild: bool,
     on_progress: &mut F,
+    on_log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<DevContainerReady, String> {
     let service = config
         .service
@@ -1603,6 +1710,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
             &config.workspace_folder,
             "postCreateCommand",
             post_cmd,
+            Some(on_log),
         )
         .await
         {
@@ -1649,6 +1757,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
             &config.workspace_folder,
             "postStartCommand",
             start_cmd,
+            Some(on_log),
         )
         .await?;
     }
@@ -1659,6 +1768,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
             &config.workspace_folder,
             "postAttachCommand",
             attach_cmd,
+            Some(on_log),
         )
         .await?;
     }
