@@ -585,11 +585,21 @@
           return;
         }
         if (chosen.stopAll) {
+          const failed = [];
           for (const entry of list) {
-            await requestSshForward('ssh-forward-stop', { remotePort: entry.remotePort });
+            const stopped = await requestSshForward('ssh-forward-stop', { remotePort: entry.remotePort });
+            if (stopped.error) {
+              failed.push(entry.remotePort);
+            } else if (stopped.stopped && target) {
+              await forgetSavedPort(target, entry.remotePort);
+            }
           }
           syncSshPortsStatus();
-          void vscode.window.showInformationMessage('Stopped all forwarded ports.');
+          if (failed.length) {
+            void vscode.window.showErrorMessage('Could not stop ports: ' + failed.join(', '));
+          } else {
+            void vscode.window.showInformationMessage('Stopped all forwarded ports.');
+          }
           return;
         }
         if (chosen.detectedPort) {
@@ -851,7 +861,6 @@
       const progress = message('devcontainer-progress', { stage: String(data.stage || '') });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(progress, dropRelay.target);
-      else pendingDrops.push(progress);
     }
   });
   webview.addEventListener('sharedbufferreceived', event => {

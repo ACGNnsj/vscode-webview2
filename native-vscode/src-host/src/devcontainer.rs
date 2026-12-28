@@ -1264,7 +1264,6 @@ where
                     )
                     .await?;
                     if let Some(ref start_cmd) = config.post_start_command {
-        on_progress("Running postStartCommand...");
                         on_progress("Running postStartCommand...");
                         run_lifecycle_hook(
                             &existing_name,
@@ -1277,7 +1276,6 @@ where
                     }
                 }
                 if let Some(ref attach_cmd) = config.post_attach_command {
-        on_progress("Running postAttachCommand...");
                     on_progress("Running postAttachCommand...");
                     run_lifecycle_hook(
                         &existing_name,
