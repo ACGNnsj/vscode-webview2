@@ -716,15 +716,13 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
 fn write_temp_env_file(id: &str, env_map: &BTreeMap<String, String>) -> Result<PathBuf, String> {
     let mut body = String::new();
     for (k, v) in env_map {
-        if v.contains('
-') || v.contains('') || v.contains(' ') {
+        if v.contains('\n') || v.contains('\r') || v.contains('\0') {
             return Err(format!("invalid newline in containerEnv '{k}'"));
         }
         body.push_str(k);
         body.push('=');
         body.push_str(v);
-        body.push('
-');
+        body.push('\n');
     }
     let path = std::env::temp_dir().join(format!("nvsc-dev-env-{}-{id}.env", std::process::id()));
     fs::write(&path, body).map_err(|e| format!("write devcontainer env file: {e}"))?;
