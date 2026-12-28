@@ -360,6 +360,20 @@ fn ssh_command(
     build_ssh_command(exe, host, COMMON_SSH_ARGS, client_args, remote_args)
 }
 
+fn ssh_command_for_mode(
+    exe: &Path,
+    host: &str,
+    client_args: &[&str],
+    remote_args: &[&str],
+    interactive: bool,
+) -> std::process::Command {
+    if interactive {
+        ssh_interactive_command(exe, host, client_args, remote_args)
+    } else {
+        ssh_command(exe, host, client_args, remote_args)
+    }
+}
+
 /// Interactive variant used for user-initiated SSH connections and port
 /// forwards: wires `SSH_ASKPASS` back to this executable so OpenSSH can prompt
 /// for first-time host keys, passwords, passphrases, or 2FA codes.
@@ -843,10 +857,10 @@ impl SshManager {
         if let Some(existing) = self.live_session(host) {
             return Ok(existing.endpoint.clone());
         }
-        let (arch, installed) = probe_remote(&exe, host, &self.commit).await?;
+        let (arch, installed) = probe_remote(&exe, host, &self.commit, true).await?;
         if !installed {
             let tarball = self.server_cache.ensure(&self.commit, arch).await?;
-            install_server(&exe, host, &self.commit, arch, &tarball).await?;
+            install_server(&exe, host, &self.commit, arch, &tarball, true).await?;
         }
         let token = self.token_for(host);
         let token_name = random_token();
@@ -854,13 +868,13 @@ impl SshManager {
         // token stays stable across network changes so the WebView's
         // __nativeConnectionToken keeps working after reconnects.
         let remote_port =
-            start_remote_server(&exe, host, &self.commit, arch, &token, &token_name).await?;
+            start_remote_server(&exe, host, &self.commit, arch, &token, &token_name, true).await?;
         let shared_token_name = Arc::new(Mutex::new(token_name));
         let unreachable = Arc::new(AtomicBool::new(false));
         // If the tunnel or proxy cannot be brought up, stop the detached
         // remote server immediately instead of leaking it.
         let setup = async {
-            let (tunnel_child, tunnel_port) = start_tunnel(&exe, host, remote_port).await?;
+            let (tunnel_child, tunnel_port) = start_tunnel(&exe, host, remote_port, true).await?;
             let upstream_port = Arc::new(AtomicU16::new(tunnel_port));
             let reconnect_now = Arc::new(Notify::new());
             let (proxy_port, proxy_task) = remote_proxy::start_dynamic(
@@ -996,14 +1010,25 @@ fn parse_probe(text: &str, host: &str) -> Result<(LinuxArch, bool), String> {
 
 /// One SSH round trip reports remote OS/architecture and whether this commit
 /// is already installed for that architecture.
-async fn probe_remote(exe: &Path, host: &str, commit: &str) -> Result<(LinuxArch, bool), String> {
+async fn probe_remote(
+    exe: &Path,
+    host: &str,
+    commit: &str,
+    interactive: bool,
+) -> Result<(LinuxArch, bool), String> {
     let script = format!(
         "LC_ALL=C uname -s -m; \
          if test -x \"$HOME/.native-vscode-server/bin/{commit}-linux-x64/bin/code-server\"; then echo INSTALLED-linux-x64; fi; \
          if test -x \"$HOME/.native-vscode-server/bin/{commit}-linux-arm64/bin/code-server\"; then echo INSTALLED-linux-arm64; fi",
     );
     let remote = format!("sh -c {}", posix_quote(&script));
-    let mut cmd = Command::from(ssh_interactive_command(exe, host, &[], &[remote.as_str()]));
+    let mut cmd = Command::from(ssh_command_for_mode(
+        exe,
+        host,
+        &[],
+        &[remote.as_str()],
+        interactive,
+    ));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1053,6 +1078,7 @@ async fn install_server(
     commit: &str,
     arch: LinuxArch,
     tarball: &Path,
+    interactive: bool,
 ) -> Result<(), String> {
     let dir = remote_bin_dir(commit, arch);
     let script = format!(
@@ -1063,7 +1089,13 @@ async fn install_server(
          rm -rf \"$dir\"; mv \"$tmp\" \"$dir\""
     );
     let remote = format!("sh -c {}", posix_quote(&script));
-    let mut cmd = Command::from(ssh_interactive_command(exe, host, &[], &[remote.as_str()]));
+    let mut cmd = Command::from(ssh_command_for_mode(
+        exe,
+        host,
+        &[],
+        &[remote.as_str()],
+        interactive,
+    ));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1126,6 +1158,7 @@ async fn start_remote_server(
     arch: LinuxArch,
     token: &str,
     token_name: &str,
+    interactive: bool,
 ) -> Result<u16, String> {
     let dir = remote_bin_dir(commit, arch);
     let log = format!("$HOME/.native-vscode-server/logs/{token_name}.log");
@@ -1145,7 +1178,9 @@ nohup "$HOME/.native-vscode-server/bin/{dir}/bin/code-server" \
   --connection-token-file="{token_file}" \
   --telemetry-level=off --without-browser-env-var --accept-server-license-terms \
   </dev/null >"{log}" 2>&1 &
-printf '%s\n' "$!" > "{pid_file}"
+pid=$!
+printf '%s\n' "$pid" > "{pid_file}"
+cleanup() {{ kill "$pid" 2>/dev/null || true; rm -f "{pid_file}" "{token_file}"; }}
 i=0; while [ $i -lt 450 ]; do
   line=$(grep -m1 '{LISTEN_PREFIX}' "{log}" 2>/dev/null || true)
   case "$line" in *'{LISTEN_PREFIX}'*)
@@ -1154,10 +1189,16 @@ i=0; while [ $i -lt 450 ]; do
   esac
   i=$((i+1)); sleep 0.1
 done
-tail -n 20 "{log}" >&2; echo 'SSH server start timed out' >&2; exit 1"#
+tail -n 20 "{log}" >&2; cleanup; echo 'SSH server start timed out' >&2; exit 1"#
     );
     let remote = format!("sh -c {}", posix_quote(&script));
-    let mut cmd = Command::from(ssh_interactive_command(exe, host, &[], &[remote.as_str()]));
+    let mut cmd = Command::from(ssh_command_for_mode(
+        exe,
+        host,
+        &[],
+        &[remote.as_str()],
+        interactive,
+    ));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1368,7 +1409,12 @@ async fn start_user_forward(
 
 /// Opens an explicit local-loopback forward to the remote code-server port and
 /// waits until it accepts connections.
-async fn start_tunnel(exe: &Path, host: &str, remote_port: u16) -> Result<(Child, u16), String> {
+async fn start_tunnel(
+    exe: &Path,
+    host: &str,
+    remote_port: u16,
+    interactive: bool,
+) -> Result<(Child, u16), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("reserve SSH tunnel port: {e}"))?;
@@ -1380,7 +1426,13 @@ async fn start_tunnel(exe: &Path, host: &str, remote_port: u16) -> Result<(Child
     let forward = format!("127.0.0.1:{tunnel_port}:127.0.0.1:{remote_port}");
     let mut client_args = vec!["-N", "-L", forward.as_str()];
     client_args.extend_from_slice(TUNNEL_SSH_ARGS);
-    let mut cmd = Command::from(ssh_interactive_command(exe, host, &client_args, &[]));
+    let mut cmd = Command::from(ssh_command_for_mode(
+        exe,
+        host,
+        &client_args,
+        &[],
+        interactive,
+    ));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1467,13 +1519,14 @@ async fn ensure_remote_installed(
     commit: &str,
     arch: LinuxArch,
     server_cache: &LinuxServerCache,
+    interactive: bool,
 ) -> Result<(), String> {
-    let (_, installed) = probe_remote(exe, host, commit).await?;
+    let (_, installed) = probe_remote(exe, host, commit, interactive).await?;
     if installed {
         return Ok(());
     }
     let tarball = server_cache.ensure(commit, arch).await?;
-    install_server(exe, host, commit, arch, &tarball).await
+    install_server(exe, host, commit, arch, &tarball, interactive).await
 }
 
 /// Distinguishes a local/network SSH failure from a dead remote server:
@@ -1492,7 +1545,7 @@ async fn try_reconnect_tunnel(
     remote_port: u16,
     upstream_port: &AtomicU16,
 ) -> TunnelReconnect {
-    let (mut child, tunnel_port) = match start_tunnel(exe, host, remote_port).await {
+    let (mut child, tunnel_port) = match start_tunnel(exe, host, remote_port, false).await {
         Ok(pair) => pair,
         Err(_) => return TunnelReconnect::SshUnreachable,
     };
@@ -1609,8 +1662,10 @@ fn spawn_tunnel_supervisor(
                 let _ = stop_remote_server(&exe, &host, &previous).await;
                 let next_token_name = random_token();
                 let recovered = async {
-                    ensure_remote_installed(&exe, &host, &commit, arch, &server_cache).await?;
-                    start_remote_server(&exe, &host, &commit, arch, &token, &next_token_name).await
+                    ensure_remote_installed(&exe, &host, &commit, arch, &server_cache, false)
+                        .await?;
+                    start_remote_server(&exe, &host, &commit, arch, &token, &next_token_name, false)
+                        .await
                 }
                 .await;
                 match recovered {
@@ -1630,7 +1685,8 @@ fn spawn_tunnel_supervisor(
                         }
                     }
                     Err(error) => {
-                        crate::host_log!("ERROR", "SSH server recovery for {host}: {error}")
+                        let _ = stop_remote_server(&exe, &host, &next_token_name).await;
+                        crate::host_log!("ERROR", "SSH server recovery for {host}: {error}");
                     }
                 }
                 attempt += 1;
