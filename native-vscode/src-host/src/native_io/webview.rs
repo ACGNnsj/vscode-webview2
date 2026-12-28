@@ -158,7 +158,10 @@ impl NativeIo {
             "native-io-open-ssh" => Self::open_ssh_message(callbacks.open_folder, data),
             "native-io-open-container" => Self::open_container_message(callbacks.open_folder, data),
             "native-io-reopen-devcontainer" => {
-                Self::reopen_devcontainer_message(callbacks.open_folder)
+                Self::reopen_devcontainer_message(callbacks.open_folder, false)
+            }
+            "native-io-rebuild-devcontainer" => {
+                Self::reopen_devcontainer_message(callbacks.open_folder, true)
             }
             _ if kind.starts_with("native-io-secret-") => {
                 Self::secret_message(callbacks.secret, data)
@@ -277,10 +280,14 @@ impl NativeIo {
 
     pub(super) fn reopen_devcontainer_message(
         open_folder: &dyn Fn(String, Value),
+        rebuild: bool,
     ) -> windows::core::Result<()> {
         open_folder(
             String::new(),
-            serde_json::json!({ "reopenDevContainer": true }),
+            serde_json::json!({
+                "reopenDevContainer": true,
+                "rebuildDevContainer": rebuild,
+            }),
         );
         Ok(())
     }

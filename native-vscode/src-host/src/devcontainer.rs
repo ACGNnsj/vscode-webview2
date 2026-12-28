@@ -38,6 +38,9 @@ pub struct DevContainerConfig {
     pub context: Option<String>,
     pub build_args: BTreeMap<String, String>,
     pub build_target: Option<String>,
+    pub docker_compose_files: Vec<String>,
+    pub service: Option<String>,
+    pub run_services: Vec<String>,
     pub workspace_folder: String,
     pub workspace_mount: Option<String>,
     pub mounts: Vec<String>,
@@ -46,6 +49,8 @@ pub struct DevContainerConfig {
     pub remote_user: Option<String>,
     pub container_env: BTreeMap<String, String>,
     pub post_create_command: Option<PostCreateCommand>,
+    pub post_start_command: Option<PostCreateCommand>,
+    pub post_attach_command: Option<PostCreateCommand>,
     pub extensions: Vec<String>,
 }
 
@@ -280,6 +285,27 @@ fn parse_local_forward_port(item: &Value) -> Option<u16> {
     None
 }
 
+fn parse_lifecycle_command(val: Option<&Value>) -> Option<PostCreateCommand> {
+    match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            Some(PostCreateCommand::Shell(s.trim().to_owned()))
+        }
+        Some(Value::Array(arr)) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(PostCreateCommand::Args(parts))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Parses a `devcontainer.json` (JSONC) string for a workspace with basename `workspace_basename`.
 pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerConfig, String> {
     let stripped = strip_jsonc(raw);
@@ -337,9 +363,44 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         }
     }
 
-    if image.is_none() && dockerfile.is_none() {
+    let mut docker_compose_files = Vec::new();
+    match obj.get("dockerComposeFile") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            docker_compose_files.push(s.trim().to_owned());
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    docker_compose_files.push(s.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    let service = obj
+        .get("service")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref svc) = service {
+        validate_safe_token(svc, "service")?;
+    }
+    let mut run_services = Vec::new();
+    if let Some(arr) = obj.get("runServices").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_safe_token(s, "runServices entry")?;
+                run_services.push(s.to_owned());
+            }
+        }
+    }
+    if !docker_compose_files.is_empty() && service.is_none() {
+        return Err("devcontainer.json with dockerComposeFile must specify "service"".to_owned());
+    }
+    if image.is_none() && dockerfile.is_none() && docker_compose_files.is_empty() {
         return Err(
-            "devcontainer.json must specify either \"image\" or \"build.dockerfile\" (dockerComposeFile is not yet supported)"
+            "devcontainer.json must specify "image", "build.dockerfile", or "dockerComposeFile""
                 .to_owned(),
         );
     }
@@ -427,24 +488,9 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         }
     }
 
-    let post_create_command = match obj.get("postCreateCommand") {
-        Some(Value::String(s)) if !s.trim().is_empty() => {
-            Some(PostCreateCommand::Shell(s.trim().to_owned()))
-        }
-        Some(Value::Array(arr)) => {
-            let parts: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(PostCreateCommand::Args(parts))
-            }
-        }
-        _ => None,
-    };
+    let post_create_command = parse_lifecycle_command(obj.get("postCreateCommand"));
+    let post_start_command = parse_lifecycle_command(obj.get("postStartCommand"));
+    let post_attach_command = parse_lifecycle_command(obj.get("postAttachCommand"));
 
     let mut extensions = Vec::new();
     let ext_arr = obj
@@ -470,6 +516,9 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         context,
         build_args,
         build_target,
+        docker_compose_files,
+        service,
+        run_services,
         workspace_folder,
         workspace_mount,
         mounts,
@@ -478,6 +527,8 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         remote_user,
         container_env,
         post_create_command,
+        post_start_command,
+        post_attach_command,
         extensions,
     })
 }
@@ -640,6 +691,7 @@ pub fn build_image_args(
     dockerfile: &Path,
     context_dir: &Path,
     image_tag: &str,
+    no_cache: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "build".to_owned(),
@@ -648,6 +700,9 @@ pub fn build_image_args(
         "-t".to_owned(),
         image_tag.to_owned(),
     ];
+    if no_cache {
+        args.push("--no-cache".to_owned());
+    }
     if let Some(ref target) = config.build_target {
         args.push("--target".to_owned());
         args.push(target.clone());
@@ -658,6 +713,65 @@ pub fn build_image_args(
     }
     args.push(normalize_host_bind_path(context_dir));
     args
+}
+
+/// Builds the argument list for `docker compose ... up -d ...`.
+pub fn build_compose_up_args(
+    compose_files: &[PathBuf],
+    project_name: &str,
+    rebuild: bool,
+    run_services: &[String],
+) -> Vec<String> {
+    let mut args = vec!["compose".to_owned(), "-p".to_owned(), project_name.to_owned()];
+    for file in compose_files {
+        args.push("-f".to_owned());
+        args.push(normalize_host_bind_path(file));
+    }
+    args.push("up".to_owned());
+    args.push("-d".to_owned());
+    if rebuild {
+        args.push("--build".to_owned());
+        args.push("--force-recreate".to_owned());
+    }
+    for svc in run_services {
+        args.push(svc.clone());
+    }
+    args
+}
+
+async fn run_lifecycle_hook(
+    container: &str,
+    exec_user: Option<&str>,
+    workspace_folder: &str,
+    hook_name: &str,
+    cmd: &PostCreateCommand,
+) -> Result<(), String> {
+    let mut exec_args = vec!["exec".to_owned()];
+    if let Some(user) = exec_user {
+        exec_args.push("-u".to_owned());
+        exec_args.push(user.to_owned());
+    }
+    exec_args.push("-w".to_owned());
+    exec_args.push(workspace_folder.to_owned());
+    exec_args.push(container.to_owned());
+    match cmd {
+        PostCreateCommand::Shell(script) => {
+            exec_args.push("sh".to_owned());
+            exec_args.push("-c".to_owned());
+            exec_args.push(script.clone());
+        }
+        PostCreateCommand::Args(parts) => {
+            exec_args.extend(parts.iter().cloned());
+        }
+    }
+    run_docker_bounded(
+        &exec_args,
+        None,
+        &format!("run {hook_name} in {container}"),
+        POST_CREATE_TIMEOUT,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn run_docker_bounded(
@@ -710,6 +824,7 @@ struct LoadedDevContainer {
     id: String,
     container_name: String,
     dockerfile_and_context: Option<(PathBuf, PathBuf)>,
+    compose_files: Vec<PathBuf>,
 }
 
 fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, String> {
@@ -743,12 +858,28 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         validate_mount_spec(m, &workspace, &canonical_ws)?;
     }
 
-    let (dockerfile_and_context, dockerfile_raw) = if config.image.is_none() {
+    let base_dir = canonical_cfg.parent().unwrap_or(&canonical_ws);
+    let mut compose_files = Vec::new();
+    let mut extra_hash_input = String::new();
+    for rel in &config.docker_compose_files {
+        let cf_path = resolve_contained_path(&workspace, base_dir, rel, "dockerComposeFile")?;
+        let cf_meta =
+            fs::metadata(&cf_path).map_err(|e| format!("read {}: {e}", cf_path.display()))?;
+        if cf_meta.len() > MAX_CONFIG_BYTES {
+            return Err("dockerComposeFile exceeds the 512 KiB size limit".to_owned());
+        }
+        let cf_raw =
+            fs::read_to_string(&cf_path).map_err(|e| format!("read {}: {e}", cf_path.display()))?;
+        extra_hash_input.push_str(&cf_raw);
+        extra_hash_input.push('\0');
+        compose_files.push(cf_path);
+    }
+
+    let dockerfile_and_context = if config.image.is_none() && compose_files.is_empty() {
         let df_rel = config
             .dockerfile
             .as_deref()
             .ok_or_else(|| "missing build.dockerfile".to_owned())?;
-        let base_dir = canonical_cfg.parent().unwrap_or(&canonical_ws);
         let dockerfile_path = resolve_contained_path(&workspace, base_dir, df_rel, "dockerfile")?;
         let ctx_rel = config.context.as_deref().unwrap_or(".");
         let context_path = resolve_contained_path(&workspace, base_dir, ctx_rel, "build.context")?;
@@ -759,11 +890,13 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         }
         let df_raw = fs::read_to_string(&dockerfile_path)
             .map_err(|e| format!("read {}: {e}", dockerfile_path.display()))?;
-        (Some((dockerfile_path, context_path)), Some(df_raw))
+        extra_hash_input.push_str(&df_raw);
+        Some((dockerfile_path, context_path))
     } else {
-        (None, None)
+        None
     };
-    let id = config_id(&workspace, &raw, dockerfile_raw.as_deref());
+    let extra_opt = (!extra_hash_input.is_empty()).then_some(extra_hash_input.as_str());
+    let id = config_id(&workspace, &raw, extra_opt);
     let container_name = container_name_for(basename, &id);
 
     Ok(LoadedDevContainer {
@@ -771,6 +904,7 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         id,
         container_name,
         dockerfile_and_context,
+        compose_files,
     })
 }
 
@@ -807,6 +941,16 @@ fn write_temp_env_file(env_map: &BTreeMap<String, String>) -> Result<PathBuf, St
 
 /// Ensures the Dev Container for `workspace` is built, running, and initialized.
 pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, String> {
+    reopen_in_container_with_options(workspace, false).await
+}
+
+/// Ensures the Dev Container for `workspace` is ready; when `rebuild` is true,
+/// removes any existing container and rebuilds without cache (or runs
+/// `docker compose up -d --build --force-recreate`).
+pub async fn reopen_in_container_with_options(
+    workspace: &Path,
+    rebuild: bool,
+) -> Result<DevContainerReady, String> {
     let ws_owned = workspace.to_path_buf();
     let loaded = tokio::task::spawn_blocking(move || load_workspace_config(ws_owned))
         .await
@@ -818,6 +962,17 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         .remote_user
         .clone()
         .or_else(|| config.container_user.clone());
+
+    if !loaded.compose_files.is_empty() {
+        return reopen_compose_container(
+            &config,
+            &loaded.compose_files,
+            &container_name,
+            exec_user,
+            rebuild,
+        )
+        .await;
+    }
 
     // Check whether a container for this exact workspace + config already exists.
     let ps_args = vec![
@@ -840,24 +995,56 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         let existing_name = parts.next().unwrap_or("").trim().to_owned();
         let state = parts.next().unwrap_or("").trim();
         if !existing_name.is_empty() && crate::docker::validate_container(&existing_name).is_ok() {
-            if !state.eq_ignore_ascii_case("running") {
-                let start_args = vec!["start".to_owned(), existing_name.clone()];
+            if rebuild {
+                let rm_args = vec!["rm".to_owned(), "-f".to_owned(), existing_name.clone()];
                 run_docker_bounded(
-                    &start_args,
+                    &rm_args,
                     None,
-                    &format!("start dev container {existing_name}"),
+                    &format!("remove dev container {existing_name} for rebuild"),
                     DOCKER_RUN_TIMEOUT,
                 )
                 .await?;
+            } else {
+                let was_stopped = !state.eq_ignore_ascii_case("running");
+                if was_stopped {
+                    let start_args = vec!["start".to_owned(), existing_name.clone()];
+                    run_docker_bounded(
+                        &start_args,
+                        None,
+                        &format!("start dev container {existing_name}"),
+                        DOCKER_RUN_TIMEOUT,
+                    )
+                    .await?;
+                    if let Some(ref start_cmd) = config.post_start_command {
+                        run_lifecycle_hook(
+                            &existing_name,
+                            exec_user.as_deref(),
+                            &config.workspace_folder,
+                            "postStartCommand",
+                            start_cmd,
+                        )
+                        .await?;
+                    }
+                }
+                if let Some(ref attach_cmd) = config.post_attach_command {
+                    run_lifecycle_hook(
+                        &existing_name,
+                        exec_user.as_deref(),
+                        &config.workspace_folder,
+                        "postAttachCommand",
+                        attach_cmd,
+                    )
+                    .await?;
+                }
+                return Ok(DevContainerReady {
+                    container: existing_name,
+                    workspace_folder: config.workspace_folder,
+                    forward_ports: config.forward_ports,
+                    remote_user: exec_user,
+                    extensions: config.extensions,
+                    reused: true,
+                });
             }
-            return Ok(DevContainerReady {
-                container: existing_name,
-                workspace_folder: config.workspace_folder,
-                forward_ports: config.forward_ports,
-                remote_user: exec_user,
-                extensions: config.extensions,
-                reused: true,
-            });
         }
     }
 
@@ -868,7 +1055,8 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
             .dockerfile_and_context
             .ok_or_else(|| "missing build.dockerfile".to_owned())?;
         let tag = format!("nvsc-dev-img-{}", &id[..12]);
-        let build_args = build_image_args(&config, &dockerfile_path, &context_path, &tag);
+        crate::host_log!("INFO", "devcontainer: building image {tag}");
+        let build_args = build_image_args(&config, &dockerfile_path, &context_path, &tag, rebuild);
         run_docker_bounded(
             &build_args,
             Some(&config.build_args),
@@ -896,6 +1084,7 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         workspace,
         env_file.as_deref(),
     );
+    crate::host_log!("INFO", "devcontainer: starting container {container_name}");
     let run_result = run_docker_bounded(
         &run_args,
         None,
@@ -907,7 +1096,6 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         let _ = tokio::task::spawn_blocking(move || fs::remove_file(path)).await;
     }
     if let Err(error) = run_result {
-        // Remove any container Docker created before failing to start it.
         let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
         let _ = run_docker_bounded(
             &rm_args,
@@ -920,33 +1108,16 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
     }
 
     if let Some(ref post_cmd) = config.post_create_command {
-        let mut exec_args = vec!["exec".to_owned()];
-        if let Some(ref user) = exec_user {
-            exec_args.push("-u".to_owned());
-            exec_args.push(user.clone());
-        }
-        exec_args.push("-w".to_owned());
-        exec_args.push(config.workspace_folder.clone());
-        exec_args.push(container_name.clone());
-        match post_cmd {
-            PostCreateCommand::Shell(script) => {
-                exec_args.push("sh".to_owned());
-                exec_args.push("-c".to_owned());
-                exec_args.push(script.clone());
-            }
-            PostCreateCommand::Args(parts) => {
-                exec_args.extend(parts.iter().cloned());
-            }
-        }
-        if let Err(error) = run_docker_bounded(
-            &exec_args,
-            None,
-            &format!("run postCreateCommand in {container_name}"),
-            POST_CREATE_TIMEOUT,
+        crate::host_log!("INFO", "devcontainer: running postCreateCommand in {container_name}");
+        if let Err(error) = run_lifecycle_hook(
+            &container_name,
+            exec_user.as_deref(),
+            &config.workspace_folder,
+            "postCreateCommand",
+            post_cmd,
         )
         .await
         {
-            // Remove the half-initialized container so the next Reopen retries setup cleanly.
             let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
             let _ = run_docker_bounded(
                 &rm_args,
@@ -958,6 +1129,26 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
             return Err(error);
         }
     }
+    if let Some(ref start_cmd) = config.post_start_command {
+        run_lifecycle_hook(
+            &container_name,
+            exec_user.as_deref(),
+            &config.workspace_folder,
+            "postStartCommand",
+            start_cmd,
+        )
+        .await?;
+    }
+    if let Some(ref attach_cmd) = config.post_attach_command {
+        run_lifecycle_hook(
+            &container_name,
+            exec_user.as_deref(),
+            &config.workspace_folder,
+            "postAttachCommand",
+            attach_cmd,
+        )
+        .await?;
+    }
 
     Ok(DevContainerReady {
         container: container_name,
@@ -966,6 +1157,129 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         remote_user: exec_user,
         extensions: config.extensions,
         reused: false,
+    })
+}
+
+async fn reopen_compose_container(
+    config: &DevContainerConfig,
+    compose_files: &[PathBuf],
+    project_name: &str,
+    exec_user: Option<String>,
+    rebuild: bool,
+) -> Result<DevContainerReady, String> {
+    let service = config
+        .service
+        .as_deref()
+        .ok_or_else(|| "missing service for dockerComposeFile".to_owned())?;
+    let ps_id_args = {
+        let mut args = vec![
+            "compose".to_owned(),
+            "-p".to_owned(),
+            project_name.to_owned(),
+        ];
+        for f in compose_files {
+            args.push("-f".to_owned());
+            args.push(normalize_host_bind_path(f));
+        }
+        args.push("ps".to_owned());
+        args.push("-q".to_owned());
+        args.push(service.to_owned());
+        args
+    };
+    let existing_id = run_docker_bounded(
+        &ps_id_args,
+        None,
+        "check existing compose dev container",
+        DOCKER_LIST_TIMEOUT,
+    )
+    .await
+    .unwrap_or_default();
+    let had_existing = !existing_id.trim().is_empty();
+
+    let up_args = build_compose_up_args(compose_files, project_name, rebuild, &config.run_services);
+    crate::host_log!(
+        "INFO",
+        "devcontainer: bringing up compose project {project_name} (service={service})"
+    );
+    run_docker_bounded(
+        &up_args,
+        None,
+        &format!("docker compose up ({project_name})"),
+        DOCKER_BUILD_TIMEOUT,
+    )
+    .await?;
+
+    let cid = run_docker_bounded(
+        &ps_id_args,
+        None,
+        &format!("locate compose service container {service}"),
+        DOCKER_LIST_TIMEOUT,
+    )
+    .await?;
+    let cid = cid
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("compose service '{service}' did not start a container"))?;
+
+    let inspect_args = vec![
+        "inspect".to_owned(),
+        "--format".to_owned(),
+        "{{.Name}}".to_owned(),
+        cid.to_owned(),
+    ];
+    let raw_name = run_docker_bounded(
+        &inspect_args,
+        None,
+        "inspect compose container name",
+        DOCKER_LIST_TIMEOUT,
+    )
+    .await?;
+    let container_name = raw_name.trim().trim_start_matches('/').to_owned();
+    crate::docker::validate_container(&container_name)?;
+
+    let reused = had_existing && !rebuild;
+    if !reused {
+        if let Some(ref post_cmd) = config.post_create_command {
+            run_lifecycle_hook(
+                &container_name,
+                exec_user.as_deref(),
+                &config.workspace_folder,
+                "postCreateCommand",
+                post_cmd,
+            )
+            .await?;
+        }
+        if let Some(ref start_cmd) = config.post_start_command {
+            run_lifecycle_hook(
+                &container_name,
+                exec_user.as_deref(),
+                &config.workspace_folder,
+                "postStartCommand",
+                start_cmd,
+            )
+            .await?;
+        }
+    }
+    if let Some(ref attach_cmd) = config.post_attach_command {
+        run_lifecycle_hook(
+            &container_name,
+            exec_user.as_deref(),
+            &config.workspace_folder,
+            "postAttachCommand",
+            attach_cmd,
+        )
+        .await?;
+    }
+
+    Ok(DevContainerReady {
+        container: container_name,
+        workspace_folder: config.workspace_folder.clone(),
+        forward_ports: config.forward_ports.clone(),
+        remote_user: exec_user,
+        extensions: config.extensions.clone(),
+        reused,
     })
 }
 
@@ -1136,7 +1450,9 @@ mod tests {
             Path::new(r"D:\Work\my-repo\.devcontainer\Dockerfile"),
             Path::new(r"D:\Work\my-repo"),
             "nvsc-dev-img-1234567890ab",
+            true,
         );
+        assert!(build_args.contains(&"--no-cache".to_owned()));
         assert!(build_args.contains(&"--target".to_owned()));
         assert!(build_args.contains(&"dev".to_owned()));
         assert!(build_args.contains(&"VARIANT".to_owned()));
@@ -1185,5 +1501,52 @@ mod tests {
         let _ = fs::remove_file(&env_file);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_compose_config_and_build_compose_args() {
+        let raw = r#"{
+            "dockerComposeFile": ["docker-compose.yml", "docker-compose.dev.yml"],
+            "service": "app",
+            "runServices": ["app", "db"],
+            "workspaceFolder": "/workspace",
+            "postStartCommand": "git status",
+            "postAttachCommand": ["echo", "attached"]
+        }"#;
+        let cfg = parse_config(raw, "stack").unwrap();
+        assert_eq!(
+            cfg.docker_compose_files,
+            vec!["docker-compose.yml", "docker-compose.dev.yml"]
+        );
+        assert_eq!(cfg.service.as_deref(), Some("app"));
+        assert_eq!(cfg.run_services, vec!["app", "db"]);
+        assert_eq!(
+            cfg.post_start_command,
+            Some(PostCreateCommand::Shell("git status".to_owned()))
+        );
+        assert_eq!(
+            cfg.post_attach_command,
+            Some(PostCreateCommand::Args(vec![
+                "echo".to_owned(),
+                "attached".to_owned()
+            ]))
+        );
+
+        let files = vec![
+            PathBuf::from(r"D:\Work\stack\.devcontainer\docker-compose.yml"),
+            PathBuf::from(r"D:\Work\stack\.devcontainer\docker-compose.dev.yml"),
+        ];
+        let up = build_compose_up_args(
+            &files,
+            "nvsc-dev-stack-1234567890ab",
+            true,
+            &cfg.run_services,
+        );
+        assert!(up.contains(&"--build".to_owned()));
+        assert!(up.contains(&"--force-recreate".to_owned()));
+        assert_eq!(up.last().map(String::as_str), Some("db"));
+
+        // dockerComposeFile without service must be rejected.
+        assert!(parse_config(r#"{"dockerComposeFile": "docker-compose.yml"}"#, "stack").is_err());
     }
 }
