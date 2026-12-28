@@ -1833,7 +1833,10 @@ pub async fn apply_machine_settings(
             );
         }
         Ok(Err(error)) => {
-            crate::host_log!("WARN", "devcontainer machine settings ({container}): {error}");
+            crate::host_log!(
+                "WARN",
+                "devcontainer machine settings ({container}): {error}"
+            );
         }
         Err(_) => {
             crate::host_log!(
@@ -2155,7 +2158,10 @@ mod tests {
             }
         }"#;
         let cfg = parse_devcontainer_json(raw, "my-app").unwrap();
-        assert_eq!(cfg.remote_env.get("APP_ENV").map(String::as_str), Some("dev"));
+        assert_eq!(
+            cfg.remote_env.get("APP_ENV").map(String::as_str),
+            Some("dev")
+        );
         assert_eq!(
             cfg.remote_env.get("APP_PATH").map(String::as_str),
             Some("/opt/app/my-app")
@@ -2185,7 +2191,10 @@ mod tests {
                 on_auto_forward: None,
             })
         );
-        assert_eq!(cfg.settings.get("editor.formatOnSave"), Some(&Value::Bool(true)));
+        assert_eq!(
+            cfg.settings.get("editor.formatOnSave"),
+            Some(&Value::Bool(true))
+        );
         assert!(parse_devcontainer_json(
             r#"{"image": "node:22", "remoteEnv": {"LD_PRELOAD": "/tmp/evil.so"}}"#,
             "app"
