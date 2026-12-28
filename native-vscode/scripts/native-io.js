@@ -263,11 +263,6 @@
         channel.postMessage(message('rebuild-devcontainer', {}));
       }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenLocally', async () => {
-        const first = (vscode.workspace.workspaceFolders || [])[0];
-        if (!first || !/^attached-container\+/i.test(first.uri.authority || '')) {
-          void vscode.window.showInformationMessage('Current window is not connected to a Dev Container.');
-          return;
-        }
         channel.postMessage(message('reopen-locally', {}));
       }));
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
@@ -568,7 +563,7 @@
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
               matches(data, 'container-list') || matches(data, 'open-container') ||
-              matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') ||
+              matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
@@ -1155,6 +1150,9 @@
     };
     if (matches(data, 'rebuild-devcontainer')) return () => {
       webview.postMessage(JSON.stringify(message('native-io-rebuild-devcontainer', {})));
+    };
+    if (matches(data, 'reopen-locally')) return () => {
+      webview.postMessage(JSON.stringify(message('native-io-reopen-locally', {})));
     };
     if (matches(data, 'open-wsl')) return () => {
       if (typeof data.distro === 'string' && typeof data.folder === 'string') {

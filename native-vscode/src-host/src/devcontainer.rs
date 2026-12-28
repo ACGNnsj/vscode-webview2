@@ -1601,17 +1601,33 @@ pub async fn local_workspace_for_container(container: &str) -> Result<PathBuf, S
     let line = raw.lines().next().unwrap_or("");
     let (ws_label, compose_dir) = line.split_once('\t').unwrap_or((line, ""));
     let path = resolve_local_workspace_from_labels(ws_label, compose_dir)?;
+    let from_compose = ws_label.trim().is_empty();
     let check_path = path.clone();
-    let is_dir = tokio::task::spawn_blocking(move || check_path.is_dir())
-        .await
-        .map_err(|e| format!("verify local workspace: {e}"))?;
-    if !is_dir {
-        return Err(format!(
-            "Local workspace folder no longer exists: {}",
-            path.display()
-        ));
-    }
-    Ok(path)
+    let resolved = tokio::task::spawn_blocking(move || {
+        if !check_path.is_dir() {
+            return Err(format!(
+                "Local workspace folder no longer exists: {}",
+                check_path.display()
+            ));
+        }
+        if from_compose {
+            for ancestor in check_path.ancestors() {
+                if find_devcontainer_json(ancestor).is_some() {
+                    return Ok(ancestor.to_path_buf());
+                }
+            }
+        }
+        if find_devcontainer_json(&check_path).is_none() {
+            return Err(format!(
+                "Local folder has no devcontainer.json: {}",
+                check_path.display()
+            ));
+        }
+        Ok(check_path)
+    })
+    .await
+    .map_err(|e| format!("verify local workspace: {e}"))??;
+    Ok(resolved)
 }
 
 /// Installs declared `customizations.vscode.extensions` inside a running container
