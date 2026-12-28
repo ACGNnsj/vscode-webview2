@@ -2335,7 +2335,14 @@ mod tests {
         let source = MemorySshConfigSource { files };
         assert_eq!(
             collect_config_hosts(&source, &main_config, &ssh_dir, &home),
-            vec!["work-a", "work-b", "lab-1", "team-box", "main-box", "extra-box"]
+            vec![
+                "work-a",
+                "work-b",
+                "lab-1",
+                "team-box",
+                "main-box",
+                "extra-box"
+            ]
         );
     }
 

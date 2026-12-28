@@ -244,7 +244,7 @@ impl App {
                             &container,
                         )
                         .await
-                            {
+                        {
                             Ok(folder) => folder,
                             Err(error) => {
                                 native_vscode_host::host_log!("WARN", "reopen locally: {error}");
