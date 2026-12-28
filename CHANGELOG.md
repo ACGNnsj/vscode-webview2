@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- Added `~/.ssh/config` `Include` directive support (`~/`, relative `~/.ssh/`, quoted paths with `#`, `*`/`?` filename globs, cycle detection, and max recursion depth 8) so SSH host pickers and remote connections discover included hosts (#263).
+- Added bidirectional Windows/WSL path translation (`windows_path_to_wsl` / `wsl_mnt_path_to_windows`), `WSL: Reopen Folder in WSL` (`native-vscode.reopenInWsl`), and unified `Reopen Folder Locally` (`native-vscode.reopenLocally`) supporting both Dev Containers and WSL `/mnt/<drive>/...` folders (#263).
+- Added Dev Containers `remoteEnv` injection (passed over stdin with `${containerEnv:VAR}` expansion against `devcontainer.json` `containerEnv` and container environment), non-destructive `customizations.vscode.settings` merging into `$HOME/.vscode-server/data/Machine/settings.json`, and `portsAttributes` (`label` and `onAutoForward`: `notify` / `openBrowser` / `silent` / `ignore`) exposed on `/docker/detected-ports` (#264).
+- Added remote port forwarding UX upgrades: `portsAttributes` labels in `Manage Forwarded Ports` and status bar tooltip, `Stop All Forwarded Ports` (when 2+ forwards are active), per-remote `globalState` persistence and `Restore Saved Ports`, plus live Dev Container startup stage feedback in the Workbench status bar (`reopen_in_container_with_progress` -> `native-io-devcontainer-progress`) (#265).
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
