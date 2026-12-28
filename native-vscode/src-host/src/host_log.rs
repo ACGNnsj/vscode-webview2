@@ -344,7 +344,7 @@ mod tests {
         );
         let redacted = sanitize("http://localhost:51789/?container=dev&containerKey=secret123&x=1");
         assert!(!redacted.contains("secret123"), "{redacted}");
-        assert!(redacted.contains("containerKey=[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("containerKey=<redacted>"), "{redacted}");
     }
 
     #[test]
