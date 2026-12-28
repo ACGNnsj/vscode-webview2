@@ -41,6 +41,9 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "command": "native-vscode.attachContainer",
             "title": "Attach to Running Container"
         }, {
+            "command": "native-vscode.reopenInContainer",
+            "title": "Dev Containers: Reopen in Container"
+        }, {
             "command": "native-vscode.openHostLog",
             "title": "Open native-vscode Host Log"
         }, {
@@ -708,6 +711,10 @@ mod tests {
         assert!(commands.iter().any(|command| {
             command["command"] == "native-vscode.attachContainer"
                 && command["title"] == "Attach to Running Container"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.reopenInContainer"
+                && command["title"] == "Dev Containers: Reopen in Container"
         }));
     }
 

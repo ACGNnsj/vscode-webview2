@@ -1,0 +1,856 @@
+//! Dev Containers (`devcontainer.json`) support: parses `.devcontainer/devcontainer.json`
+//! or `.devcontainer.json` (JSONC with comments and trailing commas), builds or reuses a
+//! labeled Docker container with the workspace bind-mounted, runs `postCreateCommand`, and
+//! hands the running container off to the existing `attached-container+<name>` flow.
+
+use crate::remote_proxy;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::Command;
+
+const MAX_CONFIG_BYTES: u64 = 512 * 1024;
+const DOCKER_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
+const DOCKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+const POST_CREATE_TIMEOUT: Duration = Duration::from_secs(300);
+const LABEL_ID: &str = "native-vscode.devcontainer.id";
+const LABEL_WORKSPACE: &str = "native-vscode.devcontainer.workspace";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostCreateCommand {
+    Shell(String),
+    Args(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevContainerConfig {
+    pub name: Option<String>,
+    pub image: Option<String>,
+    pub dockerfile: Option<String>,
+    pub context: Option<String>,
+    pub build_args: BTreeMap<String, String>,
+    pub build_target: Option<String>,
+    pub workspace_folder: String,
+    pub workspace_mount: Option<String>,
+    pub mounts: Vec<String>,
+    pub forward_ports: Vec<u16>,
+    pub remote_user: Option<String>,
+    pub container_env: BTreeMap<String, String>,
+    pub post_create_command: Option<PostCreateCommand>,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevContainerReady {
+    pub container: String,
+    pub workspace_folder: String,
+    pub forward_ports: Vec<u16>,
+    pub extensions: Vec<String>,
+    pub reused: bool,
+}
+
+/// Locates `.devcontainer/devcontainer.json` or `.devcontainer.json` in `workspace`.
+pub fn find_devcontainer_json(workspace: &Path) -> Option<PathBuf> {
+    let primary = workspace.join(".devcontainer").join("devcontainer.json");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let fallback = workspace.join(".devcontainer.json");
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
+}
+
+/// Strips `//` line comments, `/* ... */` block comments, and trailing commas
+/// before `}` or `]` from JSONC while preserving string literals verbatim.
+pub fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            let ch = input[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    strip_trailing_commas(&no_comments)
+}
+
+fn strip_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut look = i + 1;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < bytes.len() && (bytes[look] == b'}' || bytes[look] == b']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn expand_vars(value: &str, basename: &str, container_folder: &str) -> String {
+    value
+        .replace("${localWorkspaceFolderBasename}", basename)
+        .replace("${containerWorkspaceFolder}", container_folder)
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "workspace".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn validate_safe_token(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid {label} in devcontainer.json"));
+    }
+    Ok(())
+}
+
+fn validate_env_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!("invalid environment key '{key}' in devcontainer.json"));
+    }
+    Ok(())
+}
+
+/// Parses a `devcontainer.json` (JSONC) string for a workspace with basename `workspace_basename`.
+pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerConfig, String> {
+    let stripped = strip_jsonc(raw);
+    let json: Value =
+        serde_json::from_str(&stripped).map_err(|e| format!("invalid devcontainer.json: {e}"))?;
+    let obj = json
+        .as_object()
+        .ok_or_else(|| "devcontainer.json must be a JSON object".to_owned())?;
+
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let image = obj
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let build = obj.get("build").and_then(Value::as_object);
+    let dockerfile = build
+        .and_then(|b| b.get("dockerfile"))
+        .or_else(|| obj.get("dockerFile"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let context = build
+        .and_then(|b| b.get("context"))
+        .or_else(|| obj.get("context"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let build_target = build
+        .and_then(|b| b.get("target"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut build_args = BTreeMap::new();
+    if let Some(args_obj) = build.and_then(|b| b.get("args")).and_then(Value::as_object) {
+        for (k, v) in args_obj {
+            validate_env_key(k)?;
+            if let Some(s) = v.as_str() {
+                build_args.insert(k.clone(), s.to_owned());
+            } else if v.is_number() || v.is_boolean() {
+                build_args.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+
+    if image.is_none() && dockerfile.is_none() {
+        return Err(
+            "devcontainer.json must specify either \"image\" or \"build.dockerfile\" (dockerComposeFile is not yet supported)"
+                .to_owned(),
+        );
+    }
+    if let Some(ref img) = image {
+        validate_safe_token(img, "image")?;
+    }
+    if let Some(ref target) = build_target {
+        validate_safe_token(target, "build.target")?;
+    }
+
+    let safe_base = sanitize_slug(workspace_basename);
+    let default_folder = format!("/workspaces/{safe_base}");
+    let workspace_folder = obj
+        .get("workspaceFolder")
+        .and_then(Value::as_str)
+        .map(|s| expand_vars(s.trim(), workspace_basename, &default_folder))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_folder);
+    crate::wsl::validate_linux_path(&workspace_folder)
+        .map_err(|e| format!("invalid workspaceFolder: {e}"))?;
+
+    let workspace_mount = obj
+        .get("workspaceMount")
+        .and_then(Value::as_str)
+        .map(|s| expand_vars(s.trim(), workspace_basename, &workspace_folder))
+        .filter(|s| !s.is_empty());
+    if let Some(ref mount) = workspace_mount {
+        validate_safe_token(mount, "workspaceMount")?;
+    }
+
+    let mut mounts = Vec::new();
+    if let Some(arr) = obj.get("mounts").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let expanded = expand_vars(s.trim(), workspace_basename, &workspace_folder);
+                if !expanded.is_empty() {
+                    validate_safe_token(&expanded, "mount")?;
+                    mounts.push(expanded);
+                }
+            }
+        }
+    }
+
+    let mut forward_ports = Vec::new();
+    if let Some(arr) = obj.get("forwardPorts").and_then(Value::as_array) {
+        for item in arr {
+            let port = item
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .or_else(|| {
+                    item.as_str()
+                        .and_then(|s| s.rsplit(':').next())
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                });
+            if let Some(p) = port.filter(|&p| p > 0) {
+                if !forward_ports.contains(&p) {
+                    forward_ports.push(p);
+                }
+            }
+        }
+    }
+
+    let remote_user = obj
+        .get("remoteUser")
+        .or_else(|| obj.get("containerUser"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref user) = remote_user {
+        validate_safe_token(user, "remoteUser")?;
+    }
+
+    let mut container_env = BTreeMap::new();
+    if let Some(env_obj) = obj.get("containerEnv").and_then(Value::as_object) {
+        for (k, v) in env_obj {
+            validate_env_key(k)?;
+            if let Some(s) = v.as_str() {
+                container_env.insert(
+                    k.clone(),
+                    expand_vars(s, workspace_basename, &workspace_folder),
+                );
+            }
+        }
+    }
+
+    let post_create_command = match obj.get("postCreateCommand") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            Some(PostCreateCommand::Shell(s.trim().to_owned()))
+        }
+        Some(Value::Array(arr)) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(PostCreateCommand::Args(parts))
+            }
+        }
+        _ => None,
+    };
+
+    let mut extensions = Vec::new();
+    let ext_arr = obj
+        .get("customizations")
+        .and_then(|c| c.get("vscode"))
+        .and_then(|v| v.get("extensions"))
+        .or_else(|| obj.get("extensions"))
+        .and_then(Value::as_array);
+    if let Some(arr) = ext_arr {
+        for item in arr {
+            if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if validate_safe_token(id, "extension").is_ok()
+                    && !extensions.iter().any(|e| e == id)
+                {
+                    extensions.push(id.to_owned());
+                }
+            }
+        }
+    }
+
+    Ok(DevContainerConfig {
+        name,
+        image,
+        dockerfile,
+        context,
+        build_args,
+        build_target,
+        workspace_folder,
+        workspace_mount,
+        mounts,
+        forward_ports,
+        remote_user,
+        container_env,
+        post_create_command,
+        extensions,
+    })
+}
+
+/// Computes a deterministic 16-hex-char identifier from the canonical workspace path and raw config.
+pub fn config_id(workspace: &Path, raw_config: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(workspace.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_config.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub fn container_name_for(workspace_basename: &str, id: &str) -> String {
+    let slug = sanitize_slug(workspace_basename);
+    let short = &id[..id.len().min(12)];
+    format!("nvsc-dev-{slug}-{short}")
+}
+
+/// Resolves a relative path inside `base_dir` while rejecting path traversal outside `workspace`.
+pub fn resolve_contained_path(
+    workspace: &Path,
+    base_dir: &Path,
+    rel: &str,
+    label: &str,
+) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("invalid {label} path in devcontainer.json"));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!("{label} must be a relative path inside the workspace"));
+    }
+    let candidate = base_dir.join(rel_path);
+    let canonical_ws = fs::canonicalize(workspace)
+        .map_err(|e| format!("canonicalize workspace {}: {e}", workspace.display()))?;
+    let canonical_target = fs::canonicalize(&candidate)
+        .map_err(|e| format!("resolve {label} ({rel}): {e}"))?;
+    if !canonical_target.starts_with(&canonical_ws) {
+        return Err(format!("{label} ({rel}) escapes the workspace root"));
+    }
+    Ok(canonical_target)
+}
+
+fn normalize_host_bind_path(workspace: &Path) -> String {
+    let raw = workspace.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+}
+
+/// Builds the argument list for `docker run -d ...` (tested without spawning Docker).
+pub fn build_run_args(
+    config: &DevContainerConfig,
+    container_name: &str,
+    id: &str,
+    image_tag: &str,
+    workspace: &Path,
+) -> Vec<String> {
+    let host_ws = normalize_host_bind_path(workspace);
+    let mut args = vec![
+        "run".to_owned(),
+        "-d".to_owned(),
+        "--init".to_owned(),
+        "--name".to_owned(),
+        container_name.to_owned(),
+        "--label".to_owned(),
+        format!("{LABEL_ID}={id}"),
+        "--label".to_owned(),
+        format!("{LABEL_WORKSPACE}={host_ws}"),
+    ];
+    if let Some(ref custom_mount) = config.workspace_mount {
+        let mount = custom_mount.replace("${localWorkspaceFolder}", &host_ws);
+        args.push("--mount".to_owned());
+        args.push(mount);
+    } else {
+        args.push("-v".to_owned());
+        args.push(format!("{host_ws}:{}", config.workspace_folder));
+    }
+    for m in &config.mounts {
+        args.push("--mount".to_owned());
+        args.push(m.replace("${localWorkspaceFolder}", &host_ws));
+    }
+    for (k, v) in &config.container_env {
+        args.push("-e".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    if let Some(ref user) = config.remote_user {
+        args.push("-u".to_owned());
+        args.push(user.clone());
+    }
+    args.push("-w".to_owned());
+    args.push(config.workspace_folder.clone());
+    args.push(image_tag.to_owned());
+    args.push("sleep".to_owned());
+    args.push("infinity".to_owned());
+    args
+}
+
+/// Builds the argument list for `docker build ...` (tested without spawning Docker).
+pub fn build_image_args(
+    config: &DevContainerConfig,
+    dockerfile: &Path,
+    context_dir: &Path,
+    image_tag: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "build".to_owned(),
+        "-f".to_owned(),
+        normalize_host_bind_path(dockerfile),
+        "-t".to_owned(),
+        image_tag.to_owned(),
+    ];
+    if let Some(ref target) = config.build_target {
+        args.push("--target".to_owned());
+        args.push(target.clone());
+    }
+    for (k, v) in &config.build_args {
+        args.push("--build-arg".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    args.push(normalize_host_bind_path(context_dir));
+    args
+}
+
+async fn run_docker_bounded(
+    args: &[String],
+    label: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = Command::new("docker");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    remote_proxy::hide_window_tokio(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("{label}: {e}"))?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let output = tokio::time::timeout(timeout, async {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let (o, e) = tokio::join!(
+            tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out_buf),
+            tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut err_buf),
+        );
+        let _ = (o, e);
+        let status = child.wait().await;
+        (out_buf, err_buf, status)
+    })
+    .await;
+    match output {
+        Ok((out_buf, _, Ok(status))) if status.success() => {
+            Ok(String::from_utf8_lossy(&out_buf).into_owned())
+        }
+        Ok((_, err_buf, Ok(status))) => {
+            let tail = String::from_utf8_lossy(&err_buf).trim().to_owned();
+            if tail.is_empty() {
+                Err(format!("{label} failed ({status})"))
+            } else {
+                Err(format!("{label} failed ({status}): {tail}"))
+            }
+        }
+        Ok((_, _, Err(e))) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(format!("waiting for {label}: {e}"))
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(format!("{label} timed out after {}s", timeout.as_secs()))
+        }
+    }
+}
+
+/// Ensures the Dev Container for `workspace` is built, running, and initialized.
+pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, String> {
+    let config_path = find_devcontainer_json(workspace).ok_or_else(|| {
+        "No .devcontainer/devcontainer.json or .devcontainer.json found in this workspace."
+            .to_owned()
+    })?;
+    let canonical_ws = fs::canonicalize(workspace)
+        .map_err(|e| format!("canonicalize workspace {}: {e}", workspace.display()))?;
+    let canonical_cfg = fs::canonicalize(&config_path)
+        .map_err(|e| format!("resolve {}: {e}", config_path.display()))?;
+    if !canonical_cfg.starts_with(&canonical_ws) {
+        return Err("devcontainer.json escapes the workspace root".to_owned());
+    }
+    let meta = fs::metadata(&canonical_cfg)
+        .map_err(|e| format!("read {}: {e}", canonical_cfg.display()))?;
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err("devcontainer.json exceeds the 512 KiB size limit".to_owned());
+    }
+    let raw = fs::read_to_string(&canonical_cfg)
+        .map_err(|e| format!("read {}: {e}", config_path.display()))?;
+    let basename = workspace
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let config = parse_config(&raw, basename)?;
+    let id = config_id(workspace, &raw);
+    let container_name = container_name_for(basename, &id);
+
+    // Check whether a container for this exact workspace + config already exists.
+    let ps_args = vec![
+        "ps".to_owned(),
+        "-a".to_owned(),
+        "--filter".to_owned(),
+        format!("label={LABEL_ID}={id}"),
+        "--format".to_owned(),
+        "{{.Names}}\t{{.State}}".to_owned(),
+    ];
+    let ps_out =
+        run_docker_bounded(&ps_args, "check existing dev container", DOCKER_LIST_TIMEOUT).await?;
+    if let Some(line) = ps_out.lines().find(|l| !l.trim().is_empty()) {
+        let mut parts = line.split('\t');
+        let existing_name = parts.next().unwrap_or("").trim().to_owned();
+        let state = parts.next().unwrap_or("").trim();
+        if !existing_name.is_empty() && crate::docker::validate_container(&existing_name).is_ok() {
+            if !state.eq_ignore_ascii_case("running") {
+                let start_args = vec!["start".to_owned(), existing_name.clone()];
+                run_docker_bounded(
+                    &start_args,
+                    &format!("start dev container {existing_name}"),
+                    DOCKER_RUN_TIMEOUT,
+                )
+                .await?;
+            }
+            return Ok(DevContainerReady {
+                container: existing_name,
+                workspace_folder: config.workspace_folder,
+                forward_ports: config.forward_ports,
+                extensions: config.extensions,
+                reused: true,
+            });
+        }
+    }
+
+    let image_tag = if let Some(ref img) = config.image {
+        img.clone()
+    } else {
+        let df_rel = config
+            .dockerfile
+            .as_deref()
+            .ok_or_else(|| "missing build.dockerfile".to_owned())?;
+        let base_dir = config_path.parent().unwrap_or(workspace);
+        let dockerfile_path = resolve_contained_path(workspace, base_dir, df_rel, "dockerfile")?;
+        let ctx_rel = config.context.as_deref().unwrap_or(".");
+        let context_path = resolve_contained_path(workspace, base_dir, ctx_rel, "build.context")?;
+        let tag = format!("nvsc-dev-img-{}", &id[..12]);
+        let build_args = build_image_args(&config, &dockerfile_path, &context_path, &tag);
+        run_docker_bounded(
+            &build_args,
+            &format!("build dev container image {tag}"),
+            DOCKER_BUILD_TIMEOUT,
+        )
+        .await?;
+        tag
+    };
+
+    let run_args = build_run_args(&config, &container_name, &id, &image_tag, workspace);
+    run_docker_bounded(
+        &run_args,
+        &format!("start dev container {container_name}"),
+        DOCKER_RUN_TIMEOUT,
+    )
+    .await?;
+
+    if let Some(ref post_cmd) = config.post_create_command {
+        let mut exec_args = vec!["exec".to_owned()];
+        if let Some(ref user) = config.remote_user {
+            exec_args.push("-u".to_owned());
+            exec_args.push(user.clone());
+        }
+        exec_args.push("-w".to_owned());
+        exec_args.push(config.workspace_folder.clone());
+        exec_args.push(container_name.clone());
+        match post_cmd {
+            PostCreateCommand::Shell(script) => {
+                exec_args.push("sh".to_owned());
+                exec_args.push("-c".to_owned());
+                exec_args.push(script.clone());
+            }
+            PostCreateCommand::Args(parts) => {
+                exec_args.extend(parts.iter().cloned());
+            }
+        }
+        run_docker_bounded(
+            &exec_args,
+            &format!("run postCreateCommand in {container_name}"),
+            POST_CREATE_TIMEOUT,
+        )
+        .await?;
+    }
+
+    Ok(DevContainerReady {
+        container: container_name,
+        workspace_folder: config.workspace_folder,
+        forward_ports: config.forward_ports,
+        extensions: config.extensions,
+        reused: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_jsonc_removes_comments_and_trailing_commas_while_keeping_strings() {
+        let raw = r#"{
+            // Line comment
+            "name": "http://example.com /* not a comment */",
+            /* Block comment
+               across lines */
+            "image": "mcr.microsoft.com/devcontainers/rust:1",
+            "forwardPorts": [3000, 8080,],
+        }"#;
+        let stripped = strip_jsonc(raw);
+        let parsed: Value = serde_json::from_str(&stripped).expect("valid JSON");
+        assert_eq!(
+            parsed["name"],
+            "http://example.com /* not a comment */"
+        );
+        assert_eq!(parsed["forwardPorts"][0], 3000);
+        assert_eq!(parsed["forwardPorts"][1], 8080);
+    }
+
+    #[test]
+    fn parse_config_extracts_all_supported_fields_and_expands_vars() {
+        let raw = r#"{
+            "name": "My App",
+            "image": "node:22-bookworm",
+            "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+            "forwardPorts": [3000, "5173", "app:8080", 3000],
+            "remoteUser": "node",
+            "containerEnv": {
+                "APP_ROOT": "${containerWorkspaceFolder}/app"
+            },
+            "postCreateCommand": "npm ci",
+            "customizations": {
+                "vscode": {
+                    "extensions": ["dbaeumer.vscode-eslint", "esbenp.prettier-vscode"]
+                }
+            }
+        }"#;
+        let cfg = parse_config(raw, "Demo_App").unwrap();
+        assert_eq!(cfg.image.as_deref(), Some("node:22-bookworm"));
+        assert_eq!(cfg.workspace_folder, "/workspaces/Demo_App");
+        assert_eq!(cfg.forward_ports, vec![3000, 5173, 8080]);
+        assert_eq!(cfg.remote_user.as_deref(), Some("node"));
+        assert_eq!(
+            cfg.container_env.get("APP_ROOT").map(String::as_str),
+            Some("/workspaces/Demo_App/app")
+        );
+        assert_eq!(
+            cfg.post_create_command,
+            Some(PostCreateCommand::Shell("npm ci".to_owned()))
+        );
+        assert_eq!(
+            cfg.extensions,
+            vec!["dbaeumer.vscode-eslint", "esbenp.prettier-vscode"]
+        );
+    }
+
+    #[test]
+    fn parse_config_rejects_option_injection_and_missing_image() {
+        assert!(parse_config(r#"{"image": "--privileged"}"#, "app").is_err());
+        assert!(parse_config(r#"{"image": "node:22", "remoteUser": "-u root"}"#, "app").is_err());
+        assert!(parse_config(r#"{"name": "empty"}"#, "app").is_err());
+        assert!(parse_config(
+            r#"{"image": "node:22", "containerEnv": {"BAD-KEY": "1"}}"#,
+            "app"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn build_run_args_and_image_args_construct_expected_docker_cli() {
+        let raw = r#"{
+            "build": {
+                "dockerfile": "Dockerfile",
+                "target": "dev",
+                "args": { "VARIANT": "22" }
+            },
+            "remoteUser": "vscode",
+            "containerEnv": { "FOO": "bar" }
+        }"#;
+        let cfg = parse_config(raw, "my-repo").unwrap();
+        let ws = Path::new(r"\\?\D:\Work\my-repo");
+        let id = config_id(ws, raw);
+        let cname = container_name_for("my-repo", &id);
+        assert!(cname.starts_with("nvsc-dev-my-repo-"));
+        assert!(crate::docker::validate_container(&cname).is_ok());
+
+        let run_args = build_run_args(&cfg, &cname, &id, "nvsc-dev-img-1234567890ab", ws);
+        assert!(run_args.contains(&"--init".to_owned()));
+        assert!(run_args.contains(&r"D:\Work\my-repo:/workspaces/my-repo".to_owned()));
+        assert!(run_args.contains(&"FOO=bar".to_owned()));
+        assert!(run_args.contains(&"vscode".to_owned()));
+        assert_eq!(run_args.last().map(String::as_str), Some("infinity"));
+
+        let build_args = build_image_args(
+            &cfg,
+            Path::new(r"D:\Work\my-repo\.devcontainer\Dockerfile"),
+            Path::new(r"D:\Work\my-repo"),
+            "nvsc-dev-img-1234567890ab",
+        );
+        assert!(build_args.contains(&"--target".to_owned()));
+        assert!(build_args.contains(&"dev".to_owned()));
+        assert!(build_args.contains(&"VARIANT=22".to_owned()));
+    }
+
+    #[test]
+    fn resolve_contained_path_rejects_traversal_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("nvsc-devc-{}", std::process::id()));
+        let ws = base.join("ws");
+        let dc = ws.join(".devcontainer");
+        let outside = base.join("secret.txt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&dc).unwrap();
+        fs::write(dc.join("Dockerfile"), "FROM scratch\n").unwrap();
+        fs::write(&outside, "nope").unwrap();
+
+        assert!(resolve_contained_path(&ws, &dc, "Dockerfile", "dockerfile").is_ok());
+        assert!(resolve_contained_path(&ws, &dc, "..", "build.context").is_ok());
+        assert!(resolve_contained_path(&ws, &dc, "../../secret.txt", "dockerfile").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
