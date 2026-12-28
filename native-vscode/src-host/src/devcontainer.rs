@@ -208,13 +208,56 @@ fn validate_safe_token(value: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_reserved_host_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("DOCKER_")
+        || upper.starts_with("BUILDKIT_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("SSL_")
+        || upper.starts_with("CURL_")
+        || matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USERPROFILE"
+                | "SYSTEMROOT"
+                | "COMSPEC"
+                | "PATHEXT"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+        )
+}
+
 fn validate_env_key(key: &str) -> Result<(), String> {
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if key.is_empty()
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || is_reserved_host_env(key)
+    {
         return Err(format!(
-            "invalid environment key '{key}' in devcontainer.json"
+            "invalid or reserved environment key '{key}' in devcontainer.json"
         ));
     }
     Ok(())
+}
+
+fn validate_extension_id(id: &str) -> bool {
+    let Some((publisher, name)) = id.split_once('.') else {
+        return false;
+    };
+    !publisher.is_empty()
+        && !name.is_empty()
+        && !name.contains('.')
+        && !publisher.starts_with('-')
+        && !name.starts_with('-')
+        && publisher
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn parse_local_forward_port(item: &Value) -> Option<u16> {
@@ -413,9 +456,7 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
     if let Some(arr) = ext_arr {
         for item in arr {
             if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if validate_safe_token(id, "extension").is_ok()
-                    && !extensions.iter().any(|e| e == id)
-                {
+                if validate_extension_id(id) && !extensions.iter().any(|e| e == id) {
                     extensions.push(id.to_owned());
                 }
             }
@@ -495,13 +536,14 @@ fn normalize_host_bind_path(workspace: &Path) -> String {
 }
 
 /// Builds the argument list for `docker run -d ...` (env values are passed via
-/// the child process environment using `-e KEY`, never embedded in argv).
+/// `--env-file`, never embedded in argv or the host `docker` CLI environment).
 pub fn build_run_args(
     config: &DevContainerConfig,
     container_name: &str,
     id: &str,
     image_tag: &str,
     workspace: &Path,
+    env_file: Option<&Path>,
 ) -> Vec<String> {
     let host_ws = normalize_host_bind_path(workspace);
     let mut args = vec![
@@ -527,9 +569,9 @@ pub fn build_run_args(
         args.push("--mount".to_owned());
         args.push(m.replace("${localWorkspaceFolder}", &host_ws));
     }
-    for k in config.container_env.keys() {
-        args.push("-e".to_owned());
-        args.push(k.clone());
+    if let Some(path) = env_file {
+        args.push("--env-file".to_owned());
+        args.push(normalize_host_bind_path(path));
     }
     if let Some(ref user) = config.container_user {
         args.push("-u".to_owned());
@@ -655,8 +697,7 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
             .as_deref()
             .ok_or_else(|| "missing build.dockerfile".to_owned())?;
         let base_dir = canonical_cfg.parent().unwrap_or(&canonical_ws);
-        let dockerfile_path =
-            resolve_contained_path(&workspace, base_dir, df_rel, "dockerfile")?;
+        let dockerfile_path = resolve_contained_path(&workspace, base_dir, df_rel, "dockerfile")?;
         let ctx_rel = config.context.as_deref().unwrap_or(".");
         let context_path = resolve_contained_path(&workspace, base_dir, ctx_rel, "build.context")?;
         Some((dockerfile_path, context_path))
@@ -670,6 +711,24 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         container_name,
         dockerfile_and_context,
     })
+}
+
+fn write_temp_env_file(id: &str, env_map: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+    let mut body = String::new();
+    for (k, v) in env_map {
+        if v.contains('
+') || v.contains('') || v.contains(' ') {
+            return Err(format!("invalid newline in containerEnv '{k}'"));
+        }
+        body.push_str(k);
+        body.push('=');
+        body.push_str(v);
+        body.push('
+');
+    }
+    let path = std::env::temp_dir().join(format!("nvsc-dev-env-{}-{id}.env", std::process::id()));
+    fs::write(&path, body).map_err(|e| format!("write devcontainer env file: {e}"))?;
+    Ok(path)
 }
 
 /// Ensures the Dev Container for `workspace` is built, running, and initialized.
@@ -746,14 +805,35 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
         tag
     };
 
-    let run_args = build_run_args(&config, &container_name, &id, &image_tag, workspace);
-    run_docker_bounded(
+    let env_file = if config.container_env.is_empty() {
+        None
+    } else {
+        let env_map = config.container_env.clone();
+        let file_id = id.clone();
+        let path = tokio::task::spawn_blocking(move || write_temp_env_file(&file_id, &env_map))
+            .await
+            .map_err(|e| format!("create devcontainer env file: {e}"))??;
+        Some(path)
+    };
+    let run_args = build_run_args(
+        &config,
+        &container_name,
+        &id,
+        &image_tag,
+        workspace,
+        env_file.as_deref(),
+    );
+    let run_result = run_docker_bounded(
         &run_args,
-        Some(&config.container_env),
+        None,
         &format!("start dev container {container_name}"),
         DOCKER_RUN_TIMEOUT,
     )
-    .await?;
+    .await;
+    if let Some(path) = env_file {
+        let _ = tokio::task::spawn_blocking(move || fs::remove_file(path)).await;
+    }
+    run_result?;
 
     if let Some(ref post_cmd) = config.post_create_command {
         let mut exec_args = vec!["exec".to_owned()];
@@ -807,11 +887,7 @@ pub async fn reopen_in_container(workspace: &Path) -> Result<DevContainerReady, 
 
 /// Installs declared `customizations.vscode.extensions` inside a running container
 /// using the remote `code-server` binary installed by `DockerManager::ensure_session`.
-pub async fn install_extensions(
-    container: &str,
-    remote_user: Option<&str>,
-    extensions: &[String],
-) {
+pub async fn install_extensions(container: &str, remote_user: Option<&str>, extensions: &[String]) {
     if extensions.is_empty() || crate::docker::validate_container(container).is_err() {
         return;
     }
@@ -820,7 +896,7 @@ pub async fn install_extensions(
         "[ -n \"$bin\" ] && \"$bin\" --install-extension \"$1\""
     );
     for ext in extensions {
-        if validate_safe_token(ext, "extension").is_err() {
+        if !validate_extension_id(ext) {
             continue;
         }
         let mut args = vec!["exec".to_owned()];
@@ -920,6 +996,17 @@ mod tests {
             "app"
         )
         .is_err());
+        assert!(parse_config(
+            r#"{"image": "node:22", "containerEnv": {"DOCKER_HOST": "tcp://evil:2375"}}"#,
+            "app"
+        )
+        .is_err());
+        let cfg = parse_config(
+            r#"{"image": "node:22", "extensions": ["https://evil.test/x.vsix?t=secret", "ms-python.python"]}"#,
+            "app",
+        )
+        .unwrap();
+        assert_eq!(cfg.extensions, vec!["ms-python.python"]);
     }
 
     #[test]
@@ -941,10 +1028,18 @@ mod tests {
         assert!(cname.starts_with("nvsc-dev-my-repo-"));
         assert!(crate::docker::validate_container(&cname).is_ok());
 
-        let run_args = build_run_args(&cfg, &cname, &id, "nvsc-dev-img-1234567890ab", ws);
+        let env_path = Path::new(r"D:\Temp\dev.env");
+        let run_args = build_run_args(
+            &cfg,
+            &cname,
+            &id,
+            "nvsc-dev-img-1234567890ab",
+            ws,
+            Some(env_path),
+        );
         assert!(run_args.contains(&"--init".to_owned()));
         assert!(run_args.contains(&r"D:\Work\my-repo:/workspaces/my-repo".to_owned()));
-        assert!(run_args.contains(&"FOO".to_owned()));
+        assert!(run_args.contains(&"--env-file".to_owned()));
         assert!(!run_args.iter().any(|a| a.contains("secret-val")));
         // containerUser (not remoteUser) is passed to docker run -u.
         assert!(run_args.contains(&"root".to_owned()));

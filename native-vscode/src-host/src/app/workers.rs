@@ -173,6 +173,7 @@ impl App {
                         return;
                     }
                 };
+                docker.set_container_user(&ready.container, ready.remote_user.as_deref());
                 let url = container_workbench_url(
                     &backend_url,
                     &remote,
@@ -183,10 +184,14 @@ impl App {
                     native_vscode_host::host_log!("WARN", "queue devcontainer window: {error}");
                     return;
                 }
-                if !ready.forward_ports.is_empty() || !ready.extensions.is_empty() {
+                let extensions = if ready.reused {
+                    Vec::new()
+                } else {
+                    ready.extensions
+                };
+                if !ready.forward_ports.is_empty() || !extensions.is_empty() {
                     let container = ready.container.clone();
                     let ports = ready.forward_ports;
-                    let extensions = ready.extensions;
                     let remote_user = ready.remote_user;
                     drop(runtime.spawn(async move {
                         if let Err(error) = docker.ensure_session(&container).await {
