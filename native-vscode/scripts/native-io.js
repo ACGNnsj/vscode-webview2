@@ -256,7 +256,7 @@
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
       void (async () => {
         const first = (vscode.workspace.workspaceFolders || [])[0];
-        if (!first || first.uri.scheme === 'vscode-remote') return;
+        if (!first || /^(wsl|ssh-remote|attached-container)\+/i.test(first.uri.authority || '')) return;
         const candidates = [
           vscode.Uri.joinPath(first.uri, '.devcontainer', 'devcontainer.json'),
           vscode.Uri.joinPath(first.uri, '.devcontainer.json')

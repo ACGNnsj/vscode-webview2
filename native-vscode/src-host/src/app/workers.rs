@@ -183,14 +183,16 @@ impl App {
                     native_vscode_host::host_log!("WARN", "queue devcontainer window: {error}");
                     return;
                 }
-                if !ready.forward_ports.is_empty() {
+                if !ready.forward_ports.is_empty() || !ready.extensions.is_empty() {
                     let container = ready.container.clone();
                     let ports = ready.forward_ports;
+                    let extensions = ready.extensions;
+                    let remote_user = ready.remote_user;
                     drop(runtime.spawn(async move {
                         if let Err(error) = docker.ensure_session(&container).await {
                             native_vscode_host::host_log!(
                                 "WARN",
-                                "devcontainer session for port forwarding ({container}): {error}"
+                                "devcontainer post-attach setup ({container}): {error}"
                             );
                             return;
                         }
@@ -201,6 +203,14 @@ impl App {
                                     "devcontainer auto-forward {container}:{port}: {error}"
                                 );
                             }
+                        }
+                        if !extensions.is_empty() {
+                            native_vscode_host::devcontainer::install_extensions(
+                                &container,
+                                remote_user.as_deref(),
+                                &extensions,
+                            )
+                            .await;
                         }
                     }));
                 }
