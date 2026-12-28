@@ -284,7 +284,7 @@ impl App {
                     .url
                     .trim_start_matches("http://")
                     .trim_end_matches('/');
-                let url = cli::folder_url(&self.backend.url, authority, &folder);
+                let url = cli::folder_url(&self.backend.url, authority, Path::new(&folder));
                 if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
                     native_vscode_host::host_log!("WARN", "queue local window: {error}");
                 }
