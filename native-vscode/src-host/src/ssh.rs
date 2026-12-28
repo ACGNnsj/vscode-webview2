@@ -1832,10 +1832,10 @@ fn spawn_tunnel_supervisor(
                     _ = notified => {}
                 }
             }
-            // Kill the old forward and release its stderr reader before taking
-            // the upstream offline and entering recovery retries.
-            tunnel_child.shutdown().await;
+            // Take the upstream offline first so the proxy stops routing to the
+            // retiring forward immediately, then kill and release its drain.
             upstream_port.store(0, Ordering::Release);
+            tunnel_child.shutdown().await;
             unreachable.store(false, Ordering::Release);
             loop {
                 if attempt >= MAX_RECOVERY_ATTEMPTS {
@@ -2305,5 +2305,37 @@ mod tests {
             .unwrap();
         let clear_trap_idx = script.find("trap - HUP INT TERM PIPE").unwrap();
         assert!(print_port_idx < ack_idx && ack_idx < clear_trap_idx);
+        assert!(script.contains(r#"if ! kill -0 "$pid" 2>/dev/null; then"#));
+        assert!(script.contains("while [ $i -lt 300 ]; do"));
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_pending_task_and_finish_bounds_hung_drain() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let check = task.abort_handle();
+        let guard = AbortOnDrop(Some(task));
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(check.is_finished());
+
+        let fast = tokio::spawn(async {});
+        let mut fast_guard = AbortOnDrop(Some(fast));
+        fast_guard.finish().await;
+        assert!(fast_guard.0.is_none());
+
+        let hung = tokio::spawn(std::future::pending::<()>());
+        let hung_check = hung.abort_handle();
+        let mut hung_guard = AbortOnDrop(Some(hung));
+        hung_guard.finish().await;
+        tokio::task::yield_now().await;
+        assert!(hung_guard.0.is_none());
+        assert!(hung_check.is_finished());
+
+        let disarmed_task = tokio::spawn(std::future::pending::<()>());
+        let disarmed_check = disarmed_task.abort_handle();
+        let handle = AbortOnDrop(Some(disarmed_task)).disarm();
+        tokio::task::yield_now().await;
+        assert!(!disarmed_check.is_finished());
+        handle.abort();
     }
 }
