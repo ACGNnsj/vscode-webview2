@@ -23,43 +23,42 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         manifest["contributes"] = json!({});
     }
     let contributes = manifest["contributes"].as_object_mut().unwrap();
-    contributes.insert(
-        "commands".into(),
-        json!([{
-            "command": "native-vscode.revealFileInOS",
-            "title": "Reveal in File Explorer"
-        }, {
-            "command": "native-vscode.checkForUpdate",
-            "title": "Check for native-vscode Update"
-        }, {
-            "command": "native-vscode.openWslFolder",
-            "title": "Open Folder in WSL"
-        }, {
-            "command": "native-vscode.openSshFolder",
-            "title": "Open Folder in SSH"
-        }, {
-            "command": "native-vscode.attachContainer",
-            "title": "Attach to Running Container"
-        }, {
-            "command": "native-vscode.reopenInContainer",
-            "title": "Dev Containers: Reopen in Container"
-        }, {
-            "command": "native-vscode.rebuildContainer",
-            "title": "Dev Containers: Rebuild Container"
-        }, {
-            "command": "native-vscode.openHostLog",
-            "title": "Open native-vscode Host Log"
-        }, {
-            "command": "native-vscode.openLogsFolder",
-            "title": "Open native-vscode Logs Folder"
-        }, {
-            "command": "native-vscode.forwardSshPort",
-            "title": "Forward SSH Port"
-        }, {
-            "command": "native-vscode.manageSshPorts",
-            "title": "Manage Forwarded SSH Ports"
-        }]),
-    );
+    let commands: Vec<Value> = [
+        ("native-vscode.revealFileInOS", "Reveal in File Explorer"),
+        (
+            "native-vscode.checkForUpdate",
+            "Check for native-vscode Update",
+        ),
+        ("native-vscode.openWslFolder", "Open Folder in WSL"),
+        ("native-vscode.openSshFolder", "Open Folder in SSH"),
+        (
+            "native-vscode.attachContainer",
+            "Attach to Running Container",
+        ),
+        (
+            "native-vscode.reopenInContainer",
+            "Dev Containers: Reopen in Container",
+        ),
+        (
+            "native-vscode.rebuildContainer",
+            "Dev Containers: Rebuild Container",
+        ),
+        (
+            "native-vscode.reopenLocally",
+            "Dev Containers: Reopen Folder Locally",
+        ),
+        ("native-vscode.openHostLog", "Open native-vscode Host Log"),
+        (
+            "native-vscode.openLogsFolder",
+            "Open native-vscode Logs Folder",
+        ),
+        ("native-vscode.forwardSshPort", "Forward Port"),
+        ("native-vscode.manageSshPorts", "Manage Forwarded Ports"),
+    ]
+    .into_iter()
+    .map(|(command, title)| json!({ "command": command, "title": title }))
+    .collect();
+    contributes.insert("commands".into(), Value::Array(commands));
     contributes.insert(
         "menus".into(),
         json!({
@@ -745,13 +744,17 @@ mod tests {
         let mut manifest = json!({});
         native_reveal_contribution(&mut manifest);
         let commands = manifest["contributes"]["commands"].as_array().unwrap();
-        assert!(commands.iter().any(|command| {
-            command["command"] == "native-vscode.forwardSshPort"
-                && command["title"] == "Forward SSH Port"
-        }));
-        assert!(commands.iter().any(|command| {
-            command["command"] == "native-vscode.manageSshPorts"
-                && command["title"] == "Manage Forwarded SSH Ports"
-        }));
+        for (id, title) in [
+            ("native-vscode.forwardSshPort", "Forward Port"),
+            ("native-vscode.manageSshPorts", "Manage Forwarded Ports"),
+            (
+                "native-vscode.reopenLocally",
+                "Dev Containers: Reopen Folder Locally",
+            ),
+        ] {
+            assert!(commands
+                .iter()
+                .any(|command| command["command"] == id && command["title"] == title));
+        }
     }
 }

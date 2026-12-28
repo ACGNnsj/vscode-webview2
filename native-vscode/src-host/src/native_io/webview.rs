@@ -163,6 +163,7 @@ impl NativeIo {
             "native-io-rebuild-devcontainer" => {
                 Self::reopen_devcontainer_message(callbacks.open_folder, true)
             }
+            "native-io-reopen-locally" => Self::reopen_locally_message(callbacks.open_folder),
             _ if kind.starts_with("native-io-secret-") => {
                 Self::secret_message(callbacks.secret, data)
             }
@@ -289,6 +290,13 @@ impl NativeIo {
                 "rebuildDevContainer": rebuild,
             }),
         );
+        Ok(())
+    }
+
+    pub(super) fn reopen_locally_message(
+        open_folder: &dyn Fn(String, Value),
+    ) -> windows::core::Result<()> {
+        open_folder(String::new(), serde_json::json!({ "reopenLocally": true }));
         Ok(())
     }
 

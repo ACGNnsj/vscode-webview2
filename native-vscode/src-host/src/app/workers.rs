@@ -226,7 +226,49 @@ impl App {
             }));
             return;
         }
+        if options["reopenLocally"].as_bool() == Some(true) {
+            self.reopen_container_locally(id);
+            return;
+        }
         self.open_folder(id, &request, &options);
+    }
+    fn reopen_container_locally(&self, id: WindowId) {
+        let container = self
+            .pages
+            .get(&id)
+            .and_then(|page| match page.remote.as_ref() {
+                Some(cli::RemoteTarget::Container { container }) => Some(container.clone()),
+                _ => None,
+            });
+        let Some(container) = container else {
+            App::show_message(
+                "Reopen Folder Locally",
+                "Current window is not connected to a Dev Container.",
+            );
+            return;
+        };
+        let backend_url = self.backend.url.clone();
+        let events = self.events.clone();
+        drop(self.backend.runtime.spawn(async move {
+            let folder =
+                match native_vscode_host::devcontainer::local_workspace_for_container(&container)
+                    .await
+                {
+                    Ok(folder) => folder,
+                    Err(error) => {
+                        native_vscode_host::host_log!("WARN", "reopen locally: {error}");
+                        App::show_message("Reopen Folder Locally", &error);
+                        return;
+                    }
+                };
+            let authority = backend_url
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            let url = cli::folder_url(&backend_url, authority, &folder);
+            if let Err(error) = events.send_event(AppEvent::Open(id, url, true)) {
+                native_vscode_host::host_log!("WARN", "queue local window: {error}");
+            }
+        }));
     }
     pub(crate) fn on_secret(&mut self, id: WindowId, request: String, data: serde_json::Value) {
         let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
