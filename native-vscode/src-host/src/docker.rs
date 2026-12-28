@@ -972,4 +972,47 @@ mod tests {
             ))
         );
     }
+
+    #[test]
+    fn container_query_full_rejects_malformed_and_stray_keys() {
+        assert!(container_query_full("folder=%2Ftmp").unwrap().is_none());
+        let ok = container_query_full(
+            "container=dev-box&containerKey=k&containerFolder=%2Fwork%2Fapp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.container, "dev-box");
+        assert_eq!(ok.folder.as_deref(), Some("/work/app"));
+        assert!(ok.workspace.is_none());
+        assert_eq!(
+            container_query_full("container=dev-box&containerFolder=%ZZ"),
+            Err(MalformedContainerQuery)
+        );
+        assert_eq!(
+            container_query_full("container=dev-box&containerKey"),
+            Err(MalformedContainerQuery)
+        );
+        assert_eq!(
+            container_query_full("container=-bad"),
+            Err(MalformedContainerQuery)
+        );
+    }
+
+    #[test]
+    fn docker_manager_reuses_per_container_token_and_rejects_unknown_authority() {
+        let dir = std::env::temp_dir().join("native-vscode-docker-test");
+        let mgr = DockerManager::new(
+            "abc123".to_owned(),
+            "http://127.0.0.1:8015".to_owned(),
+            dir.clone(),
+            dir.clone(),
+            dir,
+        );
+        let t1 = mgr.token_for("dev-box");
+        let t2 = mgr.token_for("dev-box");
+        let t3 = mgr.token_for("other-box");
+        assert_eq!(t1, t2);
+        assert_ne!(t1, t3);
+        assert!(mgr.host_for_authority("localhost:9999").is_none());
+    }
 }
