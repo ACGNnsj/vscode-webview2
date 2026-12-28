@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-29
+
+### Added
+
+- Added Docker Compose Dev Containers (`dockerComposeFile` + `service` + optional `runServices`) with stable workspace-scoped Compose project naming, `docker compose config --format json` mount containment validation (supporting missing in-workspace bind subdirs via nearest existing ancestor), and `docker compose up -d` / `build --no-cache` lifecycle management (#259).
+- Added `Dev Containers: Rebuild Container` (`native-vscode.rebuildContainer`) to force-rebuild and recreate the active container (`--no-cache` for Dockerfile/Compose builds) and `Dev Containers: Reopen Folder Locally` (`native-vscode.reopenLocally`) to switch an attached Dev Container window back to its local Windows host folder (#259, #260).
+- Added `postStartCommand` (on container create/start) and `postAttachCommand` (on each window attach) Dev Container lifecycle hooks alongside `postCreateCommand`, plus `/tmp/.nvsc-devcontainer-id` config-change detection for container reuse (#259).
+- Added JS regression tests for Dev Containers command registration/bridging/empty-workspace guards in `test-native-io.cjs` and Rust unit tests for `DockerManager::set_container_user`, `docker_exec_cmd`, and `random_token` in `docker.rs` (#261).
+
+### Changed
+
+- Unified remote port forwarding Command Palette display titles across SSH and Docker windows to `Forward Port` and `Manage Forwarded Ports` (preserving command IDs `native-vscode.forwardSshPort` and `native-vscode.manageSshPorts`) and deduplicated extension command registration (#260).
+- Allowed `Dev Containers: Reopen Folder Locally` on explicitly `native-vscode.devcontainer.workspace`-labeled containers even if `devcontainer.json` was subsequently removed (#261).
+
+### Fixed
+
+- Hardened Dev Container `env-file` permissions, workspace mount containment, Dockerfile hash calculation, and failed-run container cleanup (#258).
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
