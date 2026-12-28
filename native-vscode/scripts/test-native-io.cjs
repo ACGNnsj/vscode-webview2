@@ -39,7 +39,7 @@ async function main() {
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [], rootUpdates = [], rootListeners = [];
   const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
-  const saveCalls = [], saveResults = [], revealed = [], hostLogActions = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
+  const saveCalls = [], saveResults = [], revealed = [], hostLogActions = [], devContainerActions = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -59,6 +59,7 @@ async function main() {
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
       if (data.kind === 'native-io-open-host-log' || data.kind === 'native-io-open-logs-folder') { hostLogActions.push(data.kind); return; }
+      if (data.kind === 'native-io-reopen-devcontainer' || data.kind === 'native-io-rebuild-devcontainer' || data.kind === 'native-io-reopen-locally') { devContainerActions.push(data.kind); return; }
       if (data.kind === 'native-io-wait-done') { waitDone.push(data.id); return; }
       if (data.kind === 'native-io-roots') {
         rootUpdates.push(data.roots);
@@ -476,6 +477,31 @@ async function main() {
     warnings.slice(warningsBefore).some(msg => String(msg).includes('Open an SSH remote window first')),
     'manageSshPorts outside an SSH window must tell the user to open an SSH window'
   );
+  // Dev Containers commands: register and bridge reopen/rebuild/reopen-locally to WebView2.
+  const reopenInContainer = registered.findLast(([name]) => name === 'native-vscode.reopenInContainer');
+  const rebuildContainer = registered.findLast(([name]) => name === 'native-vscode.rebuildContainer');
+  const reopenLocally = registered.findLast(([name]) => name === 'native-vscode.reopenLocally');
+  assert(reopenInContainer, 'Dev Containers: Reopen in Container must be registered');
+  assert(rebuildContainer, 'Dev Containers: Rebuild Container must be registered');
+  assert(reopenLocally, 'Dev Containers: Reopen Folder Locally must be registered');
+  await reopenInContainer[1]();
+  await rebuildContainer[1]();
+  await reopenLocally[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(devContainerActions, [
+    'native-io-reopen-devcontainer',
+    'native-io-rebuild-devcontainer',
+    'native-io-reopen-locally'
+  ]);
+  const savedFolders = workspaceFolders.splice(0, workspaceFolders.length);
+  try {
+    await reopenInContainer[1]();
+    await rebuildContainer[1]();
+    for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(devContainerActions.length, 3, 'reopen/rebuild must not post when no local folder is open');
+  } finally {
+    workspaceFolders.push(...savedFolders);
+  }
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

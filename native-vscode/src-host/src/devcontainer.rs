@@ -1616,10 +1616,8 @@ pub async fn local_workspace_for_container(container: &str) -> Result<PathBuf, S
                     return Ok(ancestor.to_path_buf());
                 }
             }
-        }
-        if find_devcontainer_json(&check_path).is_none() {
             return Err(format!(
-                "Local folder has no devcontainer.json: {}",
+                "Local Compose folder has no devcontainer.json: {}",
                 check_path.display()
             ));
         }
