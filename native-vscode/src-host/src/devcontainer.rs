@@ -1252,7 +1252,13 @@ async fn run_single_host_hook(
         }
     };
     process.current_dir(workspace);
-    run_command_streaming(process, &format!("run {label}"), POST_CREATE_TIMEOUT, on_log).await?;
+    run_command_streaming(
+        process,
+        &format!("run {label}"),
+        POST_CREATE_TIMEOUT,
+        on_log,
+    )
+    .await?;
     Ok(())
 }
 
