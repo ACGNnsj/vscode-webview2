@@ -849,11 +849,8 @@ pub(crate) fn trash_locked(path: &Path, recursive: bool) -> io::Result<()> {
     wide.push(0);
     // Include FOF_WANTNUKEWARNING so Windows prompts before any permanent fallback
     // when an item cannot be recycled (e.g. exceeds Recycle Bin capacity).
-    let flags = FOF_ALLOWUNDO
-        | FOF_NOCONFIRMATION
-        | FOF_NOERRORUI
-        | FOF_SILENT
-        | FOF_WANTNUKEWARNING;
+    let flags =
+        FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING;
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),

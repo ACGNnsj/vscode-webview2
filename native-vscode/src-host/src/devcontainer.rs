@@ -1062,16 +1062,17 @@ async fn run_docker_streaming(
             while !out_done || !err_done {
                 tokio::select! {
                     res = out_reader.read_until(b'\n', &mut out_line), if !out_done => {
-                        match res {
-                            Ok(0) | Err(_) => out_done = true,
-                            Ok(_) => {
-                                let raw = String::from_utf8_lossy(&out_line);
-                                let text = raw.trim_end_matches(['\r', '\n']);
-                                out_text.push_str(text);
-                                out_text.push('\n');
-                                log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
-                                out_line.clear();
-                            }
+                        let eof = matches!(res, Ok(0) | Err(_));
+                        if !out_line.is_empty() {
+                            let raw = String::from_utf8_lossy(&out_line);
+                            let text = raw.trim_end_matches(['\r', '\n']);
+                            out_text.push_str(text);
+                            out_text.push('\n');
+                            log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
+                            out_line.clear();
+                        }
+                        if eof {
+                            out_done = true;
                         }
                     }
                     res = async {
@@ -1080,14 +1081,15 @@ async fn run_docker_streaming(
                             None => Ok(0),
                         }
                     }, if !err_done => {
-                        match res {
-                            Ok(0) | Err(_) => err_done = true,
-                            Ok(_) => {
-                                let raw = String::from_utf8_lossy(&err_line);
-                                let text = raw.trim_end_matches(['\r', '\n']);
-                                log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
-                                err_line.clear();
-                            }
+                        let eof = matches!(res, Ok(0) | Err(_));
+                        if !err_line.is_empty() {
+                            let raw = String::from_utf8_lossy(&err_line);
+                            let text = raw.trim_end_matches(['\r', '\n']);
+                            log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
+                            err_line.clear();
+                        }
+                        if eof {
+                            err_done = true;
                         }
                     }
                 }
