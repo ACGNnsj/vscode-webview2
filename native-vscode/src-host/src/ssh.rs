@@ -920,8 +920,7 @@ impl SshManager {
         let proxy_guard = AbortOnDrop(Some(proxy_task));
         if let Err(error) = starter.confirm(STARTER_CONFIRM_TIMEOUT).await {
             drop(proxy_guard);
-            let _ = tunnel_child.start_kill();
-            let _ = tokio::time::timeout(DRAIN_TIMEOUT, tunnel_child.wait()).await;
+            tunnel_child.shutdown().await;
             let name = {
                 let guard = shared_token_name.lock().unwrap_or_else(|e| e.into_inner());
                 guard.clone()
@@ -1239,6 +1238,12 @@ impl TunnelChild {
 
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait().await
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, self.child.wait()).await;
+        self._stderr_drain.finish().await;
     }
 }
 
@@ -1608,25 +1613,18 @@ async fn reserve_local_port(preferred: Option<u16>, remote_port: u16) -> Result<
     Ok(port)
 }
 
-async fn start_user_forward(
-    exe: &Path,
-    host: &str,
-    remote_port: u16,
-    preferred_local: Option<u16>,
+async fn spawn_ssh_forward(
+    mut cmd: Command,
+    local_port: u16,
+    kind: &str,
+    target: &str,
 ) -> Result<(TunnelChild, u16), String> {
-    let local_port = reserve_local_port(preferred_local, remote_port).await?;
-    let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
-    let mut client_args = vec!["-N", "-L", forward.as_str()];
-    client_args.extend_from_slice(TUNNEL_SSH_ARGS);
-    let mut cmd = Command::from(ssh_interactive_command(exe, host, &client_args, &[]));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     hide_window(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("start SSH port forward: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("start {kind}: {e}"))?;
     let stderr_log = Arc::new(Mutex::new(String::new()));
     let mut drain = AbortOnDrop(Some(remote_proxy::drain_stderr(
         child.stderr.take().unwrap(),
@@ -1636,7 +1634,7 @@ async fn start_user_forward(
     let result = tokio::time::timeout(TUNNEL_TIMEOUT, async {
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("SSH port forward exited early ({status})"));
+                return Err(format!("{kind} exited early ({status})"));
             }
             if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
                 return Ok(());
@@ -1667,12 +1665,32 @@ async fn start_user_forward(
             let _ = tokio::time::timeout(DRAIN_TIMEOUT, child.wait()).await;
             drain.finish().await;
             Err(format!(
-                "SSH port forward timed out after {}s for {host}:{remote_port}; ssh stderr: {}",
+                "{kind} timed out after {}s for {target}; ssh stderr: {}",
                 TUNNEL_TIMEOUT.as_secs(),
                 remote_proxy::log_tail(&stderr_log)
             ))
         }
     }
+}
+
+async fn start_user_forward(
+    exe: &Path,
+    host: &str,
+    remote_port: u16,
+    preferred_local: Option<u16>,
+) -> Result<(TunnelChild, u16), String> {
+    let local_port = reserve_local_port(preferred_local, remote_port).await?;
+    let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+    let mut client_args = vec!["-N", "-L", forward.as_str()];
+    client_args.extend_from_slice(TUNNEL_SSH_ARGS);
+    let cmd = Command::from(ssh_interactive_command(exe, host, &client_args, &[]));
+    spawn_ssh_forward(
+        cmd,
+        local_port,
+        "SSH port forward",
+        &format!("{host}:{remote_port}"),
+    )
+    .await
 }
 
 /// Opens an explicit local-loopback forward to the remote code-server port and
@@ -1694,65 +1712,14 @@ async fn start_tunnel(
     let forward = format!("127.0.0.1:{tunnel_port}:127.0.0.1:{remote_port}");
     let mut client_args = vec!["-N", "-L", forward.as_str()];
     client_args.extend_from_slice(TUNNEL_SSH_ARGS);
-    let mut cmd = Command::from(ssh_command_for_mode(
+    let cmd = Command::from(ssh_command_for_mode(
         exe,
         host,
         &client_args,
         &[],
         interactive,
     ));
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    hide_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("start SSH tunnel: {e}"))?;
-    let stderr_log = Arc::new(Mutex::new(String::new()));
-    let mut drain = AbortOnDrop(Some(remote_proxy::drain_stderr(
-        child.stderr.take().unwrap(),
-        stderr_log.clone(),
-        8192,
-    )));
-    let result = tokio::time::timeout(TUNNEL_TIMEOUT, async {
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("SSH tunnel exited early ({status})"));
-            }
-            if TcpStream::connect(("127.0.0.1", tunnel_port)).await.is_ok() {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => Ok((
-            TunnelChild {
-                child,
-                _stderr_drain: drain,
-            },
-            tunnel_port,
-        )),
-        Ok(Err(error)) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(DRAIN_TIMEOUT, child.wait()).await;
-            drain.finish().await;
-            Err(format!(
-                "{error}; ssh stderr: {}",
-                remote_proxy::log_tail(&stderr_log)
-            ))
-        }
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(DRAIN_TIMEOUT, child.wait()).await;
-            drain.finish().await;
-            Err(format!(
-                "SSH tunnel timed out after {}s for {host}; ssh stderr: {}",
-                TUNNEL_TIMEOUT.as_secs(),
-                remote_proxy::log_tail(&stderr_log)
-            ))
-        }
-    }
+    spawn_ssh_forward(cmd, tunnel_port, "SSH tunnel", host).await
 }
 
 fn backoff_delay(attempt: usize) -> Duration {
@@ -1865,10 +1832,9 @@ fn spawn_tunnel_supervisor(
                     _ = notified => {}
                 }
             }
-            // Kill the old forward (harmless if it already exited) before
-            // taking the upstream offline, so requests never hit a stale port.
-            let _ = tunnel_child.start_kill();
-            let _ = tunnel_child.wait().await;
+            // Kill the old forward and release its stderr reader before taking
+            // the upstream offline and entering recovery retries.
+            tunnel_child.shutdown().await;
             upstream_port.store(0, Ordering::Release);
             unreachable.store(false, Ordering::Release);
             loop {
@@ -1957,8 +1923,7 @@ fn spawn_tunnel_supervisor(
                             *token_name.lock().unwrap_or_else(|e| e.into_inner()) =
                                 next_token_name.clone();
                             if let Err(error) = starter.confirm(STARTER_CONFIRM_TIMEOUT).await {
-                                let _ = child.start_kill();
-                                let _ = tokio::time::timeout(DRAIN_TIMEOUT, child.wait()).await;
+                                child.shutdown().await;
                                 let _ = stop_remote_server(&exe, &host, &next_token_name).await;
                                 crate::host_log!(
                                     "ERROR",
