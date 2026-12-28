@@ -699,9 +699,9 @@ fn hide_window_std(_cmd: &mut std::process::Command) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_wsl_output, validate_distro, validate_linux_path, wsl_query, wsl_query_full,
-        wsl_target, wsl_workspace_target, MalformedWslQuery, WslEndpoint, WslManager, WslQuery,
-        WslSession,
+        decode_wsl_output, validate_distro, validate_linux_path, windows_path_to_wsl,
+        wsl_mnt_path_to_windows, wsl_query, wsl_query_full, wsl_target, wsl_workspace_target,
+        MalformedWslQuery, WslEndpoint, WslManager, WslQuery, WslSession,
     };
     use crate::remote_proxy;
     use std::sync::Arc;

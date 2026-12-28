@@ -235,7 +235,7 @@ fn collect_config_hosts_inner(
         return;
     };
     for line in text.lines() {
-        let line = line.split('#').next().unwrap_or(line).trim();
+        let line = strip_ssh_comment(line).trim();
         // ssh_config keywords are case-insensitive and accept whitespace or
         // `=` as the separator (`Host dev`, `host=dev`, `HOST = dev`).
         let Some((keyword, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
@@ -271,6 +271,18 @@ fn push_host_aliases(rest: &str, hosts: &mut Vec<String>) {
             hosts.push(alias.to_owned());
         }
     }
+}
+
+fn strip_ssh_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
 }
 
 fn split_ssh_tokens(input: &str) -> Vec<String> {
@@ -366,7 +378,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 fn parse_config_hosts(text: &str) -> Vec<String> {
     let mut hosts = Vec::new();
     for line in text.lines() {
-        let line = line.split('#').next().unwrap_or(line).trim();
+        let line = strip_ssh_comment(line).trim();
         let Some((keyword, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
             continue;
         };
@@ -2306,7 +2318,7 @@ mod tests {
         files.insert(
             main_config.clone(),
             concat!(
-                "Include config.d/*.conf \"my hosts/team.conf\"\n",
+                "Include config.d/*.conf \"my#hosts/team.conf\" # inline comment\n",
                 "Host main-box\n",
                 "Include ~/.ssh/extra.conf\n",
             )
@@ -2314,7 +2326,7 @@ mod tests {
         );
         files.insert(
             ssh_dir.join("config.d/01-work.conf"),
-            "Host work-a work-b\nInclude ../config\n".to_owned(),
+            "Host work-a work-b\nInclude config\n".to_owned(),
         );
         files.insert(
             ssh_dir.join("config.d/02-lab.conf"),
@@ -2325,7 +2337,7 @@ mod tests {
             "Host should-not-match\n".to_owned(),
         );
         files.insert(
-            ssh_dir.join("my hosts/team.conf"),
+            ssh_dir.join("my#hosts/team.conf"),
             "Host team-box\n".to_owned(),
         );
         files.insert(
