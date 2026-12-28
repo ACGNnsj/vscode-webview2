@@ -1351,6 +1351,13 @@ mod tests {
         assert!(mgr.stop_forward("-bad", 3000).is_err());
         assert!(mgr.stop_forward("dev-box", 0).is_err());
         assert!(!mgr.stop_forward("dev-box", 3000).unwrap());
+        mgr.set_container_user("dev-box", Some("vscode"));
+        assert_eq!(mgr.container_user("dev-box").as_deref(), Some("vscode"));
+        mgr.set_container_user("dev-box", Some("-bad"));
+        assert!(mgr.container_user("dev-box").is_none());
+        mgr.set_container_user("dev-box", Some("dev"));
+        mgr.set_container_user("dev-box", None);
+        assert!(mgr.container_user("dev-box").is_none());
     }
 
     #[test]
@@ -1359,5 +1366,33 @@ mod tests {
             container_query_full("container=dev-box&containerFolder=%+F"),
             Err(MalformedContainerQuery)
         );
+    }
+
+    #[test]
+    fn docker_exec_cmd_and_random_token_behave_as_expected() {
+        let plain = docker_exec_cmd("dev-box", None, false);
+        let plain_args: Vec<String> = plain
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(plain_args, vec!["exec", "dev-box"]);
+
+        let interactive = docker_exec_cmd("dev-box", Some("vscode"), true);
+        let interactive_args: Vec<String> = interactive
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            interactive_args,
+            vec!["exec", "-i", "-u", "vscode", "dev-box"]
+        );
+
+        let a = random_token();
+        let b = random_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }
