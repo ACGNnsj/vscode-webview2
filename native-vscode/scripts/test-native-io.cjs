@@ -325,7 +325,7 @@ async function main() {
   await new Promise(queueMicrotask);
   assert.deepEqual(opened, []);
   const module = { exports: {} };
-  const fromCalls = [], parsed = [], infos = [], statusItems = [], openedExternally = [], copied = [];
+  const fromCalls = [], parsed = [], infos = [], statusItems = [], statusMessages = [], openedExternally = [], copied = [];
   let updateChoice = 'Download';
   const vscode = { Uri: { from(value) { fromCalls.push(value); return value; }, joinPath: (value, path) => ({ ...value, path: value.path + '/' + path }), parse(value) { parsed.push(value); return value; } },
     commands: { executeCommand(name, value, options) { assert.equal(name, 'vscode.open'); opened.push(value); openOptions.push(options); },
@@ -337,6 +337,7 @@ async function main() {
       showQuickPick(items) { return Promise.resolve(items[0]); },
       showInputBox() { return Promise.resolve('/home/me/project'); },
       showInformationMessage(text, ...actions) { infos.push([text, actions]); return Promise.resolve(updateChoice); },
+      setStatusBarMessage(text) { statusMessages.push(text); return { dispose() {} }; },
       createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
       tabGroups },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); },
@@ -515,6 +516,9 @@ async function main() {
     await rebuildContainer[1]();
     for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
     assert.equal(devContainerActions.length, 3, 'reopen/rebuild must not post when no local folder is open');
+    webviewListeners.message({ data: { kind: 'native-io-devcontainer-progress', channel, stage: 'Building Dev Container image...' } });
+    for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+    assert(statusMessages.includes('$(sync~spin) Dev Container: Building Dev Container image...'), 'devcontainer-progress must update the status bar');
   } finally {
     workspaceFolders.push(...savedFolders);
   }

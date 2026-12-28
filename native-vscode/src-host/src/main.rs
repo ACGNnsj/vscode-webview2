@@ -358,6 +358,11 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::CloseCancelled(id) => self.on_close_cancelled(id),
             AppEvent::ClosedPage(id) => self.on_closed_page(event_loop, id),
             AppEvent::Open(id, url, reuse) => self.on_open(event_loop, id, url, reuse),
+            AppEvent::DevContainerProgress(id, stage) => {
+                if let Some(page) = self.pages.get(&id) {
+                    let _ = page.native_io.notify_devcontainer_progress(&stage);
+                }
+            }
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Update(update) => self.on_update(update),

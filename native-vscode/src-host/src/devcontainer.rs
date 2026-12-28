@@ -1181,6 +1181,21 @@ pub async fn reopen_in_container_with_options(
     workspace: &Path,
     rebuild: bool,
 ) -> Result<DevContainerReady, String> {
+    reopen_in_container_with_progress(workspace, rebuild, |_| {}).await
+}
+
+/// Same as [`reopen_in_container_with_options`], invoking `on_progress` with
+/// human-readable stage labels as image builds, container startup, and
+/// lifecycle hooks progress.
+pub async fn reopen_in_container_with_progress<F>(
+    workspace: &Path,
+    rebuild: bool,
+    mut on_progress: F,
+) -> Result<DevContainerReady, String>
+where
+    F: FnMut(&str),
+{
+    on_progress("Loading devcontainer.json...");
     let ws_owned = workspace.to_path_buf();
     let loaded = tokio::task::spawn_blocking(move || load_workspace_config(ws_owned))
         .await
@@ -1202,6 +1217,7 @@ pub async fn reopen_in_container_with_options(
             &loaded.canonical_ws,
             exec_user,
             rebuild,
+            &mut on_progress,
         )
         .await;
     }
@@ -1248,6 +1264,7 @@ pub async fn reopen_in_container_with_options(
                     )
                     .await?;
                     if let Some(ref start_cmd) = config.post_start_command {
+                        on_progress("Running postStartCommand...");
                         run_lifecycle_hook(
                             &existing_name,
                             exec_user.as_deref(),
@@ -1259,6 +1276,7 @@ pub async fn reopen_in_container_with_options(
                     }
                 }
                 if let Some(ref attach_cmd) = config.post_attach_command {
+                    on_progress("Running postAttachCommand...");
                     run_lifecycle_hook(
                         &existing_name,
                         exec_user.as_deref(),
@@ -1343,6 +1361,7 @@ pub async fn reopen_in_container_with_options(
     }
 
     if let Some(ref post_cmd) = config.post_create_command {
+        on_progress("Running postCreateCommand...");
         crate::host_log!(
             "INFO",
             "devcontainer: running postCreateCommand in {container_name}"
@@ -1401,7 +1420,8 @@ pub async fn reopen_in_container_with_options(
     })
 }
 
-async fn reopen_compose_container(
+#[allow(clippy::too_many_arguments)]
+async fn reopen_compose_container<F: FnMut(&str)>(
     config: &DevContainerConfig,
     compose_files: &[PathBuf],
     project_name: &str,
@@ -1409,6 +1429,7 @@ async fn reopen_compose_container(
     canonical_ws: &Path,
     exec_user: Option<String>,
     rebuild: bool,
+    on_progress: &mut F,
 ) -> Result<DevContainerReady, String> {
     let service = config
         .service
@@ -1500,6 +1521,11 @@ async fn reopen_compose_container(
         .await?;
     }
 
+    on_progress(if rebuild {
+        "Rebuilding Docker Compose services..."
+    } else {
+        "Starting Docker Compose services..."
+    });
     let up_args = build_compose_up_args(compose_files, project_name, rebuild, &config.run_services);
     crate::host_log!(
         "INFO",
@@ -1570,6 +1596,7 @@ async fn reopen_compose_container(
     let reused = !needs_init;
 
     if let (true, Some(post_cmd)) = (needs_init, config.post_create_command.as_ref()) {
+        on_progress("Running postCreateCommand...");
         if let Err(error) = run_lifecycle_hook(
             &container_name,
             exec_user.as_deref(),
@@ -1615,6 +1642,7 @@ async fn reopen_compose_container(
         .await;
     }
     if let (true, Some(start_cmd)) = (started_now, config.post_start_command.as_ref()) {
+        on_progress("Running postStartCommand...");
         run_lifecycle_hook(
             &container_name,
             exec_user.as_deref(),

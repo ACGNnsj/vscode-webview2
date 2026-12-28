@@ -152,10 +152,15 @@ impl App {
             let rebuild = options["rebuildDevContainer"].as_bool() == Some(true);
             let runtime = self.backend.runtime.clone();
             drop(self.backend.runtime.spawn(async move {
+                let progress_events = events.clone();
                 let ready =
-                    match native_vscode_host::devcontainer::reopen_in_container_with_options(
+                    match native_vscode_host::devcontainer::reopen_in_container_with_progress(
                         &workspace_root,
                         rebuild,
+                        |stage| {
+                            let _ = progress_events
+                                .send_event(AppEvent::DevContainerProgress(id, stage.to_owned()));
+                        },
                     )
                     .await
                     {
