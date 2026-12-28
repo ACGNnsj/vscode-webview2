@@ -457,6 +457,22 @@ async function main() {
   assert.deepEqual(
     wslOpened.map(({ distro, folder }) => ({ distro, folder })),
     [{ distro: 'Ubuntu-26.04', folder: '/home/me/project' }]);
+  // WSL: Reopen Folder in WSL maps local drive workspace to /mnt/<drive>/...
+  const reopenInWsl = registered.findLast(([name]) => name === 'native-vscode.reopenInWsl');
+  assert(reopenInWsl, 'WSL: Reopen Folder in WSL command must be registered');
+  await reopenInWsl[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    wslOpened.slice(1).map(({ distro, folder }) => ({ distro, folder })),
+    [{ distro: 'Ubuntu-26.04', folder: '/mnt/d/workspace' }]);
+  const savedWslFolders = workspaceFolders.splice(0, workspaceFolders.length);
+  try {
+    await reopenInWsl[1]();
+    for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(wslOpened.length, 2, 'reopenInWsl must not post when no local folder is open');
+  } finally {
+    workspaceFolders.push(...savedWslFolders);
+  }
   // Open Folder in SSH: host list from ~/.ssh/config, then the chosen folder.
   const openSsh = registered.findLast(([name]) => name === 'native-vscode.openSshFolder');
   assert(openSsh, 'Open Folder in SSH command must be registered');

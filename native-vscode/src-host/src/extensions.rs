@@ -30,6 +30,7 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "Check for native-vscode Update",
         ),
         ("native-vscode.openWslFolder", "Open Folder in WSL"),
+        ("native-vscode.reopenInWsl", "WSL: Reopen Folder in WSL"),
         ("native-vscode.openSshFolder", "Open Folder in SSH"),
         (
             "native-vscode.attachContainer",
@@ -43,10 +44,7 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.rebuildContainer",
             "Dev Containers: Rebuild Container",
         ),
-        (
-            "native-vscode.reopenLocally",
-            "Dev Containers: Reopen Folder Locally",
-        ),
+        ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ("native-vscode.openHostLog", "Open native-vscode Host Log"),
         (
             "native-vscode.openLogsFolder",
@@ -747,10 +745,8 @@ mod tests {
         for (id, title) in [
             ("native-vscode.forwardSshPort", "Forward Port"),
             ("native-vscode.manageSshPorts", "Manage Forwarded Ports"),
-            (
-                "native-vscode.reopenLocally",
-                "Dev Containers: Reopen Folder Locally",
-            ),
+            ("native-vscode.reopenInWsl", "WSL: Reopen Folder in WSL"),
+            ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {
             assert!(commands
                 .iter()

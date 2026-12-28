@@ -170,6 +170,49 @@
         if (!folder) return;
         channel.postMessage(message('open-wsl', { distro, folder }));
       }));
+      const windowsPathToWsl = raw => {
+        const trimmed = String(raw || '').trim();
+        if (!trimmed) return null;
+        const normalized = trimmed.replace(/^(\\\\\?\\|\/\/\?\/)/, '');
+        if (normalized.startsWith('\\\\') || normalized.startsWith('//')) return null;
+        const stripped = /^\/[A-Za-z]:/.test(normalized) ? normalized.slice(1) : normalized;
+        if (!/^[A-Za-z]:($|[\\/])/.test(stripped)) return null;
+        const drive = stripped[0].toLowerCase();
+        const segments = [];
+        for (const seg of stripped.slice(2).split(/[\\/]/)) {
+          if (!seg || seg === '.') continue;
+          if (seg === '..') return null;
+          segments.push(seg);
+        }
+        return segments.length ? '/mnt/' + drive + '/' + segments.join('/') : '/mnt/' + drive;
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenInWsl', async () => {
+        const first = (vscode.workspace.workspaceFolders || [])[0];
+        if (!first || /^(wsl|ssh-remote|attached-container)\+/i.test(first.uri.authority || '')) {
+          void vscode.window.showInformationMessage('Open a local Windows folder first.');
+          return;
+        }
+        const wslFolder = windowsPathToWsl(first.uri.fsPath || first.uri.path);
+        if (!wslFolder) {
+          void vscode.window.showErrorMessage('WSL: Current folder is not on a local Windows drive.');
+          return;
+        }
+        const id = crypto.randomUUID();
+        const answer = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            wslLists.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          wslLists.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('wsl-list', { id }));
+        });
+        if (answer.error) { void vscode.window.showErrorMessage('WSL: ' + answer.error); return; }
+        const distro = await vscode.window.showQuickPick(answer.distros, {
+          placeHolder: 'Select a WSL distro to reopen ' + wslFolder
+        });
+        if (!distro) return;
+        channel.postMessage(message('open-wsl', { distro, folder: wslFolder }));
+      }));
       // Open Folder in SSH: the host reads ~/.ssh/config and owns ssh.exe.
       const sshLists = new Map();
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openSshFolder', async () => {

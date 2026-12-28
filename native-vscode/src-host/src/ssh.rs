@@ -8,7 +8,7 @@ use crate::{
 };
 use rand::RngCore;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -147,39 +147,244 @@ pub fn validate_ssh_host(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Host aliases declared in `%USERPROFILE%\.ssh\config`, order-preserving and
-/// deduplicated, ignoring comments and wildcard patterns.
+const MAX_SSH_INCLUDE_DEPTH: usize = 8;
+
+trait SshConfigSource {
+    fn read_to_string(&self, path: &Path) -> Option<String>;
+    fn list_dir(&self, dir: &Path) -> Vec<PathBuf>;
+    fn canonical_key(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+}
+
+struct FsSshConfigSource;
+
+impl SshConfigSource for FsSshConfigSource {
+    fn read_to_string(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn list_dir(&self, dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn canonical_key(&self, path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Host aliases declared in `%USERPROFILE%\.ssh\config` (including `Include`
+/// files), order-preserving and deduplicated, ignoring comments and wildcard
+/// patterns.
 pub fn list_config_hosts() -> Vec<String> {
     let Some(home) = std::env::var_os("USERPROFILE") else {
         return Vec::new();
     };
-    let config = Path::new(&home).join(".ssh/config");
-    let Ok(text) = std::fs::read_to_string(config) else {
-        return Vec::new();
-    };
-    parse_config_hosts(&text)
+    let home = PathBuf::from(home);
+    let ssh_dir = home.join(".ssh");
+    let config = ssh_dir.join("config");
+    collect_config_hosts(&FsSshConfigSource, &config, &ssh_dir, &home)
 }
 
-fn parse_config_hosts(text: &str) -> Vec<String> {
+fn collect_config_hosts(
+    source: &impl SshConfigSource,
+    config_path: &Path,
+    ssh_dir: &Path,
+    home_dir: &Path,
+) -> Vec<String> {
     let mut hosts = Vec::new();
+    let mut visited = HashSet::new();
+    collect_config_hosts_inner(
+        source,
+        config_path,
+        ssh_dir,
+        home_dir,
+        0,
+        &mut visited,
+        &mut hosts,
+    );
+    hosts
+}
+
+fn collect_config_hosts_inner(
+    source: &impl SshConfigSource,
+    config_path: &Path,
+    ssh_dir: &Path,
+    home_dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    hosts: &mut Vec<String>,
+) {
+    if depth > MAX_SSH_INCLUDE_DEPTH {
+        return;
+    }
+    let key = source.canonical_key(config_path);
+    if !visited.insert(key) {
+        return;
+    }
+    let Some(text) = source.read_to_string(config_path) else {
+        return;
+    };
     for line in text.lines() {
-        let line = line.split('#').next().unwrap_or(line).trim();
+        let line = strip_ssh_comment(line).trim();
         // ssh_config keywords are case-insensitive and accept whitespace or
         // `=` as the separator (`Host dev`, `host=dev`, `HOST = dev`).
         let Some((keyword, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
             continue;
         };
-        if !keyword.eq_ignore_ascii_case("host") {
+        let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+        if keyword.eq_ignore_ascii_case("host") {
+            push_host_aliases(rest, hosts);
+        } else if keyword.eq_ignore_ascii_case("include") {
+            for pattern in split_ssh_tokens(rest) {
+                for path in expand_ssh_include(source, &pattern, ssh_dir, home_dir) {
+                    collect_config_hosts_inner(
+                        source,
+                        &path,
+                        ssh_dir,
+                        home_dir,
+                        depth + 1,
+                        visited,
+                        hosts,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn push_host_aliases(rest: &str, hosts: &mut Vec<String>) {
+    for alias in rest.split_whitespace() {
+        if alias.contains(['*', '?', '!']) || validate_ssh_host(alias).is_err() {
             continue;
         }
-        let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-        for alias in rest.split_whitespace() {
-            if alias.contains(['*', '?', '!']) || validate_ssh_host(alias).is_err() {
-                continue;
+        if !hosts.iter().any(|existing| existing == alias) {
+            hosts.push(alias.to_owned());
+        }
+    }
+}
+
+fn strip_ssh_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_ssh_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
             }
-            if !hosts.iter().any(|existing| existing == alias) {
-                hosts.push(alias.to_owned());
-            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn expand_ssh_include(
+    source: &impl SshConfigSource,
+    pattern: &str,
+    ssh_dir: &Path,
+    home_dir: &Path,
+) -> Vec<PathBuf> {
+    let resolved = if let Some(rest) = pattern
+        .strip_prefix("~/")
+        .or_else(|| pattern.strip_prefix("~\\"))
+    {
+        home_dir.join(rest)
+    } else {
+        let raw = Path::new(pattern);
+        if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            // OpenSSH resolves relative Include patterns against ~/.ssh.
+            ssh_dir.join(raw)
+        }
+    };
+    let Some(file_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if !file_name.contains(['*', '?']) {
+        return vec![resolved];
+    }
+    let Some(parent) = resolved.parent() else {
+        return Vec::new();
+    };
+    source
+        .list_dir(parent)
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| glob_match(file_name, name))
+        })
+        .collect()
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(star_pi) = star {
+            pi = star_pi + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+fn parse_config_hosts(text: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in text.lines() {
+        let line = strip_ssh_comment(line).trim();
+        let Some((keyword, rest)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case("host") {
+            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+            push_host_aliases(rest, &mut hosts);
         }
     }
     hosts
@@ -2080,6 +2285,76 @@ mod tests {
         assert_eq!(
             parse_config_hosts(config),
             vec!["dev", "prod", "lower", "spaced", "upper", "eq"]
+        );
+    }
+
+    struct MemorySshConfigSource {
+        files: HashMap<PathBuf, String>,
+    }
+
+    impl SshConfigSource for MemorySshConfigSource {
+        fn read_to_string(&self, path: &Path) -> Option<String> {
+            self.files.get(path).cloned()
+        }
+
+        fn list_dir(&self, dir: &Path) -> Vec<PathBuf> {
+            let mut paths: Vec<PathBuf> = self
+                .files
+                .keys()
+                .filter(|path| path.parent() == Some(dir))
+                .cloned()
+                .collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    #[test]
+    fn collects_ssh_config_hosts_across_includes_globs_quotes_and_cycles() {
+        let home = PathBuf::from("/home/user");
+        let ssh_dir = home.join(".ssh");
+        let main_config = ssh_dir.join("config");
+        let mut files = HashMap::new();
+        files.insert(
+            main_config.clone(),
+            concat!(
+                "Include config.d/*.conf \"my#hosts/team.conf\" # inline comment\n",
+                "Host main-box\n",
+                "Include ~/.ssh/extra.conf\n",
+            )
+            .to_owned(),
+        );
+        files.insert(
+            ssh_dir.join("config.d/01-work.conf"),
+            "Host work-a work-b\nInclude config\n".to_owned(),
+        );
+        files.insert(
+            ssh_dir.join("config.d/02-lab.conf"),
+            "Host lab-1 work-a\n".to_owned(),
+        );
+        files.insert(
+            ssh_dir.join("config.d/ignored.txt"),
+            "Host should-not-match\n".to_owned(),
+        );
+        files.insert(
+            ssh_dir.join("my#hosts/team.conf"),
+            "Host team-box\n".to_owned(),
+        );
+        files.insert(
+            ssh_dir.join("extra.conf"),
+            "Host extra-box main-box\n".to_owned(),
+        );
+        let source = MemorySshConfigSource { files };
+        assert_eq!(
+            collect_config_hosts(&source, &main_config, &ssh_dir, &home),
+            vec![
+                "work-a",
+                "work-b",
+                "lab-1",
+                "team-box",
+                "main-box",
+                "extra-box"
+            ]
         );
     }
 
