@@ -165,6 +165,8 @@ pub(crate) enum AppEvent {
     ),
     /// The page asked to load `url`; `reuse` keeps the same window.
     Open(WindowId, String, bool),
+    /// A Dev Container build/start/hook stage update for the window.
+    DevContainerProgress(WindowId, String),
     /// A recent entry or CLI open named a folder that is no longer on disk.
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),

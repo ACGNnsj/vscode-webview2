@@ -226,6 +226,23 @@ impl Registration {
         )
     }
 
+    /// Reports a Dev Container lifecycle stage (building, starting, hooks) to
+    /// the Workbench status bar so long-running container operations show live
+    /// feedback.
+    pub fn notify_devcontainer_progress(&self, stage: &str) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        post(
+            &self.core,
+            &json!({
+                "kind": "native-io-devcontainer-progress",
+                "channel": self.state.channel,
+                "stage": stage
+            }),
+        )
+    }
+
     pub(super) fn allowed_source(&self) -> windows::core::Result<bool> {
         let mut source = PWSTR::null();
         // SAFETY: the live view is owned by this UI apartment.

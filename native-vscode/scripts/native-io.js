@@ -346,12 +346,45 @@
         }
         sshPortsItem.text = '$(plug) ' + list.length + (list.length === 1 ? ' port' : ' ports');
         sshPortsItem.tooltip = list
-          .map(entry => 'localhost:' + entry.localPort + ' -> ' + entry.host + ':' + entry.remotePort)
+          .map(entry => {
+            const lbl = portAttrLabel(entry.remotePort);
+            return 'localhost:' + entry.localPort + ' -> ' + entry.host + ':' + entry.remotePort + (lbl ? (' (' + lbl + ')') : '');
+          })
           .join('\n');
         sshPortsItem.show();
       };
       const promptedSshPorts = new Set();
       let detectedSshPorts = [];
+      let lastPortAttrs = {};
+      let lastPortTarget = null;
+      const savedPortsKey = target => target && target.host
+        ? ('native-vscode.savedPorts.' + (target.backend || 'ssh') + ':' + target.host)
+        : null;
+      const loadSavedPorts = target => {
+        const key = savedPortsKey(target);
+        if (!key || !context.globalState) return [];
+        const raw = context.globalState.get(key);
+        return Array.isArray(raw)
+          ? raw.filter(p => p && Number.isInteger(p.remotePort) && p.remotePort >= 1 && p.remotePort <= 65535)
+          : [];
+      };
+      const rememberSavedPort = async (target, remotePort, localPort) => {
+        const key = savedPortsKey(target);
+        if (!key || !context.globalState) return;
+        const current = loadSavedPorts(target).filter(p => p.remotePort !== remotePort);
+        current.push({ remotePort, localPort: localPort ?? null });
+        await context.globalState.update(key, current.slice(-32));
+      };
+      const forgetSavedPort = async (target, remotePort) => {
+        const key = savedPortsKey(target);
+        if (!key || !context.globalState) return;
+        const next = loadSavedPorts(target).filter(p => p.remotePort !== remotePort);
+        await context.globalState.update(key, next);
+      };
+      const portAttrLabel = port => {
+        const attr = lastPortAttrs[String(port)];
+        return attr && attr.label ? attr.label : '';
+      };
       let detectSshInFlight = false;
       let detectSshTimer;
       const pollDetectedSshPorts = async () => {
@@ -367,6 +400,8 @@
           const portAttrs = (answer.portAttributes && typeof answer.portAttributes === 'object')
             ? answer.portAttributes
             : {};
+          lastPortAttrs = portAttrs;
+          if (answer.host) lastPortTarget = { backend, host: answer.host };
           for (const port of ports) {
             if (promptedSshPorts.has(port)) continue;
             promptedSshPorts.add(port);
@@ -473,6 +508,13 @@
         if (!parsed) return;
         const answer = await requestSshForward('ssh-forward-add', parsed);
         if (answer.error) { void vscode.window.showErrorMessage('SSH port forward: ' + answer.error); return; }
+        if (answer.host) {
+          const target = lastPortTarget && lastPortTarget.host === answer.host
+            ? lastPortTarget
+            : { backend: lastPortTarget?.backend || 'ssh', host: answer.host };
+          lastPortTarget = target;
+          await rememberSavedPort(target, answer.remotePort, parsed.localPort);
+        }
         syncSshPortsStatus();
         await showForwardedActions(answer.host || 'SSH', answer.localPort, answer.remotePort);
       }));
@@ -481,41 +523,81 @@
         if (answer.error) { void vscode.window.showErrorMessage('SSH port forward: ' + answer.error); return; }
         const list = Array.isArray(answer.forwards) ? answer.forwards : [];
         refreshSshPortsStatus(list);
-        if (list.length === 0) {
-          const action = await vscode.window.showInformationMessage('No active SSH port forwards.', 'Forward Port...');
+        const target = lastPortTarget || (list[0]?.host ? { backend: 'ssh', host: list[0].host } : null);
+        const activeSet = new Set(list.map(entry => entry.remotePort));
+        const savedRestorable = loadSavedPorts(target).filter(entry => !activeSet.has(entry.remotePort));
+        if (list.length === 0 && savedRestorable.length === 0 && detectedSshPorts.length === 0) {
+          const action = await vscode.window.showInformationMessage('No active port forwards.', 'Forward Port...');
           if (action === 'Forward Port...') {
             await vscode.commands.executeCommand('native-vscode.forwardSshPort');
           }
           return;
         }
-        const activeSet = new Set(list.map(entry => entry.remotePort));
         const detectedItems = detectedSshPorts
           .filter(port => !activeSet.has(port))
-          .map(port => ({
-            label: '$(radio-tower) Forward detected port ' + port,
-            description: 'Listening on remote',
-            detectedPort: port
-          }));
+          .map(port => {
+            const lbl = portAttrLabel(port);
+            return {
+              label: '$(radio-tower) Forward detected port ' + port + (lbl ? (' (' + lbl + ')') : ''),
+              description: 'Listening on remote',
+              detectedPort: port
+            };
+          });
         const items = [
-          ...list.map(entry => ({
-            label: '$(plug) localhost:' + entry.localPort + ' -> ' + entry.host + ':' + entry.remotePort,
-            description: 'http://localhost:' + entry.localPort,
-            entry
-          })),
+          ...list.map(entry => {
+            const lbl = portAttrLabel(entry.remotePort);
+            return {
+              label: '$(plug) localhost:' + entry.localPort + ' -> ' + entry.host + ':' + entry.remotePort,
+              description: (lbl ? (lbl + ' · ') : '') + 'http://localhost:' + entry.localPort,
+              entry
+            };
+          }),
           ...detectedItems,
+          ...(savedRestorable.length > 0
+            ? [{
+                label: '$(history) Restore Saved Ports (' + savedRestorable.map(p => p.remotePort).join(', ') + ')',
+                description: 'Re-forward previously used ports',
+                restoreSaved: savedRestorable
+              }]
+            : []),
+          ...(list.length >= 2
+            ? [{ label: '$(close-all) Stop All Forwarded Ports', description: list.length + ' active', stopAll: true }]
+            : []),
           { label: '$(add) Forward a New Port...', addNew: true }
         ];
-        const chosen = await vscode.window.showQuickPick(items, { placeHolder: 'Select a forwarded SSH port' });
+        const chosen = await vscode.window.showQuickPick(items, { placeHolder: 'Select a forwarded port' });
         if (!chosen) return;
         if (chosen.addNew) {
           await vscode.commands.executeCommand('native-vscode.forwardSshPort');
           return;
         }
+        if (chosen.restoreSaved) {
+          for (const saved of chosen.restoreSaved) {
+            const added = await requestSshForward('ssh-forward-add', {
+              remotePort: saved.remotePort,
+              localPort: saved.localPort ?? null
+            });
+            if (added.error) {
+              void vscode.window.showErrorMessage('Port forward ' + saved.remotePort + ': ' + added.error);
+            }
+          }
+          syncSshPortsStatus();
+          return;
+        }
+        if (chosen.stopAll) {
+          for (const entry of list) {
+            await requestSshForward('ssh-forward-stop', { remotePort: entry.remotePort });
+          }
+          syncSshPortsStatus();
+          void vscode.window.showInformationMessage('Stopped all forwarded ports.');
+          return;
+        }
         if (chosen.detectedPort) {
           const added = await requestSshForward('ssh-forward-add', { remotePort: chosen.detectedPort, localPort: null });
-          if (added.error) { void vscode.window.showErrorMessage('SSH port forward: ' + added.error); return; }
+          if (added.error) { void vscode.window.showErrorMessage('Port forward: ' + added.error); return; }
+          if (target) await rememberSavedPort(target, chosen.detectedPort, null);
           syncSshPortsStatus();
-          await showForwardedActions(added.host || 'SSH', added.localPort, added.remotePort);
+          await showForwardedActions(added.host || 'Remote', added.localPort, added.remotePort);
           return;
         }
         const url = 'http://localhost:' + chosen.entry.localPort;
@@ -536,7 +618,8 @@
           const stopped = await requestSshForward('ssh-forward-stop', { remotePort: chosen.entry.remotePort });
           if (stopped.error) { void vscode.window.showErrorMessage('SSH port forward: ' + stopped.error); return; }
           if (stopped.stopped) {
-            void vscode.window.showInformationMessage('Stopped forwarding SSH port ' + chosen.entry.remotePort);
+            if (target) await forgetSavedPort(target, chosen.entry.remotePort);
+            void vscode.window.showInformationMessage('Stopped forwarding port ' + chosen.entry.remotePort);
           } else {
             void vscode.window.showInformationMessage('SSH port ' + chosen.entry.remotePort + ' was not actively forwarded.');
           }
@@ -579,6 +662,10 @@
         }
         if (matches(data, 'update')) { showUpdate(data); return; }
         if (matches(data, 'update-progress')) { showUpdateProgress(data); return; }
+        if (matches(data, 'devcontainer-progress') && typeof data.stage === 'string') {
+          vscode.window.setStatusBarMessage?.('$(sync~spin) Dev Container: ' + data.stage, 30000);
+          return;
+        }
         if (!matches(data, 'drop')) return;
         if (data.error) { void vscode.window.showWarningMessage(data.error); return; }
         const resources = Array.isArray(data.resources) ? data.resources : [];
@@ -635,7 +722,7 @@
     addEventListener('message', event => {
       if (event.source !== parent || event.origin !== origin ||
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
-            matches(event.data, 'update') || matches(event.data, 'update-progress') ||
+            matches(event.data, 'update') || matches(event.data, 'update-progress') || matches(event.data, 'devcontainer-progress') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
             matches(event.data, 'ssh-list-result') ||
             matches(event.data, 'container-list-result') ||
@@ -756,6 +843,12 @@
     }
     if (matches(data, 'native-io-update-progress')) {
       const progress = message('update-progress', { state: data.state, version: data.version, file: data.file, message: data.message, canApply: Boolean(data.canApply) });
+      if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
+      if (dropRelay) dropRelay.source.postMessage(progress, dropRelay.target);
+      else pendingDrops.push(progress);
+    }
+    if (matches(data, 'native-io-devcontainer-progress')) {
+      const progress = message('devcontainer-progress', { stage: String(data.stage || '') });
       if (dropRelay && !frames().some(frame => frame.source === dropRelay.source && frame.target === dropRelay.target)) dropRelay = undefined;
       if (dropRelay) dropRelay.source.postMessage(progress, dropRelay.target);
       else pendingDrops.push(progress);
