@@ -703,7 +703,7 @@ async fn start_container_server(
          nohup \"{dir}/bin/code-server\" --host 127.0.0.1 --port 0 --connection-token-file \"$tok\" \
            --accept-server-license-terms --telemetry-level off > \"$logf\" 2>&1 < /dev/null & \
          pid=$!; echo \"$pid\" > \"$pidf\"; \
-         cleanup() { kill \"$pid\" 2>/dev/null || true; rm -f \"$pidf\" \"$tok\" \"$logf\"; }; \
+         cleanup() {{ kill \"$pid\" 2>/dev/null || true; rm -f \"$pidf\" \"$tok\" \"$logf\"; }}; \
          i=0; while [ $i -lt 300 ]; do \
            if grep -q '{LISTEN_PREFIX}' \"$logf\" 2>/dev/null; then \
              grep -m1 '{LISTEN_PREFIX}' \"$logf\"; exit 0; \
