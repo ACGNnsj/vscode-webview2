@@ -5,14 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.5] - 2026-12-28
 
 ### Added
+
+- Added an SSH port forwarding status bar indicator (`$(plug) N port(s)`) linking directly to `Manage Forwarded SSH Ports`.
 
 - Added Attach to Running Docker Container support (`--remote attached-container+<name|hex>`, `vscode://vscode-remote/attached-container+...`, and Command Palette `Attach to Running Container`): `DockerManager` probes/installs the commit-pinned Linux `vscode-reh` server inside running Linux containers via `docker exec`, bridges local loopback TCP into the container using the bundled Node runtime (no `-p` port publishing required), and integrates with recent workspaces, taskbar Jump List, and session restoration.
 - Added interactive SSH authentication and host-key verification via `SSH_ASKPASS`: user-initiated SSH connections and port forwards invoke `native-vscode.exe` in askpass mode (`NATIVE_VSCODE_SSH_ASKPASS_MODE=1`) to show native Windows dialogs for first-time `known_hosts` confirmation and masked password/passphrase/2FA prompts, while background polling stays in `BatchMode=yes` (and `VSCODE_SSH_BATCH_MODE=1` forces batch mode globally).
 - Added SSH listening port auto-detection: active SSH windows periodically inspect remote `/proc/net/tcp` and `/proc/net/tcp6` (via `/ssh/detected-ports`), filter out the internal code-server port and already-forwarded ports, toast newly listening ports with **Forward & Open** / **Forward**, and list them in `Manage Forwarded SSH Ports`.
 - Added CLI & workspace flags: `--add` / `-a` (append local folders into an untitled multi-root `.code-workspace`), `--disable-extensions`, `--user-data-dir <dir>`, `--extensions-dir <dir>`, and `-` (read stdin up to 16 MiB into a new editor).
+
+### Fixed
+
+- Kept background SSH supervisor reconnects (`try_reconnect_tunnel` and Level-2 recovery) strictly non-interactive (`BatchMode=yes`) while preserving `SSH_ASKPASS` prompts for user-initiated connections, and cleaned up remote PID/token files on failed startup attempts.
 
 ## [0.4.4] - 2026-12-27
 
