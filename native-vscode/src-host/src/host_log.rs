@@ -179,8 +179,8 @@ pub fn sanitize(input: &str) -> String {
         while let Some(pos) = out[cursor..].find(key) {
             let mut val_start = cursor + pos + key.len();
             if key.ends_with(':') {
-                val_start += out[val_start..].len()
-                    - out[val_start..].trim_start_matches([' ', '\t']).len();
+                val_start +=
+                    out[val_start..].len() - out[val_start..].trim_start_matches([' ', '\t']).len();
             }
             let rest = &out[val_start..];
             // Quoted values start with a quote: redact through the matching
