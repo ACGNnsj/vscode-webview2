@@ -494,6 +494,7 @@ pub struct DockerManager {
     container_users: Mutex<HashMap<String, String>>,
     container_envs: Mutex<HashMap<String, BTreeMap<String, String>>>,
     ports_attributes: Mutex<HashMap<String, BTreeMap<u16, PortAttributes>>>,
+    other_ports_attributes: Mutex<HashMap<String, PortAttributes>>,
     start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -528,6 +529,7 @@ impl DockerManager {
             container_users: Mutex::new(HashMap::new()),
             container_envs: Mutex::new(HashMap::new()),
             ports_attributes: Mutex::new(HashMap::new()),
+            other_ports_attributes: Mutex::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -605,6 +607,30 @@ impl DockerManager {
             .get(container)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Associates a Dev Container's `otherPortsAttributes` default policy with `container`.
+    pub fn set_other_ports_attributes(&self, container: &str, attr: Option<&PortAttributes>) {
+        let mut map = self
+            .other_ports_attributes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match attr {
+            Some(a) => {
+                map.insert(container.to_owned(), a.clone());
+            }
+            None => {
+                map.remove(container);
+            }
+        }
+    }
+
+    pub fn other_ports_attributes(&self, container: &str) -> Option<PortAttributes> {
+        self.other_ports_attributes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(container)
+            .cloned()
     }
 
     pub fn token_for(&self, container: &str) -> String {

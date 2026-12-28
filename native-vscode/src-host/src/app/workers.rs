@@ -194,6 +194,10 @@ impl App {
                 docker.set_container_user(&ready.container, ready.remote_user.as_deref());
                 docker.set_container_env(&ready.container, &ready.remote_env);
                 docker.set_ports_attributes(&ready.container, &ready.ports_attributes);
+                docker.set_other_ports_attributes(
+                    &ready.container,
+                    ready.other_ports_attributes.as_ref(),
+                );
                 let url = container_workbench_url(
                     &backend_url,
                     &remote,

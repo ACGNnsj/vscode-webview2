@@ -1281,7 +1281,22 @@ async fn handle_docker_detected_ports(
     };
     match docker.detect_listening_ports(&container).await {
         Ok(ports) => {
-            let attrs = docker.ports_attributes(&container);
+            let mut attrs = docker.ports_attributes(&container);
+            if let Some(default_attr) = docker.other_ports_attributes(&container) {
+                for &port in &ports {
+                    attrs
+                        .entry(port)
+                        .and_modify(|existing| {
+                            if existing.label.is_none() {
+                                existing.label = default_attr.label.clone();
+                            }
+                            if existing.on_auto_forward.is_none() {
+                                existing.on_auto_forward = default_attr.on_auto_forward.clone();
+                            }
+                        })
+                        .or_insert_with(|| default_attr.clone());
+                }
+            }
             let mut payload = serde_json::json!({
                 "backend": "docker",
                 "host": container,
