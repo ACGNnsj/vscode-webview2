@@ -1504,7 +1504,7 @@ async fn reopen_compose_container(
             container_name.clone(),
             "sh".to_owned(),
             "-c".to_owned(),
-            "printf '%s' "$1" > /tmp/.nvsc-devcontainer-id".to_owned(),
+            "printf '%s' \"$1\" > /tmp/.nvsc-devcontainer-id".to_owned(),
             "--".to_owned(),
             config_id.to_owned(),
         ];
