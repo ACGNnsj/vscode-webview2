@@ -444,12 +444,27 @@ async fn proxy(
             }
         }
     }
-    if let Some(ssh) = ssh.filter(|_| public_host == authority) {
-        if req.uri().path() == "/ssh/forwards" {
-            return Ok(handle_ssh_forwards(req, ssh).await);
+    if public_host == authority {
+        if let Some(ssh) = ssh {
+            if req.uri().path() == "/ssh/forwards" {
+                return Ok(handle_ssh_forwards(req, ssh).await);
+            }
+            if req.uri().path() == "/ssh/detected-ports" {
+                return Ok(handle_ssh_detected_ports(req, ssh).await);
+            }
         }
-        if req.uri().path() == "/ssh/detected-ports" {
-            return Ok(handle_ssh_detected_ports(req, ssh).await);
+        if let Some(docker) = docker {
+            if req.uri().path() == "/docker/forwards" {
+                return Ok(handle_docker_forwards(req, docker).await);
+            }
+            if req.uri().path() == "/docker/detected-ports" {
+                return Ok(handle_docker_detected_ports(req, docker).await);
+            }
+        }
+        if let Some(wsl) = wsl {
+            if req.uri().path() == "/wsl/detected-ports" {
+                return Ok(handle_wsl_detected_ports(req, wsl).await);
+            }
         }
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
@@ -1155,6 +1170,217 @@ async fn handle_ssh_detected_ports(
         Ok(ports) => json_reply(
             StatusCode::OK,
             serde_json::json!({ "host": host, "ports": ports }),
+        ),
+        Err(error) => json_reply(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": error }),
+        ),
+    }
+}
+
+async fn parse_forward_payload(
+    body: Incoming,
+) -> Result<(String, u16, Option<u16>), Response<Body>> {
+    let Ok(collected) = Limited::new(body, 16 * 1024).collect().await else {
+        return Err(json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Invalid forward payload" }),
+        ));
+    };
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
+        return Err(json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Invalid forward JSON" }),
+        ));
+    };
+    let Some(target) = payload["host"].as_str().filter(|h| !h.is_empty()) else {
+        return Err(json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Missing forward target" }),
+        ));
+    };
+    let Some(remote_port) = payload["remotePort"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
+        return Err(json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Invalid remote port (1-65535)" }),
+        ));
+    };
+    let local_port = match payload.get("localPort") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|p| u16::try_from(p).ok()) {
+            Some(port) if port > 0 => Some(port),
+            _ => {
+                return Err(json_reply(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "Invalid local port (1-65535)" }),
+                ));
+            }
+        },
+    };
+    Ok((target.to_owned(), remote_port, local_port))
+}
+
+async fn handle_docker_forwards(
+    req: Request<Incoming>,
+    docker: &crate::docker::DockerManager,
+) -> Response<Body> {
+    let supplied = req
+        .headers()
+        .get("x-native-container-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(supplied.as_bytes(), docker.key().as_bytes()) {
+        return json_reply(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "Docker port forward request refused" }),
+        );
+    }
+    let method = req.method().clone();
+    if method == Method::GET {
+        let container = req
+            .uri()
+            .query()
+            .and_then(|q| crate::docker::query_param(q, "container"));
+        let forwards = docker.list_forwards(container.as_deref());
+        return json_reply(
+            StatusCode::OK,
+            serde_json::json!({ "backend": "docker", "forwards": forwards }),
+        );
+    }
+    if method != Method::POST && method != Method::DELETE {
+        return json_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "Method not allowed" }),
+        );
+    }
+    let (_parts, body) = req.into_parts();
+    let (container, remote_port, local_port) = match parse_forward_payload(body).await {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    if let Err(error) = crate::docker::validate_container(&container) {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": error }),
+        );
+    }
+    if method == Method::DELETE {
+        return match docker.stop_forward(&container, remote_port) {
+            Ok(stopped) => json_reply(StatusCode::OK, serde_json::json!({ "stopped": stopped })),
+            Err(error) => json_reply(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": error }),
+            ),
+        };
+    }
+    match docker
+        .forward_port(&container, remote_port, local_port)
+        .await
+    {
+        Ok(forwarded) => json_reply(StatusCode::OK, serde_json::json!(forwarded)),
+        Err(error) => json_reply(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": error }),
+        ),
+    }
+}
+
+async fn handle_docker_detected_ports(
+    req: Request<Incoming>,
+    docker: &crate::docker::DockerManager,
+) -> Response<Body> {
+    let provided = req
+        .headers()
+        .get("x-native-container-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(provided.as_bytes(), docker.key().as_bytes()) {
+        return json_reply(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "Invalid Docker container key" }),
+        );
+    }
+    if *req.method() != Method::GET {
+        return json_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "Method not allowed" }),
+        );
+    }
+    let Some(container) = req
+        .uri()
+        .query()
+        .and_then(|q| crate::docker::query_param(q, "container"))
+        .filter(|c| !c.is_empty())
+    else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Missing Docker container" }),
+        );
+    };
+    if let Err(error) = crate::docker::validate_container(&container) {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": error }),
+        );
+    }
+    match docker.detect_listening_ports(&container).await {
+        Ok(ports) => json_reply(
+            StatusCode::OK,
+            serde_json::json!({ "backend": "docker", "host": container, "ports": ports }),
+        ),
+        Err(error) => json_reply(
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({ "error": error }),
+        ),
+    }
+}
+
+async fn handle_wsl_detected_ports(
+    req: Request<Incoming>,
+    wsl: &crate::wsl::WslManager,
+) -> Response<Body> {
+    let provided = req
+        .headers()
+        .get("x-native-wsl-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(provided.as_bytes(), wsl.key().as_bytes()) {
+        return json_reply(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "Invalid WSL key" }),
+        );
+    }
+    if *req.method() != Method::GET {
+        return json_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "Method not allowed" }),
+        );
+    }
+    let Some(distro) = req
+        .uri()
+        .query()
+        .and_then(|q| crate::ssh::query_param(q, "distro"))
+        .filter(|d| !d.is_empty())
+    else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "Missing WSL distro" }),
+        );
+    };
+    if let Err(error) = crate::wsl::validate_distro(&distro) {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": error }),
+        );
+    }
+    match wsl.detect_listening_ports(&distro).await {
+        Ok(ports) => json_reply(
+            StatusCode::OK,
+            serde_json::json!({ "backend": "wsl", "host": distro, "ports": ports }),
         ),
         Err(error) => json_reply(
             StatusCode::BAD_GATEWAY,
