@@ -748,13 +748,17 @@ mod tests {
         let mut manifest = json!({});
         native_reveal_contribution(&mut manifest);
         let commands = manifest["contributes"]["commands"].as_array().unwrap();
-        assert!(commands.iter().any(|command| {
-            command["command"] == "native-vscode.forwardSshPort"
-                && command["title"] == "Forward SSH Port"
-        }));
-        assert!(commands.iter().any(|command| {
-            command["command"] == "native-vscode.manageSshPorts"
-                && command["title"] == "Manage Forwarded SSH Ports"
-        }));
+        for (id, title) in [
+            ("native-vscode.forwardSshPort", "Forward Port"),
+            ("native-vscode.manageSshPorts", "Manage Forwarded Ports"),
+            (
+                "native-vscode.reopenLocally",
+                "Dev Containers: Reopen Folder Locally",
+            ),
+        ] {
+            assert!(commands.iter().any(|command| {
+                command["command"] == id && command["title"] == title
+            }));
+        }
     }
 }
