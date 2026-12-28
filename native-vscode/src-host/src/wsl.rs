@@ -198,6 +198,84 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Converts a local Windows drive path (e.g. `D:\work\repo`, `D:/work/repo`,
+/// `/d:/work/repo`, or `\\?\D:\work\repo`) to its default WSL `/mnt/<drive>`
+/// path. Returns `None` for UNC paths, relative paths, or invalid drive paths.
+pub fn windows_path_to_wsl(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    // Reject UNC paths (`\\server\share` or `//server/share`).
+    if normalized.starts_with(r"\\") || normalized.starts_with("//") {
+        return None;
+    }
+    let without_leading_slash =
+        if normalized.starts_with('/') && normalized.as_bytes().get(2) == Some(&b':') {
+            &normalized[1..]
+        } else {
+            normalized
+        };
+    let bytes = without_leading_slash.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = &without_leading_slash[2..];
+    if !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('/') {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in rest.split(['\\', '/']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        Some(format!("/mnt/{drive}"))
+    } else {
+        Some(format!("/mnt/{drive}/{}", segments.join("/")))
+    }
+}
+
+/// Converts a WSL `/mnt/<drive>/...` path back to a local Windows drive path
+/// (e.g. `/mnt/d/work/repo` -> `D:\work\repo`, `/mnt/d` -> `D:\`). Returns
+/// `None` for Linux-only paths outside `/mnt/<drive>` or paths containing `..`.
+pub fn wsl_mnt_path_to_windows(path: &str) -> Option<String> {
+    let rest = path.trim().strip_prefix("/mnt/")?;
+    let mut parts = rest.split('/');
+    let drive_part = parts.next()?;
+    let mut drive_chars = drive_part.chars();
+    let drive = drive_chars.next()?;
+    if !drive.is_ascii_alphabetic() || drive_chars.next().is_some() {
+        return None;
+    }
+    let drive_upper = drive.to_ascii_uppercase();
+    let mut segments = Vec::new();
+    for segment in parts {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        Some(format!(r"{drive_upper}:\"))
+    } else {
+        Some(format!(r"{drive_upper}:\{}", segments.join(r"\")))
+    }
+}
+
 /// The `wsl=` target of a full Workbench URL.
 pub fn wsl_target(url: &str) -> Option<(String, Option<String>)> {
     let query = url.split_once('?')?.1.split('#').next()?;
@@ -846,5 +924,35 @@ mod tests {
                 );
                 assert_eq!(manager.distro_for_authority("localhost:5291"), None);
             });
+    }
+
+    #[test]
+    fn converts_windows_and_wsl_mnt_paths_both_ways() {
+        assert_eq!(
+            windows_path_to_wsl(r"D:\work\my-repo"),
+            Some("/mnt/d/work/my-repo".into())
+        );
+        assert_eq!(
+            windows_path_to_wsl("/c:/Users/Me/Proj/"),
+            Some("/mnt/c/Users/Me/Proj".into())
+        );
+        assert_eq!(
+            windows_path_to_wsl(r"\\?\E:\data"),
+            Some("/mnt/e/data".into())
+        );
+        assert_eq!(windows_path_to_wsl(r"C:\"), Some("/mnt/c".into()));
+        assert_eq!(windows_path_to_wsl(r"\\server\share\proj"), None);
+        assert_eq!(windows_path_to_wsl(r"C:\work\..\secret"), None);
+        assert_eq!(windows_path_to_wsl("relative/path"), None);
+
+        assert_eq!(
+            wsl_mnt_path_to_windows("/mnt/d/work/my-repo"),
+            Some(r"D:\work\my-repo".into())
+        );
+        assert_eq!(wsl_mnt_path_to_windows("/mnt/c/"), Some(r"C:\".into()));
+        assert_eq!(wsl_mnt_path_to_windows("/mnt/c"), Some(r"C:\".into()));
+        assert_eq!(wsl_mnt_path_to_windows("/home/me/proj"), None);
+        assert_eq!(wsl_mnt_path_to_windows("/mnt/wsl/docker"), None);
+        assert_eq!(wsl_mnt_path_to_windows("/mnt/c/../etc"), None);
     }
 }

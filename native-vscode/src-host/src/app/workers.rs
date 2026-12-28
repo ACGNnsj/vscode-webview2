@@ -227,48 +227,75 @@ impl App {
             return;
         }
         if options["reopenLocally"].as_bool() == Some(true) {
-            self.reopen_container_locally(id);
+            self.reopen_locally(id);
             return;
         }
         self.open_folder(id, &request, &options);
     }
-    fn reopen_container_locally(&self, id: WindowId) {
-        let container = self
-            .pages
-            .get(&id)
-            .and_then(|page| match page.remote.as_ref() {
-                Some(cli::RemoteTarget::Container { container }) => Some(container.clone()),
-                _ => None,
-            });
-        let Some(container) = container else {
-            App::show_message(
-                "Reopen Folder Locally",
-                "Current window is not connected to a Dev Container.",
-            );
-            return;
-        };
-        let backend_url = self.backend.url.clone();
-        let events = self.events.clone();
-        drop(self.backend.runtime.spawn(async move {
-            let folder =
-                match native_vscode_host::devcontainer::local_workspace_for_container(&container)
-                    .await
-                {
-                    Ok(folder) => folder,
-                    Err(error) => {
-                        native_vscode_host::host_log!("WARN", "reopen locally: {error}");
-                        App::show_message("Reopen Folder Locally", &error);
-                        return;
+    fn reopen_locally(&self, id: WindowId) {
+        let remote = self.pages.get(&id).and_then(|page| page.remote.clone());
+        match remote {
+            Some(cli::RemoteTarget::Container { container }) => {
+                let backend_url = self.backend.url.clone();
+                let events = self.events.clone();
+                drop(self.backend.runtime.spawn(async move {
+                    let folder =
+                        match native_vscode_host::devcontainer::local_workspace_for_container(
+                            &container,
+                        )
+                        .await
+                            {
+                            Ok(folder) => folder,
+                            Err(error) => {
+                                native_vscode_host::host_log!("WARN", "reopen locally: {error}");
+                                App::show_message("Reopen Folder Locally", &error);
+                                return;
+                            }
+                        };
+                    let authority = backend_url
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/');
+                    let url = cli::folder_url(&backend_url, authority, &folder);
+                    if let Err(error) = events.send_event(AppEvent::Open(id, url, true)) {
+                        native_vscode_host::host_log!("WARN", "queue local window: {error}");
                     }
-                };
-            let authority = backend_url
-                .trim_start_matches("http://")
-                .trim_end_matches('/');
-            let url = cli::folder_url(&backend_url, authority, &folder);
-            if let Err(error) = events.send_event(AppEvent::Open(id, url, true)) {
-                native_vscode_host::host_log!("WARN", "queue local window: {error}");
+                }));
             }
-        }));
+            Some(cli::RemoteTarget::Wsl { .. }) => {
+                let current_url = self
+                    .pages
+                    .get(&id)
+                    .and_then(|page| page.current_url.lock().ok().map(|u| u.clone()))
+                    .unwrap_or_default();
+                let local_folder = native_vscode_host::wsl::wsl_target(&current_url)
+                    .and_then(|(_, folder)| folder)
+                    .and_then(|linux_path| {
+                        native_vscode_host::wsl::wsl_mnt_path_to_windows(&linux_path)
+                    });
+                let Some(folder) = local_folder else {
+                    App::show_message(
+                        "Reopen Folder Locally",
+                        "Current WSL folder is not under /mnt/<drive> and cannot be reopened locally.",
+                    );
+                    return;
+                };
+                let authority = self
+                    .backend
+                    .url
+                    .trim_start_matches("http://")
+                    .trim_end_matches('/');
+                let url = cli::folder_url(&self.backend.url, authority, &folder);
+                if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
+                    native_vscode_host::host_log!("WARN", "queue local window: {error}");
+                }
+            }
+            _ => {
+                App::show_message(
+                    "Reopen Folder Locally",
+                    "Current window is not connected to a Dev Container or WSL.",
+                );
+            }
+        }
     }
     pub(crate) fn on_secret(&mut self, id: WindowId, request: String, data: serde_json::Value) {
         let root = native_vscode_host::data_root::state_of(&self.backend.data_root);
