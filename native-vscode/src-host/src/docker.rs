@@ -129,11 +129,58 @@ pub fn query_param(query: &str, name: &str) -> Option<String> {
     crate::ssh::query_param(query, name)
 }
 
+fn strict_query_param(query: &str, name: &str) -> Result<Option<String>, MalformedContainerQuery> {
+    let mut found = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some(parts) => parts,
+            None => {
+                if pair == name {
+                    return Err(MalformedContainerQuery);
+                }
+                continue;
+            }
+        };
+        if key != name {
+            continue;
+        }
+        let decoded = percent_decode_strict(value).ok_or(MalformedContainerQuery)?;
+        found = Some(decoded);
+    }
+    Ok(found)
+}
+
+fn percent_decode_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub fn container_query_full(query: &str) -> Result<Option<DockerQuery>, MalformedContainerQuery> {
-    let Some(container) = query_param(query, "container") else {
-        if query_param(query, "containerFolder").is_some()
-            || query_param(query, "containerWorkspace").is_some()
-        {
+    let container = strict_query_param(query, "container")?;
+    let _ = strict_query_param(query, "containerKey")?;
+    let folder = strict_query_param(query, "containerFolder")?;
+    let workspace = strict_query_param(query, "containerWorkspace")?;
+    let Some(container) = container else {
+        if folder.is_some() || workspace.is_some() {
             return Err(MalformedContainerQuery);
         }
         return Ok(None);
@@ -141,8 +188,6 @@ pub fn container_query_full(query: &str) -> Result<Option<DockerQuery>, Malforme
     if container.is_empty() || validate_container(&container).is_err() {
         return Err(MalformedContainerQuery);
     }
-    let folder = query_param(query, "containerFolder");
-    let workspace = query_param(query, "containerWorkspace");
     Ok(Some(DockerQuery {
         container,
         folder,
@@ -976,11 +1021,10 @@ mod tests {
     #[test]
     fn container_query_full_rejects_malformed_and_stray_keys() {
         assert!(container_query_full("folder=%2Ftmp").unwrap().is_none());
-        let ok = container_query_full(
-            "container=dev-box&containerKey=k&containerFolder=%2Fwork%2Fapp",
-        )
-        .unwrap()
-        .unwrap();
+        let ok =
+            container_query_full("container=dev-box&containerKey=k&containerFolder=%2Fwork%2Fapp")
+                .unwrap()
+                .unwrap();
         assert_eq!(ok.container, "dev-box");
         assert_eq!(ok.folder.as_deref(), Some("/work/app"));
         assert!(ok.workspace.is_none());

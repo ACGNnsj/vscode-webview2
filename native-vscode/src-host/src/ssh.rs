@@ -2323,6 +2323,14 @@ mod tests {
         fast_guard.finish().await;
         assert!(fast_guard.0.is_none());
 
+        let hung = tokio::spawn(std::future::pending::<()>());
+        let hung_check = hung.abort_handle();
+        let mut hung_guard = AbortOnDrop(Some(hung));
+        hung_guard.finish().await;
+        tokio::task::yield_now().await;
+        assert!(hung_guard.0.is_none());
+        assert!(hung_check.is_finished());
+
         let disarmed_task = tokio::spawn(std::future::pending::<()>());
         let disarmed_check = disarmed_task.abort_handle();
         let handle = AbortOnDrop(Some(disarmed_task)).disarm();
