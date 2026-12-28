@@ -178,6 +178,8 @@ impl App {
                     }
                 };
                 docker.set_container_user(&ready.container, ready.remote_user.as_deref());
+                docker.set_container_env(&ready.container, &ready.remote_env);
+                docker.set_ports_attributes(&ready.container, &ready.ports_attributes);
                 let url = container_workbench_url(
                     &backend_url,
                     &remote,
@@ -193,9 +195,20 @@ impl App {
                 } else {
                     ready.extensions
                 };
-                if !ready.forward_ports.is_empty() || !extensions.is_empty() {
+                let settings = ready.settings;
+                let ports: Vec<u16> = ready
+                    .forward_ports
+                    .into_iter()
+                    .filter(|port| {
+                        ready
+                            .ports_attributes
+                            .get(port)
+                            .and_then(|attr| attr.on_auto_forward.as_deref())
+                            != Some("ignore")
+                    })
+                    .collect();
+                if !ports.is_empty() || !extensions.is_empty() || !settings.is_empty() {
                     let container = ready.container.clone();
-                    let ports = ready.forward_ports;
                     let remote_user = ready.remote_user;
                     drop(runtime.spawn(async move {
                         if let Err(error) = docker.ensure_session(&container).await {
@@ -204,6 +217,14 @@ impl App {
                                 "devcontainer post-attach setup ({container}): {error}"
                             );
                             return;
+                        }
+                        if !settings.is_empty() {
+                            native_vscode_host::devcontainer::apply_machine_settings(
+                                &container,
+                                remote_user.as_deref(),
+                                &settings,
+                            )
+                            .await;
                         }
                         for port in ports {
                             if let Err(error) = docker.forward_port(&container, port, None).await {

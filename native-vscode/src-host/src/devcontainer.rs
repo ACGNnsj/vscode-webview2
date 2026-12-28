@@ -4,6 +4,7 @@
 //! hands the running container off to the existing `attached-container+<name>` flow.
 
 use crate::remote_proxy;
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,6 +31,15 @@ pub enum PostCreateCommand {
     Args(Vec<String>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortAttributes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_auto_forward: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevContainerConfig {
     pub name: Option<String>,
@@ -45,13 +55,16 @@ pub struct DevContainerConfig {
     pub workspace_mount: Option<String>,
     pub mounts: Vec<String>,
     pub forward_ports: Vec<u16>,
+    pub ports_attributes: BTreeMap<u16, PortAttributes>,
     pub container_user: Option<String>,
     pub remote_user: Option<String>,
     pub container_env: BTreeMap<String, String>,
+    pub remote_env: BTreeMap<String, String>,
     pub post_create_command: Option<PostCreateCommand>,
     pub post_start_command: Option<PostCreateCommand>,
     pub post_attach_command: Option<PostCreateCommand>,
     pub extensions: Vec<String>,
+    pub settings: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +72,11 @@ pub struct DevContainerReady {
     pub container: String,
     pub workspace_folder: String,
     pub forward_ports: Vec<u16>,
+    pub ports_attributes: BTreeMap<u16, PortAttributes>,
     pub remote_user: Option<String>,
+    pub remote_env: BTreeMap<String, String>,
     pub extensions: Vec<String>,
+    pub settings: serde_json::Map<String, Value>,
     pub reused: bool,
 }
 
@@ -488,6 +504,56 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         }
     }
 
+    let mut remote_env = BTreeMap::new();
+    if let Some(env_obj) = obj.get("remoteEnv").and_then(Value::as_object) {
+        for (k, v) in env_obj {
+            validate_env_key(k)?;
+            if let Some(s) = v.as_str() {
+                let expanded = expand_container_env_refs(
+                    &expand_vars(s, workspace_basename, &workspace_folder),
+                    &container_env,
+                );
+                remote_env.insert(k.clone(), expanded);
+            }
+        }
+    }
+
+    let mut ports_attributes = BTreeMap::new();
+    if let Some(attrs_obj) = obj.get("portsAttributes").and_then(Value::as_object) {
+        for (key, value) in attrs_obj {
+            let Ok(port) = key.trim().parse::<u16>() else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            let Some(attr_obj) = value.as_object() else {
+                continue;
+            };
+            let label = attr_obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let on_auto_forward = attr_obj
+                .get("onAutoForward")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|mode| matches!(*mode, "notify" | "openBrowser" | "silent" | "ignore"))
+                .map(ToOwned::to_owned);
+            if label.is_some() || on_auto_forward.is_some() {
+                ports_attributes.insert(
+                    port,
+                    PortAttributes {
+                        label,
+                        on_auto_forward,
+                    },
+                );
+            }
+        }
+    }
+
     let post_create_command = parse_lifecycle_command(obj.get("postCreateCommand"));
     let post_start_command = parse_lifecycle_command(obj.get("postStartCommand"));
     let post_attach_command = parse_lifecycle_command(obj.get("postAttachCommand"));
@@ -509,6 +575,15 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         }
     }
 
+    let settings = obj
+        .get("customizations")
+        .and_then(|c| c.get("vscode"))
+        .and_then(|v| v.get("settings"))
+        .or_else(|| obj.get("settings"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
     Ok(DevContainerConfig {
         name,
         image,
@@ -523,14 +598,37 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         workspace_mount,
         mounts,
         forward_ports,
+        ports_attributes,
         container_user,
         remote_user,
         container_env,
+        remote_env,
         post_create_command,
         post_start_command,
         post_attach_command,
         extensions,
+        settings,
     })
+}
+
+fn expand_container_env_refs(input: &str, container_env: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${containerEnv:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "${containerEnv:".len()..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = &after[..end];
+        if let Some(value) = container_env.get(key) {
+            out.push_str(value);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Computes a deterministic 16-hex-char identifier from the workspace path,
@@ -1180,8 +1278,11 @@ pub async fn reopen_in_container_with_options(
                     container: existing_name,
                     workspace_folder: config.workspace_folder,
                     forward_ports: config.forward_ports,
+                    ports_attributes: config.ports_attributes,
                     remote_user: exec_user,
+                    remote_env: config.remote_env,
                     extensions: config.extensions,
+                    settings: config.settings,
                     reused: true,
                 });
             }
@@ -1297,8 +1398,11 @@ pub async fn reopen_in_container_with_options(
         container: container_name,
         workspace_folder: config.workspace_folder,
         forward_ports: config.forward_ports,
+        ports_attributes: config.ports_attributes,
         remote_user: exec_user,
+        remote_env: config.remote_env,
         extensions: config.extensions,
+        settings: config.settings,
         reused: false,
     })
 }
@@ -1541,8 +1645,11 @@ async fn reopen_compose_container(
         container: container_name,
         workspace_folder: config.workspace_folder.clone(),
         forward_ports: config.forward_ports.clone(),
+        ports_attributes: config.ports_attributes.clone(),
         remote_user: exec_user,
+        remote_env: config.remote_env.clone(),
         extensions: config.extensions.clone(),
+        settings: config.settings.clone(),
         reused,
     })
 }
@@ -1664,6 +1771,75 @@ pub async fn install_extensions(container: &str, remote_user: Option<&str>, exte
         .await
         {
             crate::host_log!("WARN", "devcontainer extension install: {error}");
+        }
+    }
+}
+
+/// Non-destructively merges `customizations.vscode.settings` into the
+/// container's `$HOME/.vscode-server/data/Machine/settings.json` using the
+/// bundled Node runtime installed by `DockerManager::ensure_session`.
+pub async fn apply_machine_settings(
+    container: &str,
+    remote_user: Option<&str>,
+    settings: &serde_json::Map<String, Value>,
+) {
+    if settings.is_empty() || crate::docker::validate_container(container).is_err() {
+        return;
+    }
+    let Ok(payload) = serde_json::to_vec(&Value::Object(settings.clone())) else {
+        return;
+    };
+    let script = concat!(
+        "node=$(ls -1 \"$HOME/.vscode-server-native/\"*/node 2>/dev/null | head -n 1); ",
+        "[ -n \"$node\" ] || exit 0; ",
+        "\"$node\" -e 'const fs=require(\"fs\"),p=require(\"path\");",
+        "const dir=p.join(process.env.HOME||\"/root\",\".vscode-server\",\"data\",\"Machine\");",
+        "const file=p.join(dir,\"settings.json\");",
+        "const incoming=JSON.parse(fs.readFileSync(0,\"utf8\"));",
+        "let cur={};try{const parsed=JSON.parse(fs.readFileSync(file,\"utf8\"));if(parsed&&typeof parsed===\"object\"&&!Array.isArray(parsed))cur=parsed;}catch{}",
+        "for(const [k,v] of Object.entries(incoming)){if(!(k in cur))cur[k]=v;}",
+        "fs.mkdirSync(dir,{recursive:true});",
+        "fs.writeFileSync(file,JSON.stringify(cur,null,2)+\"\\n\");'"
+    );
+    let mut cmd = Command::new("docker");
+    cmd.arg("exec").arg("-i");
+    if let Some(user) = remote_user {
+        if validate_safe_token(user, "remoteUser").is_ok() {
+            cmd.arg("-u").arg(user);
+        }
+    }
+    cmd.arg(container)
+        .args(["sh", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    remote_proxy::hide_window_tokio(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(&payload).await;
+        let _ = stdin.shutdown().await;
+    }
+    match tokio::time::timeout(DOCKER_LIST_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) if output.status.success() => {}
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            crate::host_log!(
+                "WARN",
+                "devcontainer machine settings ({container}): {stderr}"
+            );
+        }
+        Ok(Err(error)) => {
+            crate::host_log!("WARN", "devcontainer machine settings ({container}): {error}");
+        }
+        Err(_) => {
+            crate::host_log!(
+                "WARN",
+                "devcontainer machine settings ({container}) timed out"
+            );
         }
     }
 }
@@ -1949,5 +2125,71 @@ mod tests {
             PathBuf::from("/home/dev/proj")
         );
         assert!(resolve_local_workspace_from_labels("", "").is_err());
+    }
+    #[test]
+    fn parses_remote_env_settings_and_ports_attributes() {
+        let raw = r#"{
+            "image": "node:22",
+            "containerEnv": {
+                "BASE_DIR": "/opt/app"
+            },
+            "remoteEnv": {
+                "APP_ENV": "dev",
+                "APP_PATH": "${containerEnv:BASE_DIR}/${localWorkspaceFolderBasename}",
+                "MISSING_REF": "${containerEnv:UNSET_VAR}:ok"
+            },
+            "portsAttributes": {
+                "3000": { "label": "Web App", "onAutoForward": "openBrowser" },
+                "9229": { "label": "Debugger", "onAutoForward": "silent" },
+                "5432": { "onAutoForward": "ignore" },
+                "8080": { "label": "API", "onAutoForward": "invalidMode" },
+                "not-a-port": { "label": "Skip" }
+            },
+            "customizations": {
+                "vscode": {
+                    "settings": {
+                        "editor.formatOnSave": true,
+                        "terminal.integrated.defaultProfile.linux": "bash"
+                    }
+                }
+            }
+        }"#;
+        let cfg = parse_devcontainer_json(raw, "my-app").unwrap();
+        assert_eq!(cfg.remote_env.get("APP_ENV").map(String::as_str), Some("dev"));
+        assert_eq!(
+            cfg.remote_env.get("APP_PATH").map(String::as_str),
+            Some("/opt/app/my-app")
+        );
+        assert_eq!(
+            cfg.remote_env.get("MISSING_REF").map(String::as_str),
+            Some(":ok")
+        );
+        assert_eq!(
+            cfg.ports_attributes.get(&3000),
+            Some(&PortAttributes {
+                label: Some("Web App".into()),
+                on_auto_forward: Some("openBrowser".into()),
+            })
+        );
+        assert_eq!(
+            cfg.ports_attributes.get(&5432),
+            Some(&PortAttributes {
+                label: None,
+                on_auto_forward: Some("ignore".into()),
+            })
+        );
+        assert_eq!(
+            cfg.ports_attributes.get(&8080),
+            Some(&PortAttributes {
+                label: Some("API".into()),
+                on_auto_forward: None,
+            })
+        );
+        assert_eq!(cfg.settings.get("editor.formatOnSave"), Some(&Value::Bool(true)));
+        assert!(parse_devcontainer_json(
+            r#"{"image": "node:22", "remoteEnv": {"LD_PRELOAD": "/tmp/evil.so"}}"#,
+            "app"
+        )
+        .is_err());
     }
 }

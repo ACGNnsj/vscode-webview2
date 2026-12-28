@@ -364,6 +364,9 @@
           detectedSshPorts = ports;
           const host = answer.host || 'remote';
           const backend = answer.backend || 'ssh';
+          const portAttrs = (answer.portAttributes && typeof answer.portAttributes === 'object')
+            ? answer.portAttributes
+            : {};
           for (const port of ports) {
             if (promptedSshPorts.has(port)) continue;
             promptedSshPorts.add(port);
@@ -378,9 +381,23 @@
               });
               continue;
             }
+            const attr = portAttrs[String(port)] || {};
+            const mode = attr.onAutoForward || 'notify';
+            if (mode === 'ignore') continue;
+            if (mode === 'silent' || mode === 'openBrowser') {
+              void requestSshForward('ssh-forward-add', { remotePort: port, localPort: null }).then(async added => {
+                if (added.error) { void vscode.window.showErrorMessage('Port forward: ' + added.error); return; }
+                syncSshPortsStatus();
+                if (mode === 'openBrowser') {
+                  await vscode.env.openExternal(vscode.Uri.parse('http://localhost:' + added.localPort));
+                }
+              });
+              continue;
+            }
             const label = backend === 'docker' ? 'Container' : 'Remote';
+            const portDesc = attr.label ? (port + ' (' + attr.label + ')') : String(port);
             void vscode.window.showInformationMessage(
-              label + ' port ' + port + ' is listening on ' + host + '.',
+              label + ' port ' + portDesc + ' is listening on ' + host + '.',
               'Forward & Open',
               'Forward'
             ).then(async choice => {

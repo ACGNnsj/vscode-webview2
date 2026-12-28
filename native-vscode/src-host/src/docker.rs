@@ -7,7 +7,7 @@
 //! `remote_proxy` HTTP/WebSocket proxy and `LinuxServerCache`.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
@@ -483,6 +483,8 @@ pub struct DockerManager {
     sessions: Mutex<HashMap<String, Arc<ContainerSession>>>,
     forwards: Mutex<HashMap<(String, u16), ContainerForward>>,
     container_users: Mutex<HashMap<String, String>>,
+    container_envs: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    ports_attributes: Mutex<HashMap<String, BTreeMap<u16, crate::devcontainer::PortAttributes>>>,
     start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -515,6 +517,8 @@ impl DockerManager {
             sessions: Mutex::new(HashMap::new()),
             forwards: Mutex::new(HashMap::new()),
             container_users: Mutex::new(HashMap::new()),
+            container_envs: Mutex::new(HashMap::new()),
+            ports_attributes: Mutex::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -546,6 +550,59 @@ impl DockerManager {
             .unwrap_or_else(|e| e.into_inner())
             .get(container)
             .cloned()
+    }
+
+    /// Associates a Dev Container's configured `remoteEnv` with `container`
+    /// so `code-server` inherits those variables on startup.
+    pub fn set_container_env(&self, container: &str, env: &BTreeMap<String, String>) {
+        let mut envs = self
+            .container_envs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if env.is_empty() {
+            envs.remove(container);
+        } else {
+            envs.insert(container.to_owned(), env.clone());
+        }
+    }
+
+    fn container_env(&self, container: &str) -> BTreeMap<String, String> {
+        self.container_envs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(container)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Associates a Dev Container's `portsAttributes` with `container` so
+    /// `/docker/detected-ports` can expose port labels and auto-forward policies.
+    pub fn set_ports_attributes(
+        &self,
+        container: &str,
+        attrs: &BTreeMap<u16, crate::devcontainer::PortAttributes>,
+    ) {
+        let mut map = self
+            .ports_attributes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if attrs.is_empty() {
+            map.remove(container);
+        } else {
+            map.insert(container.to_owned(), attrs.clone());
+        }
+    }
+
+    pub fn ports_attributes(
+        &self,
+        container: &str,
+    ) -> BTreeMap<u16, crate::devcontainer::PortAttributes> {
+        self.ports_attributes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(container)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn token_for(&self, container: &str) -> String {
@@ -758,9 +815,11 @@ impl DockerManager {
         let token_name = random_token();
         let cleanup_guard =
             ContainerServerGuard::new(container.to_owned(), user.clone(), token_name.clone());
+        let remote_env = self.container_env(container);
         let (remote_port, node_path) = start_container_server(
             container,
             user.as_deref(),
+            &remote_env,
             &self.commit,
             arch,
             &token,
@@ -835,13 +894,33 @@ impl DockerManager {
 }
 
 fn docker_exec_cmd(container: &str, user: Option<&str>, interactive: bool) -> Command {
+    docker_exec_cmd_with_env(container, user, interactive, &BTreeMap::new())
+}
+
+fn docker_exec_cmd_with_env(
+    container: &str,
+    user: Option<&str>,
+    interactive: bool,
+    env: &BTreeMap<String, String>,
+) -> Command {
     let mut cmd = Command::new("docker");
     cmd.arg("exec");
     if interactive {
         cmd.arg("-i");
     }
     if let Some(u) = user {
-        cmd.args(["-u", u]);
+        if !u.is_empty() && !u.starts_with('-') {
+            cmd.args(["-u", u]);
+        }
+    }
+    for (k, v) in env {
+        if !k.is_empty()
+            && !k.starts_with('-')
+            && !k.contains(['=', '\0', '\r', '\n'])
+            && !v.contains('\0')
+        {
+            cmd.arg("-e").arg(format!("{k}={v}"));
+        }
     }
     cmd.arg(container);
     cmd
@@ -979,6 +1058,7 @@ async fn install_container_server(
 async fn start_container_server(
     container: &str,
     user: Option<&str>,
+    remote_env: &BTreeMap<String, String>,
     commit: &str,
     arch: LinuxArch,
     token: &str,
@@ -1006,7 +1086,7 @@ async fn start_container_server(
          done; \
          cat \"$logf\" >&2; cleanup; exit 1"
     );
-    let mut cmd = docker_exec_cmd(container, user, true);
+    let mut cmd = docker_exec_cmd_with_env(container, user, true, remote_env);
     cmd.args(["sh", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1394,5 +1474,19 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+
+        let mut env = BTreeMap::new();
+        env.insert("APP_ENV".to_owned(), "dev".to_owned());
+        env.insert("-BAD".to_owned(), "skip".to_owned());
+        let with_env = docker_exec_cmd_with_env("dev-box", Some("vscode"), true, &env);
+        let env_args: Vec<_> = with_env
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            env_args,
+            vec!["exec", "-i", "-u", "vscode", "-e", "APP_ENV=dev", "dev-box"]
+        );
     }
 }
