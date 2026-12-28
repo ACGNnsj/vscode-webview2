@@ -561,7 +561,9 @@ pub fn validate_mount_spec(
         return Ok(());
     }
     if !mount_type.eq_ignore_ascii_case("bind") {
-        return Err(format!("unsupported mount type '{mount_type}' in devcontainer.json"));
+        return Err(format!(
+            "unsupported mount type '{mount_type}' in devcontainer.json"
+        ));
     }
     let Some(src) = source.filter(|s| !s.is_empty()) else {
         return Err("bind mount in devcontainer.json must specify a source".to_owned());
