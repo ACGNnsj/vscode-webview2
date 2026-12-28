@@ -129,9 +129,7 @@ pub fn query_param(query: &str, name: &str) -> Option<String> {
     crate::ssh::query_param(query, name)
 }
 
-pub fn container_query_full(
-    query: &str,
-) -> Result<Option<DockerQuery>, MalformedContainerQuery> {
+pub fn container_query_full(query: &str) -> Result<Option<DockerQuery>, MalformedContainerQuery> {
     let Some(container) = query_param(query, "container") else {
         if query_param(query, "containerFolder").is_some()
             || query_param(query, "containerWorkspace").is_some()
@@ -508,13 +506,9 @@ impl DockerManager {
         let (remote_port, node_path) =
             start_container_server(container, &self.commit, arch, &token, &token_name).await?;
         let alive = Arc::new(AtomicBool::new(true));
-        let (bridge_port, bridge_task) = start_container_tcp_bridge(
-            container.to_owned(),
-            node_path,
-            remote_port,
-            alive.clone(),
-        )
-        .await?;
+        let (bridge_port, bridge_task) =
+            start_container_tcp_bridge(container.to_owned(), node_path, remote_port, alive.clone())
+                .await?;
         let upstream_port = Arc::new(AtomicU16::new(bridge_port));
         let reconnect_now = Arc::new(Notify::new());
         let (proxy_port, proxy_task) = match remote_proxy::start_dynamic(
@@ -902,7 +896,9 @@ async fn relay_connection(
         }
     };
     if matches!(status, Some(s) if !s.success()) {
-        return Err(format!("docker exec relay exited abnormally for {container}"));
+        return Err(format!(
+            "docker exec relay exited abnormally for {container}"
+        ));
     }
     Ok(())
 }
