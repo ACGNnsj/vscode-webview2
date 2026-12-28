@@ -695,10 +695,7 @@ fn validate_compose_bind_source(src: &str, canonical_ws: &Path) -> Result<(), St
 
 /// Validates the resolved JSON output of `docker compose ... config --format json`
 /// so no service can bind-mount a host path outside `canonical_ws`.
-pub fn validate_compose_config_json(
-    compose_json: &str,
-    canonical_ws: &Path,
-) -> Result<(), String> {
+pub fn validate_compose_config_json(compose_json: &str, canonical_ws: &Path) -> Result<(), String> {
     let root: Value = serde_json::from_str(compose_json)
         .map_err(|e| format!("parse docker compose config json: {e}"))?;
     let Some(services) = root.get("services").and_then(Value::as_object) else {
@@ -1767,6 +1764,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&env_file).unwrap(), "TOKEN=abc123\n");
         let _ = fs::remove_file(&env_file);
 
+        let missing_in_ws = canonical_ws.join("data").join("pg");
+        let safe_json = serde_json::json!({
+            "services": {
+                "app": {
+                    "volumes": [
+                        { "type": "bind", "source": canonical_ws.to_string_lossy(), "target": "/workspace" },
+                        { "type": "bind", "source": missing_in_ws.to_string_lossy(), "target": "/data" },
+                        { "type": "volume", "source": "cargo-cache", "target": "/usr/local/cargo" }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        assert!(validate_compose_config_json(&safe_json, &canonical_ws).is_ok());
+
+        let escape_json = serde_json::json!({
+            "services": {
+                "app": {
+                    "volumes": [
+                        { "type": "bind", "source": outside.to_string_lossy(), "target": "/escape" }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        assert!(validate_compose_config_json(&escape_json, &canonical_ws).is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1829,42 +1853,4 @@ mod tests {
         assert!(parse_config(r#"{"dockerComposeFile": "docker-compose.yml"}"#, "stack").is_err());
     }
 
-    #[test]
-    fn validate_compose_config_json_enforces_workspace_boundary() {
-        let base = std::env::temp_dir().join(format!("nvsc-compose-test-{}", std::process::id()));
-        let ws = base.join("ws");
-        let outside = base.join("outside.txt");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(&outside, "secret").unwrap();
-        let canonical_ws = fs::canonicalize(&ws).unwrap();
-        let missing_in_ws = canonical_ws.join("data").join("pg");
-
-        let safe_json = serde_json::json!({
-            "services": {
-                "app": {
-                    "volumes": [
-                        { "type": "bind", "source": canonical_ws.to_string_lossy(), "target": "/workspace" },
-                        { "type": "bind", "source": missing_in_ws.to_string_lossy(), "target": "/data" },
-                        { "type": "volume", "source": "cargo-cache", "target": "/usr/local/cargo" }
-                    ]
-                }
-            }
-        })
-        .to_string();
-        assert!(validate_compose_config_json(&safe_json, &canonical_ws).is_ok());
-
-        let escape_json = serde_json::json!({
-            "services": {
-                "app": {
-                    "volumes": [
-                        { "type": "bind", "source": outside.to_string_lossy(), "target": "/escape" }
-                    ]
-                }
-            }
-        })
-        .to_string();
-        assert!(validate_compose_config_json(&escape_json, &canonical_ws).is_err());
-
-        let _ = fs::remove_dir_all(&base);
-    }
 }
