@@ -152,11 +152,12 @@ impl App {
             let rebuild = options["rebuildDevContainer"].as_bool() == Some(true);
             let runtime = self.backend.runtime.clone();
             drop(self.backend.runtime.spawn(async move {
-                let ready = match native_vscode_host::devcontainer::reopen_in_container_with_options(
-                    &workspace_root,
-                    rebuild,
-                )
-                .await
+                let ready =
+                    match native_vscode_host::devcontainer::reopen_in_container_with_options(
+                        &workspace_root,
+                        rebuild,
+                    )
+                    .await
                     {
                         Ok(ready) => ready,
                         Err(error) => {

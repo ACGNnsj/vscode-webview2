@@ -396,11 +396,13 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         }
     }
     if !docker_compose_files.is_empty() && service.is_none() {
-        return Err("devcontainer.json with dockerComposeFile must specify "service"".to_owned());
+        return Err(
+            "devcontainer.json with dockerComposeFile must specify \"service\"".to_owned(),
+        );
     }
     if image.is_none() && dockerfile.is_none() && docker_compose_files.is_empty() {
         return Err(
-            "devcontainer.json must specify "image", "build.dockerfile", or "dockerComposeFile""
+            "devcontainer.json must specify \"image\", \"build.dockerfile\", or \"dockerComposeFile\""
                 .to_owned(),
         );
     }
@@ -559,6 +561,22 @@ pub fn container_name_for(workspace_basename: &str, id: &str) -> String {
     format!("nvsc-dev-{slug}-{short}")
 }
 
+/// Computes a stable Docker Compose project name derived solely from the
+/// canonical workspace path so edits to `devcontainer.json` or Compose files
+/// update the existing stack instead of spawning orphaned projects.
+pub fn compose_project_name(workspace: &Path, workspace_basename: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(workspace.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let slug = sanitize_slug(workspace_basename);
+    format!("nvsc-dev-{slug}-{hex}")
+}
+
 /// Resolves a relative path inside `base_dir` while rejecting path traversal outside `workspace`.
 pub fn resolve_contained_path(
     workspace: &Path,
@@ -626,6 +644,161 @@ pub fn validate_mount_spec(
             "bind mount source ({src}) escapes the workspace root"
         ));
     }
+    Ok(())
+}
+
+fn is_compose_host_path(src: &str) -> bool {
+    src.starts_with('.')
+        || src.starts_with('/')
+        || src.starts_with('\\')
+        || src.starts_with('~')
+        || src.starts_with('$')
+        || src.contains('/')
+        || src.contains('\\')
+        || (src.len() >= 2
+            && src.as_bytes()[0].is_ascii_alphabetic()
+            && src.as_bytes()[1] == b':')
+}
+
+fn strip_yaml_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn validate_compose_bind_source(
+    src: &str,
+    compose_dir: &Path,
+    canonical_ws: &Path,
+) -> Result<(), String> {
+    if src.is_empty() || src.starts_with('~') || src.contains('$') {
+        return Err(format!(
+            "compose bind mount source ({src}) must be a literal path inside the workspace"
+        ));
+    }
+    let path = Path::new(src);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        compose_dir.join(path)
+    };
+    let canonical_src = fs::canonicalize(&candidate)
+        .map_err(|e| format!("resolve compose bind mount source ({src}): {e}"))?;
+    if !canonical_src.starts_with(canonical_ws) {
+        return Err(format!(
+            "compose bind mount source ({src}) escapes the workspace root"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates host bind mounts declared under `volumes:` in a Docker Compose
+/// YAML file so Compose files cannot bind host paths outside `canonical_ws`.
+pub fn validate_compose_file_mounts(
+    compose_raw: &str,
+    compose_dir: &Path,
+    canonical_ws: &Path,
+) -> Result<(), String> {
+    let mut volumes_indent: Option<usize> = None;
+    let mut in_long_entry = false;
+    let mut long_type: Option<String> = None;
+    let mut long_source: Option<String> = None;
+
+    let flush_long = |long_type: &mut Option<String>,
+                      long_source: &mut Option<String>|
+     -> Result<(), String> {
+        let ty = long_type.take();
+        let src = long_source.take();
+        if let Some(s) = src {
+            let is_non_bind = ty.as_deref().is_some_and(|t| {
+                t.eq_ignore_ascii_case("volume") || t.eq_ignore_ascii_case("tmpfs")
+            });
+            let is_bind = ty
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("bind"))
+                || is_compose_host_path(&s);
+            if !is_non_bind && is_bind {
+                validate_compose_bind_source(&s, compose_dir, canonical_ws)?;
+            }
+        }
+        Ok(())
+    };
+
+    for raw_line in compose_raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if let Some(v_indent) = volumes_indent {
+            if indent <= v_indent && !trimmed.starts_with('-') {
+                flush_long(&mut long_type, &mut long_source)?;
+                volumes_indent = None;
+                in_long_entry = false;
+            }
+        }
+        if volumes_indent.is_none() {
+            if trimmed == "volumes:" || trimmed.starts_with("volumes: ") {
+                volumes_indent = Some(indent);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            flush_long(&mut long_type, &mut long_source)?;
+            in_long_entry = false;
+            let item = rest.trim();
+            if item.is_empty() {
+                in_long_entry = true;
+                continue;
+            }
+            if let Some((k, v)) = item.split_once(':') {
+                let key = k.trim();
+                if matches!(key, "type" | "source" | "target" | "read_only" | "bind") {
+                    in_long_entry = true;
+                    let val = strip_yaml_quotes(v.split('#').next().unwrap_or("")).to_owned();
+                    if key == "type" {
+                        long_type = Some(val);
+                    } else if key == "source" {
+                        long_source = Some(val);
+                    }
+                    continue;
+                }
+            }
+            // Short syntax: `source:target[:mode]` (handles Windows drive letters).
+            let spec = strip_yaml_quotes(item.split(" #").next().unwrap_or(item));
+            let split_idx = if spec.len() >= 2
+                && spec.as_bytes()[0].is_ascii_alphabetic()
+                && spec.as_bytes()[1] == b':'
+            {
+                spec[2..].find(':').map(|i| i + 2)
+            } else {
+                spec.find(':')
+            };
+            if let Some(idx) = split_idx {
+                let src = spec[..idx].trim();
+                if is_compose_host_path(src) {
+                    validate_compose_bind_source(src, compose_dir, canonical_ws)?;
+                }
+            }
+        } else if in_long_entry {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let val = strip_yaml_quotes(v.split('#').next().unwrap_or("")).to_owned();
+                if key == "type" {
+                    long_type = Some(val);
+                } else if key == "source" {
+                    long_source = Some(val);
+                }
+            }
+        }
+    }
+    flush_long(&mut long_type, &mut long_source)?;
     Ok(())
 }
 
@@ -715,6 +888,29 @@ pub fn build_image_args(
     args
 }
 
+/// Builds the argument list for `docker compose ... build --no-cache ...`.
+pub fn build_compose_build_args(
+    compose_files: &[PathBuf],
+    project_name: &str,
+    run_services: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "compose".to_owned(),
+        "-p".to_owned(),
+        project_name.to_owned(),
+    ];
+    for file in compose_files {
+        args.push("-f".to_owned());
+        args.push(normalize_host_bind_path(file));
+    }
+    args.push("build".to_owned());
+    args.push("--no-cache".to_owned());
+    for svc in run_services {
+        args.push(svc.clone());
+    }
+    args
+}
+
 /// Builds the argument list for `docker compose ... up -d ...`.
 pub fn build_compose_up_args(
     compose_files: &[PathBuf],
@@ -722,7 +918,11 @@ pub fn build_compose_up_args(
     rebuild: bool,
     run_services: &[String],
 ) -> Vec<String> {
-    let mut args = vec!["compose".to_owned(), "-p".to_owned(), project_name.to_owned()];
+    let mut args = vec![
+        "compose".to_owned(),
+        "-p".to_owned(),
+        project_name.to_owned(),
+    ];
     for file in compose_files {
         args.push("-f".to_owned());
         args.push(normalize_host_bind_path(file));
@@ -823,6 +1023,7 @@ struct LoadedDevContainer {
     config: DevContainerConfig,
     id: String,
     container_name: String,
+    compose_project: String,
     dockerfile_and_context: Option<(PathBuf, PathBuf)>,
     compose_files: Vec<PathBuf>,
 }
@@ -870,6 +1071,8 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         }
         let cf_raw =
             fs::read_to_string(&cf_path).map_err(|e| format!("read {}: {e}", cf_path.display()))?;
+        let cf_dir = cf_path.parent().unwrap_or(&canonical_ws);
+        validate_compose_file_mounts(&cf_raw, cf_dir, &canonical_ws)?;
         extra_hash_input.push_str(&cf_raw);
         extra_hash_input.push('\0');
         compose_files.push(cf_path);
@@ -898,11 +1101,13 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
     let extra_opt = (!extra_hash_input.is_empty()).then_some(extra_hash_input.as_str());
     let id = config_id(&workspace, &raw, extra_opt);
     let container_name = container_name_for(basename, &id);
+    let compose_project = compose_project_name(&canonical_ws, basename);
 
     Ok(LoadedDevContainer {
         config,
         id,
         container_name,
+        compose_project,
         dockerfile_and_context,
         compose_files,
     })
@@ -967,7 +1172,7 @@ pub async fn reopen_in_container_with_options(
         return reopen_compose_container(
             &config,
             &loaded.compose_files,
-            &container_name,
+            &loaded.compose_project,
             exec_user,
             rebuild,
         )
@@ -1171,7 +1376,7 @@ async fn reopen_compose_container(
         .service
         .as_deref()
         .ok_or_else(|| "missing service for dockerComposeFile".to_owned())?;
-    let ps_id_args = {
+    let compose_base = {
         let mut args = vec![
             "compose".to_owned(),
             "-p".to_owned(),
@@ -1181,11 +1386,14 @@ async fn reopen_compose_container(
             args.push("-f".to_owned());
             args.push(normalize_host_bind_path(f));
         }
-        args.push("ps".to_owned());
-        args.push("-q".to_owned());
-        args.push(service.to_owned());
         args
     };
+    let mut ps_id_args = compose_base.clone();
+    ps_id_args.push("ps".to_owned());
+    ps_id_args.push("-a".to_owned());
+    ps_id_args.push("-q".to_owned());
+    ps_id_args.push(service.to_owned());
+
     let existing_id = run_docker_bounded(
         &ps_id_args,
         None,
@@ -1193,8 +1401,48 @@ async fn reopen_compose_container(
         DOCKER_LIST_TIMEOUT,
     )
     .await
-    .unwrap_or_default();
-    let had_existing = !existing_id.trim().is_empty();
+    .unwrap_or_default()
+    .lines()
+    .next()
+    .map(str::trim)
+    .unwrap_or("")
+    .to_owned();
+
+    let was_running = if existing_id.is_empty() {
+        false
+    } else {
+        let state_args = vec![
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "{{.State.Running}}".to_owned(),
+            existing_id.clone(),
+        ];
+        run_docker_bounded(
+            &state_args,
+            None,
+            "inspect compose container running state",
+            DOCKER_LIST_TIMEOUT,
+        )
+        .await
+        .map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    };
+
+    if rebuild {
+        let build_args =
+            build_compose_build_args(compose_files, project_name, &config.run_services);
+        crate::host_log!(
+            "INFO",
+            "devcontainer: rebuilding compose project {project_name} without cache"
+        );
+        run_docker_bounded(
+            &build_args,
+            None,
+            &format!("docker compose build --no-cache ({project_name})"),
+            DOCKER_BUILD_TIMEOUT,
+        )
+        .await?;
+    }
 
     let up_args = build_compose_up_args(compose_files, project_name, rebuild, &config.run_services);
     crate::host_log!(
@@ -1239,19 +1487,36 @@ async fn reopen_compose_container(
     let container_name = raw_name.trim().trim_start_matches('/').to_owned();
     crate::docker::validate_container(&container_name)?;
 
-    let reused = had_existing && !rebuild;
-    if !reused {
-        if let Some(ref post_cmd) = config.post_create_command {
-            run_lifecycle_hook(
+    let created_or_replaced = rebuild || existing_id.is_empty() || cid != existing_id;
+    let started_now = created_or_replaced || !was_running;
+    let reused = !created_or_replaced;
+
+    if let (true, Some(post_cmd)) = (created_or_replaced, config.post_create_command.as_ref()) {
+        if let Err(error) = run_lifecycle_hook(
                 &container_name,
                 exec_user.as_deref(),
                 &config.workspace_folder,
                 "postCreateCommand",
                 post_cmd,
             )
-            .await?;
-        }
-        if let Some(ref start_cmd) = config.post_start_command {
+            .await
+            {
+                let mut rm_args = compose_base;
+                rm_args.push("rm".to_owned());
+                rm_args.push("-f".to_owned());
+                rm_args.push("-s".to_owned());
+                rm_args.push(service.to_owned());
+                let _ = run_docker_bounded(
+                    &rm_args,
+                    None,
+                    "remove failed compose dev container",
+                    DOCKER_RUN_TIMEOUT,
+                )
+                .await;
+                return Err(error);
+            }
+    }
+    if let (true, Some(start_cmd)) = (started_now, config.post_start_command.as_ref()) {
             run_lifecycle_hook(
                 &container_name,
                 exec_user.as_deref(),
@@ -1260,7 +1525,6 @@ async fn reopen_compose_container(
                 start_cmd,
             )
             .await?;
-        }
     }
     if let Some(ref attach_cmd) = config.post_attach_command {
         run_lifecycle_hook(
@@ -1546,7 +1810,57 @@ mod tests {
         assert!(up.contains(&"--force-recreate".to_owned()));
         assert_eq!(up.last().map(String::as_str), Some("db"));
 
+        let build = build_compose_build_args(
+            &files,
+            "nvsc-dev-stack-1234567890ab",
+            &cfg.run_services,
+        );
+        assert!(build.contains(&"build".to_owned()));
+        assert!(build.contains(&"--no-cache".to_owned()));
+        assert_eq!(build.last().map(String::as_str), Some("db"));
+
+        let p1 = compose_project_name(Path::new("/tmp/stack"), "stack");
+        let p2 = compose_project_name(Path::new("/tmp/stack"), "stack");
+        let p3 = compose_project_name(Path::new("/tmp/other"), "stack");
+        assert_eq!(p1, p2);
+        assert_ne!(p1, p3);
+
         // dockerComposeFile without service must be rejected.
         assert!(parse_config(r#"{"dockerComposeFile": "docker-compose.yml"}"#, "stack").is_err());
+    }
+
+    #[test]
+    fn validate_compose_file_mounts_enforces_workspace_boundary() {
+        let base = std::env::temp_dir().join(format!("nvsc-compose-test-{}", std::process::id()));
+        let ws = base.join("ws");
+        let dc_dir = ws.join(".devcontainer");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(&dc_dir).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+
+        let safe_yaml = concat!(
+            "services:\n  app:\n    volumes:\n",
+            "      - ..:/workspace:cached\n",
+            "      - cargo-cache:/usr/local/cargo\n",
+        );
+        assert!(validate_compose_file_mounts(safe_yaml, &dc_dir, &canonical_ws).is_ok());
+
+        let escape_short = format!(
+            "services:\n  app:\n    volumes:\n      - {}:/escape\n",
+            outside.display()
+        );
+        assert!(validate_compose_file_mounts(&escape_short, &dc_dir, &canonical_ws).is_err());
+
+        let escape_long = format!(
+            concat!(
+                "services:\n  app:\n    volumes:\n",
+                "      - type: bind\n        source: {}\n        target: /escape\n",
+            ),
+            outside.display()
+        );
+        assert!(validate_compose_file_mounts(&escape_long, &dc_dir, &canonical_ws).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
