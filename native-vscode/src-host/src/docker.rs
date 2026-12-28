@@ -625,12 +625,25 @@ impl DockerManager {
             remote_port,
             None,
         )?;
-        let previous = self
-            .forwards
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, ContainerForward { local_port, task });
-        drop(previous);
+        let new_forward = ContainerForward { local_port, task };
+        {
+            let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = forwards.get(&key) {
+                if !existing.task.is_finished()
+                    && preferred_local.is_none_or(|want| want == existing.local_port)
+                {
+                    let existing_local = existing.local_port;
+                    drop(new_forward);
+                    return Ok(DockerForwardedPort {
+                        host: container.to_owned(),
+                        local_port: existing_local,
+                        remote_port,
+                    });
+                }
+            }
+            let previous = forwards.insert(key, new_forward);
+            drop(previous);
+        }
         crate::host_log!(
             "INFO",
             "started Docker port forward {container}: 127.0.0.1:{local_port} -> 127.0.0.1:{remote_port}"
@@ -666,7 +679,7 @@ impl DockerManager {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-        hide_window(&mut cmd);
+        remote_proxy::hide_window_tokio(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("detect container ports in {container}: {e}"))?;
@@ -674,12 +687,22 @@ impl DockerManager {
         let output = tokio::time::timeout(LIST_TIMEOUT, async {
             let mut buf = Vec::new();
             let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
-            let _ = child.wait().await;
-            buf
+            let status = child.wait().await;
+            (buf, status)
         })
         .await;
         let bytes = match output {
-            Ok(buf) => buf,
+            Ok((buf, Ok(status))) if status.success() => buf,
+            Ok((_, Ok(status))) => {
+                return Err(format!(
+                    "detecting listening ports in container {container} failed ({status})"
+                ));
+            }
+            Ok((_, Err(e))) => {
+                return Err(format!(
+                    "waiting for port detection in container {container}: {e}"
+                ));
+            }
             Err(_) => {
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1059,15 +1082,18 @@ fn spawn_container_tcp_bridge(
         .port();
     let bridge_script = format!(
         "const net=require('net');\
-         const s=net.connect({remote_port},'127.0.0.1');\
-         process.stdin.pipe(s);\
-         s.pipe(process.stdout);\
-         s.on('error',()=>process.exit(1));\
-         s.on('end',()=>process.exit(0));\
-         process.stdin.on('end',()=>s.end());"
+         function open(h,fb){{\
+           const s=net.connect({remote_port},h,()=>{{process.stdin.pipe(s);s.pipe(process.stdout);}});\
+           s.on('error',()=>{{if(fb)open('::1',false);else process.exit(1);}});\
+           s.on('end',()=>process.exit(0));\
+           process.stdin.on('end',()=>s.end());\
+         }}\
+         open('127.0.0.1',true);"
     );
     let task = tokio::spawn(async move {
+        let mut relays = tokio::task::JoinSet::new();
         loop {
+            while relays.try_join_next().is_some() {}
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
@@ -1075,7 +1101,7 @@ fn spawn_container_tcp_bridge(
             let node_path = node_path.clone();
             let bridge_script = bridge_script.clone();
             let alive = alive.clone();
-            tokio::spawn(async move {
+            relays.spawn(async move {
                 if relay_connection(stream, &container, &node_path, &bridge_script)
                     .await
                     .is_err()
@@ -1150,7 +1176,16 @@ async fn relay_connection(
         }
         let _ = tcp_write.shutdown().await;
     };
-    tokio::join!(to_container, from_container);
+    tokio::pin!(to_container);
+    tokio::pin!(from_container);
+    tokio::select! {
+        _ = &mut to_container => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), from_container).await;
+        }
+        _ = &mut from_container => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), to_container).await;
+        }
+    }
     let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
         Ok(Ok(status)) => Some(status),
         _ => {
