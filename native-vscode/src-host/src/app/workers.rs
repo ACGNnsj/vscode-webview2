@@ -114,9 +114,10 @@ impl App {
                     return;
                 }
             };
-            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
-                native_vscode_host::host_log!("WARN", "attach container: {error}");
-                App::show_message("Attach to Running Container", &error);
+            if native_vscode_host::wsl::validate_linux_path(folder).is_err() {
+                let message = format!("invalid container path: {folder}");
+                native_vscode_host::host_log!("WARN", "attach container: {message}");
+                App::show_message("Attach to Running Container", &message);
                 return;
             }
             let url = container_workbench_url(

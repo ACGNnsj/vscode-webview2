@@ -559,13 +559,15 @@ pub(crate) async fn remote_override(
     let Some(query) = query else {
         return Ok(None);
     };
-    if let (Some(manager), Ok(Some(target))) = (docker, crate::docker::container_query_full(query))
-    {
+    let docker_target =
+        crate::docker::container_query_full(query).map_err(|_| WslPageError::Refused)?;
+    if docker_target.is_some() || crate::docker::query_param(query, "containerKey").is_some() {
+        let manager = docker.ok_or(WslPageError::Refused)?;
         let crate::docker::DockerQuery {
             container,
             folder,
             workspace,
-        } = target;
+        } = docker_target.ok_or(WslPageError::Refused)?;
         crate::docker::validate_container(&container).map_err(|_| WslPageError::Refused)?;
         if crate::docker::query_param(query, "containerKey").as_deref() != Some(manager.key()) {
             return Err(WslPageError::Refused);

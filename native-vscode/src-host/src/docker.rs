@@ -8,10 +8,14 @@
 
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{atomic::AtomicU16, Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use rand::RngCore;
@@ -62,6 +66,9 @@ pub struct DockerQuery {
     pub workspace: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MalformedContainerQuery;
+
 /// Validates a Docker container name or ID: non-empty, <= 128 chars, cannot
 /// start with `-` (prevents option injection), and only ASCII alphanumerics
 /// plus `.`, `_`, `-`.
@@ -110,7 +117,7 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     }
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
@@ -122,17 +129,19 @@ pub fn query_param(query: &str, name: &str) -> Option<String> {
     crate::ssh::query_param(query, name)
 }
 
-pub fn container_query_full(query: &str) -> Result<Option<DockerQuery>, ()> {
+pub fn container_query_full(
+    query: &str,
+) -> Result<Option<DockerQuery>, MalformedContainerQuery> {
     let Some(container) = query_param(query, "container") else {
         if query_param(query, "containerFolder").is_some()
             || query_param(query, "containerWorkspace").is_some()
         {
-            return Err(());
+            return Err(MalformedContainerQuery);
         }
         return Ok(None);
     };
     if container.is_empty() || validate_container(&container).is_err() {
-        return Err(());
+        return Err(MalformedContainerQuery);
     }
     let folder = query_param(query, "containerFolder");
     let workspace = query_param(query, "containerWorkspace");
@@ -236,7 +245,8 @@ pub(crate) fn parse_docker_ps_output(output: &str) -> Vec<DockerContainer> {
     list
 }
 
-/// Lists currently running Docker containers via `docker ps`.
+/// Lists currently running Docker containers via `docker ps` with a strict
+/// deadline so a wedged Docker daemon never stalls the native I/O worker pool.
 pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
     let mut cmd = std::process::Command::new("docker");
     cmd.args([
@@ -248,51 +258,142 @@ pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     hide_window_std(&mut cmd);
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to run docker ps (is Docker installed and running?): {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + LIST_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "docker ps timed out after {}s (is Docker Desktop running?)",
+                        LIST_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait for docker ps: {e}"));
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if stderr.is_empty() {
-            format!("docker ps exited with {}", output.status)
+            format!("docker ps exited with {status}")
         } else {
             format!("docker ps failed: {stderr}")
         });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     Ok(parse_docker_ps_output(&stdout))
+}
+
+fn spawn_container_cleanup(container: String, token_name: String) {
+    let _ = std::thread::spawn(move || {
+        let script = format!(
+            "root=\"$HOME/.vscode-server-native\"; \
+             f=\"$root/.pid-{token_name}\"; \
+             if [ -f \"$f\" ]; then kill \"$(cat \"$f\")\" 2>/dev/null || true; fi; \
+             rm -f \"$f\" \"$root/.token-{token_name}\" \"$root/.log-{token_name}\""
+        );
+        let mut cmd = std::process::Command::new("docker");
+        cmd.args(["exec", &container, "sh", "-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window_std(&mut cmd);
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = Instant::now() + LIST_TIMEOUT;
+            while matches!(child.try_wait(), Ok(None)) {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
+}
+
+/// Owns cleanup of a remote container `code-server` attempt from the moment
+/// startup begins until transferred into a live `ContainerSession`.
+struct ContainerServerGuard {
+    container: String,
+    token_name: String,
+    armed: bool,
+}
+
+impl ContainerServerGuard {
+    fn new(container: String, token_name: String) -> Self {
+        Self {
+            container,
+            token_name,
+            armed: true,
+        }
+    }
+
+    fn token_name(&self) -> &str {
+        &self.token_name
+    }
+}
+
+impl Drop for ContainerServerGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            spawn_container_cleanup(self.container.clone(), self.token_name.clone());
+        }
+    }
 }
 
 struct ContainerSession {
     endpoint: DockerEndpoint,
     #[allow(dead_code)]
     upstream_port: Arc<AtomicU16>,
+    alive: Arc<AtomicBool>,
     proxy_task: tokio::task::JoinHandle<()>,
     bridge_task: tokio::task::JoinHandle<()>,
-    container: String,
-    token_name: String,
+    guard: ContainerServerGuard,
+}
+
+impl ContainerSession {
+    fn is_locally_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+            && !self.proxy_task.is_finished()
+            && !self.bridge_task.is_finished()
+    }
 }
 
 impl Drop for ContainerSession {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
         self.proxy_task.abort();
         self.bridge_task.abort();
-        let container = self.container.clone();
-        let token_name = self.token_name.clone();
-        let _ = std::thread::spawn(move || {
-            let script = format!(
-                "f=\"$HOME/.vscode-server-native/.pid-{token_name}\"; \
-                 if [ -f \"$f\" ]; then kill \"$(cat \"$f\")\" 2>/dev/null || true; rm -f \"$f\"; fi; \
-                 rm -f \"$HOME/.vscode-server-native/.token-{token_name}\""
-            );
-            let mut cmd = std::process::Command::new("docker");
-            cmd.args(["exec", &container, "sh", "-c", &script])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            hide_window_std(&mut cmd);
-            let _ = cmd.status();
-        });
     }
 }
 
@@ -303,7 +404,7 @@ pub struct DockerManager {
     server_cache: Arc<LinuxServerCache>,
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<ContainerSession>>>,
-    start_lock: tokio::sync::Mutex<()>,
+    start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DockerManager {
@@ -333,7 +434,7 @@ impl DockerManager {
             server_cache,
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            start_lock: tokio::sync::Mutex::new(()),
+            start_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -353,7 +454,7 @@ impl DockerManager {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut dead = Vec::new();
         let found = sessions.iter().find_map(|(name, session)| {
-            if session.proxy_task.is_finished() || session.bridge_task.is_finished() {
+            if !session.is_locally_alive() {
                 dead.push(name.clone());
                 return None;
             }
@@ -373,14 +474,28 @@ impl DockerManager {
         drop(sessions);
     }
 
+    fn container_lock(&self, container: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.start_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(container.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub async fn ensure_session(&self, container: &str) -> Result<DockerEndpoint, String> {
         validate_container(container)?;
-        if let Some(endpoint) = self.live_endpoint(container) {
-            return Ok(endpoint);
-        }
-        let _guard = self.start_lock.lock().await;
-        if let Some(endpoint) = self.live_endpoint(container) {
-            return Ok(endpoint);
+        let lock = self.container_lock(container);
+        let _guard = lock.lock().await;
+        if let Some((endpoint, token_name)) = self.live_session(container) {
+            if probe_container_server_alive(container, &token_name).await {
+                return Ok(endpoint);
+            }
+            let stale = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(container);
+            drop(stale);
         }
         let (arch, installed) = probe_container(container, &self.commit).await?;
         if !installed {
@@ -389,19 +504,33 @@ impl DockerManager {
         }
         let token = self.token_for(container);
         let token_name = random_token();
+        let cleanup_guard = ContainerServerGuard::new(container.to_owned(), token_name.clone());
         let (remote_port, node_path) =
             start_container_server(container, &self.commit, arch, &token, &token_name).await?;
-        let (bridge_port, bridge_task) =
-            start_container_tcp_bridge(container.to_owned(), node_path, remote_port).await?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let (bridge_port, bridge_task) = start_container_tcp_bridge(
+            container.to_owned(),
+            node_path,
+            remote_port,
+            alive.clone(),
+        )
+        .await?;
         let upstream_port = Arc::new(AtomicU16::new(bridge_port));
         let reconnect_now = Arc::new(Notify::new());
-        let (proxy_port, proxy_task) = remote_proxy::start_dynamic(
+        let (proxy_port, proxy_task) = match remote_proxy::start_dynamic(
             upstream_port.clone(),
             self.public_origin.clone(),
             Some(reconnect_now),
             None,
         )
-        .await?;
+        .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                bridge_task.abort();
+                return Err(error);
+            }
+        };
         let endpoint = DockerEndpoint {
             container: container.to_owned(),
             proxy_port,
@@ -410,10 +539,10 @@ impl DockerManager {
         let session = Arc::new(ContainerSession {
             endpoint: endpoint.clone(),
             upstream_port,
+            alive,
             proxy_task,
             bridge_task,
-            container: container.to_owned(),
-            token_name,
+            guard: cleanup_guard,
         });
         let previous = self
             .sessions
@@ -428,22 +557,43 @@ impl DockerManager {
         Ok(endpoint)
     }
 
-    fn live_endpoint(&self, container: &str) -> Option<DockerEndpoint> {
+    fn live_session(&self, container: &str) -> Option<(DockerEndpoint, String)> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions.get(container)?;
-        if session.proxy_task.is_finished() || session.bridge_task.is_finished() {
+        if !session.is_locally_alive() {
             sessions.remove(container);
             None
         } else {
-            Some(session.endpoint.clone())
+            Some((
+                session.endpoint.clone(),
+                session.guard.token_name().to_owned(),
+            ))
         }
     }
+}
+
+async fn probe_container_server_alive(container: &str, token_name: &str) -> bool {
+    let script = format!(
+        "f=\"$HOME/.vscode-server-native/.pid-{token_name}\"; \
+         [ -f \"$f\" ] && kill -0 \"$(cat \"$f\")\" 2>/dev/null"
+    );
+    let mut cmd = Command::new("docker");
+    cmd.args(["exec", container, "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    remote_proxy::hide_window_tokio(&mut cmd);
+    matches!(
+        tokio::time::timeout(LIST_TIMEOUT, cmd.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
 }
 
 async fn probe_container(container: &str, commit: &str) -> Result<(LinuxArch, bool), String> {
     let script = format!(
         "LC_ALL=C uname -s -m; \
-         for a in x64 arm64; do \
+         for a in linux-x64 linux-arm64; do \
            if [ -x \"$HOME/.vscode-server-native/{commit}-$a/bin/code-server\" ]; then echo \"INSTALLED:$a\"; fi; \
          done"
     );
@@ -559,16 +709,17 @@ async fn start_container_server(
          nohup \"{dir}/bin/code-server\" --host 127.0.0.1 --port 0 --connection-token-file \"$tok\" \
            --accept-server-license-terms --telemetry-level off > \"$logf\" 2>&1 < /dev/null & \
          pid=$!; echo \"$pid\" > \"$pidf\"; \
+         cleanup() { kill \"$pid\" 2>/dev/null || true; rm -f \"$pidf\" \"$tok\" \"$logf\"; }; \
          i=0; while [ $i -lt 300 ]; do \
            if grep -q '{LISTEN_PREFIX}' \"$logf\" 2>/dev/null; then \
              grep -m1 '{LISTEN_PREFIX}' \"$logf\"; exit 0; \
            fi; \
            if ! kill -0 \"$pid\" 2>/dev/null; then \
-             cat \"$logf\" >&2; exit 1; \
+             cat \"$logf\" >&2; cleanup; exit 1; \
            fi; \
            sleep 0.1; i=$((i+1)); \
          done; \
-         cat \"$logf\" >&2; exit 1"
+         cat \"$logf\" >&2; cleanup; exit 1"
     );
     let mut cmd = Command::new("docker");
     cmd.args(["exec", "-i", container, "sh", "-c", &script])
@@ -594,7 +745,7 @@ async fn start_container_server(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let stderr_log = Arc::new(Mutex::new(String::new()));
-    let drain = remote_proxy::drain_stderr(stderr, stderr_log.clone(), 8192);
+    let mut drain = remote_proxy::drain_stderr(stderr, stderr_log.clone(), 8192);
     let mut lines = BufReader::new(stdout).lines();
 
     let result = tokio::time::timeout(START_TIMEOUT, async {
@@ -620,7 +771,16 @@ async fn start_container_server(
     })
     .await;
 
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    if result.is_err() {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+    if tokio::time::timeout(Duration::from_secs(2), &mut drain)
+        .await
+        .is_err()
+    {
+        drain.abort();
+    }
     match result {
         Ok(Ok((port, node_bin))) if !node_bin.is_empty() => Ok((port, node_bin)),
         Ok(Ok(_)) => Err(format!(
@@ -630,14 +790,11 @@ async fn start_container_server(
             "{error}; stderr: {}",
             remote_proxy::log_tail(&stderr_log)
         )),
-        Err(_) => {
-            let _ = child.start_kill();
-            Err(format!(
-                "code-server in container {container} timed out after {}s; stderr: {}",
-                START_TIMEOUT.as_secs(),
-                remote_proxy::log_tail(&stderr_log)
-            ))
-        }
+        Err(_) => Err(format!(
+            "code-server in container {container} timed out after {}s; stderr: {}",
+            START_TIMEOUT.as_secs(),
+            remote_proxy::log_tail(&stderr_log)
+        )),
     }
 }
 
@@ -647,6 +804,7 @@ async fn start_container_tcp_bridge(
     container: String,
     node_path: String,
     remote_port: u16,
+    alive: Arc<AtomicBool>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -672,8 +830,14 @@ async fn start_container_tcp_bridge(
             let container = container.clone();
             let node_path = node_path.clone();
             let bridge_script = bridge_script.clone();
+            let alive = alive.clone();
             tokio::spawn(async move {
-                let _ = relay_connection(stream, &container, &node_path, &bridge_script).await;
+                if relay_connection(stream, &container, &node_path, &bridge_script)
+                    .await
+                    .is_err()
+                {
+                    alive.store(false, Ordering::Relaxed);
+                }
             });
         }
     });
@@ -702,30 +866,44 @@ async fn relay_connection(
     let to_container = async {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let n = tcp_read.read(&mut buf).await?;
-            if n == 0 {
-                let _ = child_in.shutdown().await;
-                break;
+            match tcp_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if child_in.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
             }
-            child_in.write_all(&buf[..n]).await?;
         }
-        Ok::<(), std::io::Error>(())
+        // Always close node's stdin so the relay child exits even on read/write error.
+        let _ = child_in.shutdown().await;
     };
     let from_container = async {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let n = child_out.read(&mut buf).await?;
-            if n == 0 {
-                let _ = tcp_write.shutdown().await;
-                break;
+            match child_out.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tcp_write.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
             }
-            tcp_write.write_all(&buf[..n]).await?;
         }
-        Ok::<(), std::io::Error>(())
+        let _ = tcp_write.shutdown().await;
     };
-    let _ = tokio::join!(to_container, from_container);
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    tokio::join!(to_container, from_container);
+    let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(status)) => Some(status),
+        _ => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            None
+        }
+    };
+    if matches!(status, Some(s) if !s.success()) {
+        return Err(format!("docker exec relay exited abnormally for {container}"));
+    }
     Ok(())
 }
 

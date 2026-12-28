@@ -234,10 +234,31 @@ mod tests {
                 500,
                 false,
             ),
+            window(
+                SessionTarget::Container {
+                    container: "dev-box".into(),
+                    folder: Some("/workspace".into()),
+                    workspace: None,
+                },
+                600,
+                false,
+            ),
         ];
         let (base, _env) = test_env();
         assert!(save(&base, &windows));
         assert_eq!(load(&base), windows);
+        // Invalid container names saved on disk are skipped by load().
+        let bad = vec![window(
+            SessionTarget::Container {
+                container: "-flag".into(),
+                folder: Some("/workspace".into()),
+                workspace: None,
+            },
+            700,
+            false,
+        )];
+        assert!(save(&base, &bad));
+        assert!(load(&base).is_empty());
         cleanup(&base);
     }
 

@@ -2,6 +2,7 @@
 files:
   - "native-vscode/src-host/src/ssh.rs"
   - "native-vscode/src-host/src/wsl.rs"
+  - "native-vscode/src-host/src/docker.rs"
   - "native-vscode/src-host/src/remote_proxy.rs"
   - "native-vscode/src-host/src/remote_server.rs"
 ---
