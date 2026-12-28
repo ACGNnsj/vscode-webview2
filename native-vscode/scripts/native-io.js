@@ -275,18 +275,31 @@
           if (!answer || answer.error) return;
           const ports = Array.isArray(answer.ports) ? answer.ports : [];
           detectedSshPorts = ports;
-          const host = answer.host || 'SSH';
+          const host = answer.host || 'remote';
+          const backend = answer.backend || 'ssh';
           for (const port of ports) {
             if (promptedSshPorts.has(port)) continue;
             promptedSshPorts.add(port);
+            if (backend === 'wsl') {
+              void vscode.window.showInformationMessage(
+                'WSL port ' + port + ' is listening in ' + host + '.',
+                'Open in Browser'
+              ).then(async choice => {
+                if (choice === 'Open in Browser') {
+                  await vscode.env.openExternal(vscode.Uri.parse('http://localhost:' + port));
+                }
+              });
+              continue;
+            }
+            const label = backend === 'docker' ? 'Container' : 'Remote';
             void vscode.window.showInformationMessage(
-              'Remote port ' + port + ' is listening on ' + host + '.',
+              label + ' port ' + port + ' is listening on ' + host + '.',
               'Forward & Open',
               'Forward'
             ).then(async choice => {
               if (choice !== 'Forward & Open' && choice !== 'Forward') return;
               const added = await requestSshForward('ssh-forward-add', { remotePort: port, localPort: null });
-              if (added.error) { void vscode.window.showErrorMessage('SSH port forward: ' + added.error); return; }
+              if (added.error) { void vscode.window.showErrorMessage('Port forward: ' + added.error); return; }
               syncSshPortsStatus();
               if (choice === 'Forward & Open') {
                 await vscode.env.openExternal(vscode.Uri.parse('http://localhost:' + added.localPort));
@@ -1005,21 +1018,58 @@
         }
       };
       const params = new URL(location.href).searchParams;
-      const host = params.get('ssh');
+      const sshHost = params.get('ssh');
       const sshKey = params.get('sshKey');
-      if (!host || !sshKey) {
-        answer({ error: 'Open an SSH remote window first' });
-        return;
-      }
+      const container = params.get('container');
+      const containerKey = params.get('containerKey');
+      const distro = params.get('wsl');
+      const wslKey = params.get('wslKey');
       const isList = matches(data, 'ssh-forward-list');
       const isDetect = matches(data, 'ssh-forward-detect');
       const isStop = matches(data, 'ssh-forward-stop');
-      const url = isDetect
-        ? origin + '/ssh/detected-ports?host=' + encodeURIComponent(host)
-        : origin + '/ssh/forwards' + (isList ? '?host=' + encodeURIComponent(host) : '');
+      if (distro && wslKey) {
+        if (isList) {
+          answer({ backend: 'wsl', forwards: [] });
+          return;
+        }
+        if (!isDetect) {
+          answer({ error: 'WSL2 forwards localhost ports automatically' });
+          return;
+        }
+        fetch(origin + '/wsl/detected-ports?distro=' + encodeURIComponent(distro), {
+          method: 'GET',
+          headers: { 'X-Native-Wsl-Key': wslKey }
+        })
+          .then(async response => {
+            const json = await response.json().catch(() => ({}));
+            if (!response.ok) { answer({ error: json.error || ('HTTP ' + response.status) }); return; }
+            answer(json);
+          })
+          .catch(error => answer({ error: String(error) }));
+        return;
+      }
+      let host, url, headerName, headerValue;
+      if (sshHost && sshKey) {
+        host = sshHost;
+        headerName = 'X-Native-Ssh-Key';
+        headerValue = sshKey;
+        url = isDetect
+          ? origin + '/ssh/detected-ports?host=' + encodeURIComponent(host)
+          : origin + '/ssh/forwards' + (isList ? '?host=' + encodeURIComponent(host) : '');
+      } else if (container && containerKey) {
+        host = container;
+        headerName = 'X-Native-Container-Key';
+        headerValue = containerKey;
+        url = isDetect
+          ? origin + '/docker/detected-ports?container=' + encodeURIComponent(host)
+          : origin + '/docker/forwards' + (isList ? '?container=' + encodeURIComponent(host) : '');
+      } else {
+        answer({ error: 'Open an SSH remote window first (or attach to a Docker container)' });
+        return;
+      }
       const init = {
         method: (isList || isDetect) ? 'GET' : isStop ? 'DELETE' : 'POST',
-        headers: { 'X-Native-Ssh-Key': sshKey }
+        headers: { [headerName]: headerValue }
       };
       if (!isList && !isDetect) {
         init.headers['Content-Type'] = 'application/json';

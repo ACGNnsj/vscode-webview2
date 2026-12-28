@@ -16,6 +16,9 @@ const SENSITIVE_KEYS: &[&str] = &[
     "wslKey=",
     "sshKey=",
     "containerKey=",
+    "x-native-wsl-key:",
+    "x-native-ssh-key:",
+    "x-native-container-key:",
     "tkn=",
     "connectionToken=",
 ];
@@ -174,7 +177,11 @@ pub fn sanitize(input: &str) -> String {
     for key in SENSITIVE_KEYS {
         let mut cursor = 0;
         while let Some(pos) = out[cursor..].find(key) {
-            let val_start = cursor + pos + key.len();
+            let mut val_start = cursor + pos + key.len();
+            if key.ends_with(':') {
+                val_start +=
+                    out[val_start..].len() - out[val_start..].trim_start_matches([' ', '\t']).len();
+            }
             let rest = &out[val_start..];
             // Quoted values start with a quote: redact through the matching
             // closing quote (or the end of the input) instead of stopping at
@@ -345,6 +352,25 @@ mod tests {
         let redacted = sanitize("http://localhost:51789/?container=dev&containerKey=secret123&x=1");
         assert!(!redacted.contains("secret123"), "{redacted}");
         assert!(redacted.contains("containerKey=<redacted>"), "{redacted}");
+    }
+
+    #[test]
+    fn sanitize_redacts_remote_key_headers_with_and_without_whitespace() {
+        let input = concat!(
+            "x-native-wsl-key: wsltok1\n",
+            "x-native-ssh-key:\tsshtok2\n",
+            "x-native-container-key:dockertok3 ",
+            "x-native-ssh-key:  sshtok4 trailing",
+        );
+        let out = sanitize(input);
+        for secret in ["wsltok1", "sshtok2", "dockertok3", "sshtok4"] {
+            assert!(!out.contains(secret), "leaked {secret:?}: {out}");
+        }
+        assert_eq!(out.matches("<redacted>").count(), 4, "{out}");
+        assert!(out.contains("x-native-wsl-key: <redacted>"), "{out}");
+        assert!(out.contains("x-native-ssh-key:\t<redacted>"), "{out}");
+        assert!(out.contains("x-native-container-key:<redacted>"), "{out}");
+        assert!(out.contains("trailing"), "{out}");
     }
 
     #[test]

@@ -163,6 +163,9 @@ fn percent_decode_strict(input: &str) -> Option<String> {
                 return None;
             }
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             let byte = u8::from_str_radix(hex, 16).ok()?;
             out.push(byte);
             i += 3;
@@ -414,8 +417,29 @@ impl Drop for ContainerServerGuard {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerForwardedPort {
+    pub host: String,
+    pub local_port: u16,
+    pub remote_port: u16,
+}
+
+struct ContainerForward {
+    local_port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ContainerForward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct ContainerSession {
     endpoint: DockerEndpoint,
+    remote_server_port: u16,
+    node_path: String,
     #[allow(dead_code)]
     upstream_port: Arc<AtomicU16>,
     alive: Arc<AtomicBool>,
@@ -447,6 +471,7 @@ pub struct DockerManager {
     server_cache: Arc<LinuxServerCache>,
     tokens: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<ContainerSession>>>,
+    forwards: Mutex<HashMap<(String, u16), ContainerForward>>,
     start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -477,6 +502,7 @@ impl DockerManager {
             server_cache,
             tokens: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            forwards: Mutex::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -515,6 +541,150 @@ impl DockerManager {
                 .into_values()
                 .collect();
         drop(sessions);
+        let forwards: Vec<_> =
+            std::mem::take(&mut *self.forwards.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_values()
+                .collect();
+        drop(forwards);
+    }
+
+    pub fn list_forwards(&self, container: Option<&str>) -> Vec<DockerForwardedPort> {
+        let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+        forwards.retain(|_, fwd| !fwd.task.is_finished());
+        let mut list: Vec<_> = forwards
+            .iter()
+            .filter(|((name, _), _)| container.is_none_or(|want| name == want))
+            .map(|((name, remote_port), fwd)| DockerForwardedPort {
+                host: name.clone(),
+                local_port: fwd.local_port,
+                remote_port: *remote_port,
+            })
+            .collect();
+        list.sort_by(|a, b| a.host.cmp(&b.host).then(a.remote_port.cmp(&b.remote_port)));
+        list
+    }
+
+    pub fn stop_forward(&self, container: &str, remote_port: u16) -> Result<bool, String> {
+        validate_container(container)?;
+        if remote_port == 0 {
+            return Err("remote port must be between 1 and 65535".to_owned());
+        }
+        let removed = self
+            .forwards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(container.to_owned(), remote_port));
+        Ok(removed.is_some())
+    }
+
+    pub async fn forward_port(
+        &self,
+        container: &str,
+        remote_port: u16,
+        preferred_local: Option<u16>,
+    ) -> Result<DockerForwardedPort, String> {
+        validate_container(container)?;
+        if remote_port == 0 {
+            return Err("remote port must be between 1 and 65535".to_owned());
+        }
+        if preferred_local == Some(0) {
+            return Err("local port must be between 1 and 65535".to_owned());
+        }
+        let key = (container.to_owned(), remote_port);
+        {
+            let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = forwards.get(&key) {
+                if !existing.task.is_finished()
+                    && preferred_local.is_none_or(|want| want == existing.local_port)
+                {
+                    return Ok(DockerForwardedPort {
+                        host: container.to_owned(),
+                        local_port: existing.local_port,
+                        remote_port,
+                    });
+                }
+                if existing.task.is_finished() {
+                    forwards.remove(&key);
+                }
+            }
+        }
+        let node_path = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions
+                .get(container)
+                .filter(|s| s.is_locally_alive())
+                .map(|s| s.node_path.clone())
+        }
+        .ok_or_else(|| format!("no active Docker session for container {container}"))?;
+
+        let listener = bind_forward_listener(preferred_local, remote_port).await?;
+        let (local_port, task) = spawn_container_tcp_bridge(
+            listener,
+            container.to_owned(),
+            node_path,
+            remote_port,
+            None,
+        )?;
+        let new_forward = ContainerForward { local_port, task };
+        {
+            let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = forwards.get(&key) {
+                if !existing.task.is_finished()
+                    && preferred_local.is_none_or(|want| want == existing.local_port)
+                {
+                    let existing_local = existing.local_port;
+                    drop(new_forward);
+                    return Ok(DockerForwardedPort {
+                        host: container.to_owned(),
+                        local_port: existing_local,
+                        remote_port,
+                    });
+                }
+            }
+            let previous = forwards.insert(key, new_forward);
+            drop(previous);
+        }
+        crate::host_log!(
+            "INFO",
+            "started Docker port forward {container}: 127.0.0.1:{local_port} -> 127.0.0.1:{remote_port}"
+        );
+        Ok(DockerForwardedPort {
+            host: container.to_owned(),
+            local_port,
+            remote_port,
+        })
+    }
+
+    pub async fn detect_listening_ports(&self, container: &str) -> Result<Vec<u16>, String> {
+        validate_container(container)?;
+        let server_port = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions
+                .get(container)
+                .filter(|s| s.is_locally_alive())
+                .map(|s| s.remote_server_port)
+        };
+        let Some(server_port) = server_port else {
+            return Ok(Vec::new());
+        };
+        let mut cmd = Command::new("docker");
+        cmd.args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
+        ]);
+        let label = format!("detecting listening ports in container {container}");
+        let text = remote_proxy::run_probe_stdout(cmd, &label, LIST_TIMEOUT).await?;
+        let mut ports = crate::ssh::parse_proc_net_tcp_listening(&text);
+        let active: std::collections::HashSet<u16> = self
+            .list_forwards(Some(container))
+            .into_iter()
+            .map(|f| f.remote_port)
+            .collect();
+        ports.retain(|port| *port != server_port && !active.contains(port));
+        Ok(ports)
     }
 
     fn container_lock(&self, container: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -551,9 +721,13 @@ impl DockerManager {
         let (remote_port, node_path) =
             start_container_server(container, &self.commit, arch, &token, &token_name).await?;
         let alive = Arc::new(AtomicBool::new(true));
-        let (bridge_port, bridge_task) =
-            start_container_tcp_bridge(container.to_owned(), node_path, remote_port, alive.clone())
-                .await?;
+        let (bridge_port, bridge_task) = start_container_tcp_bridge(
+            container.to_owned(),
+            node_path.clone(),
+            remote_port,
+            alive.clone(),
+        )
+        .await?;
         let upstream_port = Arc::new(AtomicU16::new(bridge_port));
         let reconnect_now = Arc::new(Notify::new());
         let (proxy_port, proxy_task) = match remote_proxy::start_dynamic(
@@ -577,6 +751,8 @@ impl DockerManager {
         };
         let session = Arc::new(ContainerSession {
             endpoint: endpoint.clone(),
+            remote_server_port: remote_port,
+            node_path,
             upstream_port,
             alive,
             proxy_task,
@@ -839,6 +1015,72 @@ async fn start_container_server(
 
 /// Bridges each local loopback TCP connection into `127.0.0.1:<remote_port>`
 /// inside the Docker container via `docker exec -i <container> <node_path>`.
+async fn bind_forward_listener(
+    preferred: Option<u16>,
+    remote_port: u16,
+) -> Result<TcpListener, String> {
+    if let Some(port) = preferred {
+        return TcpListener::bind(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("local port {port} is unavailable: {e}"));
+    }
+    if remote_port > 0 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", remote_port)).await {
+            return Ok(listener);
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("bind Docker forward port: {e}"))
+}
+
+fn spawn_container_tcp_bridge(
+    listener: TcpListener,
+    container: String,
+    node_path: String,
+    remote_port: u16,
+    alive: Option<Arc<AtomicBool>>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Docker TCP bridge local_addr: {e}"))?
+        .port();
+    let bridge_script = format!(
+        "const net=require('net');\
+         function open(h,fb){{\
+           const s=net.connect({remote_port},h,()=>{{process.stdin.pipe(s);s.pipe(process.stdout);}});\
+           s.on('error',()=>{{if(fb)open('::1',false);else process.exit(1);}});\
+           s.on('end',()=>process.exit(0));\
+           process.stdin.on('end',()=>s.end());\
+         }}\
+         open('127.0.0.1',true);"
+    );
+    let task = tokio::spawn(async move {
+        let mut relays = tokio::task::JoinSet::new();
+        loop {
+            while relays.try_join_next().is_some() {}
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let container = container.clone();
+            let node_path = node_path.clone();
+            let bridge_script = bridge_script.clone();
+            let alive = alive.clone();
+            relays.spawn(async move {
+                if relay_connection(stream, &container, &node_path, &bridge_script)
+                    .await
+                    .is_err()
+                {
+                    if let Some(flag) = alive {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    Ok((port, task))
+}
+
 async fn start_container_tcp_bridge(
     container: String,
     node_path: String,
@@ -848,39 +1090,7 @@ async fn start_container_tcp_bridge(
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("bind Docker TCP bridge: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("Docker TCP bridge local_addr: {e}"))?
-        .port();
-    let bridge_script = format!(
-        "const net=require('net');\
-         const s=net.connect({remote_port},'127.0.0.1');\
-         process.stdin.pipe(s);\
-         s.pipe(process.stdout);\
-         s.on('error',()=>process.exit(1));\
-         s.on('end',()=>process.exit(0));\
-         process.stdin.on('end',()=>s.end());"
-    );
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let container = container.clone();
-            let node_path = node_path.clone();
-            let bridge_script = bridge_script.clone();
-            let alive = alive.clone();
-            tokio::spawn(async move {
-                if relay_connection(stream, &container, &node_path, &bridge_script)
-                    .await
-                    .is_err()
-                {
-                    alive.store(false, Ordering::Relaxed);
-                }
-            });
-        }
-    });
-    Ok((port, task))
+    spawn_container_tcp_bridge(listener, container, node_path, remote_port, Some(alive))
 }
 
 async fn relay_connection(
@@ -931,7 +1141,16 @@ async fn relay_connection(
         }
         let _ = tcp_write.shutdown().await;
     };
-    tokio::join!(to_container, from_container);
+    tokio::pin!(to_container);
+    tokio::pin!(from_container);
+    tokio::select! {
+        _ = &mut to_container => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), from_container).await;
+        }
+        _ = &mut from_container => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), to_container).await;
+        }
+    }
     let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
         Ok(Ok(status)) => Some(status),
         _ => {
@@ -1058,5 +1277,17 @@ mod tests {
         assert_eq!(t1, t2);
         assert_ne!(t1, t3);
         assert!(mgr.host_for_authority("localhost:9999").is_none());
+        assert!(mgr.list_forwards(None).is_empty());
+        assert!(mgr.stop_forward("-bad", 3000).is_err());
+        assert!(mgr.stop_forward("dev-box", 0).is_err());
+        assert!(!mgr.stop_forward("dev-box", 3000).unwrap());
+    }
+
+    #[test]
+    fn strict_percent_decoder_rejects_signed_hex_escapes() {
+        assert_eq!(
+            container_query_full("container=dev-box&containerFolder=%+F"),
+            Err(MalformedContainerQuery)
+        );
     }
 }

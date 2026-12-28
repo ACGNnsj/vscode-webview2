@@ -42,6 +42,7 @@ impl WslEndpoint {
 
 struct WslSession {
     endpoint: WslEndpoint,
+    server_port: u16,
     child: Mutex<Child>,
     proxy_task: tokio::task::JoinHandle<()>,
 }
@@ -339,6 +340,7 @@ impl WslManager {
         };
         let session = Arc::new(WslSession {
             endpoint: endpoint.clone(),
+            server_port: wsl_port,
             child: Mutex::new(child),
             proxy_task,
         });
@@ -392,6 +394,28 @@ impl WslManager {
             sessions.remove(&distro);
         }
         distro
+    }
+
+    /// Probes `/proc/net/tcp` and `/proc/net/tcp6` inside a running WSL distro
+    /// for user-listening TCP ports, excluding the distro's own `code-server`.
+    pub async fn detect_listening_ports(&self, distro: &str) -> Result<Vec<u16>, String> {
+        validate_distro(distro)?;
+        let Some(session) = self.live_session(distro) else {
+            return Ok(Vec::new());
+        };
+        let cmd = wsl_command(
+            distro,
+            &[
+                "sh",
+                "-c",
+                "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
+            ],
+        );
+        let label = format!("detecting listening ports in WSL distro {distro}");
+        let text = remote_proxy::run_probe_stdout(cmd, &label, Duration::from_secs(6)).await?;
+        let mut ports = crate::ssh::parse_proc_net_tcp_listening(&text);
+        ports.retain(|port| *port != session.server_port);
+        Ok(ports)
     }
 
     fn live_session(&self, distro: &str) -> Option<Arc<WslSession>> {
@@ -807,6 +831,7 @@ mod tests {
                         proxy_port: 5290,
                         signing_key: "token".into(),
                     },
+                    server_port: 5290,
                     child: std::sync::Mutex::new(child),
                     proxy_task: tokio::spawn(async { std::future::pending::<()>().await }),
                 });
