@@ -266,6 +266,44 @@ pub fn hide_window_tokio(cmd: &mut Command) {
 #[cfg(not(windows))]
 pub fn hide_window_tokio(_cmd: &mut Command) {}
 
+/// Runs a short-lived non-interactive probe command with `CREATE_NO_WINDOW`,
+/// bounded execution timeout, and explicit kill + bounded wait on error or timeout.
+pub async fn run_probe_stdout(
+    mut cmd: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    hide_window_tokio(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("{label}: {e}"))?;
+    let mut stdout = child.stdout.take().unwrap();
+    let output = tokio::time::timeout(timeout, async {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
+        let status = child.wait().await;
+        (buf, status)
+    })
+    .await;
+    let bytes = match output {
+        Ok((buf, Ok(status))) if status.success() => buf,
+        Ok((_, Ok(status))) => return Err(format!("{label} failed ({status})")),
+        Ok((_, Err(e))) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(format!("waiting for {label}: {e}"));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(format!("{label} timed out"));
+        }
+    };
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{start, start_dynamic};

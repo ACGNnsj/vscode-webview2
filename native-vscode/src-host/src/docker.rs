@@ -674,44 +674,9 @@ impl DockerManager {
             "sh",
             "-c",
             "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-        remote_proxy::hide_window_tokio(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("detect container ports in {container}: {e}"))?;
-        let mut stdout = child.stdout.take().unwrap();
-        let output = tokio::time::timeout(LIST_TIMEOUT, async {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
-            let status = child.wait().await;
-            (buf, status)
-        })
-        .await;
-        let bytes = match output {
-            Ok((buf, Ok(status))) if status.success() => buf,
-            Ok((_, Ok(status))) => {
-                return Err(format!(
-                    "detecting listening ports in container {container} failed ({status})"
-                ));
-            }
-            Ok((_, Err(e))) => {
-                return Err(format!(
-                    "waiting for port detection in container {container}: {e}"
-                ));
-            }
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                return Err(format!(
-                    "detecting listening ports in container {container} timed out"
-                ));
-            }
-        };
-        let text = String::from_utf8_lossy(&bytes);
+        ]);
+        let label = format!("detecting listening ports in container {container}");
+        let text = remote_proxy::run_probe_stdout(cmd, &label, LIST_TIMEOUT).await?;
         let mut ports = crate::ssh::parse_proc_net_tcp_listening(&text);
         let active: std::collections::HashSet<u16> = self
             .list_forwards(Some(container))
