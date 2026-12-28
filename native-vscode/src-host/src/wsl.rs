@@ -380,54 +380,6 @@ impl WslManager {
     /// Resolves an active proxy authority (`localhost:<port>`) back to its
     /// distro. The sessions lock only traverses the in-memory map and calls
     /// non-blocking `try_wait`, so the UI thread can use it safely.
-    /// Probes `/proc/net/tcp` and `/proc/net/tcp6` inside a running WSL distro
-    /// for user-listening TCP ports, excluding the distro's own `code-server`.
-    pub async fn detect_listening_ports(&self, distro: &str) -> Result<Vec<u16>, String> {
-        validate_distro(distro)?;
-        let Some(session) = self.live_session(distro) else {
-            return Ok(Vec::new());
-        };
-        let mut cmd = Command::new("wsl.exe");
-        cmd.args([
-            "-d",
-            distro,
-            "--",
-            "sh",
-            "-c",
-            "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-        hide_window(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("detect WSL ports in {distro}: {e}"))?;
-        let mut stdout = child.stdout.take().unwrap();
-        let output = tokio::time::timeout(Duration::from_secs(6), async {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
-            let _ = child.wait().await;
-            buf
-        })
-        .await;
-        let bytes = match output {
-            Ok(buf) => buf,
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                return Err(format!(
-                    "detecting listening ports in WSL distro {distro} timed out"
-                ));
-            }
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let mut ports = crate::ssh::parse_proc_net_tcp_listening(&text);
-        ports.retain(|port| *port != session.server_port);
-        Ok(ports)
-    }
-
     pub fn distro_for_authority(&self, authority: &str) -> Option<String> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut dead = Vec::new();
@@ -442,6 +394,63 @@ impl WslManager {
             sessions.remove(&distro);
         }
         distro
+    }
+
+    /// Probes `/proc/net/tcp` and `/proc/net/tcp6` inside a running WSL distro
+    /// for user-listening TCP ports, excluding the distro's own `code-server`.
+    pub async fn detect_listening_ports(&self, distro: &str) -> Result<Vec<u16>, String> {
+        validate_distro(distro)?;
+        let Some(session) = self.live_session(distro) else {
+            return Ok(Vec::new());
+        };
+        let mut cmd = wsl_command(
+            distro,
+            &[
+                "sh",
+                "-c",
+                "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null || true",
+            ],
+        );
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        remote_proxy::hide_window_tokio(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("detect WSL ports in {distro}: {e}"))?;
+        let mut stdout = child.stdout.take().unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(6), async {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
+            let status = child.wait().await;
+            (buf, status)
+        })
+        .await;
+        let bytes = match output {
+            Ok((buf, Ok(status))) if status.success() => buf,
+            Ok((_, Ok(status))) => {
+                return Err(format!(
+                    "detecting listening ports in WSL distro {distro} failed ({status})"
+                ));
+            }
+            Ok((_, Err(e))) => {
+                return Err(format!(
+                    "waiting for port detection in WSL distro {distro}: {e}"
+                ));
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                return Err(format!(
+                    "detecting listening ports in WSL distro {distro} timed out"
+                ));
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut ports = crate::ssh::parse_proc_net_tcp_listening(&text);
+        ports.retain(|port| *port != session.server_port);
+        Ok(ports)
     }
 
     fn live_session(&self, distro: &str) -> Option<Arc<WslSession>> {
@@ -857,6 +866,7 @@ mod tests {
                         proxy_port: 5290,
                         signing_key: "token".into(),
                     },
+                    server_port: 5290,
                     child: std::sync::Mutex::new(child),
                     proxy_task: tokio::spawn(async { std::future::pending::<()>().await }),
                 });

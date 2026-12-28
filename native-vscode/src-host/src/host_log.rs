@@ -16,6 +16,9 @@ const SENSITIVE_KEYS: &[&str] = &[
     "wslKey=",
     "sshKey=",
     "containerKey=",
+    "x-native-wsl-key:",
+    "x-native-ssh-key:",
+    "x-native-container-key:",
     "tkn=",
     "connectionToken=",
 ];
