@@ -86,6 +86,7 @@ use windows::{
             Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
             IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SHFileOperationW,
             ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FOF_WANTNUKEWARNING,
             FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
             FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE, SHFILEOPSTRUCTW,
             SIGDN_FILESYSPATH,

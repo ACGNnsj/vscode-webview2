@@ -825,6 +825,18 @@ pub(crate) fn trash_locked(path: &Path, recursive: bool) -> io::Result<()> {
     }
     // Release the leaf handle before Shell moves it to the Recycle Bin.
     drop(file);
+    // Re-verify the leaf is still a plain (non-reparse) entry right before Shell
+    // acts on the path name. A narrow TOCTOU window remains because Shell cannot
+    // recycle an open handle.
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Recycle Bin target is a link",
+        ));
+    }
     let display_path = strip_verbatim_prefix(path);
     let mut wide: Vec<u16> = display_path.encode_wide().collect();
     if wide.is_empty() || wide.contains(&0) {
@@ -835,10 +847,17 @@ pub(crate) fn trash_locked(path: &Path, recursive: bool) -> io::Result<()> {
     }
     wide.push(0);
     wide.push(0);
+    // Include FOF_WANTNUKEWARNING so Windows prompts before any permanent fallback
+    // when an item cannot be recycled (e.g. exceeds Recycle Bin capacity).
+    let flags = FOF_ALLOWUNDO
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_SILENT
+        | FOF_WANTNUKEWARNING;
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fFlags: flags.0 as u16,
         ..Default::default()
     };
     // SAFETY: `wide` is double-NUL-terminated UTF-16 and lives across the synchronous call.

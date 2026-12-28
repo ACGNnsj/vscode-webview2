@@ -1051,41 +1051,43 @@ async fn run_docker_streaming(
     let stderr = child.stderr.take();
     let output = tokio::time::timeout(timeout, async {
         let mut out_text = String::new();
-        let mut last_err = String::new();
         if let Some(log_fn) = on_log {
-            let mut out_lines =
-                tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stdout));
-            let mut err_lines = stderr
-                .map(|s| tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(s)));
+            use tokio::io::AsyncBufReadExt;
+            let mut out_reader = tokio::io::BufReader::new(stdout);
+            let mut err_reader = stderr.map(tokio::io::BufReader::new);
+            let mut out_line = Vec::new();
+            let mut err_line = Vec::new();
             let mut out_done = false;
-            let mut err_done = err_lines.is_none();
+            let mut err_done = err_reader.is_none();
             while !out_done || !err_done {
                 tokio::select! {
-                    line = out_lines.next_line(), if !out_done => {
-                        match line {
-                            Ok(Some(text)) => {
-                                out_text.push_str(&text);
+                    res = out_reader.read_until(b'\n', &mut out_line), if !out_done => {
+                        match res {
+                            Ok(0) | Err(_) => out_done = true,
+                            Ok(_) => {
+                                let raw = String::from_utf8_lossy(&out_line);
+                                let text = raw.trim_end_matches(['\r', '\n']);
+                                out_text.push_str(text);
                                 out_text.push('\n');
-                                log_fn(truncate_log_line(&text));
+                                log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
+                                out_line.clear();
                             }
-                            _ => out_done = true,
                         }
                     }
-                    line = async {
-                        match err_lines.as_mut() {
-                            Some(reader) => reader.next_line().await,
-                            None => Ok(None),
+                    res = async {
+                        match err_reader.as_mut() {
+                            Some(r) => r.read_until(b'\n', &mut err_line).await,
+                            None => Ok(0),
                         }
                     }, if !err_done => {
-                        match line {
-                            Ok(Some(text)) => {
-                                let trimmed = text.trim();
-                                if !trimmed.is_empty() {
-                                    last_err = truncate_log_line(trimmed).to_owned();
-                                }
-                                log_fn(truncate_log_line(&text));
+                        match res {
+                            Ok(0) | Err(_) => err_done = true,
+                            Ok(_) => {
+                                let raw = String::from_utf8_lossy(&err_line);
+                                let text = raw.trim_end_matches(['\r', '\n']);
+                                log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
+                                err_line.clear();
                             }
-                            _ => err_done = true,
                         }
                     }
                 }
@@ -1097,19 +1099,13 @@ async fn run_docker_streaming(
             out_text = String::from_utf8_lossy(&out_buf).into_owned();
         }
         let status = child.wait().await;
-        (out_text, last_err, status)
+        (out_text, status)
     })
     .await;
     match output {
-        Ok((out_text, _, Ok(status))) if status.success() => Ok(out_text),
-        Ok((_, last_err, Ok(status))) => {
-            if last_err.is_empty() {
-                Err(format!("{label} failed ({status})"))
-            } else {
-                Err(format!("{label} failed ({status}): {last_err}"))
-            }
-        }
-        Ok((_, _, Err(e))) => {
+        Ok((out_text, Ok(status))) if status.success() => Ok(out_text),
+        Ok((_, Ok(status))) => Err(format!("{label} failed ({status})")),
+        Ok((_, Err(e))) => {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             Err(format!("waiting for {label}: {e}"))
@@ -1412,11 +1408,12 @@ where
         let tag = format!("nvsc-dev-img-{}", &id[..12]);
         crate::host_log!("INFO", "devcontainer: building image {tag}");
         let build_args = build_image_args(&config, &dockerfile_path, &context_path, &tag, rebuild);
-        run_docker_bounded(
+        run_docker_streaming(
             &build_args,
             Some(&config.build_args),
             &format!("build dev container image {tag}"),
             DOCKER_BUILD_TIMEOUT,
+            Some(log_cb),
         )
         .await?;
         tag
@@ -1619,11 +1616,12 @@ async fn reopen_compose_container<F: FnMut(&str)>(
             "INFO",
             "devcontainer: rebuilding compose project {project_name} without cache"
         );
-        run_docker_bounded(
+        run_docker_streaming(
             &build_args,
             None,
             &format!("docker compose build --no-cache ({project_name})"),
             DOCKER_BUILD_TIMEOUT,
+            Some(on_log),
         )
         .await?;
     }
@@ -1638,11 +1636,12 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         "INFO",
         "devcontainer: bringing up compose project {project_name} (service={service})"
     );
-    run_docker_bounded(
+    run_docker_streaming(
         &up_args,
         None,
         &format!("docker compose up ({project_name})"),
         DOCKER_BUILD_TIMEOUT,
+        Some(on_log),
     )
     .await?;
 
