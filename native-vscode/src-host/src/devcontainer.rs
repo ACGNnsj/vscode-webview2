@@ -1251,87 +1251,9 @@ async fn run_single_host_hook(
             c
         }
     };
-    process
-        .current_dir(workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(if on_log.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .kill_on_drop(true);
-    remote_proxy::hide_window_tokio(&mut process);
-    let mut child = process.spawn().map_err(|e| format!("run {label}: {e}"))?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take();
-    let result = tokio::time::timeout(POST_CREATE_TIMEOUT, async {
-        if let Some(log_fn) = on_log {
-            use tokio::io::AsyncBufReadExt;
-            let mut out_reader = tokio::io::BufReader::new(stdout);
-            let mut err_reader = stderr.map(tokio::io::BufReader::new);
-            let mut out_line = Vec::new();
-            let mut err_line = Vec::new();
-            let mut out_done = false;
-            let mut err_done = err_reader.is_none();
-            while !out_done || !err_done {
-                tokio::select! {
-                    res = out_reader.read_until(b'\n', &mut out_line), if !out_done => {
-                        let eof = matches!(res, Ok(0) | Err(_));
-                        if !out_line.is_empty() {
-                            let raw = String::from_utf8_lossy(&out_line);
-                            let text = raw.trim_end_matches(['\r', '\n']);
-                            log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
-                            out_line.clear();
-                        }
-                        if eof {
-                            out_done = true;
-                        }
-                    }
-                    res = async {
-                        match err_reader.as_mut() {
-                            Some(r) => r.read_until(b'\n', &mut err_line).await,
-                            None => Ok(0),
-                        }
-                    }, if !err_done => {
-                        let eof = matches!(res, Ok(0) | Err(_));
-                        if !err_line.is_empty() {
-                            let raw = String::from_utf8_lossy(&err_line);
-                            let text = raw.trim_end_matches(['\r', '\n']);
-                            log_fn(&crate::host_log::sanitize(truncate_log_line(text)));
-                            err_line.clear();
-                        }
-                        if eof {
-                            err_done = true;
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut stdout = stdout;
-            let mut sink = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut sink).await;
-        }
-        child.wait().await
-    })
-    .await;
-    match result {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("run {label} failed ({status})")),
-        Ok(Err(e)) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            Err(format!("waiting for {label}: {e}"))
-        }
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            Err(format!(
-                "run {label} timed out after {}s",
-                POST_CREATE_TIMEOUT.as_secs()
-            ))
-        }
-    }
+    process.current_dir(workspace);
+    run_command_streaming(process, &format!("run {label}"), POST_CREATE_TIMEOUT, on_log).await?;
+    Ok(())
 }
 
 async fn run_host_lifecycle_hook(
@@ -1387,8 +1309,22 @@ async fn run_docker_streaming(
     on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Result<String, String> {
     let mut cmd = Command::new("docker");
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args);
+    if let Some(env_map) = extra_env {
+        for (k, v) in env_map {
+            cmd.env(k, v);
+        }
+    }
+    run_command_streaming(cmd, label, timeout, on_log).await
+}
+
+async fn run_command_streaming(
+    mut cmd: Command,
+    label: &str,
+    timeout: Duration,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<String, String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(if on_log.is_some() {
             Stdio::piped()
@@ -1396,11 +1332,6 @@ async fn run_docker_streaming(
             Stdio::null()
         })
         .kill_on_drop(true);
-    if let Some(env_map) = extra_env {
-        for (k, v) in env_map {
-            cmd.env(k, v);
-        }
-    }
     remote_proxy::hide_window_tokio(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("{label}: {e}"))?;
     let stdout = child.stdout.take().unwrap();
@@ -2796,8 +2727,8 @@ mod tests {
             &cfg,
             "nvsc-dev-demo",
             "id123",
-            Path::new(r"C:\work\demo"),
             "ubuntu:24.04",
+            Path::new(r"C:\work\demo"),
             None,
         );
         assert!(args.contains(&"--init".to_owned()));
