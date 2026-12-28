@@ -474,6 +474,15 @@ impl Drop for ContainerSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortAttributes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_auto_forward: Option<String>,
+}
+
 pub struct DockerManager {
     commit: String,
     public_origin: String,
@@ -484,7 +493,7 @@ pub struct DockerManager {
     forwards: Mutex<HashMap<(String, u16), ContainerForward>>,
     container_users: Mutex<HashMap<String, String>>,
     container_envs: Mutex<HashMap<String, BTreeMap<String, String>>>,
-    ports_attributes: Mutex<HashMap<String, BTreeMap<u16, crate::devcontainer::PortAttributes>>>,
+    ports_attributes: Mutex<HashMap<String, BTreeMap<u16, PortAttributes>>>,
     start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -580,7 +589,7 @@ impl DockerManager {
     pub fn set_ports_attributes(
         &self,
         container: &str,
-        attrs: &BTreeMap<u16, crate::devcontainer::PortAttributes>,
+        attrs: &BTreeMap<u16, PortAttributes>,
     ) {
         let mut map = self
             .ports_attributes
@@ -596,7 +605,7 @@ impl DockerManager {
     pub fn ports_attributes(
         &self,
         container: &str,
-    ) -> BTreeMap<u16, crate::devcontainer::PortAttributes> {
+    ) -> BTreeMap<u16, PortAttributes> {
         self.ports_attributes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -894,15 +903,6 @@ impl DockerManager {
 }
 
 fn docker_exec_cmd(container: &str, user: Option<&str>, interactive: bool) -> Command {
-    docker_exec_cmd_with_env(container, user, interactive, &BTreeMap::new())
-}
-
-fn docker_exec_cmd_with_env(
-    container: &str,
-    user: Option<&str>,
-    interactive: bool,
-    env: &BTreeMap<String, String>,
-) -> Command {
     let mut cmd = Command::new("docker");
     cmd.arg("exec");
     if interactive {
@@ -911,15 +911,6 @@ fn docker_exec_cmd_with_env(
     if let Some(u) = user {
         if !u.is_empty() && !u.starts_with('-') {
             cmd.args(["-u", u]);
-        }
-    }
-    for (k, v) in env {
-        if !k.is_empty()
-            && !k.starts_with('-')
-            && !k.contains(['=', '\0', '\r', '\n'])
-            && !v.contains('\0')
-        {
-            cmd.arg("-e").arg(format!("{k}={v}"));
         }
     }
     cmd.arg(container);
@@ -1065,11 +1056,30 @@ async fn start_container_server(
     token_name: &str,
 ) -> Result<(u16, String), String> {
     let dir = format!("$HOME/.vscode-server-native/{commit}-{}", arch.tag());
+    let has_remote_env = !remote_env.is_empty();
+    let env_step = if has_remote_env {
+        format!(
+            "envf=\"$root/.env-{token_name}\"; \
+             \"{dir}/node\" -e 'const fs=require(\"fs\");\
+             const raw=fs.readFileSync(0,\"utf8\").trim();\
+             const env=raw?JSON.parse(raw):{{}};\
+             const lines=[];\
+             for(const [k,v] of Object.entries(env)){{\
+             if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)||typeof v!==\"string\")continue;\
+             const exp=v.replace(/\\$\\{{containerEnv:([^}}]+)\\}}/g,(_,n)=>process.env[n]??\"\");\
+             lines.push(\"export \"+k+\"=\\x27\"+exp.replace(/\\x27/g,\"\\x27\\\\\\x27\\x27\")+\"\\x27\");}}\
+             fs.writeFileSync(process.argv[1],lines.join(\"\\n\")+\"\\n\",{{mode:0o600}});' \"$envf\"; \
+             . \"$envf\"; rm -f \"$envf\"; "
+        )
+    } else {
+        String::new()
+    };
     let script = format!(
         "set -eu; \
          root=\"$HOME/.vscode-server-native\"; mkdir -p \"$root\"; \
          tok=\"$root/.token-{token_name}\"; pidf=\"$root/.pid-{token_name}\"; logf=\"$root/.log-{token_name}\"; \
-         umask 077; cat > \"$tok\"; \
+         umask 077; IFS= read -r tok_val; printf '%s' \"$tok_val\" > \"$tok\"; \
+         {env_step}\
          echo \"NODE_BIN:{dir}/node\"; \
          nohup \"{dir}/bin/code-server\" --host 127.0.0.1 --port 0 --connection-token-file \"$tok\" \
            --accept-server-license-terms --telemetry-level off > \"$logf\" 2>&1 < /dev/null & \
@@ -1086,7 +1096,7 @@ async fn start_container_server(
          done; \
          cat \"$logf\" >&2; cleanup; exit 1"
     );
-    let mut cmd = docker_exec_cmd_with_env(container, user, true, remote_env);
+    let mut cmd = docker_exec_cmd(container, user, true);
     cmd.args(["sh", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1097,8 +1107,14 @@ async fn start_container_server(
         .spawn()
         .map_err(|e| format!("start code-server in container {container}: {e}"))?;
     let mut stdin = child.stdin.take().unwrap();
+    let mut payload = format!("{token}\n");
+    if has_remote_env {
+        if let Ok(json) = serde_json::to_string(remote_env) {
+            payload.push_str(&json);
+        }
+    }
     stdin
-        .write_all(token.as_bytes())
+        .write_all(payload.as_bytes())
         .await
         .map_err(|e| format!("write container server token: {e}"))?;
     stdin
@@ -1475,18 +1491,29 @@ mod tests {
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
 
+        let mgr = DockerManager::new(
+            "deadbeef".into(),
+            "http://127.0.0.1:0".into(),
+            PathBuf::new(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
         let mut env = BTreeMap::new();
         env.insert("APP_ENV".to_owned(), "dev".to_owned());
-        env.insert("-BAD".to_owned(), "skip".to_owned());
-        let with_env = docker_exec_cmd_with_env("dev-box", Some("vscode"), true, &env);
-        let env_args: Vec<_> = with_env
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            env_args,
-            vec!["exec", "-i", "-u", "vscode", "-e", "APP_ENV=dev", "dev-box"]
+        mgr.set_container_env("dev-box", &env);
+        assert_eq!(mgr.container_env("dev-box"), env);
+        mgr.set_container_env("dev-box", &BTreeMap::new());
+        assert!(mgr.container_env("dev-box").is_empty());
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            3000,
+            PortAttributes {
+                label: Some("Web".into()),
+                on_auto_forward: Some("openBrowser".into()),
+            },
         );
+        mgr.set_ports_attributes("dev-box", &attrs);
+        assert_eq!(mgr.ports_attributes("dev-box"), attrs);
     }
 }

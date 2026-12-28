@@ -4,7 +4,6 @@
 //! hands the running container off to the existing `attached-container+<name>` flow.
 
 use crate::remote_proxy;
-use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,14 +30,7 @@ pub enum PostCreateCommand {
     Args(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PortAttributes {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub on_auto_forward: Option<String>,
-}
+pub use crate::docker::PortAttributes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevContainerConfig {
@@ -624,6 +616,8 @@ fn expand_container_env_refs(input: &str, container_env: &BTreeMap<String, Strin
         let key = &after[..end];
         if let Some(value) = container_env.get(key) {
             out.push_str(value);
+        } else {
+            out.push_str(&rest[start..start + "${containerEnv:".len() + end + 1]);
         }
         rest = &after[end + 1..];
     }
@@ -1796,7 +1790,7 @@ pub async fn apply_machine_settings(
         "const dir=p.join(process.env.HOME||\"/root\",\".vscode-server\",\"data\",\"Machine\");",
         "const file=p.join(dir,\"settings.json\");",
         "const incoming=JSON.parse(fs.readFileSync(0,\"utf8\"));",
-        "let cur={};try{const parsed=JSON.parse(fs.readFileSync(file,\"utf8\"));if(parsed&&typeof parsed===\"object\"&&!Array.isArray(parsed))cur=parsed;}catch{}",
+        "let cur={};if(fs.existsSync(file)){try{const parsed=JSON.parse(fs.readFileSync(file,\"utf8\"));if(!parsed||typeof parsed!==\"object\"||Array.isArray(parsed))process.exit(0);cur=parsed;}catch(e){process.stderr.write(\"skip unparseable settings.json: \"+e.message+\"\\n\");process.exit(0);}}",
         "for(const [k,v] of Object.entries(incoming)){if(!(k in cur))cur[k]=v;}",
         "fs.mkdirSync(dir,{recursive:true});",
         "fs.writeFileSync(file,JSON.stringify(cur,null,2)+\"\\n\");'"
@@ -1820,8 +1814,11 @@ pub async fn apply_machine_settings(
     };
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(&payload).await;
-        let _ = stdin.shutdown().await;
+        let _ = tokio::time::timeout(DOCKER_LIST_TIMEOUT, async {
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        })
+        .await;
     }
     match tokio::time::timeout(DOCKER_LIST_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) if output.status.success() => {}
@@ -2157,7 +2154,7 @@ mod tests {
                 }
             }
         }"#;
-        let cfg = parse_devcontainer_json(raw, "my-app").unwrap();
+        let cfg = parse_config(raw, "my-app").unwrap();
         assert_eq!(
             cfg.remote_env.get("APP_ENV").map(String::as_str),
             Some("dev")
@@ -2168,7 +2165,7 @@ mod tests {
         );
         assert_eq!(
             cfg.remote_env.get("MISSING_REF").map(String::as_str),
-            Some(":ok")
+            Some("${containerEnv:UNSET_VAR}:ok")
         );
         assert_eq!(
             cfg.ports_attributes.get(&3000),
@@ -2195,7 +2192,7 @@ mod tests {
             cfg.settings.get("editor.formatOnSave"),
             Some(&Value::Bool(true))
         );
-        assert!(parse_devcontainer_json(
+        assert!(parse_config(
             r#"{"image": "node:22", "remoteEnv": {"LD_PRELOAD": "/tmp/evil.so"}}"#,
             "app"
         )
