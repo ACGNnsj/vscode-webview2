@@ -363,6 +363,11 @@ impl ApplicationHandler<AppEvent> for App {
                     let _ = page.native_io.notify_devcontainer_progress(&stage);
                 }
             }
+            AppEvent::DevContainerLog(id, line) => {
+                if let Some(page) = self.pages.get(&id) {
+                    let _ = page.native_io.notify_devcontainer_log(&line);
+                }
+            }
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),
             AppEvent::Update(update) => self.on_update(update),

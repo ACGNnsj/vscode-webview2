@@ -243,6 +243,22 @@ impl Registration {
         )
     }
 
+    /// Streams a Dev Container build/startup/hook log line into the Workbench
+    /// `Dev Containers` OutputChannel.
+    pub fn notify_devcontainer_log(&self, line: &str) -> windows::core::Result<()> {
+        if !self.allowed_source()? {
+            return Ok(());
+        }
+        post(
+            &self.core,
+            &json!({
+                "kind": "native-io-devcontainer-log",
+                "channel": self.state.channel,
+                "line": line
+            }),
+        )
+    }
+
     pub(super) fn allowed_source(&self) -> windows::core::Result<bool> {
         let mut source = PWSTR::null();
         // SAFETY: the live view is owned by this UI apartment.

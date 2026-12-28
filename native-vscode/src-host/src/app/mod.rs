@@ -167,6 +167,8 @@ pub(crate) enum AppEvent {
     Open(WindowId, String, bool),
     /// A Dev Container build/start/hook stage update for the window.
     DevContainerProgress(WindowId, String),
+    /// A live stdout/stderr log line from Dev Container build/startup/hooks.
+    DevContainerLog(WindowId, String),
     /// A recent entry or CLI open named a folder that is no longer on disk.
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),

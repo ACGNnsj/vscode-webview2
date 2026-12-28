@@ -640,3 +640,30 @@ fn accepts_only_local_remote_uris() -> io::Result<()> {
         .is_err());
     Ok(())
 }
+
+#[test]
+fn strip_verbatim_prefix_handles_dos_unc_and_plain_paths() {
+    assert_eq!(
+        filesystem::strip_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\file.txt")),
+        OsString::from(r"C:\Users\demo\file.txt")
+    );
+    assert_eq!(
+        filesystem::strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.txt")),
+        OsString::from(r"\\server\share\file.txt")
+    );
+    assert_eq!(
+        filesystem::strip_verbatim_prefix(Path::new(r"C:\plain\path.txt")),
+        OsString::from(r"C:\plain\path.txt")
+    );
+}
+
+#[test]
+fn trash_locked_rejects_non_empty_dir_without_recursive() -> io::Result<()> {
+    let root = scratch_root(&format!("native-trash-{}", rand::random::<u64>()));
+    let dir = root.join("folder");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("child.txt"), b"hi")?;
+    let err = filesystem::trash_locked(&dir, false).expect_err("non-empty dir must fail");
+    assert_eq!(err.kind(), io::ErrorKind::DirectoryNotEmpty);
+    Ok(())
+}

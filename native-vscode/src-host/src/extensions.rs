@@ -44,6 +44,10 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.rebuildContainer",
             "Dev Containers: Rebuild Container",
         ),
+        (
+            "native-vscode.showDevContainerLog",
+            "Dev Containers: Show Container Log",
+        ),
         ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ("native-vscode.openHostLog", "Open native-vscode Host Log"),
         (

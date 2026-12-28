@@ -153,19 +153,28 @@ impl App {
             let runtime = self.backend.runtime.clone();
             drop(self.backend.runtime.spawn(async move {
                 let progress_events = events.clone();
+                let log_events = events.clone();
                 let ready =
-                    match native_vscode_host::devcontainer::reopen_in_container_with_progress(
+                    match native_vscode_host::devcontainer::reopen_in_container_with_callbacks(
                         &workspace_root,
                         rebuild,
                         |stage| {
                             let _ = progress_events
                                 .send_event(AppEvent::DevContainerProgress(id, stage.to_owned()));
                         },
+                        move |line| {
+                            let _ = log_events
+                                .send_event(AppEvent::DevContainerLog(id, line.to_owned()));
+                        },
                     )
                     .await
                     {
                         Ok(ready) => ready,
                         Err(error) => {
+                            let _ = events.send_event(AppEvent::DevContainerLog(
+                                id,
+                                format!("[error] {error}"),
+                            ));
                             native_vscode_host::host_log!("WARN", "reopen in container: {error}");
                             App::show_message("Reopen in Container", &error);
                             return;

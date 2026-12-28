@@ -26,7 +26,7 @@ use filesystem::final_path;
 #[allow(unused_imports)]
 pub(crate) use filesystem::{
     decode_percent, delete_locked, leaf_metadata, open_dir, open_for_change, open_no_follow,
-    rename_handle, validate_name, LockedPath,
+    rename_handle, trash_locked, validate_name, LockedPath,
 };
 #[allow(unused_imports)]
 pub use registration::{LargeRead, Registration};
@@ -84,9 +84,11 @@ use windows::{
         },
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
-            IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
-            FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SHFileOperationW,
+            ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FOF_WANTNUKEWARNING, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE,
+            SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
         },
         UI::WindowsAndMessaging::SW_SHOWNORMAL,
     },
