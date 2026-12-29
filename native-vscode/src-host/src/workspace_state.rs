@@ -446,9 +446,9 @@ mod tests {
         let base = scratch();
         std::env::set_var("VSCODE_DATA", &base);
         let vendor = base.join("vendor");
-        let local = RecentEntry::Local {
-            path: base.join("proj"),
-        };
+        let proj = base.join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let local = RecentEntry::Local { path: proj };
         let wsl = RecentEntry::Wsl {
             distro: "Ubuntu".to_owned(),
             path: "/home/dev/proj".to_owned(),
