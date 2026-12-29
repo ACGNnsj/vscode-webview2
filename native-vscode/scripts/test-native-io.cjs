@@ -577,6 +577,16 @@ async function main() {
   workspaceFiles.set('/d:/workspace/.devcontainer/devcontainer.json', '{"custom":true}');
   await addDcCmd[1]();
   assert.equal(workspaceFiles.get('/d:/workspace/.devcontainer/devcontainer.json'), '{"custom":true}', 'addDevContainerConfig must not overwrite without confirmation');
+  // Root .devcontainer.json must also trigger confirmation before creating nested config.
+  workspaceFiles.delete('/d:/workspace/.devcontainer/devcontainer.json');
+  workspaceFiles.set('/d:/workspace/.devcontainer.json', '{"root":true}');
+  await addDcCmd[1]();
+  assert.equal(workspaceFiles.has('/d:/workspace/.devcontainer/devcontainer.json'), false, 'addDevContainerConfig must not supersede root .devcontainer.json without confirmation');
+  // Empty stage devcontainer-progress must not push a spinner message.
+  const statusCountBefore = statusMessages.length;
+  webviewListeners.message({ data: { kind: 'native-io-devcontainer-progress', channel, stage: '' } });
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(statusMessages.length, statusCountBefore, 'empty devcontainer-progress stage must not set a spinner status message');
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

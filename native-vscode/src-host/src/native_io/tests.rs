@@ -667,3 +667,27 @@ fn trash_locked_rejects_non_empty_dir_without_recursive() -> io::Result<()> {
     assert_eq!(err.kind(), io::ErrorKind::DirectoryNotEmpty);
     Ok(())
 }
+
+#[test]
+fn trash_locked_returns_not_found_for_missing_path() {
+    let root = scratch_root(&format!("native-trash-missing-{}", rand::random::<u64>()));
+    let missing = root.join("does-not-exist.txt");
+    let err = filesystem::trash_locked(&missing, true).expect_err("missing path must fail");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn open_wsl_and_ssh_messages_allow_empty_folder_for_connect_only() {
+    let captured = std::sync::Mutex::new(Vec::new());
+    let sink = |id: String, payload: Value| {
+        captured.lock().unwrap().push((id, payload));
+    };
+    NativeIo::open_wsl_message(&sink, json!({"distro": "Ubuntu-24.04", "folder": ""})).unwrap();
+    NativeIo::open_ssh_message(&sink, json!({"host": "devbox", "folder": ""})).unwrap();
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1["wslDistro"], "Ubuntu-24.04");
+    assert_eq!(calls[0].1["wslFolder"], "");
+    assert_eq!(calls[1].1["sshHost"], "devbox");
+    assert_eq!(calls[1].1["sshFolder"], "");
+}

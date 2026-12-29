@@ -425,4 +425,32 @@ mod tests {
         assert_eq!(resolve(&[missing]), None);
         std::fs::remove_dir_all(&base).ok();
     }
+    #[test]
+    fn whitespace_only_state_file_loads_as_none_and_empty_recent() {
+        let base = scratch();
+        std::fs::write(path(&base), "   \n\t  ").unwrap();
+        assert_eq!(load(&base), None);
+        assert!(load_recent(&base).is_empty());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn record_recent_dedupes_across_local_wsl_and_ssh_entries() {
+        let base = scratch();
+        let local = RecentEntry::Local(base.join("proj"));
+        let wsl = RecentEntry::Wsl {
+            distro: "Ubuntu".to_owned(),
+            folder: "/home/dev/proj".to_owned(),
+        };
+        let ssh = RecentEntry::Ssh {
+            host: "dev@host".to_owned(),
+            folder: "/srv/app".to_owned(),
+        };
+        record_recent(&base, local.clone());
+        record_recent(&base, wsl.clone());
+        record_recent(&base, ssh.clone());
+        let list = record_recent(&base, wsl.clone());
+        assert_eq!(list, vec![wsl, ssh, local]);
+        std::fs::remove_dir_all(&base).ok();
+    }
 }
