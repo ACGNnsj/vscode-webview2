@@ -1261,7 +1261,12 @@ async fn handle_ssh_reconnect(
             serde_json::json!({ "error": "method not allowed" }),
         );
     }
-    if let Err(resp) = authorize_remote_key(&req, "x-native-ssh-key", ssh.key()) {
+    if let Err(resp) = authorize_remote_key(
+        &req,
+        "x-native-ssh-key",
+        ssh.key(),
+        "SSH reconnect request refused",
+    ) {
         return *resp;
     }
     let collected = match req.into_body().collect().await {
