@@ -2813,13 +2813,14 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
     let container_name = container_name_for(basename, &id);
     let compose_project = compose_project_name(&canonical_ws, basename);
 
+    let config_dir = base_dir.to_path_buf();
     Ok(LoadedDevContainer {
         config,
         id,
         container_name,
         compose_project,
         canonical_ws,
-        config_dir: base_dir.to_path_buf(),
+        config_dir,
         dockerfile_and_context,
         compose_files,
     })
