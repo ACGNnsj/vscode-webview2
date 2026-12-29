@@ -65,8 +65,19 @@ pub struct ShutdownRegistry {
 }
 
 impl ShutdownRegistry {
-    pub fn register(&mut self, container: String, target: ShutdownTarget) {
-        self.targets.insert(container, target);
+    pub fn set_policy(&mut self, container: String, target: Option<ShutdownTarget>) {
+        match target {
+            Some(t) => {
+                self.targets.insert(container, t);
+            }
+            None => {
+                if let Some(prev) = self.targets.remove(&container) {
+                    if matches!(prev, ShutdownTarget::StopCompose { .. }) {
+                        self.targets.retain(|_, v| v != &prev);
+                    }
+                }
+            }
+        }
     }
 
     pub fn release_if_unused(
@@ -844,16 +855,33 @@ pub fn resolve_shutdown_target(
     }
 }
 
+fn mount_targets_path(mounts: &[String], target_path: &str) -> bool {
+    mounts.iter().any(|m| {
+        m.split(',').any(|part| {
+            let trimmed = part.trim();
+            trimmed
+                .strip_prefix("target=")
+                .or_else(|| trimmed.strip_prefix("dst="))
+                .or_else(|| trimmed.strip_prefix("destination="))
+                .is_some_and(|val| val == target_path)
+        }) || m.split(':').nth(1).is_some_and(|val| val == target_path)
+    })
+}
+
 /// Augments `remoteEnv` with host `SSH_AUTH_SOCK` when it is a valid Unix
-/// socket path (starting with `/`) and not already configured by the user.
+/// socket path explicitly mounted into the container and not already set.
 pub fn augment_remote_env(
     remote_env: &BTreeMap<String, String>,
     host_ssh_auth_sock: Option<&str>,
+    mounts: &[String],
 ) -> BTreeMap<String, String> {
     let mut out = remote_env.clone();
     if !out.contains_key("SSH_AUTH_SOCK") {
         if let Some(sock) = host_ssh_auth_sock.map(str::trim) {
-            if sock.starts_with('/') && !sock.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            if sock.starts_with('/')
+                && !sock.bytes().any(|b| b < 0x20 || b == 0x7f)
+                && mount_targets_path(mounts, sock)
+            {
                 out.insert("SSH_AUTH_SOCK".to_owned(), sock.to_owned());
             }
         }
@@ -861,13 +889,74 @@ pub fn augment_remote_env(
     out
 }
 
-/// Normalizes CRLF line endings to LF for copying host `.gitconfig` into Linux containers.
-pub fn prepare_gitconfig_content(raw: &str) -> Vec<u8> {
-    let mut normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    if !normalized.is_empty() && !normalized.ends_with('\n') {
-        normalized.push('\n');
+fn is_safe_gitconfig_entry(section: &str, key: &str) -> bool {
+    match section {
+        "user" => matches!(key, "name" | "email"),
+        "init" => key == "defaultbranch",
+        "pull" => matches!(key, "rebase" | "ff"),
+        "push" => matches!(key, "default" | "autosetupremote"),
+        "fetch" => key == "prune",
+        "merge" => key == "conflictstyle",
+        "diff" => matches!(key, "algorithm" | "colormoved"),
+        "core" => matches!(
+            key,
+            "editor" | "autocrlf" | "eol" | "safecrlf" | "quotepath" | "ignorecase"
+        ),
+        "color" => key == "ui",
+        _ => false,
     }
-    normalized.into_bytes()
+}
+
+/// Filters a host `.gitconfig` down to an allowlist of safe non-credential
+/// settings (identity and basic Git workflow preferences) with LF endings.
+pub fn prepare_gitconfig_content(raw: &str) -> Vec<u8> {
+    let mut sections: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut current_section: Option<String> = None;
+    for raw_line in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            // Reject subsections (e.g. [credential "https://..."], [http "..."], [url "..."]).
+            if header.contains('"') || header.contains(char::is_whitespace) {
+                current_section = None;
+            } else {
+                current_section = Some(header.to_ascii_lowercase());
+            }
+            continue;
+        }
+        let Some(ref section) = current_section else {
+            continue;
+        };
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let key_lower = key.to_ascii_lowercase();
+        if !val.is_empty() && is_safe_gitconfig_entry(section, &key_lower) {
+            sections
+                .entry(section.clone())
+                .or_default()
+                .push((key.to_owned(), val.to_owned()));
+        }
+    }
+    let mut out = String::new();
+    for (section, entries) in sections {
+        out.push('[');
+        out.push_str(&section);
+        out.push_str("]\n");
+        for (k, v) in entries {
+            out.push('\t');
+            out.push_str(&k);
+            out.push_str(" = ");
+            out.push_str(&v);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
 }
 
 fn read_host_gitconfig() -> Option<Vec<u8>> {
@@ -888,7 +977,8 @@ fn read_host_gitconfig() -> Option<Vec<u8>> {
     if raw.trim().is_empty() {
         return None;
     }
-    Some(prepare_gitconfig_content(&raw))
+    let filtered = prepare_gitconfig_content(&raw);
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 fn expand_container_env_refs(input: &str, container_env: &BTreeMap<String, String>) -> String {
@@ -1834,7 +1924,7 @@ where
                 let shutdown_target =
                     resolve_shutdown_target(config.shutdown_action, &existing_name, None);
                 let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
-                let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref());
+                let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref(), &config.mounts);
                 return Ok(DevContainerReady {
                     container: existing_name,
                     workspace_folder: config.workspace_folder,
@@ -1983,7 +2073,7 @@ where
 
     let shutdown_target = resolve_shutdown_target(config.shutdown_action, &container_name, None);
     let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
-    let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref());
+    let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref(), &config.mounts);
     Ok(DevContainerReady {
         container: container_name,
         workspace_folder: config.workspace_folder,
@@ -2274,7 +2364,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         Some((project_name, compose_files)),
     );
     let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
-    let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref());
+    let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref(), &config.mounts);
     Ok(DevContainerReady {
         container: container_name,
         workspace_folder: config.workspace_folder.clone(),
@@ -2482,8 +2572,11 @@ async fn exec_docker_with_stdin(
     match tokio::time::timeout(DOCKER_LIST_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) if output.status.success() => {}
         Ok(Ok(output)) => {
-            let stderr = crate::host_log::sanitize(String::from_utf8_lossy(&output.stderr).trim());
-            crate::host_log!("WARN", "{label} ({container}): {stderr}");
+            crate::host_log!(
+                "WARN",
+                "{label} ({container}) exited with {}",
+                output.status
+            );
         }
         Ok(Err(error)) => {
             crate::host_log!("WARN", "{label} ({container}): {error}");
@@ -2546,12 +2639,80 @@ pub fn build_shutdown_args(target: &ShutdownTarget) -> Vec<String> {
     }
 }
 
-/// Runs a Dev Container `shutdownAction` asynchronously with a bounded timeout.
-pub async fn execute_shutdown(target: ShutdownTarget) {
+async fn is_target_used_by_remaining(target: &ShutdownTarget, remaining: &[String]) -> bool {
+    if remaining.is_empty() {
+        return false;
+    }
+    let mut inspect_args = vec![
+        "inspect".to_owned(),
+        "--format".to_owned(),
+        "{{.Id}}	{{index .Config.Labels "com.docker.compose.project"}}".to_owned(),
+    ];
+    let target_id = match target {
+        ShutdownTarget::StopContainer(c) => {
+            let id_args = vec![
+                "inspect".to_owned(),
+                "--format".to_owned(),
+                "{{.Id}}".to_owned(),
+                c.clone(),
+            ];
+            run_docker_bounded(&id_args, None, "inspect shutdown target id", DOCKER_LIST_TIMEOUT)
+                .await
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        }
+        ShutdownTarget::StopCompose { .. } => None,
+    };
+    let valid_remaining: Vec<&String> = remaining
+        .iter()
+        .filter(|c| crate::docker::validate_container(c).is_ok())
+        .collect();
+    if valid_remaining.is_empty() {
+        return false;
+    }
+    for c in valid_remaining {
+        inspect_args.push(c.clone());
+    }
+    let Ok(out) = run_docker_bounded(
+        &inspect_args,
+        None,
+        "inspect remaining container windows",
+        DOCKER_LIST_TIMEOUT,
+    )
+    .await
+    else {
+        return false;
+    };
+    for line in out.lines() {
+        let (cid, project) = line.split_once('	').unwrap_or((line, ""));
+        match target {
+            ShutdownTarget::StopContainer(_) => {
+                if target_id.as_deref() == Some(cid.trim()) {
+                    return true;
+                }
+            }
+            ShutdownTarget::StopCompose { project_name, .. } => {
+                if project.trim() == project_name {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Runs a Dev Container `shutdownAction` asynchronously with a bounded timeout,
+/// skipping shutdown if any remaining open container window still references
+/// the same container ID or Compose project.
+pub async fn execute_shutdown(target: ShutdownTarget, remaining_containers: Vec<String>) {
     if let ShutdownTarget::StopContainer(ref container) = target {
         if crate::docker::validate_container(container).is_err() {
             return;
         }
+    }
+    if is_target_used_by_remaining(&target, &remaining_containers).await {
+        return;
     }
     let args = build_shutdown_args(&target);
     let label = match &target {
@@ -3048,7 +3209,7 @@ mod tests {
     fn shutdown_registry_waits_for_last_window_before_releasing() {
         let mut reg = ShutdownRegistry::default();
         let target = ShutdownTarget::StopContainer("nvsc-dev-app-123".to_owned());
-        reg.register("nvsc-dev-app-123".to_owned(), target.clone());
+        reg.set_policy("nvsc-dev-app-123".to_owned(), Some(target.clone()));
 
         // Another window on the same container keeps it alive.
         assert_eq!(
@@ -3064,17 +3225,23 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_registry_tracks_compose_projects_across_containers() {
+    fn shutdown_registry_tracks_compose_and_clears_when_set_to_none() {
         let mut reg = ShutdownRegistry::default();
         let target = ShutdownTarget::StopCompose {
             project_name: "nvsc-compose-app-abc".to_owned(),
             compose_files: vec![PathBuf::from("docker-compose.yml")],
         };
-        reg.register("app-web-1".to_owned(), target.clone());
-        reg.register("app-worker-1".to_owned(), target.clone());
+        reg.set_policy("app-web-1".to_owned(), Some(target.clone()));
+        reg.set_policy("app-worker-1".to_owned(), Some(target.clone()));
 
         assert_eq!(reg.release_if_unused("app-web-1", &["app-worker-1"]), None);
-        assert_eq!(reg.release_if_unused("app-worker-1", &[]), Some(target));
+        // Switching policy to None clears the Compose project policy.
+        reg.set_policy("app-worker-1".to_owned(), None);
+        assert_eq!(reg.release_if_unused("app-worker-1", &[]), None);
+        assert_eq!(reg.release_if_unused("app-web-1", &[]), None);
+
+        reg.set_policy("app-web-1".to_owned(), Some(target.clone()));
+        assert_eq!(reg.release_if_unused("app-web-1", &[]), Some(target));
     }
 
     #[test]
@@ -3102,23 +3269,29 @@ mod tests {
     }
 
     #[test]
-    fn augment_remote_env_forwards_unix_ssh_agent_without_overwriting() {
+    fn augment_remote_env_forwards_mounted_unix_ssh_agent_only() {
         let mut base = BTreeMap::new();
         base.insert("FOO".to_owned(), "bar".to_owned());
+        let mounts = vec!["type=bind,source=/tmp/ssh.sock,target=/tmp/ssh.sock".to_owned()];
 
-        let forwarded = augment_remote_env(&base, Some("/tmp/ssh-agent.sock"));
+        // Unmounted host socket is not exported.
+        let unmounted = augment_remote_env(&base, Some("/tmp/ssh.sock"), &[]);
+        assert!(!unmounted.contains_key("SSH_AUTH_SOCK"));
+
+        // Mounted Unix socket is forwarded.
+        let forwarded = augment_remote_env(&base, Some("/tmp/ssh.sock"), &mounts);
         assert_eq!(
             forwarded.get("SSH_AUTH_SOCK").map(String::as_str),
-            Some("/tmp/ssh-agent.sock")
+            Some("/tmp/ssh.sock")
         );
 
-        // Windows named pipes are ignored; only Unix socket paths are forwarded.
-        let win_pipe = augment_remote_env(&base, Some(r"\\.\pipe\openssh-ssh-agent"));
+        // Windows named pipes are ignored.
+        let win_pipe = augment_remote_env(&base, Some(r"\\.\pipe\openssh-ssh-agent"), &mounts);
         assert!(!win_pipe.contains_key("SSH_AUTH_SOCK"));
 
         // Explicit remoteEnv SSH_AUTH_SOCK is never overwritten.
         base.insert("SSH_AUTH_SOCK".to_owned(), "/custom/agent.sock".to_owned());
-        let kept = augment_remote_env(&base, Some("/tmp/ssh-agent.sock"));
+        let kept = augment_remote_env(&base, Some("/tmp/ssh.sock"), &mounts);
         assert_eq!(
             kept.get("SSH_AUTH_SOCK").map(String::as_str),
             Some("/custom/agent.sock")
@@ -3126,9 +3299,28 @@ mod tests {
     }
 
     #[test]
-    fn prepare_gitconfig_content_normalizes_crlf_and_trailing_newline() {
-        let out = prepare_gitconfig_content("[user]\r\n\tname = Alice\r\n\temail = a@b.c");
-        assert_eq!(out, b"[user]\n\tname = Alice\n\temail = a@b.c\n");
+    fn prepare_gitconfig_content_allowlists_safe_keys_and_strips_credentials() {
+        let raw = concat!(
+            "[user]\r\n",
+            "\tname = Alice\r\n",
+            "\temail = alice@example.com\r\n",
+            "\tsigningkey = SECRETKEY\r\n",
+            "[credential]\r\n",
+            "\thelper = store\r\n",
+            "[http \"https://github.com\"]\r\n",
+            "\textraHeader = AUTHORIZATION: basic abc123\r\n",
+            "[url \"https://tok@github.com/\"]\r\n",
+            "\tinsteadOf = https://github.com/\r\n",
+            "[init]\r\n",
+            "\tdefaultBranch = main\r\n",
+        );
+        let out = String::from_utf8(prepare_gitconfig_content(raw)).unwrap();
+        assert!(out.contains("[user]\n\tname = Alice\n\temail = alice@example.com\n"));
+        assert!(out.contains("[init]\n\tdefaultBranch = main\n"));
+        assert!(!out.contains("SECRETKEY"));
+        assert!(!out.contains("credential"));
+        assert!(!out.contains("AUTHORIZATION"));
+        assert!(!out.contains("tok@github.com"));
         assert!(prepare_gitconfig_content("").is_empty());
     }
 }

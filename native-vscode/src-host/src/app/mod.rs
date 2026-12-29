@@ -170,7 +170,7 @@ pub(crate) enum AppEvent {
     /// A live stdout/stderr log line from Dev Container build/startup/hooks.
     DevContainerLog(WindowId, String),
     /// Registers a Dev Container's `shutdownAction` target once ready.
-    RegisterDevContainerShutdown(String, native_vscode_host::devcontainer::ShutdownTarget),
+    RegisterDevContainerShutdown(String, Option<native_vscode_host::devcontainer::ShutdownTarget>),
     /// A recent entry or CLI open named a folder that is no longer on disk.
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),

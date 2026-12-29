@@ -143,10 +143,15 @@ impl App {
                 if self.pages.is_empty() {
                     native_vscode_host::devcontainer::spawn_detached_shutdown(&target);
                 } else {
+                    let remaining_owned: Vec<String> =
+                        remaining.iter().map(|s| (*s).to_owned()).collect();
                     drop(
                         self.backend
                             .runtime
-                            .spawn(native_vscode_host::devcontainer::execute_shutdown(target)),
+                            .spawn(native_vscode_host::devcontainer::execute_shutdown(
+                                target,
+                                remaining_owned,
+                            )),
                     );
                 }
             }

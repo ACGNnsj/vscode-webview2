@@ -370,7 +370,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::RegisterDevContainerShutdown(container, target) => {
-                self.devcontainer_shutdowns.register(container, target);
+                self.devcontainer_shutdowns.set_policy(container, target);
             }
             AppEvent::MissingFolder(folder) => Self::report_missing_folder(&folder),
             AppEvent::Chrome(id, Chrome::Ready) => self.sync_chrome(id, true),

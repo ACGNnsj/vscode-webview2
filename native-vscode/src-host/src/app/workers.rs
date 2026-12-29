@@ -198,12 +198,10 @@ impl App {
                     &ready.container,
                     ready.other_ports_attributes.as_ref(),
                 );
-                if let Some(target) = ready.shutdown_target {
-                    let _ = events.send_event(AppEvent::RegisterDevContainerShutdown(
-                        ready.container.clone(),
-                        target,
-                    ));
-                }
+                let _ = events.send_event(AppEvent::RegisterDevContainerShutdown(
+                    ready.container.clone(),
+                    ready.shutdown_target,
+                ));
                 let url = container_workbench_url(
                     &backend_url,
                     &remote,
