@@ -16,6 +16,8 @@ mod gallery;
 mod host_log;
 #[path = "../src/management.rs"]
 mod management;
+#[path = "../src/conpty.rs"]
+mod conpty;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/process_tree.rs"]

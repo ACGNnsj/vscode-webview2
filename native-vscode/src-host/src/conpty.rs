@@ -278,7 +278,6 @@ mod win_pty {
     };
     use windows_sys::Win32::{
         Foundation::HANDLE,
-        Storage::FileSystem::{ReadFile, WriteFile},
         System::{
             Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON},
             JobObjects::{
@@ -303,6 +302,7 @@ mod win_pty {
 
     // SAFETY: Windows HPCON handles are process-global kernel objects safe to move across threads
     // when accessed exclusively by the owning ConPTY writer loop.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe impl Send for PseudoConsole {}
 
     impl PseudoConsole {
@@ -312,6 +312,7 @@ mod win_pty {
                 Y: rows as i16,
             };
             // SAFETY: `self.handle` is a live HPCON owned by `self`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let hr = unsafe { ResizePseudoConsole(self.handle, size) };
             if hr != 0 {
                 return Err(io::Error::from_raw_os_error(hr));
@@ -323,6 +324,7 @@ mod win_pty {
     impl Drop for PseudoConsole {
         fn drop(&mut self) {
             // SAFETY: `self.handle` is closed exactly once on drop.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 ClosePseudoConsole(self.handle);
             }
@@ -365,6 +367,7 @@ mod win_pty {
     ) -> io::Result<SpawnedPty> {
         // SAFETY: All Win32 handles and attribute lists are initialized, checked for failure,
         // and wrapped in RAII types (`OwnedHandle` / `PseudoConsole`) before returning.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let mut in_read: HANDLE = null_mut();
             let mut in_write: HANDLE = null_mut();
@@ -494,56 +497,23 @@ mod win_pty {
         }
     }
 
-    pub fn read_pipe(handle: &OwnedHandle, buf: &mut [u8]) -> io::Result<usize> {
-        let mut read_bytes: u32 = 0;
-        // SAFETY: `handle` is an open pipe handle and `buf` is valid for `buf.len()` bytes.
-        let ok = unsafe {
-            ReadFile(
-                handle.as_raw_handle(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read_bytes,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = io::Error::last_os_error();
-            // ERROR_BROKEN_PIPE (109) means the ConPTY output pipe closed cleanly.
-            if err.raw_os_error() == Some(109) {
-                return Ok(0);
-            }
-            return Err(err);
+    pub fn read_pipe(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+        use std::io::Read as _;
+        match file.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err) if err.raw_os_error() == Some(109) => Ok(0),
+            Err(err) => Err(err),
         }
-        Ok(read_bytes as usize)
     }
 
-    pub fn write_pipe(handle: &OwnedHandle, data: &[u8]) -> io::Result<()> {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let mut written: u32 = 0;
-            // SAFETY: `handle` is an open pipe handle and slice is valid.
-            let ok = unsafe {
-                WriteFile(
-                    handle.as_raw_handle(),
-                    data[offset..].as_ptr(),
-                    (data.len() - offset) as u32,
-                    &mut written,
-                    null_mut(),
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if written == 0 {
-                break;
-            }
-            offset += written as usize;
-        }
-        Ok(())
+    pub fn write_pipe(file: &mut std::fs::File, data: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+        file.write_all(data)
     }
 
     pub fn wait_exit_code(process: &OwnedHandle) -> i32 {
         // SAFETY: `process` is a live process handle owned by the session.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let _ = WaitForSingleObject(process.as_raw_handle(), INFINITE);
             let mut code: u32 = 0;
@@ -681,9 +651,10 @@ pub async fn serve_terminal_ws<S>(
 
     let reader_out = out_tx.clone();
     let reader_task = tokio::task::spawn_blocking(move || {
+        let mut output_file = std::fs::File::from(output_read);
         let mut buf = [0u8; 4096];
         loop {
-            match win_pty::read_pipe(&output_read, &mut buf) {
+            match win_pty::read_pipe(&mut output_file, &mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -702,10 +673,11 @@ pub async fn serve_terminal_ws<S>(
 
     let writer_task = tokio::task::spawn_blocking(move || {
         let _keep_job = _job;
+        let mut input_file = std::fs::File::from(input_write);
         while let Some(frame) = in_rx.blocking_recv() {
             match frame {
                 ClientFrame::Input(data) => {
-                    if win_pty::write_pipe(&input_write, data.as_bytes()).is_err() {
+                    if win_pty::write_pipe(&mut input_file, data.as_bytes()).is_err() {
                         break;
                     }
                 }

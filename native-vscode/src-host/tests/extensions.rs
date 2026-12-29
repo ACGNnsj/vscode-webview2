@@ -8,6 +8,8 @@ mod docker;
 mod extensions;
 #[path = "../src/host_log.rs"]
 mod host_log;
+#[path = "../src/conpty.rs"]
+mod conpty;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/remote_proxy.rs"]

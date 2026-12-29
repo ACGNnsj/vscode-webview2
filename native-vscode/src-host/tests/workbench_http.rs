@@ -13,6 +13,8 @@ mod gallery;
 mod host_log;
 #[path = "../src/launch.rs"]
 mod launch;
+#[path = "../src/conpty.rs"]
+mod conpty;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/remote_proxy.rs"]
