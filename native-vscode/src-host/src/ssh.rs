@@ -195,6 +195,262 @@ pub fn list_config_hosts() -> Vec<String> {
     collect_config_hosts(&FsSshConfigSource, &config, &ssh_dir, &home)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshHostEntry {
+    pub host_name: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
+fn validate_ssh_alias(alias: &str) -> Result<(), String> {
+    if alias.is_empty()
+        || alias.starts_with('-')
+        || alias.len() > 128
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid SSH host alias".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_ssh_config_value(val: &str, label: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 512
+        || val
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\'')
+    {
+        return Err(format!("invalid {label}"));
+    }
+    Ok(())
+}
+
+pub fn parse_add_host_command(input: &str) -> Result<SshHostEntry, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("SSH connection command cannot be empty".to_owned());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\'')
+    {
+        return Err("SSH connection command contains invalid characters".to_owned());
+    }
+    let mut tokens = trimmed.split_whitespace().peekable();
+    if tokens.peek().is_some_and(|t| t.eq_ignore_ascii_case("ssh")) {
+        tokens.next();
+    }
+    let mut user: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut identity_file: Option<String> = None;
+    let mut proxy_jump: Option<String> = None;
+    let mut target: Option<String> = None;
+
+    while let Some(tok) = tokens.next() {
+        match tok {
+            "-p" => {
+                let raw = tokens
+                    .next()
+                    .ok_or_else(|| "missing port after -p".to_owned())?;
+                let parsed = raw
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| "invalid SSH port".to_owned())?;
+                port = Some(parsed);
+            }
+            "-i" => {
+                let raw = tokens
+                    .next()
+                    .ok_or_else(|| "missing path after -i".to_owned())?;
+                validate_ssh_config_value(raw, "IdentityFile")?;
+                identity_file = Some(raw.to_owned());
+            }
+            "-J" => {
+                let raw = tokens
+                    .next()
+                    .ok_or_else(|| "missing jump host after -J".to_owned())?;
+                validate_ssh_host(raw)?;
+                proxy_jump = Some(raw.to_owned());
+            }
+            "-l" => {
+                let raw = tokens
+                    .next()
+                    .ok_or_else(|| "missing user after -l".to_owned())?;
+                validate_ssh_config_value(raw, "User")?;
+                if raw.contains(char::is_whitespace) || raw.starts_with('-') {
+                    return Err("invalid SSH user".to_owned());
+                }
+                user = Some(raw.to_owned());
+            }
+            "-A" | "-4" | "-6" | "-T" | "-t" => {}
+            _ if tok.starts_with('-') => {
+                return Err(format!("unsupported SSH flag: {tok}"));
+            }
+            _ => {
+                if target.is_some() {
+                    return Err("unexpected extra argument in SSH command".to_owned());
+                }
+                target = Some(tok.to_owned());
+            }
+        }
+    }
+
+    let raw_target = target.ok_or_else(|| "missing SSH host".to_owned())?;
+    validate_ssh_host(&raw_target)?;
+    let (target_user, host_part) = match raw_target.split_once('@') {
+        Some((u, h)) => (Some(u.to_owned()), h),
+        None => (None, raw_target.as_str()),
+    };
+    if user.is_none() {
+        user = target_user;
+    }
+    if host_part.is_empty() {
+        return Err("missing SSH hostname".to_owned());
+    }
+    Ok(SshHostEntry {
+        host_name: host_part.to_owned(),
+        user,
+        port,
+        identity_file,
+        proxy_jump,
+    })
+}
+
+pub fn format_ssh_config_block(entry: &SshHostEntry, alias: &str) -> String {
+    let mut lines = vec![
+        format!("Host {alias}"),
+        format!("    HostName {}", entry.host_name),
+    ];
+    if let Some(ref u) = entry.user {
+        lines.push(format!("    User {u}"));
+    }
+    if let Some(p) = entry.port {
+        lines.push(format!("    Port {p}"));
+    }
+    if let Some(ref id) = entry.identity_file {
+        lines.push(format!("    IdentityFile {id}"));
+    }
+    if let Some(ref jump) = entry.proxy_jump {
+        lines.push(format!("    ProxyJump {jump}"));
+    }
+    lines.join("\n") + "\n"
+}
+
+fn ssh_config_has_alias(existing: &str, alias: &str) -> bool {
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
+        if keyword.eq_ignore_ascii_case("host") && parts.any(|pat| pat.eq_ignore_ascii_case(alias))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+pub fn append_ssh_config_entry(
+    config_path: &Path,
+    entry: &SshHostEntry,
+    alias: &str,
+) -> Result<String, String> {
+    validate_ssh_alias(alias)?;
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| "invalid ~/.ssh/config path".to_owned())?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if is_reparse_point(&meta) || !meta.is_dir() {
+                return Err("~/.ssh is not a regular directory".to_owned());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create ~/.ssh directory: {e}"))?;
+        }
+        Err(err) => return Err(format!("inspect ~/.ssh directory: {err}")),
+    }
+
+    let existing = match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if is_reparse_point(&meta) || !meta.is_file() {
+                return Err("~/.ssh/config is not a regular file".to_owned());
+            }
+            if meta.len() > 512 * 1024 {
+                return Err("~/.ssh/config exceeds 512 KiB size limit".to_owned());
+            }
+            std::fs::read_to_string(config_path)
+                .map_err(|e| format!("read ~/.ssh/config: {e}"))?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("inspect ~/.ssh/config: {err}")),
+    };
+
+    if ssh_config_has_alias(&existing, alias) {
+        return Err(format!(
+            "SSH host '{alias}' already exists in ~/.ssh/config"
+        ));
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(config_path)
+        .map_err(|e| format!("open ~/.ssh/config for append: {e}"))?;
+    use std::io::Write;
+    let prefix = if existing.is_empty()
+        || existing.ends_with("\n\n")
+        || existing.ends_with("\r\n\r\n")
+    {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let block = format_ssh_config_block(entry, alias);
+    file.write_all(prefix.as_bytes())
+        .and_then(|()| file.write_all(block.as_bytes()))
+        .map_err(|e| format!("write ~/.ssh/config: {e}"))?;
+    Ok(alias.to_owned())
+}
+
+pub fn add_config_host_from_command(
+    command: &str,
+    alias: Option<&str>,
+) -> Result<String, String> {
+    let entry = parse_add_host_command(command)?;
+    let chosen_alias = alias.unwrap_or(&entry.host_name);
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "USERPROFILE/HOME is not set".to_owned())?;
+    let config_path = PathBuf::from(home).join(".ssh").join("config");
+    append_ssh_config_entry(&config_path, &entry, chosen_alias)
+}
+
 fn collect_config_hosts(
     source: &impl SshConfigSource,
     config_path: &Path,
@@ -1171,6 +1427,15 @@ impl SshManager {
             .insert(host.to_owned(), session);
         drop(previous);
         Ok(endpoint)
+    }
+
+    pub fn trigger_reconnect(&self, host: &str) -> Result<bool, String> {
+        validate_ssh_host(host)?;
+        if let Some(session) = self.live_session(host) {
+            session.reconnect_now.notify_one();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn shutdown_all(&self) {
@@ -2612,5 +2877,43 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!disarmed_check.is_finished());
         handle.abort();
+    }
+    #[test]
+    fn parses_add_host_commands_and_rejects_invalid_inputs() {
+        let parsed =
+            parse_add_host_command("ssh alice@dev.example.com -p 2222 -i ~/.ssh/id_ed25519 -J gw")
+                .unwrap();
+        assert_eq!(parsed.host_name, "dev.example.com");
+        assert_eq!(parsed.user.as_deref(), Some("alice"));
+        assert_eq!(parsed.port, Some(2222));
+        assert_eq!(parsed.identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(parsed.proxy_jump.as_deref(), Some("gw"));
+
+        let simple = parse_add_host_command("bob@10.0.0.5").unwrap();
+        assert_eq!(simple.host_name, "10.0.0.5");
+        assert_eq!(simple.user.as_deref(), Some("bob"));
+        assert_eq!(simple.port, None);
+
+        assert!(parse_add_host_command("").is_err());
+        assert!(parse_add_host_command("ssh -p 0 host").is_err());
+        assert!(parse_add_host_command("ssh -o ProxyCommand=evil host").is_err());
+        assert!(parse_add_host_command("ssh host\nUser root").is_err());
+    }
+
+    #[test]
+    fn appends_ssh_config_entry_and_rejects_duplicate_alias() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ssh-add-host-{}", rand::random::<u64>()));
+        let cfg = dir.join(".ssh").join("config");
+        let entry = parse_add_host_command("ssh dev@192.168.1.10 -p 2200").unwrap();
+        let added = append_ssh_config_entry(&cfg, &entry, "mybox").unwrap();
+        assert_eq!(added, "mybox");
+        let body = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            body.contains("Host mybox\n    HostName 192.168.1.10\n    User dev\n    Port 2200\n")
+        );
+        assert!(append_ssh_config_entry(&cfg, &entry, "mybox").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

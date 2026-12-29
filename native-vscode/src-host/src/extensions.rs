@@ -45,6 +45,8 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.openSshConfig",
             "Remote-SSH: Open SSH Configuration File",
         ),
+        ("native-vscode.addSshHost", "Remote-SSH: Add New SSH Host..."),
+        ("native-vscode.reconnectSsh", "Remote-SSH: Reconnect"),
         (
             "native-vscode.attachContainer",
             "Attach to Running Container",
@@ -60,6 +62,10 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         (
             "native-vscode.addDevContainerConfig",
             "Dev Containers: Add Dev Container Configuration Files...",
+        ),
+        (
+            "native-vscode.openDevContainerConfig",
+            "Dev Containers: Open Container Configuration File",
         ),
         (
             "native-vscode.showDevContainerLog",
@@ -783,6 +789,12 @@ mod tests {
             (
                 "native-vscode.openSshConfig",
                 "Remote-SSH: Open SSH Configuration File",
+            ),
+            ("native-vscode.addSshHost", "Remote-SSH: Add New SSH Host..."),
+            ("native-vscode.reconnectSsh", "Remote-SSH: Reconnect"),
+            (
+                "native-vscode.openDevContainerConfig",
+                "Dev Containers: Open Container Configuration File",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {
