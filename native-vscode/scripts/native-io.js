@@ -329,19 +329,66 @@
         localTerminalInfoRequests.set(id, value => { clearTimeout(timer); resolve(value); });
         channel.postMessage(message('local-terminal-info', { id }));
       });
-      const openLocalTerminal = (shellId, shellLabel) => {
+      const extractOscTitles = (state, chunk) => {
+        const titles = [];
+        let data = (state.oscBuf || '') + chunk;
+        state.oscBuf = '';
+        let pos = 0;
+        while (pos < data.length) {
+          const esc = data.indexOf('\x1b]', pos);
+          if (esc < 0) {
+            if (data.endsWith('\x1b')) state.oscBuf = '\x1b';
+            break;
+          }
+          if (esc + 3 > data.length) {
+            state.oscBuf = data.slice(esc);
+            break;
+          }
+          const code = data[esc + 2];
+          const sep = data[esc + 3];
+          if ((code === '0' || code === '2') && sep === ';') {
+            const start = esc + 4;
+            const bel = data.indexOf('\x07', start);
+            const st = data.indexOf('\x1b\\', start);
+            let end = -1;
+            let nextPos = -1;
+            if (bel >= 0 && (st < 0 || bel < st)) {
+              end = bel;
+              nextPos = bel + 1;
+            } else if (st >= 0) {
+              end = st;
+              nextPos = st + 2;
+            }
+            if (end < 0) {
+              if (data.length - esc <= 512) state.oscBuf = data.slice(esc);
+              break;
+            }
+            const rawTitle = data.slice(start, end).replace(/[\x00-\x1f\x7f]/g, '').trim();
+            if (rawTitle) titles.push(rawTitle.slice(0, 120));
+            pos = nextPos;
+          } else {
+            pos = esc + 2;
+          }
+        }
+        return titles;
+      };
+      const openLocalTerminal = (shellId, shellLabel, cwdOverride) => {
         const termId = crypto.randomUUID();
         const writeEmitter = new vscode.EventEmitter();
         const closeEmitter = new vscode.EventEmitter();
+        const nameEmitter = new vscode.EventEmitter();
         const firstFolder = vscode.workspace.workspaceFolders?.[0]?.uri;
-        const cwd = firstFolder && firstFolder.scheme === 'file' ? firstFolder.fsPath : '';
+        const cwd = (typeof cwdOverride === 'string' && cwdOverride)
+          ? cwdOverride
+          : (firstFolder && firstFolder.scheme === 'file' ? firstFolder.fsPath : '');
         const pty = {
           onDidWrite: writeEmitter.event,
           onDidClose: closeEmitter.event,
+          onDidChangeName: nameEmitter.event,
           open: initialDimensions => {
             const cols = initialDimensions?.columns || 100;
             const rows = initialDimensions?.rows || 30;
-            localTerminals.set(termId, { writeEmitter, closeEmitter });
+            localTerminals.set(termId, { writeEmitter, closeEmitter, nameEmitter, oscBuf: '' });
             channel.postMessage(message('local-terminal-open', {
               id: termId,
               shell: shellId || '',
@@ -355,6 +402,7 @@
             channel.postMessage(message('local-terminal-close', { id: termId }));
             writeEmitter.dispose();
             closeEmitter.dispose();
+            nameEmitter.dispose();
           },
           handleInput: data => {
             channel.postMessage(message('local-terminal-input', { id: termId, data }));
@@ -424,6 +472,46 @@
         });
         if (saved.error) { void vscode.window.showErrorMessage('Terminal: ' + saved.error); return; }
         void vscode.window.showInformationMessage('Default local terminal shell set to ' + pick.label + '.');
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openInLocalTerminal', async resource => {
+        const uri = resource instanceof vscode.Uri
+          ? resource
+          : (vscode.window.activeTextEditor?.document?.uri || vscode.workspace.workspaceFolders?.[0]?.uri);
+        if (!uri || uri.scheme !== 'file') {
+          openLocalTerminal('', 'Local Terminal');
+          return;
+        }
+        let targetDir = uri.fsPath;
+        try {
+          const stat = await vscode.workspace.fs.stat(uri);
+          if ((stat.type & vscode.FileType.Directory) === 0) {
+            const parent = targetDir.replace(/[\\/][^\\/]+$/, '');
+            if (parent) targetDir = parent;
+          }
+        } catch {}
+        openLocalTerminal('', 'Local Terminal', targetDir);
+      }));
+      const localTerminalProfilesPathRequests = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.configureLocalShellProfiles', async () => {
+        const id = crypto.randomUUID();
+        const result = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            localTerminalProfilesPathRequests.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          localTerminalProfilesPathRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('local-terminal-profiles-path', { id }));
+        });
+        if (result.error || !result.path) {
+          void vscode.window.showErrorMessage('Terminal: ' + (result.error || 'could not open profiles file'));
+          return;
+        }
+        try {
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(result.path));
+          await vscode.window.showTextDocument(doc);
+        } catch (err) {
+          void vscode.window.showErrorMessage('Terminal: ' + String(err));
+        }
       }));
       // Attach to Running Container: the host runs `docker ps` and owns `docker exec`.
       const containerLists = new Map();
@@ -975,9 +1063,22 @@
           localTerminalSetDefaultRequests.delete(data.id);
           return;
         }
+        if (matches(data, 'local-terminal-profiles-path-result')) {
+          localTerminalProfilesPathRequests.get(data.id)?.({
+            path: typeof data.path === 'string' ? data.path : '',
+            error: data.error
+          });
+          localTerminalProfilesPathRequests.delete(data.id);
+          return;
+        }
         if (matches(data, 'local-terminal-data')) {
           const entry = localTerminals.get(data.id);
-          if (entry && typeof data.data === 'string') entry.writeEmitter.fire(data.data);
+          if (entry && typeof data.data === 'string') {
+            for (const title of extractOscTitles(entry, data.data)) {
+              entry.nameEmitter.fire(title);
+            }
+            entry.writeEmitter.fire(data.data);
+          }
           return;
         }
         if (matches(data, 'local-terminal-exit')) {
@@ -1070,7 +1171,7 @@
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
-              matches(data, 'local-terminal-info') || matches(data, 'local-terminal-set-default') || matches(data, 'local-terminal-open') ||
+              matches(data, 'local-terminal-info') || matches(data, 'local-terminal-set-default') || matches(data, 'local-terminal-profiles-path') || matches(data, 'local-terminal-open') ||
               matches(data, 'local-terminal-input') || matches(data, 'local-terminal-resize') || matches(data, 'local-terminal-close') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder') || matches(data, 'open-ssh-config')) parent.postMessage(data, origin);
         };
@@ -1086,7 +1187,7 @@
             matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-reconnect-result') ||
             matches(event.data, 'container-list-result') ||
             matches(event.data, 'ssh-forward-result') ||
-            matches(event.data, 'local-terminal-info-result') || matches(event.data, 'local-terminal-set-default-result') ||
+            matches(event.data, 'local-terminal-info-result') || matches(event.data, 'local-terminal-set-default-result') || matches(event.data, 'local-terminal-profiles-path-result') ||
             matches(event.data, 'local-terminal-data') ||
             matches(event.data, 'local-terminal-exit'))) return;
       // The official iframe forwards parent messages to its worker itself; only
@@ -1703,6 +1804,16 @@
           defaultShell: value?.defaultShell || ''
         })),
         error => postToFrames(message('local-terminal-set-default-result', { id: data.id, error: String(error) }))
+      );
+    };
+    if (matches(data, 'local-terminal-profiles-path')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      request('terminal-profiles-path', '').then(
+        value => postToFrames(message('local-terminal-profiles-path-result', {
+          id: data.id,
+          path: value?.path || ''
+        })),
+        error => postToFrames(message('local-terminal-profiles-path-result', { id: data.id, error: String(error) }))
       );
     };
     if (matches(data, 'local-terminal-open')) return () => {

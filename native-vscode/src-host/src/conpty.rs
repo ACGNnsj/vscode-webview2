@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
@@ -21,6 +22,8 @@ pub struct ShellProfile {
     pub label: String,
     pub executable: String,
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -89,6 +92,7 @@ pub fn detect_available_shells() -> Vec<ShellProfile> {
             label: "PowerShell 7".to_owned(),
             executable: pwsh.to_string_lossy().into_owned(),
             args: vec!["-NoLogo".to_owned()],
+            env: BTreeMap::new(),
         });
     }
     let system_root = std::env::var_os("SystemRoot")
@@ -110,6 +114,7 @@ pub fn detect_available_shells() -> Vec<ShellProfile> {
             label: "Windows PowerShell".to_owned(),
             executable: exe,
             args: vec!["-NoLogo".to_owned()],
+            env: BTreeMap::new(),
         });
     }
     let cmd_exe = system_root.join("System32").join("cmd.exe");
@@ -123,6 +128,7 @@ pub fn detect_available_shells() -> Vec<ShellProfile> {
         label: "Command Prompt".to_owned(),
         executable: cmd_str,
         args: Vec::new(),
+        env: BTreeMap::new(),
     });
     let git_candidates = [
         std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\bin\bash.exe")),
@@ -135,9 +141,24 @@ pub fn detect_available_shells() -> Vec<ShellProfile> {
             label: "Git Bash".to_owned(),
             executable: git_bash.to_string_lossy().into_owned(),
             args: vec!["--login".to_owned(), "-i".to_owned()],
+            env: BTreeMap::new(),
         });
     }
+    merge_shell_profiles(&mut shells, load_custom_profiles());
     shells
+}
+
+fn merge_shell_profiles(base: &mut Vec<ShellProfile>, custom: Vec<ShellProfile>) {
+    for profile in custom {
+        if let Some(existing) = base
+            .iter_mut()
+            .find(|item| item.id.eq_ignore_ascii_case(&profile.id))
+        {
+            *existing = profile;
+        } else {
+            base.push(profile);
+        }
+    }
 }
 
 pub fn resolve_shell_from(
@@ -219,10 +240,161 @@ pub fn save_default_shell(shell_id: &str) -> Result<String, String> {
     save_default_shell_to(&path, &matched.id)
 }
 
+pub fn custom_profiles_path() -> Option<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(local)
+                .join("native-vscode")
+                .join("local-terminal-profiles.json"),
+        );
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".native-vscode")
+                .join("local-terminal-profiles.json")
+        })
+}
+
+fn is_safe_shell_string(s: &str) -> bool {
+    !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Parses custom shell profiles from JSON (`{"profiles": [...]}`).
+/// When `check_exists` is true, each executable must either exist on disk or resolve via `PATH`.
+pub fn parse_custom_profiles_json(raw: &str, check_exists: bool) -> Vec<ShellProfile> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = val.get("profiles").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_shell_id(s))
+        else {
+            continue;
+        };
+        let Some(exe_raw) = obj
+            .get("executable")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_safe_shell_string(s))
+        else {
+            continue;
+        };
+        let executable = if check_exists {
+            let p = Path::new(exe_raw);
+            if p.is_file() {
+                exe_raw.to_owned()
+            } else if let Some(found) = find_in_path(exe_raw) {
+                found.to_string_lossy().into_owned()
+            } else {
+                continue;
+            }
+        } else {
+            exe_raw.to_owned()
+        };
+        let label = obj
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_safe_shell_string(s))
+            .unwrap_or(id)
+            .to_owned();
+        let args = obj
+            .get("args")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| is_safe_shell_string(s))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = BTreeMap::new();
+        if let Some(env_obj) = obj.get("env").and_then(serde_json::Value::as_object) {
+            for (k, v) in env_obj {
+                if let Some(vs) = v.as_str() {
+                    if !k.is_empty()
+                        && !k.contains('=')
+                        && !k.contains('\0')
+                        && !vs.contains('\0')
+                    {
+                        env.insert(k.clone(), vs.to_owned());
+                    }
+                }
+            }
+        }
+        out.push(ShellProfile {
+            id: id.to_owned(),
+            label,
+            executable,
+            args,
+            env,
+        });
+    }
+    out
+}
+
+pub fn load_custom_profiles_from(path: &Path) -> Vec<ShellProfile> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_custom_profiles_json(&raw, true)
+}
+
+pub fn load_custom_profiles() -> Vec<ShellProfile> {
+    let Some(path) = custom_profiles_path() else {
+        return Vec::new();
+    };
+    load_custom_profiles_from(&path)
+}
+
+pub fn ensure_custom_profiles_file_at(path: &Path) -> Result<PathBuf, String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create terminal profiles dir: {e}"))?;
+        }
+        let template = serde_json::json!({
+            "profiles": []
+        });
+        let body = serde_json::to_string_pretty(&template)
+            .map_err(|e| format!("serialize terminal profiles template: {e}"))?;
+        std::fs::write(path, format!("{body}\n"))
+            .map_err(|e| format!("write terminal profiles file: {e}"))?;
+    }
+    Ok(path.to_path_buf())
+}
+
+pub fn ensure_custom_profiles_file() -> Result<PathBuf, String> {
+    let path = custom_profiles_path()
+        .ok_or_else(|| "cannot locate user profile directory for terminal profiles".to_owned())?;
+    ensure_custom_profiles_file_at(&path)
+}
+
 /// Builds a Win32 `CREATE_UNICODE_ENVIRONMENT` UTF-16 block from `(key, value)` pairs,
 /// injecting `TERM=xterm-256color`, `COLORTERM=truecolor`, and `VSCODE_INJECTION=0`
 /// when not already defined.
 pub fn build_unicode_env_block(base_env: &[(String, String)]) -> Vec<u16> {
+    build_unicode_env_block_with_overrides(base_env, &BTreeMap::new())
+}
+
+pub fn build_unicode_env_block_with_overrides(
+    base_env: &[(String, String)],
+    overrides: &BTreeMap<String, String>,
+) -> Vec<u16> {
     let mut entries: Vec<(String, String)> = base_env
         .iter()
         .filter(|(k, v)| {
@@ -230,6 +402,16 @@ pub fn build_unicode_env_block(base_env: &[(String, String)]) -> Vec<u16> {
         })
         .cloned()
         .collect();
+    for (k, v) in overrides {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            existing.1 = v.clone();
+        } else {
+            entries.push((k.clone(), v.clone()));
+        }
+    }
     for (key, default_val) in [
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
@@ -564,7 +746,8 @@ mod win_pty {
             let base_env: Vec<(String, String)> = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect();
-            let env_block = super::build_unicode_env_block(&base_env);
+            let env_block =
+                super::build_unicode_env_block_with_overrides(&base_env, &profile.env);
             let created = CreateProcessW(
                 null(),
                 cmd_wide.as_mut_ptr(),
@@ -847,12 +1030,14 @@ mod tests {
                 label: "PowerShell 7".to_owned(),
                 executable: r"C:\Program Files\PowerShell\7\pwsh.exe".to_owned(),
                 args: vec!["-NoLogo".to_owned()],
+                env: BTreeMap::new(),
             },
             ShellProfile {
                 id: "cmd".to_owned(),
                 label: "Command Prompt".to_owned(),
                 executable: r"C:\Windows\System32\cmd.exe".to_owned(),
                 args: Vec::new(),
+                env: BTreeMap::new(),
             },
         ];
         assert_eq!(resolve_shell_from(&shells, None).unwrap().id, "pwsh");
@@ -925,5 +1110,70 @@ mod tests {
         assert!(decoded.contains("COLORTERM=truecolor\0"));
         assert!(decoded.contains("VSCODE_INJECTION=0\0"));
         assert!(decoded.contains(r"Path=C:\Windows"));
+    }
+
+    #[test]
+    fn custom_profiles_parse_merge_and_override_env() {
+        let raw = r#"{
+            "profiles": [
+                {
+                    "id": "nushell",
+                    "label": "Nushell",
+                    "executable": "C:\\Program Files\\nu\\bin\\nu.exe",
+                    "args": ["-l"],
+                    "env": { "NU_LOG_LEVEL": "info", "TERM": "xterm-direct" }
+                },
+                {
+                    "id": "bad id!",
+                    "executable": "cmd.exe"
+                },
+                {
+                    "id": "pwsh",
+                    "label": "PowerShell Custom",
+                    "executable": "pwsh.exe",
+                    "args": ["-NoProfile"]
+                }
+            ]
+        }"#;
+        let parsed = parse_custom_profiles_json(raw, false);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "nushell");
+        assert_eq!(parsed[0].args, vec!["-l"]);
+        let nu_level = parsed[0].env.get("NU_LOG_LEVEL");
+        assert_eq!(nu_level.map(String::as_str), Some("info"));
+
+        let mut base = vec![ShellProfile {
+            id: "pwsh".to_owned(),
+            label: "PowerShell 7".to_owned(),
+            executable: "pwsh.exe".to_owned(),
+            args: vec!["-NoLogo".to_owned()],
+            env: BTreeMap::new(),
+        }];
+        merge_shell_profiles(&mut base, parsed.clone());
+        assert_eq!(base.len(), 2);
+        assert_eq!(base[0].label, "PowerShell Custom");
+        assert_eq!(base[1].id, "nushell");
+
+        let base_env = vec![("PATH".to_owned(), r"C:\Windows".to_owned())];
+        let block = build_unicode_env_block_with_overrides(&base_env, &parsed[0].env);
+        let decoded = String::from_utf16(&block).expect("valid utf16");
+        let entries: Vec<&str> = decoded.split('\0').filter(|s| !s.is_empty()).collect();
+        assert!(entries.contains(&"NU_LOG_LEVEL=info"));
+        assert!(entries.contains(&"TERM=xterm-direct"));
+        assert!(entries.contains(&"COLORTERM=truecolor"));
+    }
+
+    #[test]
+    fn ensure_custom_profiles_file_creates_template_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvsc-conpty-profiles-{}",
+            crate::docker::random_token()
+        ));
+        let path = dir.join("local-terminal-profiles.json");
+        let created = ensure_custom_profiles_file_at(&path).expect("create template");
+        assert_eq!(created, path);
+        let content = std::fs::read_to_string(&path).expect("read template");
+        assert!(content.contains("\"profiles\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

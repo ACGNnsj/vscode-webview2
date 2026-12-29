@@ -274,6 +274,21 @@ impl NativeIo {
                 ),
             };
         }
+        if op == Some("terminal-profiles-path") && !binary {
+            return match crate::conpty::ensure_custom_profiles_file() {
+                Ok(path) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "path": path.to_string_lossy() }))
+                        .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(error) => reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap_or_default(),
+                    "application/json",
+                ),
+            };
+        }
         if op == Some("ssh-list") && !binary {
             let hosts = crate::ssh::list_config_hosts();
             return reply(
