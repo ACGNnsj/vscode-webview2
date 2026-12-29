@@ -363,7 +363,12 @@
               if (data.length - esc <= 512) state.oscBuf = data.slice(esc);
               break;
             }
-            const rawTitle = data.slice(start, end).replace(/[\x00-\x1f\x7f]/g, '').trim();
+            let cleanTitle = '';
+            for (let i = start; i < end; i++) {
+              const codeUnit = data.charCodeAt(i);
+              if (codeUnit >= 0x20 && codeUnit !== 0x7f) cleanTitle += data[i];
+            }
+            const rawTitle = cleanTitle.trim();
             if (rawTitle) titles.push(rawTitle.slice(0, 120));
             pos = nextPos;
           } else {
@@ -488,7 +493,7 @@
             const parent = targetDir.replace(/[\\/][^\\/]+$/, '');
             if (parent) targetDir = parent;
           }
-        } catch {}
+        } catch { /* fall back to URI fsPath */ }
         openLocalTerminal('', 'Local Terminal', targetDir);
       }));
       const localTerminalProfilesPathRequests = new Map();

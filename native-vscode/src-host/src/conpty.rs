@@ -326,10 +326,7 @@ pub fn parse_custom_profiles_json(raw: &str, check_exists: bool) -> Vec<ShellPro
         if let Some(env_obj) = obj.get("env").and_then(serde_json::Value::as_object) {
             for (k, v) in env_obj {
                 if let Some(vs) = v.as_str() {
-                    if !k.is_empty()
-                        && !k.contains('=')
-                        && !k.contains('\0')
-                        && !vs.contains('\0')
+                    if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !vs.contains('\0')
                     {
                         env.insert(k.clone(), vs.to_owned());
                     }
@@ -406,7 +403,10 @@ pub fn build_unicode_env_block_with_overrides(
         if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
             continue;
         }
-        if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
             existing.1 = v.clone();
         } else {
             entries.push((k.clone(), v.clone()));
@@ -746,8 +746,7 @@ mod win_pty {
             let base_env: Vec<(String, String)> = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect();
-            let env_block =
-                super::build_unicode_env_block_with_overrides(&base_env, &profile.env);
+            let env_block = super::build_unicode_env_block_with_overrides(&base_env, &profile.env);
             let created = CreateProcessW(
                 null(),
                 cmd_wide.as_mut_ptr(),
