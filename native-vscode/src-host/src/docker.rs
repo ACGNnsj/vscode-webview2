@@ -833,6 +833,7 @@ impl DockerManager {
                 .remove(container);
             drop(stale);
         }
+        ensure_container_running(container).await?;
         let (arch, installed) = probe_container(container, user.as_deref(), &self.commit).await?;
         if !installed {
             let tarball = self.server_cache.ensure(&self.commit, arch).await?;
@@ -956,6 +957,29 @@ async fn probe_container_server_alive(
         tokio::time::timeout(LIST_TIMEOUT, cmd.status()).await,
         Ok(Ok(status)) if status.success()
     )
+}
+
+async fn ensure_container_running(container: &str) -> Result<(), String> {
+    let mut inspect = Command::new("docker");
+    inspect.args(["inspect", "--format", "{{.State.Running}}", container]);
+    let running = remote_proxy::run_probe_stdout(
+        inspect,
+        &format!("inspect container {container}"),
+        Duration::from_secs(10),
+    )
+    .await?;
+    if running.trim().eq_ignore_ascii_case("true") {
+        return Ok(());
+    }
+    let mut start = Command::new("docker");
+    start.args(["start", container]);
+    remote_proxy::run_probe_stdout(
+        start,
+        &format!("start stopped container {container}"),
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn probe_container(
