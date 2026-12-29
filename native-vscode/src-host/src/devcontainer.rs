@@ -699,7 +699,7 @@ pub fn normalize_feature_option_key(raw: &str) -> Result<String, String> {
 }
 
 fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace(''', "'\\''"))
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 pub fn generate_features_dockerfile(
@@ -1036,8 +1036,8 @@ async fn run_curl_request(
         .map_err(|_| format!("timed out fetching {url}"))?
         .map_err(|e| format!("wait for curl.exe: {e}"))?;
     let hdr_bytes = if let Some(ref p) = header_dump {
-        let bytes = fs::read(p).unwrap_or_default();
-        let _ = fs::remove_file(p);
+        let bytes = tokio::fs::read(p).await.unwrap_or_default();
+        let _ = tokio::fs::remove_file(p).await;
         bytes
     } else {
         Vec::new()
@@ -1246,7 +1246,8 @@ async fn build_image_with_features(
     };
     let nonce = crate::docker::random_token();
     let stage_dir = std::env::temp_dir().join(format!("nvsc-dev-feat-{nonce}"));
-    fs::create_dir_all(&stage_dir)
+    tokio::fs::create_dir_all(&stage_dir)
+        .await
         .map_err(|e| format!("create feature build staging dir: {e}"))?;
 
     let build_res: Result<String, String> = async {
@@ -1281,8 +1282,13 @@ async fn build_image_with_features(
                     fetch_and_extract_oci_feature(&registry, &repo, &tag, &feat_dir).await?;
                 }
             }
-            if !feat_dir.join("install.sh").is_file() {
-                return Err(format!("Dev Container feature '{feat_ref}' missing install.sh"));
+            let has_install = tokio::fs::metadata(feat_dir.join("install.sh"))
+                .await
+                .is_ok_and(|m| m.is_file());
+            if !has_install {
+                return Err(format!(
+                    "Dev Container feature '{feat_ref}' missing install.sh"
+                ));
             }
             feature_list.push((feat_ref.clone(), options.clone()));
         }
@@ -1295,7 +1301,8 @@ async fn build_image_with_features(
             &feature_list,
         )?;
         let df_path = stage_dir.join("Dockerfile");
-        fs::write(&df_path, dockerfile_content)
+        tokio::fs::write(&df_path, dockerfile_content)
+            .await
             .map_err(|e| format!("write derived features Dockerfile: {e}"))?;
         let mut build_args = vec![
             "build".to_owned(),
