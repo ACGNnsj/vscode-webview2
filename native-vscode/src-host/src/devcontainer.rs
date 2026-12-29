@@ -1924,7 +1924,11 @@ where
                 let shutdown_target =
                     resolve_shutdown_target(config.shutdown_action, &existing_name, None);
                 let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
-                let remote_env = augment_remote_env(&config.remote_env, host_ssh.as_deref(), &config.mounts);
+                let remote_env = augment_remote_env(
+                    &config.remote_env,
+                    host_ssh.as_deref(),
+                    &config.mounts,
+                );
                 return Ok(DevContainerReady {
                     container: existing_name,
                     workspace_folder: config.workspace_folder,
@@ -2646,7 +2650,7 @@ async fn is_target_used_by_remaining(target: &ShutdownTarget, remaining: &[Strin
     let mut inspect_args = vec![
         "inspect".to_owned(),
         "--format".to_owned(),
-        "{{.Id}}	{{index .Config.Labels "com.docker.compose.project"}}".to_owned(),
+        "{{.Id}}\t{{index .Config.Labels \"com.docker.compose.project\"}}".to_owned(),
     ];
     let target_id = match target {
         ShutdownTarget::StopContainer(c) => {
@@ -2656,11 +2660,16 @@ async fn is_target_used_by_remaining(target: &ShutdownTarget, remaining: &[Strin
                 "{{.Id}}".to_owned(),
                 c.clone(),
             ];
-            run_docker_bounded(&id_args, None, "inspect shutdown target id", DOCKER_LIST_TIMEOUT)
-                .await
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+            run_docker_bounded(
+                &id_args,
+                None,
+                "inspect shutdown target id",
+                DOCKER_LIST_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
         }
         ShutdownTarget::StopCompose { .. } => None,
     };
@@ -2685,7 +2694,7 @@ async fn is_target_used_by_remaining(target: &ShutdownTarget, remaining: &[Strin
         return false;
     };
     for line in out.lines() {
-        let (cid, project) = line.split_once('	').unwrap_or((line, ""));
+        let (cid, project) = line.split_once('\t').unwrap_or((line, ""));
         match target {
             ShutdownTarget::StopContainer(_) => {
                 if target_id.as_deref() == Some(cid.trim()) {
