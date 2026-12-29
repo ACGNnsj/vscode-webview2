@@ -38,6 +38,7 @@ async function main() {
   const bytes = new Uint8Array([0, 255, 128, 65]);
   const calls = [], delegated = [], events = [], opened = [], warnings = [], pickerCalls = [], openOptions = [], waitDone = [], tabListeners = [], rootUpdates = [], rootListeners = [];
   const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
+  const workspaceDirs = new Set(), workspaceFiles = new Map();
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
   const saveCalls = [], saveResults = [], revealed = [], hostLogActions = [], devContainerActions = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
   const pickerResults = [], folderResults = [];
@@ -346,6 +347,11 @@ async function main() {
       createStatusBarItem(alignment, priority) { const item = { alignment, priority, shown: false, text: '', tooltip: '', command: undefined, args: undefined, show() { this.shown = true; }, dispose() {} }; statusItems.push(item); return item; },
       tabGroups },
     workspace: { registerFileSystemProvider() { assert.fail('Extension must not register a filesystem provider'); },
+      fs: {
+        stat(u) { return workspaceFiles.has(u.path) ? Promise.resolve({ type: 1 }) : Promise.reject(new Error('not found')); },
+        createDirectory(u) { workspaceDirs.add(u.path); return Promise.resolve(); },
+        writeFile(u, data) { workspaceFiles.set(u.path, Buffer.from(data).toString('utf8')); return Promise.resolve(); }
+      },
       get workspaceFolders() { return workspaceFolders; },
       onDidChangeWorkspaceFolders(listener) { rootListeners.push(listener); return { dispose() { /* mock */ } }; } } };
   runInNewContext(source, makeContext(workerOrigin, { module, require: () => vscode, self: { location: new URL(workerOrigin) } }));
@@ -560,6 +566,17 @@ async function main() {
   } finally {
     workspaceFolders.push(...savedFolders);
   }
+  const addDcCmd = registered.findLast(([name]) => name === 'native-vscode.addDevContainerConfig');
+  assert(addDcCmd, 'Dev Containers: Add Dev Container Configuration Files must be registered');
+  await addDcCmd[1]();
+  assert(workspaceDirs.has('/d:/workspace/.devcontainer'), 'addDevContainerConfig must create .devcontainer');
+  const createdJson = workspaceFiles.get('/d:/workspace/.devcontainer/devcontainer.json');
+  assert(createdJson && createdJson.includes('typescript-node'), 'addDevContainerConfig must write template JSON');
+  assert.equal(opened.at(-1).path, '/d:/workspace/.devcontainer/devcontainer.json', 'addDevContainerConfig must open created file');
+  // Second run sees existing file; warning mock returns undefined so it must not overwrite.
+  workspaceFiles.set('/d:/workspace/.devcontainer/devcontainer.json', '{"custom":true}');
+  await addDcCmd[1]();
+  assert.equal(workspaceFiles.get('/d:/workspace/.devcontainer/devcontainer.json'), '{"custom":true}', 'addDevContainerConfig must not overwrite without confirmation');
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

@@ -58,6 +58,10 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "Dev Containers: Rebuild Container",
         ),
         (
+            "native-vscode.addDevContainerConfig",
+            "Dev Containers: Add Dev Container Configuration Files...",
+        ),
+        (
             "native-vscode.showDevContainerLog",
             "Dev Containers: Show Container Log",
         ),
@@ -736,6 +740,10 @@ mod tests {
         assert!(commands.iter().any(|command| {
             command["command"] == "native-vscode.rebuildContainer"
                 && command["title"] == "Dev Containers: Rebuild Container"
+        }));
+        assert!(commands.iter().any(|command| {
+            command["command"] == "native-vscode.addDevContainerConfig"
+                && command["title"] == "Dev Containers: Add Dev Container Configuration Files..."
         }));
     }
 
