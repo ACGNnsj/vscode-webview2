@@ -303,16 +303,8 @@ impl NativeIo {
 
     /// Opens the host's own `host.log` file in the OS default viewer. The path
     /// comes strictly from `host_log::log_path()` rather than webview input.
-    pub(super) fn open_host_log() -> io::Result<()> {
-        let path = crate::host_log::log_path()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host log not initialized"))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        if !path.is_file() {
-            OpenOptions::new().create(true).append(true).open(&path)?;
-        }
-        let shown = explorer_path(&path);
+    fn open_text_file_with_shell(path: &Path) -> io::Result<()> {
+        let shown = explorer_path(path);
         let mut target: Vec<u16> = shown.as_os_str().encode_wide().collect();
         target.push(0);
         // SAFETY: `target` is NUL-terminated and outlives the ShellExecuteW call.
@@ -327,7 +319,7 @@ impl NativeIo {
             )
         };
         // SE_ERR_NOASSOC (31): fresh Windows installs often have no default
-        // handler for `.log`, so fall back to Notepad.
+        // handler for extensionless/log files, so fall back to Notepad.
         if code.0 as isize == 31 {
             let mut quoted: Vec<u16> = vec!['"' as u16];
             quoted.extend(shown.as_os_str().encode_wide());
@@ -357,6 +349,56 @@ impl NativeIo {
             )));
         }
         Ok(())
+    }
+
+    pub(super) fn open_host_log() -> io::Result<()> {
+        let path = crate::host_log::log_path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host log not initialized"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if !path.is_file() {
+            OpenOptions::new().create(true).append(true).open(&path)?;
+        }
+        Self::open_text_file_with_shell(&path)
+    }
+
+    /// Opens the user's `~/.ssh/config` file in the OS default text editor
+    /// (falling back to Notepad when unassociated), creating it if absent.
+    pub(super) fn open_ssh_config() -> io::Result<()> {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "USERPROFILE not set"))?;
+        let ssh_dir = PathBuf::from(home).join(".ssh");
+        match std::fs::symlink_metadata(&ssh_dir) {
+            Ok(meta) => {
+                reject_reparse(&meta)?;
+                if !meta.is_dir() {
+                    return Err(denied("~/.ssh is not a directory"));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&ssh_dir)?;
+            }
+            Err(err) => return Err(err),
+        }
+        let path = ssh_dir.join("config");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                reject_reparse(&meta)?;
+                if !meta.is_file() {
+                    return Err(denied("~/.ssh/config is not a regular file"));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&path)?;
+            }
+            Err(err) => return Err(err),
+        }
+        Self::open_text_file_with_shell(&path)
     }
 
     /// Opens the host logs directory in Explorer, selecting `host.log` when it

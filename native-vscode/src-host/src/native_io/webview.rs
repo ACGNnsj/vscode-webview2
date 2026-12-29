@@ -185,6 +185,12 @@ impl NativeIo {
                 }
                 Ok(())
             }
+            "native-io-open-ssh-config" => {
+                if let Err(error) = Self::open_ssh_config() {
+                    crate::host_log!("WARN", "open ssh config: {error}");
+                }
+                Ok(())
+            }
             "native-io-drop" => Self::drop_message(state, sender, args),
             "native-io-drop-uri" => Self::drop_uri_message(state, sender, data),
             "native-io-read-next" => Self::read_next_message(session_events, data),

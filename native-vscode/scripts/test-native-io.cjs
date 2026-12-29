@@ -58,7 +58,7 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-reveal') { revealed.push(data.path); return; }
-      if (data.kind === 'native-io-open-host-log' || data.kind === 'native-io-open-logs-folder') { hostLogActions.push(data.kind); return; }
+      if (data.kind === 'native-io-open-host-log' || data.kind === 'native-io-open-logs-folder' || data.kind === 'native-io-open-ssh-config') { hostLogActions.push(data.kind); return; }
       if (data.kind === 'native-io-reopen-devcontainer' || data.kind === 'native-io-rebuild-devcontainer' || data.kind === 'native-io-reopen-locally') { devContainerActions.push(data.kind); return; }
       if (data.kind === 'native-io-wait-done') { waitDone.push(data.id); return; }
       if (data.kind === 'native-io-roots') {
@@ -487,6 +487,30 @@ async function main() {
   assert.deepEqual(
     sshOpened.map(({ host, folder }) => ({ host, folder })),
     [{ host: 'user@example.com', folder: '/home/me/project' }]);
+  // Connect to WSL (default distro), Connect to WSL using Distro, Connect to SSH Host, Open SSH Config.
+  const connectWsl = registered.findLast(([name]) => name === 'native-vscode.connectWsl');
+  const connectWslDistro = registered.findLast(([name]) => name === 'native-vscode.connectWslDistro');
+  const connectSshHost = registered.findLast(([name]) => name === 'native-vscode.connectSshHost');
+  const openSshConfig = registered.findLast(([name]) => name === 'native-vscode.openSshConfig');
+  assert(connectWsl, 'WSL: Connect to WSL must be registered');
+  assert(connectWslDistro, 'WSL: Connect to WSL using Distro must be registered');
+  assert(connectSshHost, 'Remote-SSH: Connect to Host must be registered');
+  assert(openSshConfig, 'Remote-SSH: Open SSH Configuration File must be registered');
+  const wslCountBefore = wslOpened.length;
+  await connectWsl[1]();
+  await connectWslDistro[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    wslOpened.slice(wslCountBefore).map(({ distro, folder }) => ({ distro, folder })),
+    [{ distro: 'Ubuntu-26.04', folder: '' }, { distro: 'Ubuntu-26.04', folder: '' }]);
+  const sshCountBefore = sshOpened.length;
+  await connectSshHost[1]();
+  openSshConfig[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    sshOpened.slice(sshCountBefore).map(({ host, folder }) => ({ host, folder })),
+    [{ host: 'user@example.com', folder: '' }]);
+  assert(hostLogActions.includes('native-io-open-ssh-config'), 'openSshConfig must forward native-io-open-ssh-config');
   // SSH port forwarding commands: registered and report when not in an SSH window.
   const forwardSshPort = registered.findLast(([name]) => name === 'native-vscode.forwardSshPort');
   const manageSshPorts = registered.findLast(([name]) => name === 'native-vscode.manageSshPorts');

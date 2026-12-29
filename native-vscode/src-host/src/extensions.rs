@@ -29,9 +29,22 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.checkForUpdate",
             "Check for native-vscode Update",
         ),
+        ("native-vscode.connectWsl", "WSL: Connect to WSL"),
+        (
+            "native-vscode.connectWslDistro",
+            "WSL: Connect to WSL using Distro...",
+        ),
         ("native-vscode.openWslFolder", "Open Folder in WSL"),
         ("native-vscode.reopenInWsl", "WSL: Reopen Folder in WSL"),
+        (
+            "native-vscode.connectSshHost",
+            "Remote-SSH: Connect to Host...",
+        ),
         ("native-vscode.openSshFolder", "Open Folder in SSH"),
+        (
+            "native-vscode.openSshConfig",
+            "Remote-SSH: Open SSH Configuration File",
+        ),
         (
             "native-vscode.attachContainer",
             "Attach to Running Container",
@@ -749,7 +762,20 @@ mod tests {
         for (id, title) in [
             ("native-vscode.forwardSshPort", "Forward Port"),
             ("native-vscode.manageSshPorts", "Manage Forwarded Ports"),
+            ("native-vscode.connectWsl", "WSL: Connect to WSL"),
+            (
+                "native-vscode.connectWslDistro",
+                "WSL: Connect to WSL using Distro...",
+            ),
             ("native-vscode.reopenInWsl", "WSL: Reopen Folder in WSL"),
+            (
+                "native-vscode.connectSshHost",
+                "Remote-SSH: Connect to Host...",
+            ),
+            (
+                "native-vscode.openSshConfig",
+                "Remote-SSH: Open SSH Configuration File",
+            ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {
             assert!(commands
