@@ -329,9 +329,24 @@
         localTerminalInfoRequests.set(id, value => { clearTimeout(timer); resolve(value); });
         channel.postMessage(message('local-terminal-info', { id }));
       });
+      const sanitizeOscTitle = raw => {
+        let clean = '';
+        for (let i = 0; i < raw.length; i++) {
+          const codeUnit = raw.charCodeAt(i);
+          if (codeUnit >= 0x20 && codeUnit !== 0x7f) clean += raw[i];
+        }
+        return clean.trim().slice(0, 120);
+      };
+      const findOscTerminator = (data, start) => {
+        const bel = data.indexOf('\x07', start);
+        const st = data.indexOf('\x1b\\', start);
+        if (bel >= 0 && (st < 0 || bel < st)) return { end: bel, next: bel + 1 };
+        if (st >= 0) return { end: st, next: st + 2 };
+        return null;
+      };
       const extractOscTitles = (state, chunk) => {
         const titles = [];
-        let data = (state.oscBuf || '') + chunk;
+        const data = (state.oscBuf || '') + chunk;
         state.oscBuf = '';
         let pos = 0;
         while (pos < data.length) {
@@ -340,40 +355,23 @@
             if (data.endsWith('\x1b')) state.oscBuf = '\x1b';
             break;
           }
-          if (esc + 3 > data.length) {
+          if (esc + 4 > data.length) {
             state.oscBuf = data.slice(esc);
             break;
           }
-          const code = data[esc + 2];
-          const sep = data[esc + 3];
-          if ((code === '0' || code === '2') && sep === ';') {
-            const start = esc + 4;
-            const bel = data.indexOf('\x07', start);
-            const st = data.indexOf('\x1b\\', start);
-            let end = -1;
-            let nextPos = -1;
-            if (bel >= 0 && (st < 0 || bel < st)) {
-              end = bel;
-              nextPos = bel + 1;
-            } else if (st >= 0) {
-              end = st;
-              nextPos = st + 2;
-            }
-            if (end < 0) {
-              if (data.length - esc <= 512) state.oscBuf = data.slice(esc);
-              break;
-            }
-            let cleanTitle = '';
-            for (let i = start; i < end; i++) {
-              const codeUnit = data.charCodeAt(i);
-              if (codeUnit >= 0x20 && codeUnit !== 0x7f) cleanTitle += data[i];
-            }
-            const rawTitle = cleanTitle.trim();
-            if (rawTitle) titles.push(rawTitle.slice(0, 120));
-            pos = nextPos;
-          } else {
+          const isTitle = (data[esc + 2] === '0' || data[esc + 2] === '2') && data[esc + 3] === ';';
+          if (!isTitle) {
             pos = esc + 2;
+            continue;
           }
+          const term = findOscTerminator(data, esc + 4);
+          if (!term) {
+            if (data.length - esc <= 512) state.oscBuf = data.slice(esc);
+            break;
+          }
+          const title = sanitizeOscTitle(data.slice(esc + 4, term.end));
+          if (title) titles.push(title);
+          pos = term.next;
         }
         return titles;
       };
@@ -489,7 +487,7 @@
         let targetDir = uri.fsPath;
         try {
           const stat = await vscode.workspace.fs.stat(uri);
-          if ((stat.type & vscode.FileType.Directory) === 0) {
+          if (Math.floor(stat.type / vscode.FileType.Directory) % 2 === 0) {
             const parent = targetDir.replace(/[\\/][^\\/]+$/, '');
             if (parent) targetDir = parent;
           }
