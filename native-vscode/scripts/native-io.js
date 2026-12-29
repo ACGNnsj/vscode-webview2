@@ -400,16 +400,21 @@
         if (!picked) return;
         const dirUri = vscode.Uri.joinPath(first.uri, '.devcontainer');
         const fileUri = vscode.Uri.joinPath(dirUri, 'devcontainer.json');
-        let exists = false;
-        try {
-          await vscode.workspace.fs.stat(fileUri);
-          exists = true;
-        } catch {
-          exists = false;
+        const rootFileUri = vscode.Uri.joinPath(first.uri, '.devcontainer.json');
+        let existingLabel = null;
+        for (const [candidate, label] of [
+          [fileUri, '.devcontainer/devcontainer.json'],
+          [rootFileUri, '.devcontainer.json']
+        ]) {
+          try {
+            await vscode.workspace.fs.stat(candidate);
+            existingLabel = label;
+            break;
+          } catch { /* not present */ }
         }
-        if (exists) {
+        if (existingLabel) {
           const confirm = await vscode.window.showWarningMessage(
-            '.devcontainer/devcontainer.json already exists. Overwrite it?',
+            existingLabel + ' already exists. Create/overwrite .devcontainer/devcontainer.json?',
             'Overwrite',
             'Cancel'
           );

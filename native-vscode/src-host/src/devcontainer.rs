@@ -142,7 +142,7 @@ impl LifecyclePhase {
             Self::UpdateContent => wait_for >= WaitForStage::UpdateContentCommand,
             Self::PostCreate => wait_for >= WaitForStage::PostCreateCommand,
             Self::PostStart => wait_for >= WaitForStage::PostStartCommand,
-            Self::PostAttach => wait_for >= WaitForStage::PostStartCommand,
+            Self::PostAttach => false,
         }
     }
 }
@@ -336,7 +336,7 @@ where
             Some((name, def)) => (name, Some(def)),
             None => (body, None),
         };
-        if validate_env_key(var_name).is_ok() {
+        if is_valid_env_name(var_name) {
             if let Some(val) = lookup(var_name).filter(|v| !v.is_empty()) {
                 out.push_str(&val);
             } else if let Some(def) = default_val {
@@ -351,6 +351,12 @@ where
     out
 }
 
+fn expand_basic_vars(value: &str, basename: &str, container_folder: &str) -> String {
+    value
+        .replace("${localWorkspaceFolderBasename}", basename)
+        .replace("${containerWorkspaceFolder}", container_folder)
+}
+
 fn expand_vars_with_env<F>(
     value: &str,
     basename: &str,
@@ -360,9 +366,7 @@ fn expand_vars_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let basic = value
-        .replace("${localWorkspaceFolderBasename}", basename)
-        .replace("${containerWorkspaceFolder}", container_folder);
+    let basic = expand_basic_vars(value, basename, container_folder);
     expand_local_env_refs_with(&basic, lookup_local_env)
 }
 
@@ -416,10 +420,14 @@ fn is_reserved_host_env(key: &str) -> bool {
         )
 }
 
+fn is_valid_env_name(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !key.as_bytes()[0].is_ascii_digit()
+}
+
 fn validate_env_key(key: &str) -> Result<(), String> {
-    if key.is_empty()
-        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || is_reserved_host_env(key)
+    if !is_valid_env_name(key) || is_reserved_host_env(key)
     {
         return Err(format!(
             "invalid or reserved environment key '{key}' in devcontainer.json"
@@ -704,14 +712,7 @@ where
     let workspace_folder = obj
         .get("workspaceFolder")
         .and_then(Value::as_str)
-        .map(|s| {
-            expand_vars_with_env(
-                s.trim(),
-                workspace_basename,
-                &default_folder,
-                &lookup_local_env,
-            )
-        })
+        .map(|s| expand_basic_vars(s.trim(), workspace_basename, &default_folder))
         .filter(|s| !s.is_empty())
         .unwrap_or(default_folder);
     crate::wsl::validate_linux_path(&workspace_folder)
@@ -868,12 +869,7 @@ where
     if let Some(arr) = obj.get("runArgs").and_then(Value::as_array) {
         for item in arr {
             if let Some(arg) = item.as_str() {
-                run_args.push(expand_vars_with_env(
-                    arg,
-                    workspace_basename,
-                    &workspace_folder,
-                    &lookup_local_env,
-                ));
+                run_args.push(expand_basic_vars(arg, workspace_basename, &workspace_folder));
             }
         }
     }
@@ -1624,29 +1620,54 @@ async fn run_lifecycle_hook(
     }
 }
 
+async fn write_devcontainer_marker(container_name: &str, marker_path: &str, value: &str) {
+    let args = vec![
+        "exec".to_owned(),
+        container_name.to_owned(),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("printf '%s' \"$1\" > {marker_path}"),
+        "--".to_owned(),
+        value.to_owned(),
+    ];
+    let _ = run_docker_bounded(
+        &args,
+        None,
+        "write devcontainer lifecycle marker",
+        DOCKER_LIST_TIMEOUT,
+    )
+    .await;
+}
+
 fn spawn_deferred_lifecycle_hooks(
     container_name: String,
     exec_user: Option<String>,
     workspace_folder: String,
     hooks: Vec<(LifecyclePhase, PostCreateCommand)>,
+    deferred_create_count: usize,
+    compose_marker_id: Option<String>,
 ) {
     if hooks.is_empty() {
         return;
     }
     tokio::spawn(async move {
+        let mut create_completed = 0usize;
         for (phase, cmd) in hooks {
             let hook_name = phase.name();
             crate::host_log!(
                 "INFO",
                 "devcontainer: running deferred {hook_name} in {container_name}"
             );
+            let mut log_sink = |line: &str| {
+                crate::host_log!("INFO", "devcontainer[{hook_name}]: {line}");
+            };
             if let Err(error) = run_lifecycle_hook(
                 &container_name,
                 exec_user.as_deref(),
                 &workspace_folder,
                 hook_name,
                 &cmd,
-                None,
+                Some(&mut log_sink),
             )
             .await
             {
@@ -1654,7 +1675,28 @@ fn spawn_deferred_lifecycle_hooks(
                     "WARN",
                     "devcontainer: deferred {hook_name} failed in {container_name}: {error}"
                 );
+                if create_completed < deferred_create_count && compose_marker_id.is_none() {
+                    write_devcontainer_marker(
+                        &container_name,
+                        "/tmp/.nvsc-devcontainer-init-failed",
+                        hook_name,
+                    )
+                    .await;
+                }
                 break;
+            }
+            if create_completed < deferred_create_count {
+                create_completed += 1;
+                if create_completed == deferred_create_count {
+                    if let Some(ref marker_id) = compose_marker_id {
+                        write_devcontainer_marker(
+                            &container_name,
+                            "/tmp/.nvsc-devcontainer-id",
+                            marker_id,
+                        )
+                        .await;
+                    }
+                }
             }
         }
     });
@@ -1921,6 +1963,20 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
     } else {
         None
     };
+    if let Some(ref wm) = config.workspace_mount {
+        extra_hash_input.push_str("\0wm=");
+        extra_hash_input.push_str(wm);
+    }
+    for m in &config.mounts {
+        extra_hash_input.push_str("\0m=");
+        extra_hash_input.push_str(m);
+    }
+    for (k, v) in &config.container_env {
+        extra_hash_input.push_str("\0ce=");
+        extra_hash_input.push_str(k);
+        extra_hash_input.push('=');
+        extra_hash_input.push_str(v);
+    }
     let extra_opt = (!extra_hash_input.is_empty()).then_some(extra_hash_input.as_str());
     let id = config_id(&workspace, &raw, extra_opt);
     let container_name = container_name_for(basename, &id);
@@ -2095,31 +2151,79 @@ where
                         Some(log_cb),
                     )
                     .await?;
+                }
+                let mut deferred_reuse: Vec<(LifecyclePhase, PostCreateCommand)> = Vec::new();
+                let mut deferred_create_count = 0usize;
+                let failed_check = vec![
+                    "exec".to_owned(),
+                    existing_name.clone(),
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    concat!(
+                        "test -f /tmp/.nvsc-devcontainer-init-failed ",
+                        "&& rm -f /tmp/.nvsc-devcontainer-init-failed ",
+                        "&& echo retry || true",
+                    )
+                    .to_owned(),
+                ];
+                let needs_retry = run_docker_bounded(
+                    &failed_check,
+                    None,
+                    "check devcontainer init-failed marker",
+                    DOCKER_LIST_TIMEOUT,
+                )
+                .await
+                .map(|out| out.trim() == "retry")
+                .unwrap_or(false);
+                if needs_retry {
+                    for (phase, hook_cmd) in [
+                        (LifecyclePhase::OnCreate, config.on_create_command.as_ref()),
+                        (
+                            LifecyclePhase::UpdateContent,
+                            config.update_content_command.as_ref(),
+                        ),
+                        (
+                            LifecyclePhase::PostCreate,
+                            config.post_create_command.as_ref(),
+                        ),
+                    ] {
+                        if let Some(cmd) = hook_cmd {
+                            if !phase.should_wait(config.wait_for) {
+                                deferred_reuse.push((phase, cmd.clone()));
+                                deferred_create_count += 1;
+                            }
+                        }
+                    }
+                }
+                if was_stopped {
                     if let Some(ref start_cmd) = config.post_start_command {
-                        report("Running postStartCommand...");
-                        run_lifecycle_hook(
-                            &existing_name,
-                            exec_user.as_deref(),
-                            &config.workspace_folder,
-                            "postStartCommand",
-                            start_cmd,
-                            Some(log_cb),
-                        )
-                        .await?;
+                        if LifecyclePhase::PostStart.should_wait(config.wait_for) {
+                            report(LifecyclePhase::PostStart.stage_label());
+                            run_lifecycle_hook(
+                                &existing_name,
+                                exec_user.as_deref(),
+                                &config.workspace_folder,
+                                LifecyclePhase::PostStart.name(),
+                                start_cmd,
+                                Some(log_cb),
+                            )
+                            .await?;
+                        } else {
+                            deferred_reuse.push((LifecyclePhase::PostStart, start_cmd.clone()));
+                        }
                     }
                 }
                 if let Some(ref attach_cmd) = config.post_attach_command {
-                    report("Running postAttachCommand...");
-                    run_lifecycle_hook(
-                        &existing_name,
-                        exec_user.as_deref(),
-                        &config.workspace_folder,
-                        "postAttachCommand",
-                        attach_cmd,
-                        Some(log_cb),
-                    )
-                    .await?;
+                    deferred_reuse.push((LifecyclePhase::PostAttach, attach_cmd.clone()));
                 }
+                spawn_deferred_lifecycle_hooks(
+                    existing_name.clone(),
+                    exec_user.clone(),
+                    config.workspace_folder.clone(),
+                    deferred_reuse,
+                    deferred_create_count,
+                    None,
+                );
                 let shutdown_target =
                     resolve_shutdown_target(config.shutdown_action, &existing_name, None);
                 let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
@@ -2275,11 +2379,24 @@ where
             }
         }
     }
+    let deferred_create_count = deferred_hooks
+        .iter()
+        .filter(|(p, _)| {
+            matches!(
+                p,
+                LifecyclePhase::OnCreate
+                    | LifecyclePhase::UpdateContent
+                    | LifecyclePhase::PostCreate
+            )
+        })
+        .count();
     spawn_deferred_lifecycle_hooks(
         container_name.clone(),
         exec_user.clone(),
         config.workspace_folder.clone(),
         deferred_hooks,
+        deferred_create_count,
+        None,
     );
 
     let shutdown_target = resolve_shutdown_target(config.shutdown_action, &container_name, None);
@@ -2525,23 +2642,12 @@ async fn reopen_compose_container<F: FnMut(&str)>(
                 }
             }
         }
-        let marker_write_args = vec![
-            "exec".to_owned(),
-            container_name.clone(),
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "printf '%s' \"$1\" > /tmp/.nvsc-devcontainer-id".to_owned(),
-            "--".to_owned(),
-            config_id.to_owned(),
-        ];
-        let _ = run_docker_bounded(
-            &marker_write_args,
-            None,
-            "write compose devcontainer config marker",
-            DOCKER_LIST_TIMEOUT,
-        )
-        .await;
+        if deferred_hooks.is_empty() {
+            write_devcontainer_marker(&container_name, "/tmp/.nvsc-devcontainer-id", config_id)
+                .await;
+        }
     }
+    let deferred_create_count = deferred_hooks.len();
     if let (true, Some(start_cmd)) = (started_now, config.post_start_command.as_ref()) {
         if LifecyclePhase::PostStart.should_wait(config.wait_for) {
             on_progress(LifecyclePhase::PostStart.stage_label());
@@ -2559,25 +2665,16 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         }
     }
     if let Some(ref attach_cmd) = config.post_attach_command {
-        if LifecyclePhase::PostAttach.should_wait(config.wait_for) {
-            run_lifecycle_hook(
-                &container_name,
-                exec_user.as_deref(),
-                &config.workspace_folder,
-                LifecyclePhase::PostAttach.name(),
-                attach_cmd,
-                Some(on_log),
-            )
-            .await?;
-        } else {
-            deferred_hooks.push((LifecyclePhase::PostAttach, attach_cmd.clone()));
-        }
+        deferred_hooks.push((LifecyclePhase::PostAttach, attach_cmd.clone()));
     }
+    let compose_marker_id = (needs_init && deferred_create_count > 0).then(|| config_id.to_owned());
     spawn_deferred_lifecycle_hooks(
         container_name.clone(),
         exec_user.clone(),
         config.workspace_folder.clone(),
         deferred_hooks,
+        deferred_create_count,
+        compose_marker_id,
     );
 
     let shutdown_target = resolve_shutdown_target(
@@ -3557,12 +3654,14 @@ mod tests {
             "NPM_TOKEN" => Some("tok_123".to_owned()),
             "EMPTY_VAR" => Some(String::new()),
             "CACHE_DIR" => Some("my-cache".to_owned()),
+            "USERPROFILE" => Some("C:\\Users\\alice".to_owned()),
             _ => None,
         };
         let raw = r#"{
             "image": "ubuntu:24.04",
             "containerEnv": {
                 "TOKEN": "${localEnv:NPM_TOKEN}",
+                "HOST_HOME": "${localEnv:USERPROFILE}",
                 "FALLBACK": "${localEnv:MISSING_VAR:default-val}",
                 "EMPTY_FALLBACK": "${localEnv:EMPTY_VAR:used-default}",
                 "NO_DEFAULT": "${localEnv:MISSING_VAR}",
@@ -3579,6 +3678,10 @@ mod tests {
         assert_eq!(
             cfg.container_env.get("TOKEN").map(String::as_str),
             Some("tok_123")
+        );
+        assert_eq!(
+            cfg.container_env.get("HOST_HOME").map(String::as_str),
+            Some("C:\\Users\\alice")
         );
         assert_eq!(
             cfg.container_env.get("FALLBACK").map(String::as_str),
@@ -3628,6 +3731,7 @@ mod tests {
             assert_eq!(cfg.wait_for, expected);
         }
         assert!(LifecyclePhase::PostStart.should_wait(WaitForStage::PostStartCommand));
+        assert!(!LifecyclePhase::PostAttach.should_wait(WaitForStage::PostStartCommand));
         assert!(!LifecyclePhase::OnCreate.should_wait(WaitForStage::InitializeCommand));
 
         let invalid = parse_config(
