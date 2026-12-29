@@ -40,6 +40,7 @@ pub mod shell_integration;
 #[cfg(windows)]
 pub mod ssh;
 pub mod static_assets;
+pub mod taskbar;
 #[cfg(windows)]
 pub mod terminal;
 pub mod uninstall_metadata;

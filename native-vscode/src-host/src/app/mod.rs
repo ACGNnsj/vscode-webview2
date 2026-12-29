@@ -12,7 +12,7 @@ use native_vscode_host::{
     window_state::{self, WindowState},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 use winit::{
@@ -223,4 +223,6 @@ pub(crate) struct App {
     pub(crate) monitors: Vec<window_state::Rect>,
     /// Tracks `shutdownAction` targets for active Dev Container windows.
     pub(crate) devcontainer_shutdowns: native_vscode_host::devcontainer::ShutdownRegistry,
+    /// Windows currently running a Dev Container build/startup operation.
+    pub(crate) devcontainer_busy: HashSet<WindowId>,
 }

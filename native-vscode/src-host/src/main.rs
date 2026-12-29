@@ -295,6 +295,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         update_scripts,
         monitors: Vec::new(),
         devcontainer_shutdowns: native_vscode_host::devcontainer::ShutdownRegistry::default(),
+        devcontainer_busy: std::collections::HashSet::new(),
     };
     event_loop.run_app(&mut app)?;
     // Kill WSL servers and proxies while their tokio runtime is still alive.
@@ -360,8 +361,16 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::ClosedPage(id) => self.on_closed_page(event_loop, id),
             AppEvent::Open(id, url, reuse) => self.on_open(event_loop, id, url, reuse),
             AppEvent::DevContainerProgress(id, stage) => {
-                if let Some(page) = self.pages.get(&id) {
-                    let _ = page.native_io.notify_devcontainer_progress(&stage);
+                if stage.trim().is_empty() {
+                    self.devcontainer_busy.remove(&id);
+                } else {
+                    self.devcontainer_busy.insert(id);
+                }
+                self.sync_taskbar_progress(id);
+                if !stage.trim().is_empty() {
+                    if let Some(page) = self.pages.get(&id) {
+                        let _ = page.native_io.notify_devcontainer_progress(&stage);
+                    }
                 }
             }
             AppEvent::DevContainerLog(id, line) => {

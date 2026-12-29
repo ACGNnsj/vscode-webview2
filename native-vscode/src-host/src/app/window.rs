@@ -83,6 +83,36 @@ impl App {
             crate::host_log!("ERROR", "move or resize native window: {error}");
         }
     }
+    pub(crate) fn set_taskbar_progress(
+        &self,
+        id: WindowId,
+        progress: native_vscode_host::taskbar::TaskbarProgress,
+    ) {
+        #[cfg(windows)]
+        if let Some(page) = self.pages.get(&id) {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = page.window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    native_vscode_host::taskbar::set_window_progress(win32.hwnd.get(), progress);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, progress);
+    }
+    pub(crate) fn sync_taskbar_progress(&self, id: WindowId) {
+        let progress = if self.update_busy || self.devcontainer_busy.contains(&id) {
+            native_vscode_host::taskbar::TaskbarProgress::Indeterminate
+        } else {
+            native_vscode_host::taskbar::TaskbarProgress::None
+        };
+        self.set_taskbar_progress(id, progress);
+    }
+    pub(crate) fn sync_all_taskbar_progress(&self) {
+        for id in self.pages.keys().copied() {
+            self.sync_taskbar_progress(id);
+        }
+    }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // A veto clears this flag through CloseCancelled, so a later
         // confirmed close sets it again.
@@ -126,6 +156,7 @@ impl App {
                 self.save_session();
             }
         }
+        self.devcontainer_busy.remove(&id);
         let closed_remote = self.pages.remove(&id).and_then(|page| page.remote);
         if let Some(cli::RemoteTarget::Container { container }) = closed_remote {
             let remaining: Vec<&str> = self
