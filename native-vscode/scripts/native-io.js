@@ -660,6 +660,64 @@
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.showDevContainerLog', () => {
         getDevContainerLogChannel()?.show(true);
       }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.startStoppedContainer', async () => {
+        const answer = await requestContainerList(true);
+        if (answer.error) { void vscode.window.showErrorMessage('Docker: ' + answer.error); return; }
+        const containers = (Array.isArray(answer.containers) ? answer.containers : []).filter(
+          c => !(typeof c.status === 'string' && c.status.toLowerCase().startsWith('up'))
+        );
+        if (containers.length === 0) {
+          void vscode.window.showInformationMessage('No stopped Docker containers found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          containers.map(c => ({
+            label: c.name,
+            description: c.image || '',
+            detail: c.status ? (c.id + ' · ' + c.status) : c.id,
+            container: c.name
+          })),
+          { placeHolder: 'Select a stopped container to start and attach' }
+        );
+        if (!choice) return;
+        const result = await requestContainerManage('container-start', { container: choice.container });
+        if (result.error) { void vscode.window.showErrorMessage('Docker: ' + result.error); return; }
+        const folder = (await vscode.window.showInputBox({
+          prompt: 'Linux folder in container ' + choice.container,
+          value: '/',
+          placeHolder: '/workspace',
+          validateInput: value => !value || !value.startsWith('/') ? 'Use an absolute Linux path' : undefined
+        }))?.trim();
+        if (!folder) return;
+        channel.postMessage(message('open-container', { container: choice.container, folder }));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.viewContainerLogs', async () => {
+        const answer = await requestContainerList(true);
+        if (answer.error) { void vscode.window.showErrorMessage('Docker: ' + answer.error); return; }
+        const containers = Array.isArray(answer.containers) ? answer.containers : [];
+        if (containers.length === 0) {
+          void vscode.window.showInformationMessage('No Docker containers found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          containers.map(c => ({
+            label: c.name,
+            description: c.image || '',
+            detail: c.status ? (c.id + ' · ' + c.status) : c.id,
+            container: c.name
+          })),
+          { placeHolder: 'Select a container to view recent logs' }
+        );
+        if (!choice) return;
+        const result = await requestContainerManage('container-logs', { container: choice.container, tail: 200 });
+        if (result.error) { void vscode.window.showErrorMessage('Docker: ' + result.error); return; }
+        const output = getDevContainerLogChannel();
+        if (output) {
+          output.appendLine('--- Logs: ' + choice.container + ' (last 200 lines) ---');
+          output.appendLine(result.logs ? String(result.logs) : '(no logs)');
+          output.show(true);
+        }
+      }));
       const devContainerTemplates = [
         {
           label: 'Node.js & TypeScript',
@@ -1249,7 +1307,7 @@
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'ssh-add-host') || matches(data, 'ssh-reconnect') || matches(data, 'open-ssh') ||
-              matches(data, 'container-list') || matches(data, 'container-list-all') || matches(data, 'container-stop') || matches(data, 'container-remove') || matches(data, 'open-container') ||
+              matches(data, 'container-list') || matches(data, 'container-list-all') || matches(data, 'container-stop') || matches(data, 'container-remove') || matches(data, 'container-start') || matches(data, 'container-logs') || matches(data, 'open-container') ||
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
@@ -1442,9 +1500,9 @@
   function workspaceRoot() {
     return JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri;
   }
-  async function request(op, path, { bytes, to, create, overwrite, recursive, rootIndex, toRootIndex, container, force } = {}) {
+  async function request(op, path, { bytes, rootIndex, ...rest } = {}) {
     try {
-      const metadata = JSON.stringify({ op, path, to, create, overwrite, recursive, rootIndex, toRootIndex, container, force });
+      const metadata = JSON.stringify({ op, path, rootIndex, ...rest });
       let body = metadata;
       let contentType = 'application/json';
       if (op === 'write') {
@@ -1767,17 +1825,21 @@
         value => answer({ containers: value?.containers }),
         error => answer({ error: String(error) }));
     };
-    if (matches(data, 'container-stop') || matches(data, 'container-remove')) return () => {
+    if (matches(data, 'container-stop') || matches(data, 'container-remove') || matches(data, 'container-start') || matches(data, 'container-logs')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
-      const op = matches(data, 'container-stop') ? 'container-stop' : 'container-remove';
+      const op = matches(data, 'container-stop') ? 'container-stop'
+        : matches(data, 'container-start') ? 'container-start'
+        : matches(data, 'container-logs') ? 'container-logs' : 'container-remove';
       const payload = {
         container: typeof data.container === 'string' ? data.container : '',
-        force: Boolean(data.force)
+        force: Boolean(data.force),
+        tail: typeof data.tail === 'number' ? data.tail : undefined
       };
       request(op, '', payload).then(
         value => postToFrames(message('container-manage-result', {
           id: data.id,
-          container: value?.container || payload.container
+          container: value?.container || payload.container,
+          logs: typeof value?.logs === 'string' ? value.logs : undefined
         })),
         error => postToFrames(message('container-manage-result', {
           id: data.id,

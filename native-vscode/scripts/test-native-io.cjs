@@ -137,6 +137,36 @@ async function main() {
       calls.push(request);
       if (request.op === 'wsl-list') return new Response(JSON.stringify({ distros: ['Ubuntu-26.04', 'Debian'] }));
       if (request.op === 'ssh-list') return new Response(JSON.stringify({ hosts: ['user@example.com'] }));
+      if (request.op === 'container-list' || request.op === 'container-list-all') {
+        return new Response(JSON.stringify({
+          containers: [
+            { id: 'aaa111', name: 'web-running', image: 'node:22', status: 'Up 2 hours' },
+            { id: 'bbb222', name: 'db-stopped', image: 'postgres:16', status: 'Exited (0) 5 minutes ago' }
+          ]
+        }));
+      }
+      if (request.op === 'container-stop' || request.op === 'container-remove' || request.op === 'container-start') {
+        return new Response(JSON.stringify({ container: request.container }));
+      }
+      if (request.op === 'container-logs') {
+        return new Response(JSON.stringify({ container: request.container, logs: 'line-1\nline-2' }));
+      }
+      if (request.op === 'terminal-info') {
+        return new Response(JSON.stringify({
+          key: 'term-key',
+          defaultShell: 'pwsh',
+          shells: [
+            { id: 'pwsh', label: 'PowerShell 7', executable: 'pwsh.exe', custom: false },
+            { id: 'custom-bash', label: 'Custom Bash', executable: 'bash.exe', custom: true }
+          ]
+        }));
+      }
+      if (request.op === 'terminal-set-default') {
+        return new Response(JSON.stringify({ defaultShell: request.shell }));
+      }
+      if (request.op === 'terminal-profiles-path') {
+        return new Response(JSON.stringify({ path: 'D:\\data\\local-terminal-profiles.json' }));
+      }
       if (request.path === '../outside') return new Response('denied', { status: 403 });
       if (request.path === 'missing') return new Response('missing', { status: 200, headers: { 'native-io-status': '404' } });
       if (request.path === 'large.bin' || request.path === 'chunked.bin' || request.path.startsWith('chunk/')) return new Response(null, { status: 204 });
@@ -604,6 +634,56 @@ async function main() {
   assert(registered.findLast(([name]) => name === 'native-vscode.configureLocalShellProfiles'), 'configureLocalShellProfiles must be registered');
   assert(registered.findLast(([name]) => name === 'native-vscode.stopDevContainer'), 'stopDevContainer must be registered');
   assert(registered.findLast(([name]) => name === 'native-vscode.removeDevContainer'), 'removeDevContainer must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.startStoppedContainer'), 'startStoppedContainer must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.viewContainerLogs'), 'viewContainerLogs must be registered');
+  // End-to-end iframe -> host fetch -> iframe round-trip for container management and local terminal profiles.
+  const relayKey = channels[0].key;
+  const sendToHost = (kind, extra) => new Promise((resolve, reject) => {
+    const id = 'rt-' + kind + '-' + Math.random().toString(16).slice(2);
+    const resultKind = kind.startsWith('container-') ? 'container-manage-result' : kind + '-result';
+    const timer = setTimeout(() => {
+      const idx = channels.indexOf(peer);
+      if (idx >= 0) channels.splice(idx, 1);
+      reject(new Error('timeout waiting for ' + resultKind));
+    }, 1000);
+    const peer = {
+      key: relayKey,
+      onmessage(evt) {
+        if (evt?.data?.kind === resultKind && evt?.data?.id === id) {
+          clearTimeout(timer);
+          const idx = channels.indexOf(peer);
+          if (idx >= 0) channels.splice(idx, 1);
+          resolve(evt.data);
+        }
+      }
+    };
+    channels.push(peer);
+    for (const other of channels) {
+      if (other !== peer && other.key === relayKey) {
+        queueMicrotask(() => other.onmessage?.({ data: { kind, channel, id, ...extra } }));
+      }
+    }
+  });
+  const stopRes = await sendToHost('container-stop', { container: 'web-running' });
+  assert.equal(stopRes.container, 'web-running');
+  assert.equal(calls.at(-1).op, 'container-stop');
+  assert.equal(calls.at(-1).container, 'web-running');
+  const rmRes = await sendToHost('container-remove', { container: 'web-running', force: true });
+  assert.equal(rmRes.container, 'web-running');
+  assert.equal(calls.at(-1).force, true);
+  const startRes = await sendToHost('container-start', { container: 'db-stopped' });
+  assert.equal(startRes.container, 'db-stopped');
+  const logsRes = await sendToHost('container-logs', { container: 'web-running', tail: 150 });
+  assert.equal(logsRes.logs, 'line-1\nline-2');
+  assert.equal(calls.at(-1).tail, 150);
+  const termInfoRes = await sendToHost('local-terminal-info', {});
+  assert.equal(termInfoRes.defaultShell, 'pwsh');
+  assert.equal(termInfoRes.shells.length, 2);
+  const termSetRes = await sendToHost('local-terminal-set-default', { shell: 'custom-bash' });
+  assert.equal(termSetRes.defaultShell, 'custom-bash');
+  assert.equal(calls.at(-1).shell, 'custom-bash');
+  const termPathRes = await sendToHost('local-terminal-profiles-path', {});
+  assert(termPathRes.path.endsWith('local-terminal-profiles.json'));
   const warnBeforeReconnect = warnings.length;
   await reconnectSsh[1]();
   for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));

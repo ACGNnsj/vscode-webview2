@@ -102,6 +102,14 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.removeDevContainer",
             "Dev Containers: Remove Container...",
         ),
+        (
+            "native-vscode.startStoppedContainer",
+            "Dev Containers: Start & Attach Stopped Container...",
+        ),
+        (
+            "native-vscode.viewContainerLogs",
+            "Dev Containers: View Container Logs...",
+        ),
         ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ("native-vscode.openHostLog", "Open native-vscode Host Log"),
         (
@@ -864,6 +872,14 @@ mod tests {
             (
                 "native-vscode.removeDevContainer",
                 "Dev Containers: Remove Container...",
+            ),
+            (
+                "native-vscode.startStoppedContainer",
+                "Dev Containers: Start & Attach Stopped Container...",
+            ),
+            (
+                "native-vscode.viewContainerLogs",
+                "Dev Containers: View Container Logs...",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {
