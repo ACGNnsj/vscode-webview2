@@ -1,3 +1,4 @@
+use super::filesystem::reject_reparse;
 use super::*;
 
 impl NativeIo {
