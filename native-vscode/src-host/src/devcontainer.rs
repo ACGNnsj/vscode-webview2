@@ -1661,7 +1661,7 @@ fn spawn_deferred_lifecycle_hooks(
                 "INFO",
                 "devcontainer: running deferred {hook_name} in {container_name}"
             );
-            let mut log_sink = |line: &str| {
+            let log_sink = |line: &str| {
                 crate::host_log!("INFO", "devcontainer[{hook_name}]: {line}");
             };
             if let Err(error) = run_lifecycle_hook(
@@ -1670,7 +1670,7 @@ fn spawn_deferred_lifecycle_hooks(
                 &workspace_folder,
                 hook_name,
                 &cmd,
-                Some(&mut log_sink),
+                Some(&log_sink),
             )
             .await
             {
