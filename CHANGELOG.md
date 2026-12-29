@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- Added Windows Recycle Bin deletion support (`useTrash: true` via `SHFileOperationW` with `FOF_ALLOWUNDO` / `FOF_WANTNUKEWARNING`, reparse-point symlink guards, and `FileSystemProviderCapabilities.Trash`) so Explorer deletes can move local files and folders to the Recycle Bin instead of permanently unlinking them (#267).
+- Added a live `Dev Containers` OutputChannel (`Dev Containers: Show Container Log` / `native-vscode.showDevContainerLog`) streaming sanitized Docker build, Compose, container startup, and lifecycle hook output in real time alongside status bar progress (#267).
+- Added Dev Container runtime configuration support (`capAdd`, `securityOpt`, `privileged`, `init`, `overrideCommand`, and validated `runArgs`), full lifecycle hooks (`initializeCommand` on host, `onCreateCommand`, `updateContentCommand`, parallel object-form commands across all hooks), `otherPortsAttributes` fallback for port labels/`onAutoForward`, and `0.0.0.0:<port>` entries in `forwardPorts` (#268).
+- Added Dev Container `shutdownAction` (`none` / `stopContainer` / `stopCompose`, defaulting to `stopContainer` for standalone containers and `stopCompose` for Compose) with per-container/Compose-project window reference counting, ID/sibling-service inspection before stop, detached stop on final-window exit, and transparent auto-restart of stopped containers in `DockerManager::ensure_session` for cold-start session restore (#269).
+- Added non-destructive Dev Container Git config synchronization (allowlisting safe non-credential sections/keys from host `~/.gitconfig` into container `$HOME/.gitconfig` when absent) and mounted Unix `SSH_AUTH_SOCK` passthrough into `remoteEnv` (#269).
+
 ## [0.7.0] - 2026-12-29
 
 ### Added
