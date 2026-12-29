@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-30
+
+### Added
+
+- Added `Remote-SSH: Add New SSH Host...` wizard (writing validated `Host` blocks to `~/.ssh/config`), `Remote: Reconnect Remote Window` command, and `Dev Containers: Open Container Configuration File` command (#276).
+- Added native Windows ConPTY integrated local terminal (`conpty.rs`) over loopback WebSocket with `Terminal: Create New Local Terminal`, `Terminal: Select Default Local Shell Profile`, persisted default shell profile, UTF-8/truecolor environment injection (`TERM=xterm-256color`, `COLORTERM=truecolor`, `PYTHONUTF8=1`), Explorer context menu `Open in Local Terminal`, custom shell profiles via `local-terminal-profiles.json` (`Terminal: Configure Local Shell Profiles` with per-profile `args` and `env` overrides), and OSC 0 / OSC 2 dynamic terminal title sync (#278, #279, #281).
+- Added Dev Container Features support (`features` in `devcontainer.json`): pulls OCI registry features (including private registries via `$DOCKER_CONFIG/config.json` / `~/.docker/config.json` `auths`, `credHelpers`, `credsStore`, and trusted token-realm Bearer/Basic exchange) and local relative features, merges `devcontainer-feature.json` metadata (`containerEnv`, `mounts`, `capAdd`, `securityOpt`, `privileged`, `init`, `customizations.vscode.extensions`/settings, lifecycle hooks), respects `installsAfter` / `overrideFeatureInstallOrder` topological ordering, and supports Docker Compose + Features via generated override YAML (#277, #280, #282).
+- Added Dev Containers lifecycle management commands: `Dev Containers: Stop Container...` and `Dev Containers: Remove Container...` (with modal confirmation and force-remove option for running containers), plus Docker credential and Basic auth header redaction in `host_log.rs` (#282).
+
 ## [0.9.0] - 2026-12-29
 
 ### Added
