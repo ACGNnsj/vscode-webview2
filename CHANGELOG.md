@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-29
+
+### Added
+
+- Added folder support for `Reveal in File Explorer` (`NativeIo::reveal` opens workspace roots directly and selects files/subdirectories via `explorer.exe /select`) and native Windows taskbar progress (`ITaskbarList3` in `taskbar.rs` with per-window concurrent tracking for self-update downloads and Dev Container startup) (#271).
+- Added remote workflow quick-connect commands: `WSL: Connect to WSL` (default distro), `WSL: Connect to WSL using Distro...`, `Remote-SSH: Connect to Host...` (without requiring a folder path), and `Remote-SSH: Open SSH Configuration File` (creating `~/.ssh/config` if absent with reparse-point checks and opening in the default text editor) (#272).
+- Added Dev Containers `${localEnv:VAR}` / `${localEnv:VAR:default}` expansion (across `containerEnv`, `remoteEnv`, `mounts`, and `workspaceMount`, reflected in container reuse identity hashing), `waitFor` lifecycle stage control (`initializeCommand` / `onCreateCommand` / `updateContentCommand` [default] / `postCreateCommand` / `postStartCommand`) with sequential background execution for deferred hooks, and `Dev Containers: Add Dev Container Configuration Files...` wizard with Node.js/TypeScript, Rust, Python 3, Go, and C++ templates (#273).
+- Expanded Rust and JS regression test coverage for `trash_locked`, connect-only WSL/SSH messages, `ShutdownRegistry`, UTF-8 log truncation, `config_id` hashing, `workspace_state` edge cases, and Dev Containers wizard / progress handling (#274).
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

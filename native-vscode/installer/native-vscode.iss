@@ -1,6 +1,6 @@
 ; Optional per-user installer around the portable tree.
 ; Build from the repository root after build-native.cjs:
-;   iscc /DAppVersion=0.8.0 /DSourceDir=<abs path to native-vscode\dist> native-vscode\installer\native-vscode.iss
+;   iscc /DAppVersion=0.9.0 /DSourceDir=<abs path to native-vscode\dist> native-vscode\installer\native-vscode.iss
 ; The release workflow does this automatically and attaches the setup exe.
 
 #ifndef AppVersion
