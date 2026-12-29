@@ -239,7 +239,7 @@ pub fn build_unicode_env_block(base_env: &[(String, String)]) -> Vec<u16> {
             entries.push((key.to_owned(), default_val.to_owned()));
         }
     }
-    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    entries.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut wide = Vec::new();
     for (k, v) in entries {
         for unit in k.encode_utf16() {
