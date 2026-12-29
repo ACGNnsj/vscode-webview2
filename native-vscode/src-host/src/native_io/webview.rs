@@ -154,6 +154,7 @@ impl NativeIo {
             "native-io-open-files" => Self::open_files_message(callbacks.open_files, data),
             "native-io-save-file" => Self::save_file_message(callbacks.save_request, data),
             "native-io-open-folder" => Self::open_folder_message(callbacks.open_folder, data),
+            "native-io-open-local" => Self::open_local_message(callbacks.open_folder, data),
             "native-io-open-wsl" => Self::open_wsl_message(callbacks.open_folder, data),
             "native-io-open-ssh" => Self::open_ssh_message(callbacks.open_folder, data),
             "native-io-open-container" => Self::open_container_message(callbacks.open_folder, data),
@@ -243,6 +244,20 @@ impl NativeIo {
     /// A WSL open already chose its distro and Linux folder in the Workbench,
     /// so no Windows picker runs: the request only names the remote target.
     /// The app's open-folder handler reads the `wslDistro`/`wslFolder` keys.
+    pub(super) fn open_local_message(
+        open_folder: &dyn Fn(String, Value),
+        data: Value,
+    ) -> windows::core::Result<()> {
+        open_folder(
+            String::new(),
+            serde_json::json!({
+                "localPath": data["path"],
+                "newWindow": data["newWindow"],
+            }),
+        );
+        Ok(())
+    }
+
     pub(super) fn open_wsl_message(
         open_folder: &dyn Fn(String, Value),
         data: Value,
@@ -252,6 +267,7 @@ impl NativeIo {
             serde_json::json!({
                 "wslDistro": data["distro"],
                 "wslFolder": data["folder"],
+                "newWindow": data["newWindow"],
             }),
         );
         Ok(())
@@ -266,6 +282,7 @@ impl NativeIo {
             serde_json::json!({
                 "sshHost": data["host"],
                 "sshFolder": data["folder"],
+                "newWindow": data["newWindow"],
             }),
         );
         Ok(())
@@ -280,6 +297,7 @@ impl NativeIo {
             serde_json::json!({
                 "containerName": data["container"],
                 "containerFolder": data["folder"],
+                "newWindow": data["newWindow"],
             }),
         );
         Ok(())

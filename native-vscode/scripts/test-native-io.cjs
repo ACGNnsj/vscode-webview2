@@ -40,7 +40,7 @@ async function main() {
   const workspaceFolders = [{ uri: { path: '/d:/workspace' } }];
   const workspaceDirs = new Set(), workspaceFiles = new Map();
   const tabGroups = { all: [], onDidChangeTabs(listener) { tabListeners.push(listener); return { dispose() { /* mock */ } }; } };
-  const saveCalls = [], saveResults = [], revealed = [], hostLogActions = [], devContainerActions = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [];
+  const saveCalls = [], saveResults = [], revealed = [], hostLogActions = [], devContainerActions = [], registered = [], updateRequests = [], secretCalls = [], wslOpened = [], sshOpened = [], localOpened = [], containerOpened = [];
   const pickerResults = [], folderResults = [];
   const webviewListeners = {};
   const manualReads = new Map(), controls = [], timers = new Map();
@@ -79,6 +79,8 @@ async function main() {
         return;
       }
       if (data.kind === 'native-io-open-ssh') { sshOpened.push(data); return; }
+      if (data.kind === 'native-io-open-local') { localOpened.push(data); return; }
+      if (data.kind === 'native-io-open-container') { containerOpened.push(data); return; }
       if (data.kind === 'native-io-open-files') {
         pickerCalls.push(data);
         webviewListeners.message({ data: { kind: 'native-io-open-files-result', channel, id: data.id, resources: pickerResults.shift() } });
@@ -152,6 +154,20 @@ async function main() {
       }
       if (request.op === 'container-logs') {
         return new Response(JSON.stringify({ container: request.container, logs: 'line-1\nline-2' }));
+      }
+      if (request.op === 'recent-workspaces-list') {
+        return new Response(JSON.stringify({
+          entries: [
+            { kind: 'local', path: 'D:\\work\\app', label: 'app', exists: true },
+            { kind: 'ssh', host: 'prod', path: '/srv/web', label: 'web', exists: true }
+          ]
+        }));
+      }
+      if (request.op === 'recent-workspaces-remove') {
+        return new Response(JSON.stringify({ entries: [] }));
+      }
+      if (request.op === 'recent-workspaces-clear') {
+        return new Response(JSON.stringify({ removed: request.missingOnly ? 1 : 2, entries: [] }));
       }
       if (request.op === 'terminal-info') {
         return new Response(JSON.stringify({
@@ -643,7 +659,7 @@ async function main() {
   let rtSeq = 0;
   const sendToHost = (kind, extra) => new Promise((resolve, reject) => {
     const id = 'rt-' + kind + '-' + (++rtSeq);
-    const resultKind = kind.startsWith('container-') ? 'container-manage-result' : kind + '-result';
+    const resultKind = kind.startsWith('container-') ? 'container-manage-result' : kind.startsWith('recent-workspaces-') ? 'recent-workspaces-result' : kind + '-result';
     const timer = setTimeout(() => {
       const idx = channels.indexOf(peer);
       if (idx >= 0) channels.splice(idx, 1);
@@ -695,6 +711,30 @@ async function main() {
   const sshPubRes = await sendToHost('ssh-read-pubkey', {});
   assert.equal(sshPubRes.name, 'id_ed25519.pub');
   assert(sshPubRes.key.startsWith('ssh-ed25519 '));
+  assert(registered.findLast(([name]) => name === 'native-vscode.openRecentWorkspace'), 'openRecentWorkspace must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.openRecentWorkspaceNewWindow'), 'openRecentWorkspaceNewWindow must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.clearRecentWorkspaces'), 'clearRecentWorkspaces must be registered');
+  const recentListRes = await sendToHost('recent-workspaces-list', {});
+  assert.equal(recentListRes.entries.length, 2);
+  assert.equal(recentListRes.entries[0].kind, 'local');
+  const recentRmRes = await sendToHost('recent-workspaces-remove', { entry: { kind: 'ssh', host: 'prod', path: '/srv/web' } });
+  assert.deepEqual(recentRmRes.entries, []);
+  assert.equal(calls.at(-1).op, 'recent-workspaces-remove');
+  const recentPruneRes = await sendToHost('recent-workspaces-clear', { missingOnly: true });
+  assert.equal(recentPruneRes.removed, 1);
+  assert.equal(calls.at(-1).missingOnly, true);
+  // Relay open-local and open-container with newWindow flag through iframe -> page -> webview.
+  for (const other of channels) {
+    if (other.key === relayKey) {
+      other.onmessage?.({ data: { kind: 'open-local', channel, path: 'D:\\work\\app', newWindow: true } });
+      other.onmessage?.({ data: { kind: 'open-container', channel, container: 'web-running', folder: '/workspace', newWindow: true } });
+    }
+  }
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(localOpened.at(-1).path, 'D:\\work\\app');
+  assert.equal(localOpened.at(-1).newWindow, true);
+  assert.equal(containerOpened.at(-1).container, 'web-running');
+  assert.equal(containerOpened.at(-1).newWindow, true);
   const warnBeforeReconnect = warnings.length;
   await reconnectSsh[1]();
   for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));

@@ -43,6 +43,47 @@ impl App {
         request: String,
         options: serde_json::Value,
     ) {
+        let reuse = options["newWindow"].as_bool() != Some(true);
+        if let Some(requested) = options["localPath"].as_str() {
+            let requested_path = Path::new(requested);
+            let allowed = native_vscode_host::workspace_state::load_recent(&self.vendor)
+                .into_iter()
+                .find_map(|entry| match entry {
+                    native_vscode_host::workspace_state::RecentEntry::Local { path }
+                        if path == requested_path =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                });
+            let Some(local_path) = allowed else {
+                native_vscode_host::host_log!(
+                    "WARN",
+                    "open recent local workspace rejected: not in recent list"
+                );
+                return;
+            };
+            let authority = self
+                .backend
+                .url
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            let url = if local_path.is_dir() {
+                cli::folder_url(&self.backend.url, authority, &local_path)
+            } else if local_path.is_file() {
+                cli::workspace_url(&self.backend.url, authority, &local_path)
+            } else {
+                App::show_message(
+                    "Open Recent Workspace",
+                    "Selected recent workspace no longer exists on disk.",
+                );
+                return;
+            };
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, reuse)) {
+                native_vscode_host::host_log!("WARN", "queue recent local window: {error}");
+            }
+            return;
+        }
         // `Open Folder in WSL` already picked the distro and the Linux folder
         // in the Workbench, so no Windows dialog runs: the signed URL reuses
         // the window when it belongs to the same distro and opens a new one
@@ -65,13 +106,24 @@ impl App {
                     return;
                 }
             }
-            let url = wsl_workbench_url(
-                &self.backend.url,
-                &remote,
-                folder.map(Path::new),
-                &self.backend.wsl,
-            );
-            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
+            let url = if let Some(ws) = folder.filter(|f| f.ends_with(".code-workspace")) {
+                remote_workbench_workspace_url(
+                    &self.backend.url,
+                    &remote,
+                    Path::new(ws),
+                    &self.backend.wsl,
+                    &self.backend.ssh,
+                    &self.backend.docker,
+                )
+            } else {
+                wsl_workbench_url(
+                    &self.backend.url,
+                    &remote,
+                    folder.map(Path::new),
+                    &self.backend.wsl,
+                )
+            };
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, reuse)) {
                 native_vscode_host::host_log!("WARN", "queue WSL window: {error}");
             }
             return;
@@ -98,13 +150,24 @@ impl App {
                     return;
                 }
             }
-            let url = ssh_workbench_url(
-                &self.backend.url,
-                &remote,
-                folder.map(Path::new),
-                &self.backend.ssh,
-            );
-            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
+            let url = if let Some(ws) = folder.filter(|f| f.ends_with(".code-workspace")) {
+                remote_workbench_workspace_url(
+                    &self.backend.url,
+                    &remote,
+                    Path::new(ws),
+                    &self.backend.wsl,
+                    &self.backend.ssh,
+                    &self.backend.docker,
+                )
+            } else {
+                ssh_workbench_url(
+                    &self.backend.url,
+                    &remote,
+                    folder.map(Path::new),
+                    &self.backend.ssh,
+                )
+            };
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, reuse)) {
                 native_vscode_host::host_log!("WARN", "queue SSH window: {error}");
             }
             return;
@@ -128,13 +191,24 @@ impl App {
                 App::show_message("Attach to Running Container", &message);
                 return;
             }
-            let url = container_workbench_url(
-                &self.backend.url,
-                &remote,
-                Some(Path::new(folder)),
-                &self.backend.docker,
-            );
-            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
+            let url = if folder.ends_with(".code-workspace") {
+                remote_workbench_workspace_url(
+                    &self.backend.url,
+                    &remote,
+                    Path::new(folder),
+                    &self.backend.wsl,
+                    &self.backend.ssh,
+                    &self.backend.docker,
+                )
+            } else {
+                container_workbench_url(
+                    &self.backend.url,
+                    &remote,
+                    Some(Path::new(folder)),
+                    &self.backend.docker,
+                )
+            };
+            if let Err(error) = self.events.send_event(AppEvent::Open(id, url, reuse)) {
                 native_vscode_host::host_log!("WARN", "queue container window: {error}");
             }
             return;

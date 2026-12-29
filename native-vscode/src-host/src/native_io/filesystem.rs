@@ -390,6 +390,84 @@ impl NativeIo {
                 Err(message) => error(StatusCode::BAD_REQUEST, &message),
             };
         }
+        if op == Some("recent-workspaces-list") && !binary {
+            let entries: Vec<serde_json::Value> = self
+                .vendor
+                .as_deref()
+                .map(crate::workspace_state::load_recent)
+                .unwrap_or_default()
+                .iter()
+                .map(crate::workspace_state::recent_entry_summary)
+                .collect();
+            return reply(
+                StatusCode::OK,
+                serde_json::to_vec(&serde_json::json!({ "entries": entries })).unwrap_or_default(),
+                "application/json",
+            );
+        }
+        if op == Some("recent-workspaces-remove") && !binary {
+            let Some(vendor) = self.vendor.as_deref() else {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "recent workspace store is unavailable",
+                );
+            };
+            let Some(target) = crate::workspace_state::recent_entry_from_json(&data["entry"])
+            else {
+                return error(StatusCode::BAD_REQUEST, "invalid recent workspace entry");
+            };
+            let kept = crate::workspace_state::remove_recent(vendor, &target);
+            if let Ok(exe) = std::env::current_exe() {
+                crate::jump_list::sync_async(
+                    exe,
+                    vendor.to_path_buf(),
+                    crate::data_root::root(vendor),
+                );
+            }
+            let entries: Vec<serde_json::Value> = kept
+                .iter()
+                .map(crate::workspace_state::recent_entry_summary)
+                .collect();
+            return reply(
+                StatusCode::OK,
+                serde_json::to_vec(&serde_json::json!({ "entries": entries })).unwrap_or_default(),
+                "application/json",
+            );
+        }
+        if op == Some("recent-workspaces-clear") && !binary {
+            let Some(vendor) = self.vendor.as_deref() else {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "recent workspace store is unavailable",
+                );
+            };
+            let missing_only = data["missingOnly"].as_bool().unwrap_or(false);
+            let (removed, kept) = if missing_only {
+                crate::workspace_state::prune_missing_recent(vendor)
+            } else {
+                (crate::workspace_state::clear_recent(vendor), Vec::new())
+            };
+            if let Ok(exe) = std::env::current_exe() {
+                crate::jump_list::sync_async(
+                    exe,
+                    vendor.to_path_buf(),
+                    crate::data_root::root(vendor),
+                );
+            }
+            let entries: Vec<serde_json::Value> = kept
+                .iter()
+                .map(crate::workspace_state::recent_entry_summary)
+                .collect();
+            return reply(
+                StatusCode::OK,
+                serde_json::to_vec(&serde_json::json!({
+                    "removed": removed,
+                    "entries": entries,
+                }))
+                .unwrap_or_default(),
+                "application/json",
+            );
+        }
         if binary != (op == Some("write")) || data["path"].as_str().is_none() {
             return error(StatusCode::BAD_REQUEST, "invalid native operation or path");
         }
