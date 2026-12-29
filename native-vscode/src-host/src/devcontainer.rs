@@ -3746,7 +3746,7 @@ mod tests {
     #[test]
     fn shutdown_registry_waits_for_last_window_and_clears_none_policy() {
         let mut reg = ShutdownRegistry::default();
-        let target = ShutdownTarget::Container("nvsc-demo".to_owned());
+        let target = ShutdownTarget::StopContainer("nvsc-demo".to_owned());
         reg.set_policy("nvsc-demo".to_owned(), Some(target.clone()));
         assert_eq!(reg.release_if_unused("nvsc-demo", &["nvsc-demo"]), None);
         assert_eq!(

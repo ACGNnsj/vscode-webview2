@@ -437,14 +437,16 @@ mod tests {
     #[test]
     fn record_recent_dedupes_across_local_wsl_and_ssh_entries() {
         let base = scratch();
-        let local = RecentEntry::Local(base.join("proj"));
+        let local = RecentEntry::Local {
+            path: base.join("proj"),
+        };
         let wsl = RecentEntry::Wsl {
             distro: "Ubuntu".to_owned(),
-            folder: "/home/dev/proj".to_owned(),
+            path: "/home/dev/proj".to_owned(),
         };
         let ssh = RecentEntry::Ssh {
             host: "dev@host".to_owned(),
-            folder: "/srv/app".to_owned(),
+            path: "/srv/app".to_owned(),
         };
         record_recent(&base, local.clone());
         record_recent(&base, wsl.clone());
