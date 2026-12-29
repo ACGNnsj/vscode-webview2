@@ -259,7 +259,7 @@ impl NativeIo {
         let handle = open_no_follow(
             &path,
             OpenOptions::new()
-                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
                 .access_mode(FILE_READ_ATTRIBUTES.0),
         )?;
         let meta = handle.metadata()?;

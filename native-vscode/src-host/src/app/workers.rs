@@ -171,10 +171,8 @@ impl App {
                     {
                         Ok(ready) => ready,
                         Err(error) => {
-                            let _ = events.send_event(AppEvent::DevContainerProgress(
-                                id,
-                                String::new(),
-                            ));
+                            let _ = events
+                                .send_event(AppEvent::DevContainerProgress(id, String::new()));
                             let _ = events.send_event(AppEvent::DevContainerLog(
                                 id,
                                 format!("[error] {error}"),
