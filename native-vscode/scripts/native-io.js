@@ -553,6 +553,80 @@
         if (!folder) return;
         channel.postMessage(message('open-container', { container: choice.container, folder }));
       }));
+      const containerManageRequests = new Map();
+      const requestContainerList = includeAll => new Promise(resolve => {
+        const id = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          containerLists.delete(id);
+          resolve({ error: 'the host did not answer' });
+        }, 10000);
+        containerLists.set(id, value => { clearTimeout(timer); resolve(value); });
+        channel.postMessage(message(includeAll ? 'container-list-all' : 'container-list', { id }));
+      });
+      const requestContainerManage = (kind, payload) => new Promise(resolve => {
+        const id = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          containerManageRequests.delete(id);
+          resolve({ error: 'the host did not answer' });
+        }, 35000);
+        containerManageRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+        channel.postMessage(message(kind, { id, ...payload }));
+      });
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.stopDevContainer', async () => {
+        const answer = await requestContainerList(false);
+        if (answer.error) { void vscode.window.showErrorMessage('Docker: ' + answer.error); return; }
+        const containers = Array.isArray(answer.containers) ? answer.containers : [];
+        if (containers.length === 0) {
+          void vscode.window.showInformationMessage('No running Docker containers found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          containers.map(c => ({
+            label: c.name,
+            description: c.image || '',
+            detail: c.status ? (c.id + ' · ' + c.status) : c.id,
+            container: c.name
+          })),
+          { placeHolder: 'Select a running container to stop' }
+        );
+        if (!choice) return;
+        const result = await requestContainerManage('container-stop', { container: choice.container });
+        if (result.error) { void vscode.window.showErrorMessage('Docker: ' + result.error); return; }
+        void vscode.window.showInformationMessage('Stopped container ' + choice.container + '.');
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.removeDevContainer', async () => {
+        const answer = await requestContainerList(true);
+        if (answer.error) { void vscode.window.showErrorMessage('Docker: ' + answer.error); return; }
+        const containers = Array.isArray(answer.containers) ? answer.containers : [];
+        if (containers.length === 0) {
+          void vscode.window.showInformationMessage('No Docker containers found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          containers.map(c => ({
+            label: c.name,
+            description: c.image || '',
+            detail: c.status ? (c.id + ' · ' + c.status) : c.id,
+            container: c.name,
+            running: typeof c.status === 'string' && c.status.toLowerCase().startsWith('up')
+          })),
+          { placeHolder: 'Select a container to remove' }
+        );
+        if (!choice) return;
+        const confirmLabel = choice.running ? 'Force Remove' : 'Remove';
+        const confirmed = await vscode.window.showWarningMessage(
+          'Remove container "' + choice.container + '"?' + (choice.running ? ' It is currently running.' : ''),
+          { modal: true },
+          confirmLabel
+        );
+        if (confirmed !== confirmLabel) return;
+        const result = await requestContainerManage('container-remove', {
+          container: choice.container,
+          force: choice.running
+        });
+        if (result.error) { void vscode.window.showErrorMessage('Docker: ' + result.error); return; }
+        void vscode.window.showInformationMessage('Removed container ' + choice.container + '.');
+      }));
       // Dev Containers: Reopen local workspace in its configured devcontainer.json container.
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenInContainer', async () => {
         const folders = vscode.workspace.workspaceFolders || [];
@@ -1100,6 +1174,11 @@
           containerLists.delete(data.id);
           return;
         }
+        if (matches(data, 'container-manage-result')) {
+          containerManageRequests.get(data.id)?.({ container: data.container, error: data.error });
+          containerManageRequests.delete(data.id);
+          return;
+        }
         if (matches(data, 'wsl-list-result')) {
           wslLists.get(data.id)?.({ distros: Array.isArray(data.distros) ? data.distros : [], error: data.error });
           wslLists.delete(data.id);
@@ -1170,7 +1249,7 @@
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
               matches(data, 'ssh-list') || matches(data, 'ssh-add-host') || matches(data, 'ssh-reconnect') || matches(data, 'open-ssh') ||
-              matches(data, 'container-list') || matches(data, 'open-container') ||
+              matches(data, 'container-list') || matches(data, 'container-list-all') || matches(data, 'container-stop') || matches(data, 'container-remove') || matches(data, 'open-container') ||
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
@@ -1188,7 +1267,7 @@
             matches(event.data, 'update') || matches(event.data, 'update-progress') || matches(event.data, 'devcontainer-progress') || matches(event.data, 'devcontainer-log') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
             matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-reconnect-result') ||
-            matches(event.data, 'container-list-result') ||
+            matches(event.data, 'container-list-result') || matches(event.data, 'container-manage-result') ||
             matches(event.data, 'ssh-forward-result') ||
             matches(event.data, 'local-terminal-info-result') || matches(event.data, 'local-terminal-set-default-result') || matches(event.data, 'local-terminal-profiles-path-result') ||
             matches(event.data, 'local-terminal-data') ||
@@ -1671,8 +1750,9 @@
         value => answer({ hosts: value?.hosts }),
         error => answer({ error: String(error) }));
     };
-    if (matches(data, 'container-list')) return () => {
+    if (matches(data, 'container-list') || matches(data, 'container-list-all')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const op = matches(data, 'container-list-all') ? 'container-list-all' : 'container-list';
       const answer = result => {
         for (const frame of frames()) {
           frame.source.postMessage(
@@ -1680,9 +1760,27 @@
             frame.target);
         }
       };
-      request('container-list', '').then(
+      request(op, '').then(
         value => answer({ containers: value?.containers }),
         error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'container-stop') || matches(data, 'container-remove')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const op = matches(data, 'container-stop') ? 'container-stop' : 'container-remove';
+      const payload = {
+        container: typeof data.container === 'string' ? data.container : '',
+        force: Boolean(data.force)
+      };
+      request(op, '', payload).then(
+        value => postToFrames(message('container-manage-result', {
+          id: data.id,
+          container: value?.container || payload.container
+        })),
+        error => postToFrames(message('container-manage-result', {
+          id: data.id,
+          error: String(error)
+        }))
+      );
     };
     if (matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') || matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;

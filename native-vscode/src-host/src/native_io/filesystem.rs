@@ -312,8 +312,13 @@ impl NativeIo {
                 Err(message) => error(StatusCode::BAD_REQUEST, &message),
             };
         }
-        if op == Some("container-list") && !binary {
-            return match crate::docker::list_running_containers() {
+        if (op == Some("container-list") || op == Some("container-list-all")) && !binary {
+            let result = if op == Some("container-list-all") {
+                crate::docker::list_all_containers()
+            } else {
+                crate::docker::list_running_containers()
+            };
+            return match result {
                 Ok(containers) => reply(
                     StatusCode::OK,
                     serde_json::to_vec(&serde_json::json!({ "containers": containers }))
@@ -321,6 +326,24 @@ impl NativeIo {
                     "application/json",
                 ),
                 Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+            };
+        }
+        if (op == Some("container-stop") || op == Some("container-remove")) && !binary {
+            let container = data["container"].as_str().unwrap_or("").trim();
+            let result = if op == Some("container-stop") {
+                crate::docker::stop_container(container)
+            } else {
+                let force = data["force"].as_bool().unwrap_or(false);
+                crate::docker::remove_container(container, force)
+            };
+            return match result {
+                Ok(()) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "container": container }))
+                        .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::BAD_REQUEST, &message),
             };
         }
         if binary != (op == Some("write")) || data["path"].as_str().is_none() {

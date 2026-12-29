@@ -602,6 +602,8 @@ async function main() {
   assert(registered.findLast(([name]) => name === 'native-vscode.setDefaultLocalShell'), 'setDefaultLocalShell must be registered');
   assert(registered.findLast(([name]) => name === 'native-vscode.openInLocalTerminal'), 'openInLocalTerminal must be registered');
   assert(registered.findLast(([name]) => name === 'native-vscode.configureLocalShellProfiles'), 'configureLocalShellProfiles must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.stopDevContainer'), 'stopDevContainer must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.removeDevContainer'), 'removeDevContainer must be registered');
   const warnBeforeReconnect = warnings.length;
   await reconnectSsh[1]();
   for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));

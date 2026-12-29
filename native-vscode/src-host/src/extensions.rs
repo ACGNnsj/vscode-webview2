@@ -94,6 +94,14 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.showDevContainerLog",
             "Dev Containers: Show Container Log",
         ),
+        (
+            "native-vscode.stopDevContainer",
+            "Dev Containers: Stop Container...",
+        ),
+        (
+            "native-vscode.removeDevContainer",
+            "Dev Containers: Remove Container...",
+        ),
         ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ("native-vscode.openHostLog", "Open native-vscode Host Log"),
         (
@@ -848,6 +856,14 @@ mod tests {
             (
                 "native-vscode.configureLocalShellProfiles",
                 "Terminal: Configure Local Shell Profiles",
+            ),
+            (
+                "native-vscode.stopDevContainer",
+                "Dev Containers: Stop Container...",
+            ),
+            (
+                "native-vscode.removeDevContainer",
+                "Dev Containers: Remove Container...",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {
