@@ -157,6 +157,105 @@ pub fn resolve_shell_from(
         .ok_or_else(|| "no supported local shell found on this system".to_owned())
 }
 
+fn is_valid_shell_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn default_shell_pref_path() -> Option<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(local)
+                .join("native-vscode")
+                .join("local-terminal-profile.json"),
+        );
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".native-vscode")
+                .join("local-terminal-profile.json")
+        })
+}
+
+pub fn load_default_shell_from(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id = val
+        .get("defaultShell")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    is_valid_shell_id(id).then(|| id.to_owned())
+}
+
+pub fn load_default_shell() -> Option<String> {
+    let path = default_shell_pref_path()?;
+    load_default_shell_from(&path)
+}
+
+pub fn save_default_shell_to(path: &Path, shell_id: &str) -> Result<String, String> {
+    let id = shell_id.trim();
+    if !is_valid_shell_id(id) {
+        return Err(format!("invalid shell profile id '{shell_id}'"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create terminal profile dir: {e}"))?;
+    }
+    let body = serde_json::json!({ "defaultShell": id }).to_string();
+    std::fs::write(path, body).map_err(|e| format!("write terminal profile: {e}"))?;
+    Ok(id.to_owned())
+}
+
+pub fn save_default_shell(shell_id: &str) -> Result<String, String> {
+    let shells = detect_available_shells();
+    let matched = resolve_shell_from(&shells, Some(shell_id))?;
+    let path = default_shell_pref_path()
+        .ok_or_else(|| "cannot locate user profile directory for terminal settings".to_owned())?;
+    save_default_shell_to(&path, &matched.id)
+}
+
+/// Builds a Win32 `CREATE_UNICODE_ENVIRONMENT` UTF-16 block from `(key, value)` pairs,
+/// injecting `TERM=xterm-256color`, `COLORTERM=truecolor`, and `VSCODE_INJECTION=0`
+/// when not already defined.
+pub fn build_unicode_env_block(base_env: &[(String, String)]) -> Vec<u16> {
+    let mut entries: Vec<(String, String)> = base_env
+        .iter()
+        .filter(|(k, v)| {
+            !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0')
+        })
+        .cloned()
+        .collect();
+    for (key, default_val) in [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("VSCODE_INJECTION", "0"),
+    ] {
+        if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            entries.push((key.to_owned(), default_val.to_owned()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut wide = Vec::new();
+    for (k, v) in entries {
+        for unit in k.encode_utf16() {
+            wide.push(unit);
+        }
+        wide.push(b'=' as u16);
+        for unit in v.encode_utf16() {
+            wide.push(unit);
+        }
+        wide.push(0);
+    }
+    wide.push(0);
+    wide
+}
+
 pub fn resolve_cwd(raw: Option<&str>) -> PathBuf {
     if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         if !candidate.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -289,7 +388,8 @@ mod win_pty {
             Threading::{
                 CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
                 InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
-                WaitForSingleObject, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+                WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                EXTENDED_STARTUPINFO_PRESENT, INFINITE,
                 LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
             },
@@ -463,14 +563,18 @@ mod win_pty {
 
             let mut cmd_wide = to_wide_null(OsStr::new(&build_command_line(profile)));
             let cwd_wide = to_wide_null(cwd.as_os_str());
+            let base_env: Vec<(String, String)> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
+            let env_block = super::build_unicode_env_block(&base_env);
             let created = CreateProcessW(
                 null(),
                 cmd_wide.as_mut_ptr(),
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-                null(),
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr() as *const _,
                 cwd_wide.as_ptr(),
                 &si.StartupInfo,
                 &mut pi,
@@ -577,7 +681,15 @@ pub async fn serve_terminal_ws<S>(
     }
 
     let shells = detect_available_shells();
-    let profile = match resolve_shell_from(&shells, open.shell.as_deref()) {
+    let saved_default = if open.shell.is_none() {
+        load_default_shell()
+    } else {
+        None
+    };
+    let requested_shell = open.shell.as_deref().or(saved_default.as_deref());
+    let profile = match resolve_shell_from(&shells, requested_shell)
+        .or_else(|_| resolve_shell_from(&shells, None))
+    {
         Ok(p) => p,
         Err(err) => {
             let _ = socket
@@ -782,5 +894,35 @@ mod tests {
         assert!(mgr.verify_token(mgr.key()));
         assert!(!mgr.verify_token("wrong-token"));
         assert!(!mgr.verify_token(""));
+    }
+
+    #[test]
+    fn default_shell_pref_roundtrips_and_rejects_invalid_ids() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nvsc-conpty-pref-{}", crate::docker::random_token()));
+        let file = dir.join("local-terminal-profile.json");
+        assert_eq!(load_default_shell_from(&file), None);
+        assert_eq!(
+            save_default_shell_to(&file, "git-bash").expect("save pref"),
+            "git-bash"
+        );
+        assert_eq!(load_default_shell_from(&file).as_deref(), Some("git-bash"));
+        assert!(save_default_shell_to(&file, "bad shell;rm").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_unicode_env_block_injects_term_and_preserves_existing() {
+        let block = build_unicode_env_block(&[
+            ("Path".to_owned(), r"C:\Windows".to_owned()),
+            ("TERM".to_owned(), "xterm".to_owned()),
+        ]);
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = String::from_utf16_lossy(&block);
+        assert!(decoded.contains("TERM=xterm\0"));
+        assert!(decoded.contains("COLORTERM=truecolor\0"));
+        assert!(decoded.contains("VSCODE_INJECTION=0\0"));
+        assert!(decoded.contains(r"Path=C:\Windows"));
     }
 }
