@@ -2169,7 +2169,7 @@ where
                     arg,
                     workspace_basename,
                     &workspace_folder,
-                    lookup_local_env,
+                    &lookup_local_env,
                 ));
             }
         }
