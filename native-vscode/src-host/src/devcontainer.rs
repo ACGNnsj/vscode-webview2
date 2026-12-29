@@ -1466,6 +1466,7 @@ fn docker_config_json_path() -> Option<PathBuf> {
 }
 
 async fn invoke_docker_cred_helper(helper: &str, registry: &str) -> Option<String> {
+    use tokio::io::AsyncWriteExt as _;
     let bin = format!("docker-credential-{helper}");
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("get")
