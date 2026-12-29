@@ -800,10 +800,12 @@ pub fn parse_feature_metadata(raw: &str) -> Result<FeatureMetadata, String> {
 }
 
 fn feature_ref_matches_dep(feat_ref: &str, feat_id: Option<&str>, dep: &str) -> bool {
-    let strip_tag = |r: &str| match r.rsplit_once(':') {
-        Some((base, tag)) if !tag.contains('/') => base,
-        _ => r,
-    };
+    fn strip_tag(r: &str) -> &str {
+        match r.rsplit_once(':') {
+            Some((base, tag)) if !tag.contains('/') => base,
+            _ => r,
+        }
+    }
     if feat_ref == dep || strip_tag(feat_ref) == strip_tag(dep) {
         return true;
     }
@@ -3584,7 +3586,7 @@ async fn reopen_compose_container<F: FnMut(&str)>(
     on_log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<DevContainerReady, String> {
     let mut config = base_config.clone();
-    let service = config
+    let service = base_config
         .service
         .as_deref()
         .ok_or_else(|| "missing service for dockerComposeFile".to_owned())?;
