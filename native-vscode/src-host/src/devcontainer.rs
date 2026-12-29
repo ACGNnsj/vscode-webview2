@@ -612,7 +612,9 @@ pub fn parse_feature_reference(raw: &str) -> Result<FeatureSource, String> {
         || trimmed.contains('\\')
         || trimmed.contains("..")
     {
-        return Err(format!("invalid feature reference '{raw}' in devcontainer.json"));
+        return Err(format!(
+            "invalid feature reference '{raw}' in devcontainer.json"
+        ));
     }
     if let Some(rest) = trimmed.strip_prefix("./") {
         if rest.is_empty()
@@ -633,7 +635,9 @@ pub fn parse_feature_reference(raw: &str) -> Result<FeatureSource, String> {
         || trimmed.contains('#')
         || trimmed.contains('@')
     {
-        return Err(format!("invalid feature reference '{raw}' in devcontainer.json"));
+        return Err(format!(
+            "invalid feature reference '{raw}' in devcontainer.json"
+        ));
     }
     let Some((registry, repo_and_tag)) = trimmed.split_once('/') else {
         return Err(format!(
@@ -646,9 +650,7 @@ pub fn parse_feature_reference(raw: &str) -> Result<FeatureSource, String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
     {
-        return Err(format!(
-            "invalid OCI registry in feature reference '{raw}'"
-        ));
+        return Err(format!("invalid OCI registry in feature reference '{raw}'"));
     }
     let (repo, tag) = match repo_and_tag.rsplit_once(':') {
         Some((r, t)) if !t.contains('/') => (r, t),
@@ -731,7 +733,10 @@ pub fn generate_features_dockerfile(
         df.push_str(&format!("COPY {dir} /tmp/nvsc-features/{dir}\n"));
         let mut env_parts = vec![
             format!("_REMOTE_USER={}", shell_single_quote(effective_remote)),
-            format!("_CONTAINER_USER={}", shell_single_quote(effective_container)),
+            format!(
+                "_CONTAINER_USER={}",
+                shell_single_quote(effective_container)
+            ),
             format!("_REMOTE_USER_HOME={}", shell_single_quote(&remote_home)),
             format!(
                 "_CONTAINER_USER_HOME={}",
