@@ -333,7 +333,7 @@
         let clean = '';
         for (let i = 0; i < raw.length; i++) {
           const codeUnit = raw.charCodeAt(i);
-          if (codeUnit >= 0x20 && codeUnit !== 0x7f) clean += raw[i];
+          if (codeUnit >= 0x20 && codeUnit !== 0x7f) clean += raw.charAt(i);
         }
         return clean.trim().slice(0, 120);
       };

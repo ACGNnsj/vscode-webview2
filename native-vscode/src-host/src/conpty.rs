@@ -1146,10 +1146,13 @@ mod tests {
 
     #[test]
     fn ensure_custom_profiles_file_creates_template_once() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvsc-conpty-profiles-{}",
-            crate::docker::random_token()
-        ));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join(format!(
+                "nvsc-conpty-profiles-{}",
+                crate::docker::random_token()
+            ));
         let path = dir.join("local-terminal-profiles.json");
         let created = ensure_custom_profiles_file_at(&path).expect("create template");
         assert_eq!(created, path);
