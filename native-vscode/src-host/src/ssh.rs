@@ -387,8 +387,7 @@ pub fn append_ssh_config_entry(
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create ~/.ssh directory: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("create ~/.ssh directory: {e}"))?;
         }
         Err(err) => return Err(format!("inspect ~/.ssh directory: {err}")),
     }
@@ -401,8 +400,7 @@ pub fn append_ssh_config_entry(
             if meta.len() > 512 * 1024 {
                 return Err("~/.ssh/config exceeds 512 KiB size limit".to_owned());
             }
-            std::fs::read_to_string(config_path)
-                .map_err(|e| format!("read ~/.ssh/config: {e}"))?
+            std::fs::read_to_string(config_path).map_err(|e| format!("read ~/.ssh/config: {e}"))?
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("inspect ~/.ssh/config: {err}")),
@@ -420,16 +418,14 @@ pub fn append_ssh_config_entry(
         .open(config_path)
         .map_err(|e| format!("open ~/.ssh/config for append: {e}"))?;
     use std::io::Write;
-    let prefix = if existing.is_empty()
-        || existing.ends_with("\n\n")
-        || existing.ends_with("\r\n\r\n")
-    {
-        ""
-    } else if existing.ends_with('\n') {
-        "\n"
-    } else {
-        "\n\n"
-    };
+    let prefix =
+        if existing.is_empty() || existing.ends_with("\n\n") || existing.ends_with("\r\n\r\n") {
+            ""
+        } else if existing.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
     let block = format_ssh_config_block(entry, alias);
     file.write_all(prefix.as_bytes())
         .and_then(|()| file.write_all(block.as_bytes()))
@@ -437,10 +433,7 @@ pub fn append_ssh_config_entry(
     Ok(alias.to_owned())
 }
 
-pub fn add_config_host_from_command(
-    command: &str,
-    alias: Option<&str>,
-) -> Result<String, String> {
+pub fn add_config_host_from_command(command: &str, alias: Option<&str>) -> Result<String, String> {
     let entry = parse_add_host_command(command)?;
     let chosen_alias = alias.unwrap_or(&entry.host_name);
     let home = std::env::var_os("USERPROFILE")
