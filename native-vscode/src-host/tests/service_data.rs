@@ -1,5 +1,7 @@
 #![cfg(windows)]
 #![allow(dead_code)] // host modules are included by path; this target exercises only part of them
+#[path = "../src/conpty.rs"]
+mod conpty;
 #[path = "../src/data_root.rs"]
 mod data_root;
 #[path = "../src/docker.rs"]
@@ -16,8 +18,6 @@ mod gallery;
 mod host_log;
 #[path = "../src/management.rs"]
 mod management;
-#[path = "../src/conpty.rs"]
-mod conpty;
 #[path = "../src/native_io.rs"]
 mod native_io;
 #[path = "../src/process_tree.rs"]

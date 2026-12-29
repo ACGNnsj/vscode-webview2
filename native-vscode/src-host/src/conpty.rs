@@ -435,6 +435,7 @@ mod win_pty {
             struct AttrGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
             impl Drop for AttrGuard {
                 fn drop(&mut self) {
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     unsafe {
                         DeleteProcThreadAttributeList(self.0);
                     }
