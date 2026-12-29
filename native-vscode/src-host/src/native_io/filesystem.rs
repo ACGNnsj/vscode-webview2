@@ -251,6 +251,21 @@ impl NativeIo {
                 "application/json",
             );
         }
+        if op == Some("ssh-add-host") && !binary {
+            let command = data["command"].as_str().unwrap_or("");
+            let alias = data["alias"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match crate::ssh::add_config_host_from_command(command, alias) {
+                Ok(host) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "host": host })).unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::BAD_REQUEST, &message),
+            };
+        }
         if op == Some("container-list") && !binary {
             return match crate::docker::list_running_containers() {
                 Ok(containers) => reply(

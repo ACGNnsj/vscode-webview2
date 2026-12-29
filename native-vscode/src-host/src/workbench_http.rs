@@ -452,6 +452,9 @@ async fn proxy(
             if req.uri().path() == "/ssh/detected-ports" {
                 return Ok(handle_ssh_detected_ports(req, ssh).await);
             }
+            if req.uri().path() == "/ssh/reconnect" {
+                return Ok(handle_ssh_reconnect(req, ssh).await);
+            }
         }
         if let Some(docker) = docker {
             if req.uri().path() == "/docker/forwards" {
@@ -1246,6 +1249,61 @@ async fn handle_docker_forwards(
     docker: &crate::docker::DockerManager,
 ) -> Response<Body> {
     handle_remote_forwards(req, ForwardBackend::Docker(docker)).await
+}
+
+async fn handle_ssh_reconnect(
+    req: Request<Incoming>,
+    ssh: &crate::ssh::SshManager,
+) -> Response<Body> {
+    if *req.method() != Method::POST {
+        return json_reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            serde_json::json!({ "error": "method not allowed" }),
+        );
+    }
+    if let Err(resp) = authorize_remote_key(
+        &req,
+        "x-native-ssh-key",
+        ssh.key(),
+        "SSH reconnect request refused",
+    ) {
+        return *resp;
+    }
+    let collected = match req.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            return json_reply(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "failed to read request body" }),
+            );
+        }
+    };
+    if collected.len() > 8 * 1024 {
+        return json_reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({ "error": "payload too large" }),
+        );
+    }
+    let payload: serde_json::Value = match serde_json::from_slice(&collected) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_reply(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "invalid JSON payload" }),
+            );
+        }
+    };
+    let host = payload["host"].as_str().unwrap_or("").trim();
+    match ssh.trigger_reconnect(host) {
+        Ok(reconnected) => json_reply(
+            StatusCode::OK,
+            serde_json::json!({ "host": host, "reconnected": reconnected }),
+        ),
+        Err(error) => json_reply(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": error }),
+        ),
+    }
 }
 
 async fn handle_ssh_detected_ports(

@@ -587,6 +587,23 @@ async function main() {
   webviewListeners.message({ data: { kind: 'native-io-devcontainer-progress', channel, stage: '' } });
   for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(statusMessages.length, statusCountBefore, 'empty devcontainer-progress stage must not set a spinner status message');
+  // Open Container Configuration File opens root .devcontainer.json when present.
+  const openDcCfg = registered.findLast(([name]) => name === 'native-vscode.openDevContainerConfig');
+  assert(openDcCfg, 'Dev Containers: Open Container Configuration File must be registered');
+  await openDcCfg[1]();
+  assert.equal(opened.at(-1).path, '/d:/workspace/.devcontainer.json', 'openDevContainerConfig must open existing root .devcontainer.json');
+  // Remote-SSH: Add New SSH Host & Reconnect commands are registered and handle non-SSH window.
+  const addSshHost = registered.findLast(([name]) => name === 'native-vscode.addSshHost');
+  const reconnectSsh = registered.findLast(([name]) => name === 'native-vscode.reconnectSsh');
+  assert(addSshHost, 'Remote-SSH: Add New SSH Host must be registered');
+  assert(reconnectSsh, 'Remote-SSH: Reconnect must be registered');
+  const warnBeforeReconnect = warnings.length;
+  await reconnectSsh[1]();
+  for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));
+  assert(
+    warnings.slice(warnBeforeReconnect).some(msg => String(msg).includes('Open an SSH remote window first')),
+    'reconnectSsh outside an SSH window must warn the user'
+  );
   // `--wait`: the host blocks the launcher until the opened document closes.
   for (const instance of channels) instance.onmessage?.({ data: { kind: 'wait', channel, id: 'wait-1', paths: ['/d:/workspace/a.txt', '/d:/workspace/b.txt'] } });
   assert(tabListeners.length >= 1, 'the extension must observe tab changes');

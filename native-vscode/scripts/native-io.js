@@ -270,6 +270,53 @@
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openSshConfig', () => {
         channel.postMessage(message('open-ssh-config'));
       }));
+      const sshAddRequests = new Map();
+      const sshReconnectRequests = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.addSshHost', async () => {
+        const command = (await vscode.window.showInputBox({
+          prompt: 'Enter SSH connection command',
+          placeHolder: 'ssh user@example.com -p 2222'
+        }))?.trim();
+        if (!command) return;
+        const alias = (await vscode.window.showInputBox({
+          prompt: 'Host alias for ~/.ssh/config (leave blank to use hostname)',
+          placeHolder: 'my-devbox'
+        }))?.trim() || '';
+        const id = crypto.randomUUID();
+        const answer = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            sshAddRequests.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          sshAddRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('ssh-add-host', { id, command, alias }));
+        });
+        if (answer.error) { void vscode.window.showErrorMessage('SSH: ' + answer.error); return; }
+        const action = await vscode.window.showInformationMessage(
+          'Added SSH host "' + answer.host + '" to ~/.ssh/config.',
+          'Connect',
+          'Open Config'
+        );
+        if (action === 'Connect') channel.postMessage(message('open-ssh', { host: answer.host, folder: '' }));
+        else if (action === 'Open Config') channel.postMessage(message('open-ssh-config'));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reconnectSsh', async () => {
+        const id = crypto.randomUUID();
+        const answer = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            sshReconnectRequests.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          sshReconnectRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('ssh-reconnect', { id }));
+        });
+        if (answer.error) { void vscode.window.showWarningMessage('SSH: ' + answer.error); return; }
+        if (answer.reconnected) {
+          void vscode.window.showInformationMessage('Reconnecting SSH tunnel for ' + answer.host + '...');
+        } else {
+          void vscode.window.showWarningMessage('No active SSH tunnel found for ' + answer.host + '.');
+        }
+      }));
       // Attach to Running Container: the host runs `docker ps` and owns `docker exec`.
       const containerLists = new Map();
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.attachContainer', async () => {
@@ -427,6 +474,30 @@
           await vscode.commands.executeCommand('vscode.open', fileUri);
         } catch (err) {
           void vscode.window.showErrorMessage('Dev Containers: Failed to write configuration: ' + String(err));
+        }
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openDevContainerConfig', async () => {
+        const folders = vscode.workspace.workspaceFolders || [];
+        const first = folders[0];
+        if (!first || /^(wsl|ssh-remote|attached-container)\+/i.test(first.uri.authority || '')) {
+          void vscode.window.showInformationMessage('Open a local workspace folder first.');
+          return;
+        }
+        const nested = vscode.Uri.joinPath(vscode.Uri.joinPath(first.uri, '.devcontainer'), 'devcontainer.json');
+        const rootCfg = vscode.Uri.joinPath(first.uri, '.devcontainer.json');
+        for (const candidate of [nested, rootCfg]) {
+          try {
+            await vscode.workspace.fs.stat(candidate);
+            await vscode.commands.executeCommand('vscode.open', candidate);
+            return;
+          } catch { /* try next */ }
+        }
+        const choice = await vscode.window.showInformationMessage(
+          'No devcontainer.json found in this workspace.',
+          'Add Configuration Files...'
+        );
+        if (choice === 'Add Configuration Files...') {
+          await vscode.commands.executeCommand('native-vscode.addDevContainerConfig');
         }
       }));
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
@@ -769,6 +840,16 @@
           sshLists.delete(data.id);
           return;
         }
+        if (matches(data, 'ssh-add-host-result')) {
+          sshAddRequests.get(data.id)?.({ host: data.host, error: data.error });
+          sshAddRequests.delete(data.id);
+          return;
+        }
+        if (matches(data, 'ssh-reconnect-result')) {
+          sshReconnectRequests.get(data.id)?.({ host: data.host, reconnected: Boolean(data.reconnected), error: data.error });
+          sshReconnectRequests.delete(data.id);
+          return;
+        }
         if (matches(data, 'container-list-result')) {
           containerLists.get(data.id)?.({ containers: Array.isArray(data.containers) ? data.containers : [], error: data.error });
           containerLists.delete(data.id);
@@ -843,7 +924,7 @@
               matches(data, 'update-check') || matches(data, 'update-apply') ||
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
-              matches(data, 'ssh-list') || matches(data, 'open-ssh') ||
+              matches(data, 'ssh-list') || matches(data, 'ssh-add-host') || matches(data, 'ssh-reconnect') || matches(data, 'open-ssh') ||
               matches(data, 'container-list') || matches(data, 'open-container') ||
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
@@ -859,7 +940,7 @@
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
             matches(event.data, 'update') || matches(event.data, 'update-progress') || matches(event.data, 'devcontainer-progress') || matches(event.data, 'devcontainer-log') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
-            matches(event.data, 'ssh-list-result') ||
+            matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-reconnect-result') ||
             matches(event.data, 'container-list-result') ||
             matches(event.data, 'ssh-forward-result'))) return;
       // The official iframe forwards parent messages to its worker itself; only
@@ -1431,6 +1512,49 @@
             answer({ error: json.error || ('HTTP ' + response.status) });
             return;
           }
+          answer(json);
+        })
+        .catch(error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'ssh-add-host')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = result => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('ssh-add-host-result', { id: data.id, host: result.host, error: result.error }),
+            frame.target);
+        }
+      };
+      request('ssh-add-host', '', {
+        command: typeof data.command === 'string' ? data.command : '',
+        alias: typeof data.alias === 'string' ? data.alias : ''
+      }).then(
+        value => answer({ host: value?.host }),
+        error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'ssh-reconnect')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const answer = result => {
+        for (const frame of frames()) {
+          frame.source.postMessage(
+            message('ssh-reconnect-result', { id: data.id, host: result.host, reconnected: result.reconnected, error: result.error }),
+            frame.target);
+        }
+      };
+      const sshHost = typeof globalThis.__nativeSshHost === 'string' ? globalThis.__nativeSshHost : '';
+      const sshKey = typeof globalThis.__nativeSshKey === 'string' ? globalThis.__nativeSshKey : '';
+      if (!sshHost || !sshKey) {
+        answer({ error: 'Open an SSH remote window first' });
+        return;
+      }
+      fetch(origin + '/ssh/reconnect', {
+        method: 'POST',
+        headers: { 'X-Native-Ssh-Key': sshKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: sshHost })
+      })
+        .then(async response => {
+          const json = await response.json().catch(() => ({}));
+          if (!response.ok) { answer({ error: json.error || ('HTTP ' + response.status) }); return; }
           answer(json);
         })
         .catch(error => answer({ error: String(error) }));
