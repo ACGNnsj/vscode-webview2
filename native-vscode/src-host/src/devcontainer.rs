@@ -97,6 +97,56 @@ impl ShutdownRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WaitForStage {
+    InitializeCommand,
+    OnCreateCommand,
+    UpdateContentCommand,
+    PostCreateCommand,
+    PostStartCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecyclePhase {
+    OnCreate,
+    UpdateContent,
+    PostCreate,
+    PostStart,
+    PostAttach,
+}
+
+impl LifecyclePhase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OnCreate => "onCreateCommand",
+            Self::UpdateContent => "updateContentCommand",
+            Self::PostCreate => "postCreateCommand",
+            Self::PostStart => "postStartCommand",
+            Self::PostAttach => "postAttachCommand",
+        }
+    }
+
+    pub fn stage_label(self) -> &'static str {
+        match self {
+            Self::OnCreate => "Running onCreateCommand...",
+            Self::UpdateContent => "Running updateContentCommand...",
+            Self::PostCreate => "Running postCreateCommand...",
+            Self::PostStart => "Running postStartCommand...",
+            Self::PostAttach => "Running postAttachCommand...",
+        }
+    }
+
+    pub fn should_wait(self, wait_for: WaitForStage) -> bool {
+        match self {
+            Self::OnCreate => wait_for >= WaitForStage::OnCreateCommand,
+            Self::UpdateContent => wait_for >= WaitForStage::UpdateContentCommand,
+            Self::PostCreate => wait_for >= WaitForStage::PostCreateCommand,
+            Self::PostStart => wait_for >= WaitForStage::PostStartCommand,
+            Self::PostAttach => wait_for >= WaitForStage::PostStartCommand,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevContainerConfig {
     pub name: Option<String>,
@@ -133,6 +183,7 @@ pub struct DevContainerConfig {
     pub extensions: Vec<String>,
     pub settings: serde_json::Map<String, Value>,
     pub shutdown_action: ShutdownAction,
+    pub wait_for: WaitForStage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,10 +317,53 @@ fn strip_trailing_commas(input: &str) -> String {
     out
 }
 
-fn expand_vars(value: &str, basename: &str, container_folder: &str) -> String {
-    value
+pub fn expand_local_env_refs_with<F>(input: &str, lookup: &F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    const PREFIX: &str = "${localEnv:";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + PREFIX.len()..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let body = &after[..end];
+        let (var_name, default_val) = match body.split_once(':') {
+            Some((name, def)) => (name, Some(def)),
+            None => (body, None),
+        };
+        if validate_env_key(var_name).is_ok() {
+            if let Some(val) = lookup(var_name).filter(|v| !v.is_empty()) {
+                out.push_str(&val);
+            } else if let Some(def) = default_val {
+                out.push_str(def);
+            }
+        } else {
+            out.push_str(&rest[start..start + PREFIX.len() + end + 1]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_vars_with_env<F>(
+    value: &str,
+    basename: &str,
+    container_folder: &str,
+    lookup_local_env: &F,
+) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let basic = value
         .replace("${localWorkspaceFolderBasename}", basename)
-        .replace("${containerWorkspaceFolder}", container_folder)
+        .replace("${containerWorkspaceFolder}", container_folder);
+    expand_local_env_refs_with(&basic, lookup_local_env)
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -491,6 +585,17 @@ fn parse_lifecycle_command(val: Option<&Value>) -> Option<PostCreateCommand> {
 
 /// Parses a `devcontainer.json` (JSONC) string for a workspace with basename `workspace_basename`.
 pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerConfig, String> {
+    parse_config_with_env(raw, workspace_basename, |key| std::env::var(key).ok())
+}
+
+pub fn parse_config_with_env<F>(
+    raw: &str,
+    workspace_basename: &str,
+    lookup_local_env: F,
+) -> Result<DevContainerConfig, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let stripped = strip_jsonc(raw);
     let json: Value =
         serde_json::from_str(&stripped).map_err(|e| format!("invalid devcontainer.json: {e}"))?;
@@ -599,7 +704,14 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
     let workspace_folder = obj
         .get("workspaceFolder")
         .and_then(Value::as_str)
-        .map(|s| expand_vars(s.trim(), workspace_basename, &default_folder))
+        .map(|s| {
+            expand_vars_with_env(
+                s.trim(),
+                workspace_basename,
+                &default_folder,
+                &lookup_local_env,
+            )
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or(default_folder);
     crate::wsl::validate_linux_path(&workspace_folder)
@@ -608,7 +720,14 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
     let workspace_mount = obj
         .get("workspaceMount")
         .and_then(Value::as_str)
-        .map(|s| expand_vars(s.trim(), workspace_basename, &workspace_folder))
+        .map(|s| {
+            expand_vars_with_env(
+                s.trim(),
+                workspace_basename,
+                &workspace_folder,
+                &lookup_local_env,
+            )
+        })
         .filter(|s| !s.is_empty());
     if let Some(ref mount) = workspace_mount {
         validate_safe_token(mount, "workspaceMount")?;
@@ -618,7 +737,12 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
     if let Some(arr) = obj.get("mounts").and_then(Value::as_array) {
         for item in arr {
             if let Some(s) = item.as_str() {
-                let expanded = expand_vars(s.trim(), workspace_basename, &workspace_folder);
+                let expanded = expand_vars_with_env(
+                    s.trim(),
+                    workspace_basename,
+                    &workspace_folder,
+                    &lookup_local_env,
+                );
                 if !expanded.is_empty() {
                     validate_safe_token(&expanded, "mount")?;
                     mounts.push(expanded);
@@ -665,7 +789,12 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
             if let Some(s) = v.as_str() {
                 container_env.insert(
                     k.clone(),
-                    expand_vars(s, workspace_basename, &workspace_folder),
+                    expand_vars_with_env(
+                        s,
+                        workspace_basename,
+                        &workspace_folder,
+                        &lookup_local_env,
+                    ),
                 );
             }
         }
@@ -677,7 +806,12 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
             validate_env_key(k)?;
             if let Some(s) = v.as_str() {
                 let expanded = expand_container_env_refs(
-                    &expand_vars(s, workspace_basename, &workspace_folder),
+                    &expand_vars_with_env(
+                        s,
+                        workspace_basename,
+                        &workspace_folder,
+                        &lookup_local_env,
+                    ),
                     &container_env,
                 );
                 remote_env.insert(k.clone(), expanded);
@@ -734,7 +868,12 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
     if let Some(arr) = obj.get("runArgs").and_then(Value::as_array) {
         for item in arr {
             if let Some(arg) = item.as_str() {
-                run_args.push(expand_vars(arg, workspace_basename, &workspace_folder));
+                run_args.push(expand_vars_with_env(
+                    arg,
+                    workspace_basename,
+                    &workspace_folder,
+                    &lookup_local_env,
+                ));
             }
         }
     }
@@ -798,6 +937,29 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         }
     };
 
+    let wait_for = match obj.get("waitFor") {
+        None | Some(Value::Null) => WaitForStage::UpdateContentCommand,
+        Some(Value::String(s)) => match s.trim() {
+            "initializeCommand" => WaitForStage::InitializeCommand,
+            "onCreateCommand" => WaitForStage::OnCreateCommand,
+            "updateContentCommand" => WaitForStage::UpdateContentCommand,
+            "postCreateCommand" => WaitForStage::PostCreateCommand,
+            "postStartCommand" => WaitForStage::PostStartCommand,
+            _ => {
+                return Err(concat!(
+                    "invalid waitFor in devcontainer.json; expected ",
+                    "\"initializeCommand\", \"onCreateCommand\", ",
+                    "\"updateContentCommand\", \"postCreateCommand\", ",
+                    "or \"postStartCommand\"",
+                )
+                .to_owned());
+            }
+        },
+        Some(_) => {
+            return Err("invalid waitFor in devcontainer.json; expected a string".to_owned());
+        }
+    };
+
     Ok(DevContainerConfig {
         name,
         image,
@@ -833,6 +995,7 @@ pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerC
         extensions,
         settings,
         shutdown_action,
+        wait_for,
     })
 }
 
@@ -1461,6 +1624,42 @@ async fn run_lifecycle_hook(
     }
 }
 
+fn spawn_deferred_lifecycle_hooks(
+    container_name: String,
+    exec_user: Option<String>,
+    workspace_folder: String,
+    hooks: Vec<(LifecyclePhase, PostCreateCommand)>,
+) {
+    if hooks.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for (phase, cmd) in hooks {
+            let hook_name = phase.name();
+            crate::host_log!(
+                "INFO",
+                "devcontainer: running deferred {hook_name} in {container_name}"
+            );
+            if let Err(error) = run_lifecycle_hook(
+                &container_name,
+                exec_user.as_deref(),
+                &workspace_folder,
+                hook_name,
+                &cmd,
+                None,
+            )
+            .await
+            {
+                crate::host_log!(
+                    "WARN",
+                    "devcontainer: deferred {hook_name} failed in {container_name}: {error}"
+                );
+                break;
+            }
+        }
+    });
+}
+
 async fn run_single_host_hook(
     workspace: &Path,
     label: &str,
@@ -2004,73 +2203,84 @@ where
         return Err(error);
     }
 
-    for (hook_name, stage_label, hook_cmd) in [
+    let mut deferred_hooks: Vec<(LifecyclePhase, PostCreateCommand)> = Vec::new();
+    for (phase, hook_cmd) in [
+        (LifecyclePhase::OnCreate, config.on_create_command.as_ref()),
         (
-            "onCreateCommand",
-            "Running onCreateCommand...",
-            config.on_create_command.as_ref(),
-        ),
-        (
-            "updateContentCommand",
-            "Running updateContentCommand...",
+            LifecyclePhase::UpdateContent,
             config.update_content_command.as_ref(),
         ),
         (
-            "postCreateCommand",
-            "Running postCreateCommand...",
+            LifecyclePhase::PostCreate,
             config.post_create_command.as_ref(),
         ),
     ] {
         if let Some(cmd) = hook_cmd {
-            report(stage_label);
-            crate::host_log!(
-                "INFO",
-                "devcontainer: running {hook_name} in {container_name}"
-            );
-            if let Err(error) = run_lifecycle_hook(
-                &container_name,
-                exec_user.as_deref(),
-                &config.workspace_folder,
-                hook_name,
-                cmd,
-                Some(log_cb),
-            )
-            .await
-            {
-                let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
-                let _ = run_docker_bounded(
-                    &rm_args,
-                    None,
-                    "remove failed dev container",
-                    DOCKER_RUN_TIMEOUT,
+            if phase.should_wait(config.wait_for) {
+                let hook_name = phase.name();
+                report(phase.stage_label());
+                crate::host_log!(
+                    "INFO",
+                    "devcontainer: running {hook_name} in {container_name}"
+                );
+                if let Err(error) = run_lifecycle_hook(
+                    &container_name,
+                    exec_user.as_deref(),
+                    &config.workspace_folder,
+                    hook_name,
+                    cmd,
+                    Some(log_cb),
                 )
-                .await;
-                return Err(error);
+                .await
+                {
+                    let rm_args = vec!["rm".to_owned(), "-f".to_owned(), container_name.clone()];
+                    let _ = run_docker_bounded(
+                        &rm_args,
+                        None,
+                        "remove failed dev container",
+                        DOCKER_RUN_TIMEOUT,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            } else {
+                deferred_hooks.push((phase, cmd.clone()));
             }
         }
     }
-    if let Some(ref start_cmd) = config.post_start_command {
-        run_lifecycle_hook(
-            &container_name,
-            exec_user.as_deref(),
-            &config.workspace_folder,
-            "postStartCommand",
-            start_cmd,
-            Some(log_cb),
-        )
-        .await?;
+    for (phase, hook_cmd) in [
+        (
+            LifecyclePhase::PostStart,
+            config.post_start_command.as_ref(),
+        ),
+        (
+            LifecyclePhase::PostAttach,
+            config.post_attach_command.as_ref(),
+        ),
+    ] {
+        if let Some(cmd) = hook_cmd {
+            if phase.should_wait(config.wait_for) {
+                report(phase.stage_label());
+                run_lifecycle_hook(
+                    &container_name,
+                    exec_user.as_deref(),
+                    &config.workspace_folder,
+                    phase.name(),
+                    cmd,
+                    Some(log_cb),
+                )
+                .await?;
+            } else {
+                deferred_hooks.push((phase, cmd.clone()));
+            }
+        }
     }
-    if let Some(ref attach_cmd) = config.post_attach_command {
-        run_lifecycle_hook(
-            &container_name,
-            exec_user.as_deref(),
-            &config.workspace_folder,
-            "postAttachCommand",
-            attach_cmd,
-            Some(log_cb),
-        )
-        .await?;
-    }
+    spawn_deferred_lifecycle_hooks(
+        container_name.clone(),
+        exec_user.clone(),
+        config.workspace_folder.clone(),
+        deferred_hooks,
+    );
 
     let shutdown_target = resolve_shutdown_target(config.shutdown_action, &container_name, None);
     let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
@@ -2268,56 +2478,53 @@ async fn reopen_compose_container<F: FnMut(&str)>(
     let started_now = created_or_replaced || !was_running;
     let reused = !needs_init;
 
+    let mut deferred_hooks: Vec<(LifecyclePhase, PostCreateCommand)> = Vec::new();
     if needs_init {
-        for (hook_name, stage_label, hook_cmd) in [
+        for (phase, hook_cmd) in [
+            (LifecyclePhase::OnCreate, config.on_create_command.as_ref()),
             (
-                "onCreateCommand",
-                "Running onCreateCommand...",
-                config.on_create_command.as_ref(),
-            ),
-            (
-                "updateContentCommand",
-                "Running updateContentCommand...",
+                LifecyclePhase::UpdateContent,
                 config.update_content_command.as_ref(),
             ),
             (
-                "postCreateCommand",
-                "Running postCreateCommand...",
+                LifecyclePhase::PostCreate,
                 config.post_create_command.as_ref(),
             ),
         ] {
             if let Some(cmd) = hook_cmd {
-                on_progress(stage_label);
-                if let Err(error) = run_lifecycle_hook(
-                    &container_name,
-                    exec_user.as_deref(),
-                    &config.workspace_folder,
-                    hook_name,
-                    cmd,
-                    Some(on_log),
-                )
-                .await
-                {
-                    if created_or_replaced {
-                        let mut rm_args = compose_base.clone();
-                        rm_args.push("rm".to_owned());
-                        rm_args.push("-f".to_owned());
-                        rm_args.push("-s".to_owned());
-                        rm_args.push(service.to_owned());
-                        let _ = run_docker_bounded(
-                            &rm_args,
-                            None,
-                            "remove failed compose dev container",
-                            DOCKER_RUN_TIMEOUT,
-                        )
-                        .await;
+                if phase.should_wait(config.wait_for) {
+                    on_progress(phase.stage_label());
+                    if let Err(error) = run_lifecycle_hook(
+                        &container_name,
+                        exec_user.as_deref(),
+                        &config.workspace_folder,
+                        phase.name(),
+                        cmd,
+                        Some(on_log),
+                    )
+                    .await
+                    {
+                        if created_or_replaced {
+                            let mut rm_args = compose_base.clone();
+                            rm_args.push("rm".to_owned());
+                            rm_args.push("-f".to_owned());
+                            rm_args.push("-s".to_owned());
+                            rm_args.push(service.to_owned());
+                            let _ = run_docker_bounded(
+                                &rm_args,
+                                None,
+                                "remove failed compose dev container",
+                                DOCKER_RUN_TIMEOUT,
+                            )
+                            .await;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                } else {
+                    deferred_hooks.push((phase, cmd.clone()));
                 }
             }
         }
-    }
-    if needs_init {
         let marker_write_args = vec![
             "exec".to_owned(),
             container_name.clone(),
@@ -2336,28 +2543,42 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         .await;
     }
     if let (true, Some(start_cmd)) = (started_now, config.post_start_command.as_ref()) {
-        on_progress("Running postStartCommand...");
-        run_lifecycle_hook(
-            &container_name,
-            exec_user.as_deref(),
-            &config.workspace_folder,
-            "postStartCommand",
-            start_cmd,
-            Some(on_log),
-        )
-        .await?;
+        if LifecyclePhase::PostStart.should_wait(config.wait_for) {
+            on_progress(LifecyclePhase::PostStart.stage_label());
+            run_lifecycle_hook(
+                &container_name,
+                exec_user.as_deref(),
+                &config.workspace_folder,
+                LifecyclePhase::PostStart.name(),
+                start_cmd,
+                Some(on_log),
+            )
+            .await?;
+        } else {
+            deferred_hooks.push((LifecyclePhase::PostStart, start_cmd.clone()));
+        }
     }
     if let Some(ref attach_cmd) = config.post_attach_command {
-        run_lifecycle_hook(
-            &container_name,
-            exec_user.as_deref(),
-            &config.workspace_folder,
-            "postAttachCommand",
-            attach_cmd,
-            Some(on_log),
-        )
-        .await?;
+        if LifecyclePhase::PostAttach.should_wait(config.wait_for) {
+            run_lifecycle_hook(
+                &container_name,
+                exec_user.as_deref(),
+                &config.workspace_folder,
+                LifecyclePhase::PostAttach.name(),
+                attach_cmd,
+                Some(on_log),
+            )
+            .await?;
+        } else {
+            deferred_hooks.push((LifecyclePhase::PostAttach, attach_cmd.clone()));
+        }
     }
+    spawn_deferred_lifecycle_hooks(
+        container_name.clone(),
+        exec_user.clone(),
+        config.workspace_folder.clone(),
+        deferred_hooks,
+    );
 
     let shutdown_target = resolve_shutdown_target(
         config.shutdown_action,
@@ -3328,5 +3549,91 @@ mod tests {
         assert!(!out.contains("AUTHORIZATION"));
         assert!(!out.contains("tok@github.com"));
         assert!(prepare_gitconfig_content("").is_empty());
+    }
+
+    #[test]
+    fn expands_local_env_with_defaults_and_preserves_invalid_keys() {
+        let lookup = |k: &str| match k {
+            "NPM_TOKEN" => Some("tok_123".to_owned()),
+            "EMPTY_VAR" => Some(String::new()),
+            "CACHE_DIR" => Some("my-cache".to_owned()),
+            _ => None,
+        };
+        let raw = r#"{
+            "image": "ubuntu:24.04",
+            "containerEnv": {
+                "TOKEN": "${localEnv:NPM_TOKEN}",
+                "FALLBACK": "${localEnv:MISSING_VAR:default-val}",
+                "EMPTY_FALLBACK": "${localEnv:EMPTY_VAR:used-default}",
+                "NO_DEFAULT": "${localEnv:MISSING_VAR}",
+                "INVALID_KEY": "${localEnv:bad-key:keep}"
+            },
+            "remoteEnv": {
+                "COMBINED": "${containerEnv:TOKEN}:${localEnv:CACHE_DIR:none}"
+            },
+            "mounts": [
+                "source=${localEnv:CACHE_DIR:fallback},target=/cache,type=volume"
+            ]
+        }"#;
+        let cfg = parse_config_with_env(raw, "demo", lookup).unwrap();
+        assert_eq!(
+            cfg.container_env.get("TOKEN").map(String::as_str),
+            Some("tok_123")
+        );
+        assert_eq!(
+            cfg.container_env.get("FALLBACK").map(String::as_str),
+            Some("default-val")
+        );
+        assert_eq!(
+            cfg.container_env.get("EMPTY_FALLBACK").map(String::as_str),
+            Some("used-default")
+        );
+        assert_eq!(
+            cfg.container_env.get("NO_DEFAULT").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            cfg.container_env.get("INVALID_KEY").map(String::as_str),
+            Some("${localEnv:bad-key:keep}")
+        );
+        assert_eq!(
+            cfg.remote_env.get("COMBINED").map(String::as_str),
+            Some("tok_123:my-cache")
+        );
+        assert_eq!(
+            cfg.mounts,
+            vec!["source=my-cache,target=/cache,type=volume".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parses_wait_for_stages_and_checks_lifecycle_gating() {
+        let default_cfg = parse_config(r#"{"image": "ubuntu:24.04"}"#, "demo").unwrap();
+        assert_eq!(default_cfg.wait_for, WaitForStage::UpdateContentCommand);
+        assert!(LifecyclePhase::OnCreate.should_wait(default_cfg.wait_for));
+        assert!(LifecyclePhase::UpdateContent.should_wait(default_cfg.wait_for));
+        assert!(!LifecyclePhase::PostCreate.should_wait(default_cfg.wait_for));
+        assert!(!LifecyclePhase::PostStart.should_wait(default_cfg.wait_for));
+        assert!(!LifecyclePhase::PostAttach.should_wait(default_cfg.wait_for));
+
+        for (raw_val, expected) in [
+            ("initializeCommand", WaitForStage::InitializeCommand),
+            ("onCreateCommand", WaitForStage::OnCreateCommand),
+            ("updateContentCommand", WaitForStage::UpdateContentCommand),
+            ("postCreateCommand", WaitForStage::PostCreateCommand),
+            ("postStartCommand", WaitForStage::PostStartCommand),
+        ] {
+            let json = format!(r#"{{"image":"ubuntu:24.04","waitFor":"{raw_val}"}}"#);
+            let cfg = parse_config(&json, "demo").unwrap();
+            assert_eq!(cfg.wait_for, expected);
+        }
+        assert!(LifecyclePhase::PostStart.should_wait(WaitForStage::PostStartCommand));
+        assert!(!LifecyclePhase::OnCreate.should_wait(WaitForStage::InitializeCommand));
+
+        let invalid = parse_config(
+            r#"{"image": "ubuntu:24.04", "waitFor": "bogusStage"}"#,
+            "demo",
+        );
+        assert!(invalid.is_err());
     }
 }

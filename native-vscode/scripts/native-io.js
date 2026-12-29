@@ -340,6 +340,90 @@
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.showDevContainerLog', () => {
         getDevContainerLogChannel()?.show(true);
       }));
+      const devContainerTemplates = [
+        {
+          label: 'Node.js & TypeScript',
+          description: 'mcr.microsoft.com/devcontainers/typescript-node:1-22-bookworm',
+          config: {
+            name: 'Node.js & TypeScript',
+            image: 'mcr.microsoft.com/devcontainers/typescript-node:1-22-bookworm',
+            forwardPorts: [3000],
+            postCreateCommand: 'npm install'
+          }
+        },
+        {
+          label: 'Rust',
+          description: 'mcr.microsoft.com/devcontainers/rust:1-1-bookworm',
+          config: {
+            name: 'Rust',
+            image: 'mcr.microsoft.com/devcontainers/rust:1-1-bookworm',
+            customizations: { vscode: { extensions: ['rust-lang.rust-analyzer'] } }
+          }
+        },
+        {
+          label: 'Python 3',
+          description: 'mcr.microsoft.com/devcontainers/python:1-3.12-bookworm',
+          config: {
+            name: 'Python 3',
+            image: 'mcr.microsoft.com/devcontainers/python:1-3.12-bookworm',
+            customizations: { vscode: { extensions: ['ms-python.python'] } }
+          }
+        },
+        {
+          label: 'Go',
+          description: 'mcr.microsoft.com/devcontainers/go:1-1.23-bookworm',
+          config: {
+            name: 'Go',
+            image: 'mcr.microsoft.com/devcontainers/go:1-1.23-bookworm',
+            customizations: { vscode: { extensions: ['golang.go'] } }
+          }
+        },
+        {
+          label: 'C++',
+          description: 'mcr.microsoft.com/devcontainers/cpp:1-debian-12',
+          config: {
+            name: 'C++',
+            image: 'mcr.microsoft.com/devcontainers/cpp:1-debian-12'
+          }
+        }
+      ];
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.addDevContainerConfig', async () => {
+        const folders = vscode.workspace.workspaceFolders || [];
+        const first = folders[0];
+        if (!first || /^(wsl|ssh-remote|attached-container)\+/i.test(first.uri.authority || '')) {
+          void vscode.window.showInformationMessage('Open a local workspace folder first.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(devContainerTemplates, {
+          placeHolder: 'Select a Dev Container configuration template'
+        });
+        if (!picked) return;
+        const dirUri = vscode.Uri.joinPath(first.uri, '.devcontainer');
+        const fileUri = vscode.Uri.joinPath(dirUri, 'devcontainer.json');
+        let exists = false;
+        try {
+          await vscode.workspace.fs.stat(fileUri);
+          exists = true;
+        } catch {
+          exists = false;
+        }
+        if (exists) {
+          const confirm = await vscode.window.showWarningMessage(
+            '.devcontainer/devcontainer.json already exists. Overwrite it?',
+            'Overwrite',
+            'Cancel'
+          );
+          if (confirm !== 'Overwrite') return;
+        }
+        try {
+          await vscode.workspace.fs.createDirectory(dirUri);
+          const payload = new TextEncoder().encode(JSON.stringify(picked.config, null, 2) + '\n');
+          await vscode.workspace.fs.writeFile(fileUri, payload);
+          await vscode.commands.executeCommand('vscode.open', fileUri);
+        } catch (err) {
+          void vscode.window.showErrorMessage('Dev Containers: Failed to write configuration: ' + String(err));
+        }
+      }));
       // Gently offer "Reopen in Container" when a local workspace contains a devcontainer.json.
       void (async () => {
         const first = (vscode.workspace.workspaceFolders || [])[0];
