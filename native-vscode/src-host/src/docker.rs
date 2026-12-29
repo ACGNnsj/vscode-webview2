@@ -374,13 +374,14 @@ fn run_docker_cli_capture(
     let stderr_pipe = child.as_mut().and_then(|c| c.stderr.take());
     let cancel = Arc::new(AtomicBool::new(false));
     let stdout_rx = spawn_bounded_pipe_reader("docker-stdout", stdout_pipe, Arc::clone(&cancel))?;
-    let stderr_rx = match spawn_bounded_pipe_reader("docker-stderr", stderr_pipe, Arc::clone(&cancel)) {
-        Ok(rx) => rx,
-        Err(err) => {
-            cancel.store(true, Ordering::Release);
-            return Err(err);
-        }
-    };
+    let stderr_rx =
+        match spawn_bounded_pipe_reader("docker-stderr", stderr_pipe, Arc::clone(&cancel)) {
+            Ok(rx) => rx,
+            Err(err) => {
+                cancel.store(true, Ordering::Release);
+                return Err(err);
+            }
+        };
     let deadline = Instant::now() + timeout;
     let status = loop {
         let Some(proc_handle) = child.as_mut() else {
