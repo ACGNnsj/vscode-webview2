@@ -21,6 +21,10 @@ const SENSITIVE_KEYS: &[&str] = &[
     "x-native-container-key:",
     "tkn=",
     "connectionToken=",
+    "\"auth\":",
+    "\"Secret\":",
+    "Authorization: Basic ",
+    "authorization: basic ",
 ];
 
 static LOGGER: OnceLock<Mutex<HostLogger>> = OnceLock::new();
@@ -401,5 +405,26 @@ mod tests {
         let line = format_line("PANIC", &message);
         assert!(line.contains("[PANIC]"));
         assert!(line.contains("boom-secret"));
+    }
+
+    #[test]
+    fn sanitize_redacts_docker_credential_fields_and_basic_auth() {
+        let input = concat!(
+            "{\"auth\": \"dock_auth_val1\", \"Secret\": \"dock_sec_val2\"}\n",
+            "Authorization: Basic dock_basic_val3 trailing\n",
+            "authorization: basic dock_basic_val4 end",
+        );
+        let out = sanitize(input);
+        for secret in [
+            "dock_auth_val1",
+            "dock_sec_val2",
+            "dock_basic_val3",
+            "dock_basic_val4",
+        ] {
+            assert!(!out.contains(secret), "leaked {secret:?}: {out}");
+        }
+        assert_eq!(out.matches("<redacted>").count(), 4, "{out}");
+        assert!(out.contains("trailing"), "{out}");
+        assert!(out.contains("end"), "{out}");
     }
 }

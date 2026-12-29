@@ -291,22 +291,22 @@ pub(crate) fn parse_docker_ps_output(output: &str) -> Vec<DockerContainer> {
     list
 }
 
-/// Lists currently running Docker containers via `docker ps` with a strict
-/// deadline so a wedged Docker daemon never stalls the native I/O worker pool.
-pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
+const MANAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn run_docker_cli_with_timeout(
+    args: &[&str],
+    action: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut cmd = std::process::Command::new("docker");
-    cmd.args([
-        "ps",
-        "--format",
-        "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     hide_window_std(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run docker ps (is Docker installed and running?): {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!("failed to run docker {action} (is Docker installed and running?): {e}")
+    })?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let stdout_thread = std::thread::spawn(move || {
@@ -323,7 +323,7 @@ pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
         }
         buf
     });
-    let deadline = Instant::now() + LIST_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -332,8 +332,8 @@ pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
-                        "docker ps timed out after {}s (is Docker Desktop running?)",
-                        LIST_TIMEOUT.as_secs()
+                        "docker {action} timed out after {}s (is Docker Desktop running?)",
+                        timeout.as_secs()
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -341,7 +341,7 @@ pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("wait for docker ps: {e}"));
+                return Err(format!("wait for docker {action}: {e}"));
             }
         }
     };
@@ -350,13 +350,52 @@ pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if stderr.is_empty() {
-            format!("docker ps exited with {status}")
+            format!("docker {action} exited with {status}")
         } else {
-            format!("docker ps failed: {stderr}")
+            format!("docker {action} failed: {stderr}")
         });
     }
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn list_containers_with_mode(include_all: bool) -> Result<Vec<DockerContainer>, String> {
+    let mut args = vec!["ps"];
+    if include_all {
+        args.push("-a");
+    }
+    args.extend_from_slice(&["--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}"]);
+    let stdout = run_docker_cli_with_timeout(&args, "ps", LIST_TIMEOUT)?;
     Ok(parse_docker_ps_output(&stdout))
+}
+
+/// Lists currently running Docker containers via `docker ps` with a strict
+/// deadline so a wedged Docker daemon never stalls the native I/O worker pool.
+pub fn list_running_containers() -> Result<Vec<DockerContainer>, String> {
+    list_containers_with_mode(false)
+}
+
+/// Lists all Docker containers (running and stopped) via `docker ps -a`.
+pub fn list_all_containers() -> Result<Vec<DockerContainer>, String> {
+    list_containers_with_mode(true)
+}
+
+/// Stops a running Docker container via `docker stop`.
+pub fn stop_container(container: &str) -> Result<(), String> {
+    validate_container(container)?;
+    let _ = run_docker_cli_with_timeout(&["stop", "--", container], "stop", MANAGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// Removes a Docker container via `docker rm` (optionally with `-f`).
+pub fn remove_container(container: &str, force: bool) -> Result<(), String> {
+    validate_container(container)?;
+    let args: Vec<&str> = if force {
+        vec!["rm", "-f", "--", container]
+    } else {
+        vec!["rm", "--", container]
+    };
+    let _ = run_docker_cli_with_timeout(&args, "rm", MANAGE_TIMEOUT)?;
+    Ok(())
 }
 
 fn spawn_container_cleanup(container: String, user: Option<String>, token_name: String) {

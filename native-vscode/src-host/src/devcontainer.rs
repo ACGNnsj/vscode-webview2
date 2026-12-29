@@ -1347,7 +1347,226 @@ async fn run_curl_request(
     Ok((code, hdr_bytes, body))
 }
 
-async fn fetch_oci_bearer_token(challenge: &BearerChallenge) -> Result<String, String> {
+const DOCKER_CRED_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn normalize_registry_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "index.docker.io" | "registry-1.docker.io" | "docker.io"
+    ) {
+        "docker.io".to_owned()
+    } else {
+        host
+    }
+}
+
+fn is_safe_base64_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+fn is_valid_cred_helper_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extracts a sanitized Basic auth token (base64 `user:pass`) from Docker `config.json` `auths`.
+pub fn resolve_docker_registry_basic_auth_from_config(
+    config_json: &str,
+    registry: &str,
+) -> Option<String> {
+    let val: Value = serde_json::from_str(config_json).ok()?;
+    let auths = val.get("auths")?.as_object()?;
+    let target = normalize_registry_host(registry);
+    for (key, entry) in auths {
+        if normalize_registry_host(key) != target {
+            continue;
+        }
+        if let Some(auth) = entry
+            .get("auth")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_safe_base64_token(s))
+        {
+            return Some(auth.to_owned());
+        }
+    }
+    None
+}
+
+/// Resolves the Docker credential helper suffix (`credHelpers[registry]` or `credsStore`) if any.
+pub fn resolve_docker_cred_helper_name(config_json: &str, registry: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(config_json).ok()?;
+    let target = normalize_registry_host(registry);
+    if let Some(helpers) = val.get("credHelpers").and_then(Value::as_object) {
+        for (key, helper_val) in helpers {
+            if normalize_registry_host(key) == target {
+                if let Some(name) = helper_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| is_valid_cred_helper_suffix(s))
+                {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    val.get("credsStore")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_cred_helper_suffix(s))
+        .map(ToOwned::to_owned)
+}
+
+fn docker_config_json_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DOCKER_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("config.json"));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".docker").join("config.json"))
+}
+
+async fn invoke_docker_cred_helper(helper: &str, registry: &str) -> Option<String> {
+    use tokio::io::AsyncWriteExt as _;
+    let bin = format!("docker-credential-{helper}");
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("get")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().ok()?;
+    let output = tokio::time::timeout(DOCKER_CRED_HELPER_TIMEOUT, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(registry.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let user = json.get("Username").and_then(Value::as_str)?;
+    let secret = json.get("Secret").and_then(Value::as_str)?;
+    if user.is_empty() && secret.is_empty() {
+        return None;
+    }
+    Some(encode_base64(format!("{user}:{secret}").as_bytes()))
+}
+
+async fn resolve_docker_registry_auth(registry: &str) -> Option<String> {
+    let path = docker_config_json_path()?;
+    let raw = tokio::fs::read_to_string(&path).await.ok()?;
+    if let Some(basic) = resolve_docker_registry_basic_auth_from_config(&raw, registry) {
+        return Some(basic);
+    }
+    let helper = resolve_docker_cred_helper_name(&raw, registry)?;
+    invoke_docker_cred_helper(&helper, registry).await
+}
+
+fn extract_host_no_port(host_or_url: &str) -> Option<String> {
+    let rest = host_or_url
+        .strip_prefix("https://")
+        .or_else(|| host_or_url.strip_prefix("http://"))
+        .unwrap_or(host_or_url);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = if authority.starts_with('[') {
+        authority.split(']').next()?.trim_start_matches('[')
+    } else {
+        authority.split(':').next()?
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    (!lower.is_empty()).then_some(lower)
+}
+
+fn is_trusted_token_realm(registry: &str, realm: &str) -> bool {
+    const SHARED_SUFFIXES: &[&str] = &[
+        "amazonaws.com",
+        "azurecr.io",
+        "pkg.dev",
+        "gcr.io",
+        "run.app",
+        "cloudfront.net",
+        "herokuapp.com",
+        "github.io",
+    ];
+    let Some(reg_host) = extract_host_no_port(registry) else {
+        return false;
+    };
+    let Some(realm_host) = extract_host_no_port(realm) else {
+        return false;
+    };
+    if realm_host == reg_host {
+        return true;
+    }
+    if matches!(
+        reg_host.as_str(),
+        "registry-1.docker.io" | "index.docker.io" | "docker.io"
+    ) && realm_host == "auth.docker.io"
+    {
+        return true;
+    }
+    if realm_host.ends_with(&format!(".{reg_host}")) {
+        return true;
+    }
+    if realm_host.contains('.')
+        && !SHARED_SUFFIXES.contains(&realm_host.as_str())
+        && reg_host.ends_with(&format!(".{realm_host}"))
+    {
+        return true;
+    }
+    false
+}
+
+async fn fetch_oci_bearer_token(
+    challenge: &BearerChallenge,
+    basic_auth: Option<&str>,
+) -> Result<String, String> {
     let mut url = challenge.realm.clone();
     let mut sep = if url.contains('?') { '&' } else { '?' };
     if let Some(ref svc) = challenge.service {
@@ -1361,7 +1580,11 @@ async fn fetch_oci_bearer_token(challenge: &BearerChallenge) -> Result<String, S
         url.push_str("scope=");
         url.push_str(scope);
     }
-    let (code, _, body) = run_curl_request(&url, &[], None, false, 1024 * 1024).await?;
+    let mut headers = Vec::new();
+    if let Some(basic) = basic_auth {
+        headers.push(format!("Authorization: Basic {basic}"));
+    }
+    let (code, _, body) = run_curl_request(&url, &headers, None, false, 1024 * 1024).await?;
     if !(200..300).contains(&code) {
         return Err(format!(
             "OCI registry auth token request failed with HTTP {code}"
@@ -1391,26 +1614,41 @@ async fn fetch_and_extract_oci_feature(
     let (mut code, hdr_bytes, mut body) =
         run_curl_request(&manifest_url, &accept, None, true, 1024 * 1024).await?;
     let mut bearer_token: Option<String> = None;
+    let mut basic_header: Option<String> = None;
     if code == 401 {
+        let basic_auth = resolve_docker_registry_auth(registry).await;
         let hdr_text = String::from_utf8_lossy(&hdr_bytes);
-        let challenge = hdr_text
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("www-authenticate")
-                    .then(|| parse_www_authenticate_bearer(v))
-                    .flatten()
-            })
-            .ok_or_else(|| {
-                format!("OCI registry {registry} requires authentication (unsupported challenge)")
-            })?;
-        let token = fetch_oci_bearer_token(&challenge).await?;
-        let retry =
-            run_curl_request(&manifest_url, &accept, Some(&token), false, 1024 * 1024).await?;
-        code = retry.0;
-        body = retry.2;
-        bearer_token = Some(token);
+        let challenge = hdr_text.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("www-authenticate")
+                .then(|| parse_www_authenticate_bearer(v))
+                .flatten()
+        });
+        if let Some(challenge) = challenge {
+            let token_basic = basic_auth
+                .as_deref()
+                .filter(|_| is_trusted_token_realm(registry, &challenge.realm));
+            let token = fetch_oci_bearer_token(&challenge, token_basic).await?;
+            let retry =
+                run_curl_request(&manifest_url, &accept, Some(&token), false, 1024 * 1024).await?;
+            code = retry.0;
+            body = retry.2;
+            bearer_token = Some(token);
+        } else if let Some(basic) = basic_auth {
+            let mut auth_headers = accept.clone();
+            let hdr = format!("Authorization: Basic {basic}");
+            auth_headers.push(hdr.clone());
+            let retry =
+                run_curl_request(&manifest_url, &auth_headers, None, false, 1024 * 1024).await?;
+            code = retry.0;
+            body = retry.2;
+            basic_header = Some(hdr);
+        } else {
+            return Err(format!(
+                "OCI registry {registry} requires authentication (unsupported challenge)"
+            ));
+        }
     }
     if !(200..300).contains(&code) {
         return Err(format!(
@@ -1448,9 +1686,10 @@ async fn fetch_and_extract_oci_feature(
         }
     }
     let blob_url = format!("https://{registry}/v2/{repo}/blobs/{digest}");
+    let blob_headers: Vec<String> = basic_header.into_iter().collect();
     let (blob_code, _, blob_bytes) = run_curl_request(
         &blob_url,
-        &[],
+        &blob_headers,
         bearer_token.as_deref(),
         false,
         MAX_FEATURE_TARBALL_BYTES,
@@ -5246,5 +5485,64 @@ mod tests {
         assert!(yaml.contains("services:\n  app:\n    image: nvsc-dev-feat-abc\n"));
         assert!(yaml.contains("    init: true\n"));
         assert!(yaml.contains("      - SYS_PTRACE\n"));
+    }
+
+    #[test]
+    fn resolve_docker_registry_auth_matches_exact_url_and_docker_hub() {
+        let hub_encoded = encode_base64(b"alice:example");
+        let gh_encoded = encode_base64(b"bob:sample");
+        let cfg = serde_json::json!({
+            "auths": {
+                "https://index.docker.io/v1/": { "auth": hub_encoded },
+                "ghcr.io": { "auth": gh_encoded }
+            },
+            "credHelpers": {
+                "mycorp.azurecr.io": "acr-env"
+            },
+            "credsStore": "desktop"
+        })
+        .to_string();
+        assert_eq!(
+            resolve_docker_registry_basic_auth_from_config(&cfg, "ghcr.io").as_deref(),
+            Some(gh_encoded.as_str())
+        );
+        assert_eq!(
+            resolve_docker_registry_basic_auth_from_config(&cfg, "registry-1.docker.io").as_deref(),
+            Some(hub_encoded.as_str())
+        );
+        assert!(resolve_docker_registry_basic_auth_from_config(&cfg, "unknown.io").is_none());
+        assert_eq!(
+            resolve_docker_cred_helper_name(&cfg, "mycorp.azurecr.io").as_deref(),
+            Some("acr-env")
+        );
+        assert_eq!(
+            resolve_docker_cred_helper_name(&cfg, "other.registry.io").as_deref(),
+            Some("desktop")
+        );
+        assert_eq!(encode_base64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn trusted_token_realm_allows_same_host_and_known_auth_hosts_only() {
+        let allowed = [
+            ("ghcr.io", "https://ghcr.io/token"),
+            ("registry-1.docker.io", "https://auth.docker.io/token"),
+            ("registry.gitlab.com", "https://gitlab.com/jwt/auth"),
+            (
+                "corp.example.com:5000",
+                "https://auth.corp.example.com/token",
+            ),
+        ];
+        for (reg, realm) in allowed {
+            assert!(is_trusted_token_realm(reg, realm), "{reg} -> {realm}");
+        }
+        let denied = [
+            ("ghcr.io", "https://evil.example.com/token"),
+            ("myreg.azurecr.io", "https://other.azurecr.io/oauth2/token"),
+            ("myreg.azurecr.io", "https://azurecr.io/oauth2/token"),
+        ];
+        for (reg, realm) in denied {
+            assert!(!is_trusted_token_realm(reg, realm), "{reg} -> {realm}");
+        }
     }
 }
