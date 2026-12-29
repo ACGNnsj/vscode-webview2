@@ -3749,7 +3749,10 @@ mod tests {
         let target = ShutdownTarget::Container("nvsc-demo".to_owned());
         reg.set_policy("nvsc-demo".to_owned(), Some(target.clone()));
         assert_eq!(reg.release_if_unused("nvsc-demo", &["nvsc-demo"]), None);
-        assert_eq!(reg.release_if_unused("nvsc-demo", &[]), Some(target.clone()));
+        assert_eq!(
+            reg.release_if_unused("nvsc-demo", &[]),
+            Some(target.clone())
+        );
         assert_eq!(reg.release_if_unused("nvsc-demo", &[]), None);
 
         reg.set_policy("nvsc-demo".to_owned(), Some(target));
