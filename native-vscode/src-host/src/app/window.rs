@@ -127,18 +127,18 @@ impl App {
             }
         }
         let closed_remote = self.pages.remove(&id).and_then(|page| page.remote);
-        if let Some(cli::RemoteTarget::Container { name }) = closed_remote {
+        if let Some(cli::RemoteTarget::Container { container }) = closed_remote {
             let remaining: Vec<&str> = self
                 .pages
                 .values()
                 .filter_map(|page| match page.remote.as_ref() {
-                    Some(cli::RemoteTarget::Container { name }) => Some(name.as_str()),
+                    Some(cli::RemoteTarget::Container { container }) => Some(container.as_str()),
                     _ => None,
                 })
                 .collect();
             if let Some(target) = self
                 .devcontainer_shutdowns
-                .release_if_unused(&name, &remaining)
+                .release_if_unused(&container, &remaining)
             {
                 if self.pages.is_empty() {
                     native_vscode_host::devcontainer::spawn_detached_shutdown(&target);
