@@ -427,8 +427,7 @@ fn is_valid_env_name(key: &str) -> bool {
 }
 
 fn validate_env_key(key: &str) -> Result<(), String> {
-    if !is_valid_env_name(key) || is_reserved_host_env(key)
-    {
+    if !is_valid_env_name(key) || is_reserved_host_env(key) {
         return Err(format!(
             "invalid or reserved environment key '{key}' in devcontainer.json"
         ));
@@ -869,7 +868,11 @@ where
     if let Some(arr) = obj.get("runArgs").and_then(Value::as_array) {
         for item in arr {
             if let Some(arg) = item.as_str() {
-                run_args.push(expand_basic_vars(arg, workspace_basename, &workspace_folder));
+                run_args.push(expand_basic_vars(
+                    arg,
+                    workspace_basename,
+                    &workspace_folder,
+                ));
             }
         }
     }
