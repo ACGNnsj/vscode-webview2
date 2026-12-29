@@ -5128,7 +5128,7 @@ mod tests {
             "init": true,
             "capAdd": ["SYS_PTRACE"],
             "securityOpt": ["seccomp=unconfined"],
-            "containerEnv": { "DOCKER_HOST_MODE": "dind" },
+            "containerEnv": { "MY_FEATURE_MODE": "enabled", "DOCKER_HOST": "tcp://ignored" },
             "customizations": {
                 "vscode": {
                     "extensions": ["ms-azuretools.vscode-docker"],
@@ -5146,12 +5146,9 @@ mod tests {
         assert!(meta.init);
         assert_eq!(meta.cap_add, vec!["SYS_PTRACE"]);
         assert_eq!(meta.security_opt, vec!["seccomp=unconfined"]);
-        assert_eq!(
-            meta.container_env
-                .get("DOCKER_HOST_MODE")
-                .map(String::as_str),
-            Some("dind")
-        );
+        let mode = meta.container_env.get("MY_FEATURE_MODE");
+        assert_eq!(mode.map(String::as_str), Some("enabled"));
+        assert!(!meta.container_env.contains_key("DOCKER_HOST"));
         assert_eq!(meta.extensions, vec!["ms-azuretools.vscode-docker"]);
         assert_eq!(
             meta.settings.get("docker.showStartPage"),
