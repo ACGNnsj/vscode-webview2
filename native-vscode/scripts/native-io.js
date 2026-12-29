@@ -664,7 +664,7 @@
         const answer = await requestContainerList(true);
         if (answer.error) { void vscode.window.showErrorMessage('Docker: ' + answer.error); return; }
         const containers = (Array.isArray(answer.containers) ? answer.containers : []).filter(
-          c => !(typeof c.status === 'string' && c.status.toLowerCase().startsWith('up'))
+          c => typeof c.status === 'string' && /^(exited|created)\b/i.test(c.status.trim())
         );
         if (containers.length === 0) {
           void vscode.window.showInformationMessage('No stopped Docker containers found.');
@@ -1233,7 +1233,7 @@
           return;
         }
         if (matches(data, 'container-manage-result')) {
-          containerManageRequests.get(data.id)?.({ container: data.container, error: data.error });
+          containerManageRequests.get(data.id)?.({ container: data.container, logs: data.logs, error: data.error });
           containerManageRequests.delete(data.id);
           return;
         }

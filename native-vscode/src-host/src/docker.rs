@@ -452,8 +452,7 @@ fn combine_log_streams(stdout: &str, stderr: &str) -> String {
         ("", "") => String::new(),
         (out, "") => out.to_owned(),
         ("", err) => err.to_owned(),
-        (out, err) => format!("{out}
-{err}"),
+        (out, err) => format!("{out}\n{err}"),
     }
 }
 
@@ -1723,13 +1722,8 @@ mod tests {
         assert_eq!(clamp_log_tail(50), 50);
         assert_eq!(clamp_log_tail(99999), MAX_LOG_TAIL);
         assert_eq!(combine_log_streams("", ""), "");
-        assert_eq!(combine_log_streams("out
-", ""), "out");
-        assert_eq!(combine_log_streams("", "err
-"), "err");
-        assert_eq!(combine_log_streams("out
-", "err
-"), "out
-err");
+        assert_eq!(combine_log_streams("out\n", ""), "out");
+        assert_eq!(combine_log_streams("", "err\n"), "err");
+        assert_eq!(combine_log_streams("out\n", "err\n"), "out\nerr");
     }
 }

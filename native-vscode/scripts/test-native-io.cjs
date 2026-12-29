@@ -638,8 +638,9 @@ async function main() {
   assert(registered.findLast(([name]) => name === 'native-vscode.viewContainerLogs'), 'viewContainerLogs must be registered');
   // End-to-end iframe -> host fetch -> iframe round-trip for container management and local terminal profiles.
   const relayKey = channels[0].key;
+  let rtSeq = 0;
   const sendToHost = (kind, extra) => new Promise((resolve, reject) => {
-    const id = 'rt-' + kind + '-' + Math.random().toString(16).slice(2);
+    const id = 'rt-' + kind + '-' + (++rtSeq);
     const resultKind = kind.startsWith('container-') ? 'container-manage-result' : kind + '-result';
     const timer = setTimeout(() => {
       const idx = channels.indexOf(peer);
