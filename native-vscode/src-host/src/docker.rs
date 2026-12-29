@@ -965,7 +965,7 @@ async fn ensure_container_running(container: &str) -> Result<(), String> {
     let running = remote_proxy::run_probe_stdout(
         inspect,
         &format!("inspect container {container}"),
-        DOCKER_PROBE_TIMEOUT,
+        Duration::from_secs(10),
     )
     .await?;
     if running.trim().eq_ignore_ascii_case("true") {
