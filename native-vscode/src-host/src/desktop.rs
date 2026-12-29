@@ -142,8 +142,8 @@ impl Desktop {
                 // The backend-level service has no roots of its own: it owns
                 // the process channel and the external-file grants that the
                 // per-window services share.
-                let native_io = crate::native_io::NativeIo::with_roots([], &url)?
-                    .with_vendor(vendor.clone());
+                let native_io =
+                    crate::native_io::NativeIo::with_roots([], &url)?.with_vendor(vendor.clone());
                 let extension = std::sync::Arc::<str>::from(native_io.extension_script());
                 let external = native_io.external_files();
                 // One payload cache for both remote backends: a cold start

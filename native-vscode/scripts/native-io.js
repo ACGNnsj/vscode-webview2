@@ -718,7 +718,7 @@
           resolve({ error: 'the host did not answer' });
         }, 10000);
         recentWorkspaceRequests.set(id, value => { clearTimeout(timer); resolve(value); });
-        channel.postMessage(message(kind, { id, ...(payload || {}) }));
+        channel.postMessage(message(kind, { id, ...payload }));
       });
       const formatRecentWorkspaceTag = entry => {
         if (entry.kind === 'wsl') return 'WSL: ' + (entry.distro || '');
@@ -786,6 +786,44 @@
       };
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openRecentWorkspace', () => pickAndOpenRecentWorkspace(false)));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openRecentWorkspaceNewWindow', () => pickAndOpenRecentWorkspace(true)));
+      const pruneMissingRecentWorkspaces = async () => {
+        const result = await requestRecentWorkspaces('recent-workspaces-clear', { missingOnly: true });
+        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
+        const count = typeof result.removed === 'number' ? result.removed : 0;
+        void vscode.window.showInformationMessage(
+          count > 0 ? ('Removed ' + count + ' missing recent workspace(s).') : 'No missing local workspaces found.'
+        );
+      };
+      const removeSingleRecentWorkspace = async () => {
+        const answer = await requestRecentWorkspaces('recent-workspaces-list');
+        if (answer.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + answer.error); return; }
+        const entries = Array.isArray(answer.entries) ? answer.entries : [];
+        if (entries.length === 0) {
+          void vscode.window.showInformationMessage('No recent native workspaces found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          entries.map(formatRecentWorkspaceItem),
+          { placeHolder: 'Select a recent workspace to remove' }
+        );
+        if (!choice) return;
+        const result = await requestRecentWorkspaces('recent-workspaces-remove', { entry: choice.entry });
+        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
+        void vscode.window.showInformationMessage('Removed ' + (choice.label || choice.detail) + ' from recent workspaces.');
+      };
+      const clearAllRecentWorkspaces = async () => {
+        const confirm = await vscode.window.showWarningMessage(
+          'Clear all recent native workspaces from Command Palette and taskbar Jump List?',
+          'Clear All'
+        );
+        if (confirm !== 'Clear All') return;
+        const result = await requestRecentWorkspaces('recent-workspaces-clear', { missingOnly: false });
+        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
+        const count = typeof result.removed === 'number' ? result.removed : 0;
+        void vscode.window.showInformationMessage(
+          count > 0 ? ('Cleared ' + count + ' recent workspace(s).') : 'Recent workspaces list is already empty.'
+        );
+      };
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.clearRecentWorkspaces', async () => {
         const mode = await vscode.window.showQuickPick(
           [
@@ -808,44 +846,9 @@
           { placeHolder: 'Manage recent native workspaces' }
         );
         if (!mode) return;
-        if (mode.action === 'prune') {
-          const result = await requestRecentWorkspaces('recent-workspaces-clear', { missingOnly: true });
-          if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
-          const count = typeof result.removed === 'number' ? result.removed : 0;
-          void vscode.window.showInformationMessage(
-            count > 0 ? ('Removed ' + count + ' missing recent workspace(s).') : 'No missing local workspaces found.'
-          );
-          return;
-        }
-        if (mode.action === 'remove-one') {
-          const answer = await requestRecentWorkspaces('recent-workspaces-list');
-          if (answer.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + answer.error); return; }
-          const entries = Array.isArray(answer.entries) ? answer.entries : [];
-          if (entries.length === 0) {
-            void vscode.window.showInformationMessage('No recent native workspaces found.');
-            return;
-          }
-          const choice = await vscode.window.showQuickPick(
-            entries.map(formatRecentWorkspaceItem),
-            { placeHolder: 'Select a recent workspace to remove' }
-          );
-          if (!choice) return;
-          const result = await requestRecentWorkspaces('recent-workspaces-remove', { entry: choice.entry });
-          if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
-          void vscode.window.showInformationMessage('Removed ' + (choice.label || choice.detail) + ' from recent workspaces.');
-          return;
-        }
-        const confirm = await vscode.window.showWarningMessage(
-          'Clear all recent native workspaces from Command Palette and taskbar Jump List?',
-          'Clear All'
-        );
-        if (confirm !== 'Clear All') return;
-        const result = await requestRecentWorkspaces('recent-workspaces-clear', { missingOnly: false });
-        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
-        const count = typeof result.removed === 'number' ? result.removed : 0;
-        void vscode.window.showInformationMessage(
-          count > 0 ? ('Cleared ' + count + ' recent workspace(s).') : 'Recent workspaces list is already empty.'
-        );
+        if (mode.action === 'prune') { await pruneMissingRecentWorkspaces(); return; }
+        if (mode.action === 'remove-one') { await removeSingleRecentWorkspace(); return; }
+        await clearAllRecentWorkspaces();
       }));
       let devContainerLogChannel;
       const getDevContainerLogChannel = () => {
