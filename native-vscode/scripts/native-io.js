@@ -146,10 +146,9 @@
         channel.postMessage(message('open-logs-folder'));
       }));
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.revealFileInOS', reveal));
-      // Open Folder in WSL: the host owns wsl.exe, so it lists the distros and
-      // opens the window; this side only asks the questions.
+      // WSL commands: the host owns wsl.exe and lists distros (default first).
       const wslLists = new Map();
-      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openWslFolder', async () => {
+      const requestWslDistros = async () => {
         const id = crypto.randomUUID();
         const answer = await new Promise(resolve => {
           const timer = setTimeout(() => {
@@ -159,8 +158,27 @@
           wslLists.set(id, value => { clearTimeout(timer); resolve(value); });
           channel.postMessage(message('wsl-list', { id }));
         });
-        if (answer.error) { void vscode.window.showErrorMessage('WSL: ' + answer.error); return; }
-        const distro = await vscode.window.showQuickPick(answer.distros, { placeHolder: 'Select a WSL distro' });
+        if (answer.error) { void vscode.window.showErrorMessage('WSL: ' + answer.error); return null; }
+        const distros = Array.isArray(answer.distros) ? answer.distros : [];
+        if (!distros.length) { void vscode.window.showErrorMessage('WSL: No installed WSL distros found.'); return null; }
+        return distros;
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.connectWsl', async () => {
+        const distros = await requestWslDistros();
+        if (!distros) return;
+        channel.postMessage(message('open-wsl', { distro: distros[0], folder: '' }));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.connectWslDistro', async () => {
+        const distros = await requestWslDistros();
+        if (!distros) return;
+        const distro = await vscode.window.showQuickPick(distros, { placeHolder: 'Select a WSL distro to connect' });
+        if (!distro) return;
+        channel.postMessage(message('open-wsl', { distro, folder: '' }));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openWslFolder', async () => {
+        const distros = await requestWslDistros();
+        if (!distros) return;
+        const distro = await vscode.window.showQuickPick(distros, { placeHolder: 'Select a WSL distro' });
         if (!distro) return;
         const folder = (await vscode.window.showInputBox({
           prompt: 'Linux folder in ' + distro,
@@ -197,25 +215,17 @@
           void vscode.window.showErrorMessage('WSL: Current folder is not on a local Windows drive.');
           return;
         }
-        const id = crypto.randomUUID();
-        const answer = await new Promise(resolve => {
-          const timer = setTimeout(() => {
-            wslLists.delete(id);
-            resolve({ error: 'the host did not answer' });
-          }, 10000);
-          wslLists.set(id, value => { clearTimeout(timer); resolve(value); });
-          channel.postMessage(message('wsl-list', { id }));
-        });
-        if (answer.error) { void vscode.window.showErrorMessage('WSL: ' + answer.error); return; }
-        const distro = await vscode.window.showQuickPick(answer.distros, {
+        const distros = await requestWslDistros();
+        if (!distros) return;
+        const distro = await vscode.window.showQuickPick(distros, {
           placeHolder: 'Select a WSL distro to reopen ' + wslFolder
         });
         if (!distro) return;
         channel.postMessage(message('open-wsl', { distro, folder: wslFolder }));
       }));
-      // Open Folder in SSH: the host reads ~/.ssh/config and owns ssh.exe.
+      // SSH commands: the host reads ~/.ssh/config and owns ssh.exe.
       const sshLists = new Map();
-      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openSshFolder', async () => {
+      const pickSshHost = async () => {
         const id = crypto.randomUUID();
         const answer = await new Promise(resolve => {
           const timer = setTimeout(() => {
@@ -225,21 +235,29 @@
           sshLists.set(id, value => { clearTimeout(timer); resolve(value); });
           channel.postMessage(message('ssh-list', { id }));
         });
-        if (answer.error) { void vscode.window.showErrorMessage('SSH: ' + answer.error); return; }
+        if (answer.error) { void vscode.window.showErrorMessage('SSH: ' + answer.error); return null; }
         const choice = await vscode.window.showQuickPick(
           [...(Array.isArray(answer.hosts) ? answer.hosts : []).map(host => ({ label: host })),
             { label: '$(edit) Enter SSH host manually' }],
           { placeHolder: 'Select an SSH host' }
         );
-        if (!choice) return;
-        const host = choice.label.startsWith('$(edit)')
+        if (!choice) return null;
+        return (choice.label.startsWith('$(edit)')
           ? (await vscode.window.showInputBox({
               prompt: 'SSH host (user@host)',
               placeHolder: 'user@example.com',
               validateInput: value => !value || value.startsWith('-') || value.endsWith('@') || !/^[A-Za-z0-9._@:[\]-]+$/.test(value)
                 ? 'Invalid SSH host' : undefined
             }))?.trim()
-          : choice.label;
+          : choice.label) || null;
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.connectSshHost', async () => {
+        const host = await pickSshHost();
+        if (!host) return;
+        channel.postMessage(message('open-ssh', { host, folder: '' }));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openSshFolder', async () => {
+        const host = await pickSshHost();
         if (!host) return;
         const folder = (await vscode.window.showInputBox({
           prompt: 'Linux folder on ' + host,
@@ -248,6 +266,9 @@
         }))?.trim();
         if (!folder) return;
         channel.postMessage(message('open-ssh', { host, folder }));
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openSshConfig', () => {
+        channel.postMessage(message('open-ssh-config'));
       }));
       // Attach to Running Container: the host runs `docker ps` and owns `docker exec`.
       const containerLists = new Map();
@@ -738,7 +759,7 @@
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
-              matches(data, 'open-host-log') || matches(data, 'open-logs-folder')) parent.postMessage(data, origin);
+              matches(data, 'open-host-log') || matches(data, 'open-logs-folder') || matches(data, 'open-ssh-config')) parent.postMessage(data, origin);
         };
       }
     };
@@ -1014,6 +1035,11 @@
     catch { /* Best effort. */ }
   };
 
+  globalThis.__nativeOpenSshConfig = () => {
+    try { webview.postMessage(JSON.stringify(message('native-io-open-ssh-config'))); }
+    catch { /* Best effort. */ }
+  };
+
   nativeDialog('__nativeOpenFolder', options => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
     const fields = typeof options === 'object' && options
@@ -1196,6 +1222,7 @@
     if (matches(data, 'reveal')) return () => globalThis.__nativeReveal(data.path);
     if (matches(data, 'open-host-log')) return () => globalThis.__nativeOpenHostLog?.();
     if (matches(data, 'open-logs-folder')) return () => globalThis.__nativeOpenLogsFolder?.();
+    if (matches(data, 'open-ssh-config')) return () => globalThis.__nativeOpenSshConfig?.();
     if (matches(data, 'roots')) return () => applyRoots(data.roots);
     if (matches(data, 'wsl-list')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;

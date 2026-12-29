@@ -47,9 +47,11 @@ impl App {
         // in the Workbench, so no Windows dialog runs: the signed URL reuses
         // the window when it belongs to the same distro and opens a new one
         // when switching distro or leaving a local window.
-        if let (Some(distro), Some(folder)) =
-            (options["wslDistro"].as_str(), options["wslFolder"].as_str())
-        {
+        if let Some(distro) = options["wslDistro"].as_str() {
+            let folder = options["wslFolder"]
+                .as_str()
+                .map(str::trim)
+                .filter(|f| !f.is_empty());
             let remote = match cli::RemoteTarget::parse(&format!("wsl+{distro}")) {
                 Ok(remote) => remote,
                 Err(error) => {
@@ -57,14 +59,16 @@ impl App {
                     return;
                 }
             };
-            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
-                native_vscode_host::host_log!("WARN", "open WSL folder: {error}");
-                return;
+            if let Some(folder) = folder {
+                if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
+                    native_vscode_host::host_log!("WARN", "open WSL folder: {error}");
+                    return;
+                }
             }
             let url = wsl_workbench_url(
                 &self.backend.url,
                 &remote,
-                Some(Path::new(folder)),
+                folder.map(Path::new),
                 &self.backend.wsl,
             );
             if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
@@ -74,9 +78,11 @@ impl App {
         }
         // `Open Folder in SSH` picked the host and Linux folder in the
         // Workbench; reuse the window when it belongs to the same host.
-        if let (Some(host), Some(folder)) =
-            (options["sshHost"].as_str(), options["sshFolder"].as_str())
-        {
+        if let Some(host) = options["sshHost"].as_str() {
+            let folder = options["sshFolder"]
+                .as_str()
+                .map(str::trim)
+                .filter(|f| !f.is_empty());
             let remote = match cli::RemoteTarget::parse(&format!("ssh-remote+{host}")) {
                 Ok(remote) => remote,
                 Err(error) => {
@@ -85,15 +91,17 @@ impl App {
                     return;
                 }
             };
-            if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
-                native_vscode_host::host_log!("WARN", "open SSH folder: {error}");
-                App::show_message("Open Folder in SSH", &error);
-                return;
+            if let Some(folder) = folder {
+                if let Err(error) = native_vscode_host::wsl::validate_linux_path(folder) {
+                    native_vscode_host::host_log!("WARN", "open SSH folder: {error}");
+                    App::show_message("Open Folder in SSH", &error);
+                    return;
+                }
             }
             let url = ssh_workbench_url(
                 &self.backend.url,
                 &remote,
-                Some(Path::new(folder)),
+                folder.map(Path::new),
                 &self.backend.ssh,
             );
             if let Err(error) = self.events.send_event(AppEvent::Open(id, url, true)) {
