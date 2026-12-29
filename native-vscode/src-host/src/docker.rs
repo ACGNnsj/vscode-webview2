@@ -292,45 +292,110 @@ pub(crate) fn parse_docker_ps_output(output: &str) -> Vec<DockerContainer> {
 }
 
 const MANAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const READER_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const MAX_DOCKER_CLI_OUTPUT: usize = 2 * 1024 * 1024;
+const DEFAULT_LOG_TAIL: u32 = 200;
+const MAX_LOG_TAIL: u32 = 2000;
 
-fn run_docker_cli_with_timeout(
+struct ChildKillGuard(Option<std::process::Child>);
+
+impl ChildKillGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    name: &str,
+    pipe: Option<R>,
+    cancel: Arc<AtomicBool>,
+) -> Result<std::sync::mpsc::Receiver<Vec<u8>>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while !cancel.load(Ordering::Acquire) {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let remaining = MAX_DOCKER_CLI_OUTPUT.saturating_sub(out.len());
+                            if remaining > 0 {
+                                out.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(out);
+        })
+        .map_err(|e| format!("failed to spawn docker reader thread: {e}"))?;
+    Ok(rx)
+}
+
+fn run_docker_cli_capture(
     args: &[&str],
     action: &str,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let mut cmd = std::process::Command::new("docker");
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_window_std(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = ChildKillGuard::new(cmd.spawn().map_err(|e| {
         format!("failed to run docker {action} (is Docker installed and running?): {e}")
-    })?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    })?);
+    let stdout_pipe = child.as_mut().and_then(|c| c.stdout.take());
+    let stderr_pipe = child.as_mut().and_then(|c| c.stderr.take());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stdout_rx = spawn_bounded_pipe_reader("docker-stdout", stdout_pipe, Arc::clone(&cancel))?;
+    let stderr_rx =
+        match spawn_bounded_pipe_reader("docker-stderr", stderr_pipe, Arc::clone(&cancel)) {
+            Ok(rx) => rx,
+            Err(err) => {
+                cancel.store(true, Ordering::Release);
+                return Err(err);
+            }
+        };
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+        let Some(proc_handle) = child.as_mut() else {
+            return Err(format!("docker {action} child missing"));
+        };
+        match proc_handle.try_wait() {
+            Ok(Some(status)) => {
+                child.disarm();
+                break status;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.kill_and_reap();
+                    cancel.store(true, Ordering::Release);
                     return Err(format!(
                         "docker {action} timed out after {}s (is Docker Desktop running?)",
                         timeout.as_secs()
@@ -339,14 +404,20 @@ fn run_docker_cli_with_timeout(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill_and_reap();
+                cancel.store(true, Ordering::Release);
                 return Err(format!("wait for docker {action}: {e}"));
             }
         }
     };
-    let stdout_bytes = stdout_thread.join().unwrap_or_default();
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    let drain_deadline = Instant::now() + READER_DRAIN_GRACE;
+    let stdout_bytes = stdout_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    cancel.store(true, Ordering::Release);
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if stderr.is_empty() {
@@ -355,7 +426,35 @@ fn run_docker_cli_with_timeout(
             format!("docker {action} failed: {stderr}")
         });
     }
-    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+    Ok((
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
+fn run_docker_cli_with_timeout(
+    args: &[&str],
+    action: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    run_docker_cli_capture(args, action, timeout).map(|(stdout, _)| stdout)
+}
+
+fn clamp_log_tail(tail: u32) -> u32 {
+    if tail == 0 {
+        DEFAULT_LOG_TAIL
+    } else {
+        tail.min(MAX_LOG_TAIL)
+    }
+}
+
+fn combine_log_streams(stdout: &str, stderr: &str) -> String {
+    match (stdout.trim_end(), stderr.trim_end()) {
+        ("", "") => String::new(),
+        (out, "") => out.to_owned(),
+        ("", err) => err.to_owned(),
+        (out, err) => format!("{out}\n{err}"),
+    }
 }
 
 fn list_containers_with_mode(include_all: bool) -> Result<Vec<DockerContainer>, String> {
@@ -396,6 +495,25 @@ pub fn remove_container(container: &str, force: bool) -> Result<(), String> {
     };
     let _ = run_docker_cli_with_timeout(&args, "rm", MANAGE_TIMEOUT)?;
     Ok(())
+}
+
+/// Starts a stopped Docker container via `docker start`.
+pub fn start_container(container: &str) -> Result<(), String> {
+    validate_container(container)?;
+    let _ = run_docker_cli_with_timeout(&["start", "--", container], "start", MANAGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// Fetches recent logs for a Docker container via `docker logs --tail`.
+pub fn container_logs(container: &str, tail: u32) -> Result<String, String> {
+    validate_container(container)?;
+    let tail_str = clamp_log_tail(tail).to_string();
+    let (stdout, stderr) = run_docker_cli_capture(
+        &["logs", "--tail", &tail_str, "--", container],
+        "logs",
+        MANAGE_TIMEOUT,
+    )?;
+    Ok(combine_log_streams(&stdout, &stderr))
 }
 
 fn spawn_container_cleanup(container: String, user: Option<String>, token_name: String) {
@@ -1597,5 +1715,16 @@ mod tests {
         );
         mgr.set_ports_attributes("dev-box", &attrs);
         assert_eq!(mgr.ports_attributes("dev-box"), attrs);
+    }
+
+    #[test]
+    fn container_log_helpers_clamp_tail_and_combine_streams() {
+        assert_eq!(clamp_log_tail(0), DEFAULT_LOG_TAIL);
+        assert_eq!(clamp_log_tail(50), 50);
+        assert_eq!(clamp_log_tail(99999), MAX_LOG_TAIL);
+        assert_eq!(combine_log_streams("", ""), "");
+        assert_eq!(combine_log_streams("out\n", ""), "out");
+        assert_eq!(combine_log_streams("", "err\n"), "err");
+        assert_eq!(combine_log_streams("out\n", "err\n"), "out\nerr");
     }
 }

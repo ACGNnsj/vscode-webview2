@@ -328,19 +328,41 @@ impl NativeIo {
                 Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
             };
         }
-        if (op == Some("container-stop") || op == Some("container-remove")) && !binary {
+        if matches!(
+            op,
+            Some("container-stop" | "container-remove" | "container-start")
+        ) && !binary
+        {
             let container = data["container"].as_str().unwrap_or("").trim();
-            let result = if op == Some("container-stop") {
-                crate::docker::stop_container(container)
-            } else {
-                let force = data["force"].as_bool().unwrap_or(false);
-                crate::docker::remove_container(container, force)
+            let result = match op {
+                Some("container-stop") => crate::docker::stop_container(container),
+                Some("container-start") => crate::docker::start_container(container),
+                _ => {
+                    let force = data["force"].as_bool().unwrap_or(false);
+                    crate::docker::remove_container(container, force)
+                }
             };
             return match result {
                 Ok(()) => reply(
                     StatusCode::OK,
                     serde_json::to_vec(&serde_json::json!({ "container": container }))
                         .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::BAD_REQUEST, &message),
+            };
+        }
+        if op == Some("container-logs") && !binary {
+            let container = data["container"].as_str().unwrap_or("").trim();
+            let tail = data["tail"].as_u64().unwrap_or(200).min(2000) as u32;
+            return match crate::docker::container_logs(container, tail) {
+                Ok(logs) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({
+                        "container": container,
+                        "logs": logs,
+                    }))
+                    .unwrap_or_default(),
                     "application/json",
                 ),
                 Err(message) => error(StatusCode::BAD_REQUEST, &message),
