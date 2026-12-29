@@ -5565,7 +5565,7 @@ mod tests {
             },
             "runArgs": ["--hostname", "${localEnv:DEV_HOST:devbox}"]
         }"#;
-        let cfg = parse_devcontainer_json_with_env(raw, "host-repo", &|key| {
+        let cfg = parse_config_with_env(raw, "host-repo", |key| {
             (key == "DEV_HOST").then(|| "my-node".to_owned())
         })
         .expect("parse");
