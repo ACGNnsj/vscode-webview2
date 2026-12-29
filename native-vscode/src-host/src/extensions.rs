@@ -29,12 +29,12 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.checkForUpdate",
             "Check for native-vscode Update",
         ),
+        ("native-vscode.openWslFolder", "Open Folder in WSL"),
         ("native-vscode.connectWsl", "WSL: Connect to WSL"),
         (
             "native-vscode.connectWslDistro",
             "WSL: Connect to WSL using Distro...",
         ),
-        ("native-vscode.openWslFolder", "Open Folder in WSL"),
         ("native-vscode.reopenInWsl", "WSL: Reopen Folder in WSL"),
         (
             "native-vscode.connectSshHost",
