@@ -71,6 +71,14 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "Dev Containers: Open Container Configuration File",
         ),
         (
+            "native-vscode.newLocalTerminal",
+            "Terminal: New Local Terminal",
+        ),
+        (
+            "native-vscode.newLocalTerminalWithProfile",
+            "Terminal: Select Local Shell Profile...",
+        ),
+        (
             "native-vscode.showDevContainerLog",
             "Dev Containers: Show Container Log",
         ),
@@ -801,6 +809,14 @@ mod tests {
             (
                 "native-vscode.openDevContainerConfig",
                 "Dev Containers: Open Container Configuration File",
+            ),
+            (
+                "native-vscode.newLocalTerminal",
+                "Terminal: New Local Terminal",
+            ),
+            (
+                "native-vscode.newLocalTerminalWithProfile",
+                "Terminal: Select Local Shell Profile...",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {

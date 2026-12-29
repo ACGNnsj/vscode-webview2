@@ -243,6 +243,16 @@ impl NativeIo {
                 Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
             };
         }
+        if op == Some("terminal-info") && !binary {
+            let shells = crate::conpty::detect_available_shells();
+            let key = crate::conpty::global().key();
+            return reply(
+                StatusCode::OK,
+                serde_json::to_vec(&serde_json::json!({ "shells": shells, "key": key }))
+                    .unwrap_or_default(),
+                "application/json",
+            );
+        }
         if op == Some("ssh-list") && !binary {
             let hosts = crate::ssh::list_config_hosts();
             return reply(

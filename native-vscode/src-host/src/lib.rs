@@ -5,6 +5,7 @@
 #[cfg(windows)]
 pub mod bridge;
 pub mod bridge_ws;
+pub mod conpty;
 pub mod data_root;
 #[cfg(windows)]
 pub mod desktop;

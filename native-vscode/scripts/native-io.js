@@ -317,6 +317,80 @@
           void vscode.window.showWarningMessage('No active SSH tunnel found for ' + answer.host + '.');
         }
       }));
+      // Local Windows ConPTY integrated terminal backed by /terminal/ws.
+      const localTerminalInfoRequests = new Map();
+      const localTerminals = new Map();
+      const fetchLocalTerminalInfo = () => new Promise(resolve => {
+        const id = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          localTerminalInfoRequests.delete(id);
+          resolve({ error: 'the host did not answer' });
+        }, 10000);
+        localTerminalInfoRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+        channel.postMessage(message('local-terminal-info', { id }));
+      });
+      const openLocalTerminal = (shellId, shellLabel) => {
+        const termId = crypto.randomUUID();
+        const writeEmitter = new vscode.EventEmitter();
+        const closeEmitter = new vscode.EventEmitter();
+        const firstFolder = vscode.workspace.workspaceFolders?.[0]?.uri;
+        const cwd = firstFolder && firstFolder.scheme === 'file' ? firstFolder.fsPath : '';
+        const pty = {
+          onDidWrite: writeEmitter.event,
+          onDidClose: closeEmitter.event,
+          open: initialDimensions => {
+            const cols = initialDimensions?.columns || 100;
+            const rows = initialDimensions?.rows || 30;
+            localTerminals.set(termId, { writeEmitter, closeEmitter });
+            channel.postMessage(message('local-terminal-open', {
+              id: termId,
+              shell: shellId || '',
+              cwd,
+              cols,
+              rows
+            }));
+          },
+          close: () => {
+            localTerminals.delete(termId);
+            channel.postMessage(message('local-terminal-close', { id: termId }));
+            writeEmitter.dispose();
+            closeEmitter.dispose();
+          },
+          handleInput: data => {
+            channel.postMessage(message('local-terminal-input', { id: termId, data }));
+          },
+          setDimensions: dimensions => {
+            channel.postMessage(message('local-terminal-resize', {
+              id: termId,
+              cols: dimensions.columns,
+              rows: dimensions.rows
+            }));
+          }
+        };
+        const terminal = vscode.window.createTerminal({
+          name: shellLabel || 'Local Terminal',
+          pty
+        });
+        terminal.show();
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.newLocalTerminal', async () => {
+        openLocalTerminal('', 'Local Terminal');
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.newLocalTerminalWithProfile', async () => {
+        const info = await fetchLocalTerminalInfo();
+        if (info.error) { void vscode.window.showErrorMessage('Terminal: ' + info.error); return; }
+        const shells = Array.isArray(info.shells) ? info.shells : [];
+        if (shells.length === 0) {
+          void vscode.window.showWarningMessage('No supported local shells found.');
+          return;
+        }
+        const pick = await vscode.window.showQuickPick(
+          shells.map(sh => ({ label: sh.label, description: sh.executable, shellId: sh.id })),
+          { placeHolder: 'Select a local shell profile' }
+        );
+        if (!pick) return;
+        openLocalTerminal(pick.shellId, pick.label);
+      }));
       // Attach to Running Container: the host runs `docker ps` and owns `docker exec`.
       const containerLists = new Map();
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.attachContainer', async () => {
@@ -850,6 +924,27 @@
           sshReconnectRequests.delete(data.id);
           return;
         }
+        if (matches(data, 'local-terminal-info-result')) {
+          localTerminalInfoRequests.get(data.id)?.({ shells: Array.isArray(data.shells) ? data.shells : [], error: data.error });
+          localTerminalInfoRequests.delete(data.id);
+          return;
+        }
+        if (matches(data, 'local-terminal-data')) {
+          const entry = localTerminals.get(data.id);
+          if (entry && typeof data.data === 'string') entry.writeEmitter.fire(data.data);
+          return;
+        }
+        if (matches(data, 'local-terminal-exit')) {
+          const entry = localTerminals.get(data.id);
+          if (entry) {
+            if (typeof data.error === 'string' && data.error) {
+              entry.writeEmitter.fire('\r\n[' + data.error + ']\r\n');
+            }
+            localTerminals.delete(data.id);
+            entry.closeEmitter.fire(typeof data.code === 'number' ? data.code : 0);
+          }
+          return;
+        }
         if (matches(data, 'container-list-result')) {
           containerLists.get(data.id)?.({ containers: Array.isArray(data.containers) ? data.containers : [], error: data.error });
           containerLists.delete(data.id);
@@ -929,6 +1024,8 @@
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
+              matches(data, 'local-terminal-info') || matches(data, 'local-terminal-open') ||
+              matches(data, 'local-terminal-input') || matches(data, 'local-terminal-resize') || matches(data, 'local-terminal-close') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder') || matches(data, 'open-ssh-config')) parent.postMessage(data, origin);
         };
       }
@@ -942,7 +1039,10 @@
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
             matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-reconnect-result') ||
             matches(event.data, 'container-list-result') ||
-            matches(event.data, 'ssh-forward-result'))) return;
+            matches(event.data, 'ssh-forward-result') ||
+            matches(event.data, 'local-terminal-info-result') ||
+            matches(event.data, 'local-terminal-data') ||
+            matches(event.data, 'local-terminal-exit'))) return;
       // The official iframe forwards parent messages to its worker itself; only
       // channel traffic stays in this frame.
       event.stopImmediatePropagation();
@@ -1532,6 +1632,88 @@
         value => answer({ host: value?.host }),
         error => answer({ error: String(error) }));
     };
+    const localTermSockets = globalThis.__nativeLocalTerminals || (globalThis.__nativeLocalTerminals = new Map());
+    const postToFrames = payload => {
+      for (const frame of frames()) frame.source.postMessage(payload, frame.target);
+    };
+    if (matches(data, 'local-terminal-info')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      request('terminal-info', '').then(
+        value => postToFrames(message('local-terminal-info-result', { id: data.id, shells: value?.shells || [] })),
+        error => postToFrames(message('local-terminal-info-result', { id: data.id, error: String(error) }))
+      );
+    };
+    if (matches(data, 'local-terminal-open')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const termId = data.id;
+      request('terminal-info', '').then(info => {
+        const token = typeof info?.key === 'string' ? info.key : '';
+        if (!token) {
+          postToFrames(message('local-terminal-exit', { id: termId, code: 1, error: 'missing terminal token' }));
+          return;
+        }
+        const wsProto = origin.startsWith('https:') ? 'wss:' : 'ws:';
+        const wsUrl = wsProto + origin.slice(origin.indexOf('//')) + '/terminal/ws';
+        const ws = new WebSocket(wsUrl);
+        localTermSockets.set(termId, ws);
+        ws.addEventListener('open', () => {
+          ws.send(JSON.stringify({
+            type: 'open',
+            token,
+            shell: typeof data.shell === 'string' ? data.shell : '',
+            cwd: typeof data.cwd === 'string' ? data.cwd : '',
+            cols: typeof data.cols === 'number' ? data.cols : 100,
+            rows: typeof data.rows === 'number' ? data.rows : 30
+          }));
+        });
+        ws.addEventListener('message', ev => {
+          let msg;
+          try { msg = JSON.parse(String(ev.data)); } catch { return; }
+          if (msg.type === 'data' && typeof msg.data === 'string') {
+            postToFrames(message('local-terminal-data', { id: termId, data: msg.data }));
+          } else if (msg.type === 'exit') {
+            localTermSockets.delete(termId);
+            postToFrames(message('local-terminal-exit', { id: termId, code: typeof msg.code === 'number' ? msg.code : 0 }));
+          } else if (msg.type === 'error') {
+            localTermSockets.delete(termId);
+            postToFrames(message('local-terminal-exit', { id: termId, code: 1, error: String(msg.error || 'terminal error') }));
+          }
+        });
+        ws.addEventListener('close', () => {
+          if (localTermSockets.has(termId)) {
+            localTermSockets.delete(termId);
+            postToFrames(message('local-terminal-exit', { id: termId, code: 0 }));
+          }
+        });
+        ws.addEventListener('error', () => {
+          if (localTermSockets.has(termId)) {
+            localTermSockets.delete(termId);
+            postToFrames(message('local-terminal-exit', { id: termId, code: 1, error: 'terminal connection failed' }));
+          }
+        });
+      }, error => {
+        postToFrames(message('local-terminal-exit', { id: termId, code: 1, error: String(error) }));
+      });
+    };
+    if (matches(data, 'local-terminal-input')) return () => {
+      const ws = localTermSockets.get(data.id);
+      if (ws && ws.readyState === 1 && typeof data.data === 'string') {
+        ws.send(JSON.stringify({ type: 'input', data: data.data }));
+      }
+    };
+    if (matches(data, 'local-terminal-resize')) return () => {
+      const ws = localTermSockets.get(data.id);
+      if (ws && ws.readyState === 1 && typeof data.cols === 'number' && typeof data.rows === 'number') {
+        ws.send(JSON.stringify({ type: 'resize', cols: data.cols, rows: data.rows }));
+      }
+    };
+    if (matches(data, 'local-terminal-close')) return () => {
+      const ws = localTermSockets.get(data.id);
+      if (ws) {
+        localTermSockets.delete(data.id);
+        try { ws.close(); } catch {}
+      }
+    };
     if (matches(data, 'ssh-reconnect')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
       const answer = result => {
@@ -1541,8 +1723,9 @@
             frame.target);
         }
       };
-      const sshHost = typeof globalThis.__nativeSshHost === 'string' ? globalThis.__nativeSshHost : '';
-      const sshKey = typeof globalThis.__nativeSshKey === 'string' ? globalThis.__nativeSshKey : '';
+      const params = new URL(location.href).searchParams;
+      const sshHost = (typeof globalThis.__nativeSshHost === 'string' && globalThis.__nativeSshHost) || params.get('ssh') || '';
+      const sshKey = (typeof globalThis.__nativeSshKey === 'string' && globalThis.__nativeSshKey) || params.get('sshKey') || '';
       if (!sshHost || !sshKey) {
         answer({ error: 'Open an SSH remote window first' });
         return;
