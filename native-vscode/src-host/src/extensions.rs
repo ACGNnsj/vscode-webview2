@@ -83,6 +83,14 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "Terminal: Select Default Local Shell Profile...",
         ),
         (
+            "native-vscode.openInLocalTerminal",
+            "Open in Local Terminal",
+        ),
+        (
+            "native-vscode.configureLocalShellProfiles",
+            "Terminal: Configure Local Shell Profiles",
+        ),
+        (
             "native-vscode.showDevContainerLog",
             "Dev Containers: Show Container Log",
         ),
@@ -102,11 +110,18 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
     contributes.insert(
         "menus".into(),
         json!({
-            "explorer/context": [{
-                "command": "native-vscode.revealFileInOS",
-                "group": "navigation",
-                "when": "resourceScheme == vscode-remote"
-            }],
+            "explorer/context": [
+                {
+                    "command": "native-vscode.revealFileInOS",
+                    "group": "navigation",
+                    "when": "resourceScheme == vscode-remote"
+                },
+                {
+                    "command": "native-vscode.openInLocalTerminal",
+                    "group": "navigation",
+                    "when": "resourceScheme == file"
+                }
+            ],
             "commandPalette": [{
                 "command": "native-vscode.revealFileInOS",
                 "when": "resourceScheme == vscode-remote"
@@ -825,6 +840,14 @@ mod tests {
             (
                 "native-vscode.setDefaultLocalShell",
                 "Terminal: Select Default Local Shell Profile...",
+            ),
+            (
+                "native-vscode.openInLocalTerminal",
+                "Open in Local Terminal",
+            ),
+            (
+                "native-vscode.configureLocalShellProfiles",
+                "Terminal: Configure Local Shell Profiles",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {
