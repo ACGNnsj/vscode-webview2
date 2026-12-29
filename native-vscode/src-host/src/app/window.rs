@@ -145,14 +145,9 @@ impl App {
                 } else {
                     let remaining_owned: Vec<String> =
                         remaining.iter().map(|s| (*s).to_owned()).collect();
-                    drop(
-                        self.backend
-                            .runtime
-                            .spawn(native_vscode_host::devcontainer::execute_shutdown(
-                                target,
-                                remaining_owned,
-                            )),
-                    );
+                    drop(self.backend.runtime.spawn(
+                        native_vscode_host::devcontainer::execute_shutdown(target, remaining_owned),
+                    ));
                 }
             }
         }

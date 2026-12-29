@@ -1924,11 +1924,8 @@ where
                 let shutdown_target =
                     resolve_shutdown_target(config.shutdown_action, &existing_name, None);
                 let host_ssh = std::env::var("SSH_AUTH_SOCK").ok();
-                let remote_env = augment_remote_env(
-                    &config.remote_env,
-                    host_ssh.as_deref(),
-                    &config.mounts,
-                );
+                let remote_env =
+                    augment_remote_env(&config.remote_env, host_ssh.as_deref(), &config.mounts);
                 return Ok(DevContainerReady {
                     container: existing_name,
                     workspace_folder: config.workspace_folder,
