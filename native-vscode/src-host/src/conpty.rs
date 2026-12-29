@@ -204,8 +204,7 @@ pub fn save_default_shell_to(path: &Path, shell_id: &str) -> Result<String, Stri
         return Err(format!("invalid shell profile id '{shell_id}'"));
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create terminal profile dir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create terminal profile dir: {e}"))?;
     }
     let body = serde_json::json!({ "defaultShell": id }).to_string();
     std::fs::write(path, body).map_err(|e| format!("write terminal profile: {e}"))?;
@@ -389,9 +388,8 @@ mod win_pty {
                 CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
                 InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
                 WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-                EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-                LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+                EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
+                PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
             },
         },
     };
@@ -900,7 +898,10 @@ mod tests {
     fn default_shell_pref_roundtrips_and_rejects_invalid_ids() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp")
-            .join(format!("nvsc-conpty-pref-{}", crate::docker::random_token()));
+            .join(format!(
+                "nvsc-conpty-pref-{}",
+                crate::docker::random_token()
+            ));
         let file = dir.join("local-terminal-profile.json");
         assert_eq!(load_default_shell_from(&file), None);
         assert_eq!(
