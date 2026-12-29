@@ -249,32 +249,39 @@ impl NativeIo {
             })
     }
 
-    /// Opens Explorer with the file selected. Only the workspace and granted files qualify.
+    /// Opens Explorer with the file or folder selected (or opens the folder
+    /// directly when revealing a workspace root). Only workspace entries and
+    /// granted files qualify.
     pub(super) fn reveal(&self, text: &str) -> io::Result<()> {
         let path = Self::local_path(text).ok_or_else(|| denied("invalid reveal path"))?;
-        // The root and the grants are stored in final-path form, so resolve the
-        // requested file the same way before comparing the two forms.
-        let file = open_no_follow(&path, OpenOptions::new().read(true))?;
-        if !file.metadata()?.is_file() {
+        // Open with FILE_READ_ATTRIBUTES so both files and directories resolve
+        // through the same no-follow handle check without requiring read-data rights.
+        let handle = open_no_follow(
+            &path,
+            OpenOptions::new()
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+                .access_mode(FILE_READ_ATTRIBUTES.0),
+        )?;
+        let meta = handle.metadata()?;
+        if !meta.is_file() && !meta.is_dir() {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let path = final_path(&file)?;
-        let granted = self
-            .external
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|grant| grant == &path);
-        if !self.roots().iter().any(|root| path.starts_with(&root.path)) && !granted {
+        let path = final_path(&handle)?;
+        let roots = self.roots();
+        let in_workspace = roots.iter().any(|root| path.starts_with(&root.path));
+        let is_workspace_root = meta.is_dir() && roots.iter().any(|root| root.path == path);
+        let granted = meta.is_file()
+            && self
+                .external
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|grant| grant == &path);
+        if !in_workspace && !granted {
             return Err(denied("reveal outside the selected workspace"));
         }
-        // Explorer rejects the extended-length prefix, and an unquoted path
-        // with a space or comma loses its tail before /select sees it.
         let shown = explorer_path(&path);
-        let mut argument: Vec<u16> = "/select,\"".encode_utf16().collect();
-        argument.extend(shown.as_os_str().encode_wide());
-        argument.push('"' as u16);
-        argument.push(0);
+        let argument = explorer_reveal_argument(&shown, is_workspace_root);
         // SAFETY: the argument buffer is NUL-terminated and outlives the call.
         let code = unsafe {
             ShellExecuteW(
@@ -561,5 +568,39 @@ pub(super) fn explorer_path(path: &Path) -> PathBuf {
     match text.strip_prefix(r"\\?\") {
         Some(rest) => PathBuf::from(rest),
         None => path.to_path_buf(),
+    }
+}
+
+/// Formats a NUL-terminated UTF-16 argument string for `explorer.exe`.
+/// Selects files and subdirectories in their parent folder; opens workspace
+/// roots directly (including drive roots like `C:\`).
+pub(super) fn explorer_reveal_argument(shown: &Path, open_directly: bool) -> Vec<u16> {
+    let mut argument: Vec<u16> = if open_directly {
+        "\"".encode_utf16().collect()
+    } else {
+        "/select,\"".encode_utf16().collect()
+    };
+    argument.extend(shown.as_os_str().encode_wide());
+    argument.push('"' as u16);
+    argument.push(0);
+    argument
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    #[test]
+    fn explorer_reveal_argument_selects_children_and_opens_roots() {
+        let select_arg = explorer_reveal_argument(Path::new(r"C:\work\my dir\file.rs"), false);
+        assert_eq!(
+            String::from_utf16_lossy(&select_arg[..select_arg.len() - 1]),
+            r#"/select,"C:\work\my dir\file.rs""#
+        );
+        let open_arg = explorer_reveal_argument(Path::new(r"C:\work\my dir"), true);
+        assert_eq!(
+            String::from_utf16_lossy(&open_arg[..open_arg.len() - 1]),
+            r#""C:\work\my dir""#
+        );
     }
 }

@@ -193,6 +193,9 @@ impl App {
                     .as_ref()
                     .map(|u| u.version.clone())
                     .unwrap_or_default();
+                self.set_all_taskbar_progress(
+                    native_vscode_host::taskbar::TaskbarProgress::Indeterminate,
+                );
                 for id in self.pages.keys().copied() {
                     self.hint_update_progress(id, "downloading", &version, "", "", false);
                 }
@@ -202,6 +205,7 @@ impl App {
             self.request_update_apply();
         } else if let Some(file) = action.strip_prefix("downloaded:") {
             self.update_busy = false;
+            self.set_all_taskbar_progress(native_vscode_host::taskbar::TaskbarProgress::None);
             self.update_pending = true;
             self.update_file = file.to_owned();
             let version = self
@@ -226,6 +230,7 @@ impl App {
             }
         } else if let Some(message) = action.strip_prefix("failed:") {
             self.update_busy = false;
+            self.set_all_taskbar_progress(native_vscode_host::taskbar::TaskbarProgress::None);
             for id in self.pages.keys().copied() {
                 self.hint_update_progress(id, "failed", "", "", message, false);
             }

@@ -83,6 +83,31 @@ impl App {
             crate::host_log!("ERROR", "move or resize native window: {error}");
         }
     }
+    pub(crate) fn set_taskbar_progress(
+        &self,
+        id: WindowId,
+        progress: native_vscode_host::taskbar::TaskbarProgress,
+    ) {
+        #[cfg(windows)]
+        if let Some(page) = self.pages.get(&id) {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = page.window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    native_vscode_host::taskbar::set_window_progress(win32.hwnd.get(), progress);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, progress);
+    }
+    pub(crate) fn set_all_taskbar_progress(
+        &self,
+        progress: native_vscode_host::taskbar::TaskbarProgress,
+    ) {
+        for id in self.pages.keys().copied() {
+            self.set_taskbar_progress(id, progress);
+        }
+    }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // A veto clears this flag through CloseCancelled, so a later
         // confirmed close sets it again.

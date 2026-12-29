@@ -171,6 +171,10 @@ impl App {
                     {
                         Ok(ready) => ready,
                         Err(error) => {
+                            let _ = events.send_event(AppEvent::DevContainerProgress(
+                                id,
+                                String::new(),
+                            ));
                             let _ = events.send_event(AppEvent::DevContainerLog(
                                 id,
                                 format!("[error] {error}"),
@@ -198,6 +202,7 @@ impl App {
                     &ready.container,
                     ready.other_ports_attributes.as_ref(),
                 );
+                let _ = events.send_event(AppEvent::DevContainerProgress(id, String::new()));
                 let _ = events.send_event(AppEvent::RegisterDevContainerShutdown(
                     ready.container.clone(),
                     ready.shutdown_target,

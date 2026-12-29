@@ -360,6 +360,10 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::ClosedPage(id) => self.on_closed_page(event_loop, id),
             AppEvent::Open(id, url, reuse) => self.on_open(event_loop, id, url, reuse),
             AppEvent::DevContainerProgress(id, stage) => {
+                self.set_taskbar_progress(
+                    id,
+                    native_vscode_host::taskbar::TaskbarProgress::from_stage(&stage),
+                );
                 if let Some(page) = self.pages.get(&id) {
                     let _ = page.native_io.notify_devcontainer_progress(&stage);
                 }
