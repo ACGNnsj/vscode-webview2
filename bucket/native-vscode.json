@@ -1,12 +1,12 @@
 {
-    "version": "0.8.0",
+    "version": "0.9.0",
     "description": "Native Windows desktop host for the official VS Code Web Workbench powered by Rust and WebView2.",
     "homepage": "https://github.com/ACGNnsj/vscode-webview2",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/ACGNnsj/vscode-webview2/releases/download/v0.8.0/native-vscode-0.8.0-win32-x64.zip",
-            "hash": "9156e3e24dc53e0ea493950336ff2bf15ae4312790753b16482577bfaa71d08c"
+            "url": "https://github.com/ACGNnsj/vscode-webview2/releases/download/v0.9.0/native-vscode-0.9.0-win32-x64.zip",
+            "hash": "f06f18d934d44e56e2c5fd9e0bbbdeef965c8cc5fe0e225eaf52206df4fe8740"
         }
     },
     "bin": "native-vscode.exe",
