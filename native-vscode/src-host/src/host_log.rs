@@ -415,7 +415,12 @@ mod tests {
             "authorization: basic dock_basic_val4 end",
         );
         let out = sanitize(input);
-        for secret in ["dock_auth_val1", "dock_sec_val2", "dock_basic_val3", "dock_basic_val4"] {
+        for secret in [
+            "dock_auth_val1",
+            "dock_sec_val2",
+            "dock_basic_val3",
+            "dock_basic_val4",
+        ] {
             assert!(!out.contains(secret), "leaked {secret:?}: {out}");
         }
         assert_eq!(out.matches("<redacted>").count(), 4, "{out}");

@@ -5528,7 +5528,10 @@ mod tests {
             ("ghcr.io", "https://ghcr.io/token"),
             ("registry-1.docker.io", "https://auth.docker.io/token"),
             ("registry.gitlab.com", "https://gitlab.com/jwt/auth"),
-            ("corp.example.com:5000", "https://auth.corp.example.com/token"),
+            (
+                "corp.example.com:5000",
+                "https://auth.corp.example.com/token",
+            ),
         ];
         for (reg, realm) in allowed {
             assert!(is_trusted_token_realm(reg, realm), "{reg} -> {realm}");
