@@ -23,6 +23,10 @@ const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 const DOCKER_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const POST_CREATE_TIMEOUT: Duration = Duration::from_secs(300);
 const EXT_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+const FEATURE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FEATURE_TARBALL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FEATURE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FEATURE_FILES: usize = 256;
 const LABEL_ID: &str = "native-vscode.devcontainer.id";
 const LABEL_WORKSPACE: &str = "native-vscode.devcontainer.workspace";
 
@@ -184,6 +188,7 @@ pub struct DevContainerConfig {
     pub settings: serde_json::Map<String, Value>,
     pub shutdown_action: ShutdownAction,
     pub wait_for: WaitForStage,
+    pub features: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,6 +595,736 @@ fn parse_lifecycle_command(val: Option<&Value>) -> Option<PostCreateCommand> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeatureSource {
+    Local(String),
+    Oci {
+        registry: String,
+        repo: String,
+        tag: String,
+    },
+}
+
+pub fn parse_feature_reference(raw: &str) -> Result<FeatureSource, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(format!("invalid feature reference '{raw}' in devcontainer.json"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("./") {
+        if rest.is_empty()
+            || rest.ends_with('/')
+            || rest.starts_with('/')
+            || !rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        {
+            return Err(format!(
+                "invalid local feature reference '{raw}' in devcontainer.json"
+            ));
+        }
+        return Ok(FeatureSource::Local(trimmed.to_owned()));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+    {
+        return Err(format!("invalid feature reference '{raw}' in devcontainer.json"));
+    }
+    let Some((registry, repo_and_tag)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "feature reference '{raw}' must be a local './...' path or OCI registry reference"
+        ));
+    };
+    if registry.is_empty()
+        || (!registry.contains('.') && !registry.contains(':'))
+        || !registry
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(format!(
+            "invalid OCI registry in feature reference '{raw}'"
+        ));
+    }
+    let (repo, tag) = match repo_and_tag.rsplit_once(':') {
+        Some((r, t)) if !t.contains('/') => (r, t),
+        _ => (repo_and_tag, "latest"),
+    };
+    if repo.is_empty()
+        || !repo.contains('/')
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || !repo.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/')
+        })
+    {
+        return Err(format!(
+            "invalid OCI repository in feature reference '{raw}'"
+        ));
+    }
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid OCI tag in feature reference '{raw}'"));
+    }
+    Ok(FeatureSource::Oci {
+        registry: registry.to_owned(),
+        repo: repo.to_owned(),
+        tag: tag.to_owned(),
+    })
+}
+
+pub fn normalize_feature_option_key(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+    if trimmed.is_empty() || !is_valid_env_name(trimmed) || is_reserved_host_env(trimmed) {
+        return Err(format!(
+            "invalid or reserved feature option key '{raw}' in devcontainer.json"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace(''', "'\\''"))
+}
+
+pub fn generate_features_dockerfile(
+    base_image: &str,
+    remote_user: Option<&str>,
+    container_user: Option<&str>,
+    restore_user: Option<&str>,
+    features: &[(String, BTreeMap<String, String>)],
+) -> Result<String, String> {
+    validate_safe_token(base_image, "base image")?;
+    if base_image.contains('\n') || base_image.contains('\r') {
+        return Err("invalid newline in base image".to_owned());
+    }
+    let mut df = format!("FROM {base_image}\nUSER root\n");
+    let effective_remote = remote_user.or(container_user).unwrap_or("root");
+    let effective_container = container_user.unwrap_or("root");
+    let remote_home = if effective_remote == "root" {
+        "/root".to_owned()
+    } else {
+        format!("/home/{effective_remote}")
+    };
+    let container_home = if effective_container == "root" {
+        "/root".to_owned()
+    } else {
+        format!("/home/{effective_container}")
+    };
+    for (idx, (_feat_ref, options)) in features.iter().enumerate() {
+        let dir = format!("feat_{idx}");
+        df.push_str(&format!("COPY {dir} /tmp/nvsc-features/{dir}\n"));
+        let mut env_parts = vec![
+            format!("_REMOTE_USER={}", shell_single_quote(effective_remote)),
+            format!("_CONTAINER_USER={}", shell_single_quote(effective_container)),
+            format!("_REMOTE_USER_HOME={}", shell_single_quote(&remote_home)),
+            format!(
+                "_CONTAINER_USER_HOME={}",
+                shell_single_quote(&container_home)
+            ),
+        ];
+        for (k, v) in options {
+            if !is_valid_env_name(k) {
+                return Err(format!("invalid feature env key '{k}'"));
+            }
+            if v.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+                return Err(format!("invalid control character in feature option '{k}'"));
+            }
+            env_parts.push(format!("{k}={}", shell_single_quote(v)));
+        }
+        let env_prefix = env_parts.join(" ");
+        df.push_str(&format!(
+            "RUN chmod +x /tmp/nvsc-features/{dir}/install.sh && cd /tmp/nvsc-features/{dir} && {env_prefix} ./install.sh && rm -rf /tmp/nvsc-features/{dir}\n"
+        ));
+    }
+    if let Some(user) = restore_user.map(str::trim).filter(|u| !u.is_empty()) {
+        validate_safe_token(user, "USER")?;
+        df.push_str(&format!("USER {user}\n"));
+    }
+    Ok(df)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BearerChallenge {
+    realm: String,
+    service: Option<String>,
+    scope: Option<String>,
+}
+
+fn parse_www_authenticate_bearer(header_val: &str) -> Option<BearerChallenge> {
+    let trimmed = header_val.trim();
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let mut realm = None;
+    let mut service = None;
+    let mut scope = None;
+    for part in rest.split(',') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').to_owned();
+        if val.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'"') {
+            return None;
+        }
+        match key.as_str() {
+            "realm" => realm = Some(val),
+            "service" => service = Some(val),
+            "scope" => scope = Some(val),
+            _ => {}
+        }
+    }
+    let realm = realm?;
+    if !realm.starts_with("https://") {
+        return None;
+    }
+    Some(BearerChallenge {
+        realm,
+        service,
+        scope,
+    })
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    let s = std::str::from_utf8(field)
+        .map_err(|_| "invalid non-UTF8 octal header in feature archive".to_owned())?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| format!("invalid tar octal value '{s}'"))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> Result<String, String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..end])
+        .map_err(|_| "invalid non-UTF8 path in feature archive".to_owned())?;
+    Ok(s.to_owned())
+}
+
+fn validate_tar_rel_path(raw: &str) -> Result<PathBuf, String> {
+    let normalized = raw.trim_start_matches("./");
+    if normalized.is_empty() || normalized == "." {
+        return Ok(PathBuf::new());
+    }
+    if normalized.starts_with('/') || normalized.contains('\\') {
+        return Err(format!("unsafe path '{raw}' in feature archive"));
+    }
+    let mut out = PathBuf::new();
+    for comp in normalized.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." || comp.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("path traversal '{raw}' in feature archive"));
+        }
+        out.push(comp);
+    }
+    Ok(out)
+}
+
+/// Safely extracts a POSIX/ustar tar (optionally gzip-compressed) into `dest_dir`,
+/// rejecting symlinks, hardlinks, absolute paths, traversal, and oversized payloads.
+pub fn extract_feature_tar_bytes(archive_bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut tar_data = Vec::new();
+    if archive_bytes.len() >= 2 && archive_bytes[0] == 0x1f && archive_bytes[1] == 0x8b {
+        let decoder = flate2::read::GzDecoder::new(archive_bytes);
+        let mut limited = decoder.take(MAX_FEATURE_TARBALL_BYTES + 1);
+        limited
+            .read_to_end(&mut tar_data)
+            .map_err(|e| format!("decompress feature tarball: {e}"))?;
+        if tar_data.len() as u64 > MAX_FEATURE_TARBALL_BYTES {
+            return Err("decompressed feature archive exceeds 32 MiB limit".to_owned());
+        }
+    } else {
+        if archive_bytes.len() as u64 > MAX_FEATURE_TARBALL_BYTES {
+            return Err("feature archive exceeds 32 MiB limit".to_owned());
+        }
+        tar_data.extend_from_slice(archive_bytes);
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("create feature staging dir {}: {e}", dest_dir.display()))?;
+
+    let mut offset = 0usize;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    while offset + 512 <= tar_data.len() {
+        let header = &tar_data[offset..offset + 512];
+        offset += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name = parse_tar_cstr(&header[0..100])?;
+        let prefix = parse_tar_cstr(&header[345..500])?;
+        let full_name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let size = parse_tar_octal(&header[124..136])?;
+        let typeflag = header[156];
+        let padded = ((size as usize).saturating_add(511) / 512) * 512;
+        if offset.saturating_add(size as usize) > tar_data.len() {
+            return Err("truncated entry in feature archive".to_owned());
+        }
+        let content = &tar_data[offset..offset + size as usize];
+        offset = offset.saturating_add(padded).min(tar_data.len());
+
+        // Skip PAX extended headers ('x', 'g').
+        if typeflag == b'x' || typeflag == b'g' {
+            continue;
+        }
+        if typeflag == b'1' || typeflag == b'2' {
+            return Err(format!(
+                "disallowed symlink or hardlink '{full_name}' in feature archive"
+            ));
+        }
+        let rel = validate_tar_rel_path(&full_name)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest_dir.join(&rel);
+        if typeflag == b'5' {
+            fs::create_dir_all(&target)
+                .map_err(|e| format!("create feature subdir {}: {e}", target.display()))?;
+            continue;
+        }
+        if typeflag != 0 && typeflag != b'0' {
+            return Err(format!(
+                "unsupported tar entry type '{typeflag}' for '{full_name}'"
+            ));
+        }
+        file_count += 1;
+        if file_count > MAX_FEATURE_FILES {
+            return Err("feature archive exceeds 256 file limit".to_owned());
+        }
+        if size > MAX_FEATURE_FILE_BYTES {
+            return Err(format!("feature file '{full_name}' exceeds 16 MiB limit"));
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_FEATURE_TARBALL_BYTES {
+            return Err("extracted feature archive exceeds 32 MiB limit".to_owned());
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create feature parent {}: {e}", parent.display()))?;
+        }
+        fs::write(&target, content)
+            .map_err(|e| format!("write feature file {}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_local_feature_dir(
+    src_dir: &Path,
+    dest_dir: &Path,
+    file_count: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("create feature staging dir {}: {e}", dest_dir.display()))?;
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("read local feature dir {}: {e}", src_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read local feature entry: {e}"))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat local feature {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "local feature cannot contain symlinks ({})",
+                path.display()
+            ));
+        }
+        let target = dest_dir.join(entry.file_name());
+        if meta.is_dir() {
+            copy_local_feature_dir(&path, &target, file_count, total_bytes)?;
+        } else if meta.is_file() {
+            *file_count += 1;
+            if *file_count > MAX_FEATURE_FILES {
+                return Err("local feature exceeds 256 file limit".to_owned());
+            }
+            if meta.len() > MAX_FEATURE_FILE_BYTES {
+                return Err("local feature file exceeds 16 MiB limit".to_owned());
+            }
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if *total_bytes > MAX_FEATURE_TARBALL_BYTES {
+                return Err("local feature exceeds 32 MiB total size limit".to_owned());
+            }
+            fs::copy(&path, &target)
+                .map_err(|e| format!("copy local feature file {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_curl_request(
+    url: &str,
+    headers: &[String],
+    bearer_token: Option<&str>,
+    include_headers: bool,
+    max_bytes: u64,
+) -> Result<(u16, Vec<u8>, Vec<u8>), String> {
+    use tokio::io::AsyncWriteExt as _;
+    if !url.starts_with("https://") || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(format!("invalid HTTPS URL '{url}'"));
+    }
+    let mut cmd = Command::new("curl.exe");
+    cmd.arg("-sS")
+        .arg("--fail-with-body")
+        .arg("--location")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
+        .arg("--max-filesize")
+        .arg(max_bytes.to_string())
+        .arg("--connect-timeout")
+        .arg("15")
+        .arg("--max-time")
+        .arg("60")
+        .arg("-K")
+        .arg("-");
+    let mut header_dump: Option<PathBuf> = None;
+    if include_headers {
+        let nonce = crate::docker::random_token();
+        let hdr_path = std::env::temp_dir().join(format!("nvsc-feat-hdr-{nonce}.txt"));
+        cmd.arg("-D").arg(&hdr_path);
+        header_dump = Some(hdr_path);
+    }
+    cmd.arg("-w").arg("\n%{http_code}");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("launch curl.exe for feature download: {e}"))?;
+    let mut config_input = format!("url = \"{url}\"\n");
+    for h in headers {
+        config_input.push_str(&format!("header = \"{h}\"\n"));
+    }
+    if let Some(tok) = bearer_token {
+        config_input.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(config_input.as_bytes()).await;
+    }
+    let output = tokio::time::timeout(FEATURE_FETCH_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| format!("timed out fetching {url}"))?
+        .map_err(|e| format!("wait for curl.exe: {e}"))?;
+    let hdr_bytes = if let Some(ref p) = header_dump {
+        let bytes = fs::read(p).unwrap_or_default();
+        let _ = fs::remove_file(p);
+        bytes
+    } else {
+        Vec::new()
+    };
+    let stdout = output.stdout;
+    let split_pos = stdout.iter().rposition(|&b| b == b'\n');
+    let (body, code) = match split_pos {
+        Some(pos) => {
+            let code_str = String::from_utf8_lossy(&stdout[pos + 1..]);
+            let status = code_str.trim().parse::<u16>().unwrap_or(0);
+            (stdout[..pos].to_vec(), status)
+        }
+        None => {
+            let status = String::from_utf8_lossy(&stdout)
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(0);
+            (Vec::new(), status)
+        }
+    };
+    if code == 0 {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("curl.exe failed for {url}: {}", stderr.trim()));
+    }
+    Ok((code, hdr_bytes, body))
+}
+
+async fn fetch_oci_bearer_token(challenge: &BearerChallenge) -> Result<String, String> {
+    let mut url = challenge.realm.clone();
+    let mut sep = if url.contains('?') { '&' } else { '?' };
+    if let Some(ref svc) = challenge.service {
+        url.push(sep);
+        url.push_str("service=");
+        url.push_str(svc);
+        sep = '&';
+    }
+    if let Some(ref scope) = challenge.scope {
+        url.push(sep);
+        url.push_str("scope=");
+        url.push_str(scope);
+    }
+    let (code, _, body) = run_curl_request(&url, &[], None, false, 1024 * 1024).await?;
+    if !(200..300).contains(&code) {
+        return Err(format!(
+            "OCI registry auth token request failed with HTTP {code}"
+        ));
+    }
+    let json: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("parse OCI auth token JSON: {e}"))?;
+    json.get("token")
+        .or_else(|| json.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'"'))
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "OCI registry auth response missing token".to_owned())
+}
+
+async fn fetch_and_extract_oci_feature(
+    registry: &str,
+    repo: &str,
+    tag: &str,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    let manifest_url = format!("https://{registry}/v2/{repo}/manifests/{tag}");
+    let accept = vec![
+        "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+            .to_owned(),
+    ];
+    let (mut code, hdr_bytes, mut body) =
+        run_curl_request(&manifest_url, &accept, None, true, 1024 * 1024).await?;
+    let mut bearer_token: Option<String> = None;
+    if code == 401 {
+        let hdr_text = String::from_utf8_lossy(&hdr_bytes);
+        let challenge = hdr_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("www-authenticate")
+                    .then(|| parse_www_authenticate_bearer(v))
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                format!("OCI registry {registry} requires authentication (unsupported challenge)")
+            })?;
+        let token = fetch_oci_bearer_token(&challenge).await?;
+        let retry =
+            run_curl_request(&manifest_url, &accept, Some(&token), false, 1024 * 1024).await?;
+        code = retry.0;
+        body = retry.2;
+        bearer_token = Some(token);
+    }
+    if !(200..300).contains(&code) {
+        return Err(format!(
+            "fetch OCI feature manifest {registry}/{repo}:{tag} failed with HTTP {code}"
+        ));
+    }
+    let manifest: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("parse OCI feature manifest: {e}"))?;
+    let layers = manifest
+        .get("layers")
+        .and_then(Value::as_array)
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| format!("OCI feature manifest {registry}/{repo}:{tag} has no layers"))?;
+    let layer = layers
+        .iter()
+        .find(|l| {
+            l.get("mediaType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.contains("devcontainer") || m.contains("tar"))
+        })
+        .unwrap_or(&layers[0]);
+    let digest = layer
+        .get("digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "OCI feature layer missing digest".to_owned())?;
+    let expected_hex = digest
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("unsupported OCI feature digest '{digest}'"))?;
+    if let Some(size) = layer.get("size").and_then(Value::as_u64) {
+        if size > MAX_FEATURE_TARBALL_BYTES {
+            return Err(format!(
+                "OCI feature {registry}/{repo}:{tag} exceeds 32 MiB size limit"
+            ));
+        }
+    }
+    let blob_url = format!("https://{registry}/v2/{repo}/blobs/{digest}");
+    let (blob_code, _, blob_bytes) = run_curl_request(
+        &blob_url,
+        &[],
+        bearer_token.as_deref(),
+        false,
+        MAX_FEATURE_TARBALL_BYTES,
+    )
+    .await?;
+    if !(200..300).contains(&blob_code) {
+        return Err(format!(
+            "download OCI feature blob {registry}/{repo}:{tag} failed with HTTP {blob_code}"
+        ));
+    }
+    let actual_digest = Sha256::digest(&blob_bytes);
+    let mut actual_hex = String::with_capacity(64);
+    for byte in actual_digest {
+        use std::fmt::Write as _;
+        let _ = write!(actual_hex, "{byte:02x}");
+    }
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err(format!(
+            "OCI feature {registry}/{repo}:{tag} SHA-256 mismatch"
+        ));
+    }
+    let dest = dest_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || extract_feature_tar_bytes(&blob_bytes, &dest))
+        .await
+        .map_err(|e| format!("extract OCI feature archive: {e}"))??;
+    Ok(())
+}
+
+async fn build_image_with_features(
+    base_image: &str,
+    config: &DevContainerConfig,
+    workspace: &Path,
+    config_dir: &Path,
+    id: &str,
+    rebuild: bool,
+    on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<String, String> {
+    let derived_tag = format!("nvsc-dev-feat-{}", &id[..12]);
+    if !rebuild {
+        let inspect = vec![
+            "image".to_owned(),
+            "inspect".to_owned(),
+            derived_tag.clone(),
+        ];
+        if run_docker_bounded(
+            &inspect,
+            None,
+            "check cached feature image",
+            DOCKER_LIST_TIMEOUT,
+        )
+        .await
+        .is_ok()
+        {
+            return Ok(derived_tag);
+        }
+    }
+    let base_user = {
+        let inspect_user = vec![
+            "image".to_owned(),
+            "inspect".to_owned(),
+            "--format".to_owned(),
+            "{{.Config.User}}".to_owned(),
+            base_image.to_owned(),
+        ];
+        run_docker_bounded(
+            &inspect_user,
+            None,
+            "inspect base image user",
+            DOCKER_LIST_TIMEOUT,
+        )
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    };
+    let nonce = crate::docker::random_token();
+    let stage_dir = std::env::temp_dir().join(format!("nvsc-dev-feat-{nonce}"));
+    fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("create feature build staging dir: {e}"))?;
+
+    let build_res: Result<String, String> = async {
+        let mut feature_list: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+        for (idx, (feat_ref, options)) in config.features.iter().enumerate() {
+            let feat_dir = stage_dir.join(format!("feat_{idx}"));
+            match parse_feature_reference(feat_ref)? {
+                FeatureSource::Local(rel) => {
+                    let ws = workspace.to_path_buf();
+                    let cfg_dir = config_dir.to_path_buf();
+                    let dst = feat_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let resolved = resolve_contained_path(&ws, &cfg_dir, &rel, "feature")?;
+                        if !resolved.is_dir() {
+                            return Err(format!("local feature '{rel}' is not a directory"));
+                        }
+                        let mut count = 0usize;
+                        let mut total = 0u64;
+                        copy_local_feature_dir(&resolved, &dst, &mut count, &mut total)
+                    })
+                    .await
+                    .map_err(|e| format!("stage local feature {feat_ref}: {e}"))??;
+                }
+                FeatureSource::Oci {
+                    registry,
+                    repo,
+                    tag,
+                } => {
+                    if let Some(cb) = on_log {
+                        cb(&format!("[feature] Downloading {registry}/{repo}:{tag}..."));
+                    }
+                    fetch_and_extract_oci_feature(&registry, &repo, &tag, &feat_dir).await?;
+                }
+            }
+            if !feat_dir.join("install.sh").is_file() {
+                return Err(format!("Dev Container feature '{feat_ref}' missing install.sh"));
+            }
+            feature_list.push((feat_ref.clone(), options.clone()));
+        }
+        let restore_user = config.container_user.as_deref().or(base_user.as_deref());
+        let dockerfile_content = generate_features_dockerfile(
+            base_image,
+            config.remote_user.as_deref(),
+            config.container_user.as_deref(),
+            restore_user,
+            &feature_list,
+        )?;
+        let df_path = stage_dir.join("Dockerfile");
+        fs::write(&df_path, dockerfile_content)
+            .map_err(|e| format!("write derived features Dockerfile: {e}"))?;
+        let mut build_args = vec![
+            "build".to_owned(),
+            "-f".to_owned(),
+            normalize_host_bind_path(&df_path),
+            "-t".to_owned(),
+            derived_tag.clone(),
+        ];
+        if rebuild {
+            build_args.push("--no-cache".to_owned());
+        }
+        build_args.push(normalize_host_bind_path(&stage_dir));
+        run_docker_streaming(
+            &build_args,
+            None,
+            &format!("build dev container features image {derived_tag}"),
+            DOCKER_BUILD_TIMEOUT,
+            on_log,
+        )
+        .await?;
+        Ok(derived_tag)
+    }
+    .await;
+
+    let stage_cleanup = stage_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(stage_cleanup)).await;
+    build_res
+}
+
 /// Parses a `devcontainer.json` (JSONC) string for a workspace with basename `workspace_basename`.
 pub fn parse_config(raw: &str, workspace_basename: &str) -> Result<DevContainerConfig, String> {
     parse_config_with_env(raw, workspace_basename, |key| std::env::var(key).ok())
@@ -959,6 +1694,67 @@ where
         }
     };
 
+    let mut features = BTreeMap::new();
+    if let Some(feats_val) = obj.get("features") {
+        let Some(feats_obj) = feats_val.as_object() else {
+            return Err("invalid features in devcontainer.json; expected an object".to_owned());
+        };
+        for (raw_ref, raw_opts) in feats_obj {
+            let feat_ref = raw_ref.trim();
+            parse_feature_reference(feat_ref)?;
+            let mut opts_map = BTreeMap::new();
+            match raw_opts {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        let norm_k = normalize_feature_option_key(k)?;
+                        match v {
+                            Value::String(s) => {
+                                opts_map.insert(
+                                    norm_k,
+                                    expand_vars_with_env(
+                                        s,
+                                        workspace_basename,
+                                        &workspace_folder,
+                                        &lookup_local_env,
+                                    ),
+                                );
+                            }
+                            Value::Bool(b) => {
+                                opts_map.insert(norm_k, b.to_string());
+                            }
+                            Value::Number(n) => {
+                                opts_map.insert(norm_k, n.to_string());
+                            }
+                            Value::Null => {}
+                            _ => {
+                                return Err(format!(
+                                    "unsupported option value for '{k}' in feature '{feat_ref}'"
+                                ));
+                            }
+                        }
+                    }
+                }
+                Value::String(ver) => {
+                    opts_map.insert(
+                        "VERSION".to_owned(),
+                        expand_vars_with_env(
+                            ver,
+                            workspace_basename,
+                            &workspace_folder,
+                            &lookup_local_env,
+                        ),
+                    );
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid options for feature '{feat_ref}'; expected an object or version string"
+                    ));
+                }
+            }
+            features.insert(feat_ref.to_owned(), opts_map);
+        }
+    }
+
     Ok(DevContainerConfig {
         name,
         image,
@@ -995,6 +1791,7 @@ where
         settings,
         shutdown_action,
         wait_for,
+        features,
     })
 }
 
@@ -1894,6 +2691,7 @@ struct LoadedDevContainer {
     container_name: String,
     compose_project: String,
     canonical_ws: PathBuf,
+    config_dir: PathBuf,
     dockerfile_and_context: Option<(PathBuf, PathBuf)>,
     compose_files: Vec<PathBuf>,
 }
@@ -1980,6 +2778,24 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         extra_hash_input.push('=');
         extra_hash_input.push_str(v);
     }
+    for (feat_ref, opts) in &config.features {
+        extra_hash_input.push_str("\0feat=");
+        extra_hash_input.push_str(feat_ref);
+        for (k, v) in opts {
+            extra_hash_input.push_str("\0fo=");
+            extra_hash_input.push_str(k);
+            extra_hash_input.push('=');
+            extra_hash_input.push_str(v);
+        }
+        if feat_ref.starts_with("./") {
+            let feat_dir = resolve_contained_path(&workspace, base_dir, feat_ref, "feature")?;
+            let install_sh = feat_dir.join("install.sh");
+            if let Ok(script) = fs::read_to_string(&install_sh) {
+                extra_hash_input.push_str("\0fsh=");
+                extra_hash_input.push_str(&script);
+            }
+        }
+    }
     let extra_opt = (!extra_hash_input.is_empty()).then_some(extra_hash_input.as_str());
     let id = config_id(&workspace, &raw, extra_opt);
     let container_name = container_name_for(basename, &id);
@@ -1991,6 +2807,7 @@ fn load_workspace_config(workspace: PathBuf) -> Result<LoadedDevContainer, Strin
         container_name,
         compose_project,
         canonical_ws,
+        config_dir: base_dir.to_path_buf(),
         dockerfile_and_context,
         compose_files,
     })
@@ -2249,7 +3066,7 @@ where
         }
     }
 
-    let image_tag = if let Some(ref img) = config.image {
+    let base_image_tag = if let Some(ref img) = config.image {
         img.clone()
     } else {
         let (dockerfile_path, context_path) = loaded
@@ -2267,6 +3084,21 @@ where
         )
         .await?;
         tag
+    };
+    let image_tag = if config.features.is_empty() {
+        base_image_tag
+    } else {
+        report("Installing Dev Container features...");
+        build_image_with_features(
+            &base_image_tag,
+            &config,
+            workspace,
+            &loaded.config_dir,
+            &id,
+            rebuild,
+            Some(log_cb),
+        )
+        .await?
     };
 
     let env_file = if config.container_env.is_empty() {
@@ -3777,5 +4609,134 @@ mod tests {
         let id2 = config_id(ws, raw, Some("\0ce=TOKEN=v2"));
         assert_ne!(id1, id2);
         assert_eq!(id1.len(), 16);
+    }
+
+    #[test]
+    fn parse_config_parses_oci_and_local_features_with_normalized_options() {
+        let raw = r#"{
+            "image": "ubuntu:24.04",
+            "features": {
+                "ghcr.io/devcontainers/features/node:1": {
+                    "version": "20",
+                    "node-gyp-dependencies": true,
+                    "nvmVersion": "${localEnv:NVM_VER:0.39.7}"
+                },
+                "ghcr.io/devcontainers/features/git:1": "2.45",
+                "./my-local-feature": {}
+            }
+        }"#;
+        let cfg = parse_config_with_env(raw, "demo", |_| None).expect("valid config");
+        assert_eq!(cfg.features.len(), 3);
+        let node = &cfg.features["ghcr.io/devcontainers/features/node:1"];
+        assert_eq!(node.get("VERSION").map(String::as_str), Some("20"));
+        assert_eq!(
+            node.get("NODE_GYP_DEPENDENCIES").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(node.get("NVMVERSION").map(String::as_str), Some("0.39.7"));
+        let git = &cfg.features["ghcr.io/devcontainers/features/git:1"];
+        assert_eq!(git.get("VERSION").map(String::as_str), Some("2.45"));
+        assert!(cfg.features["./my-local-feature"].is_empty());
+    }
+
+    #[test]
+    fn parse_config_rejects_invalid_feature_references() {
+        for bad in [
+            "../outside",
+            "./bad\\path",
+            "not-an-oci-ref",
+            "ghcr.io/onlyone",
+            "ghcr.io/org/feat?foo=bar",
+            "-flag/org/feat",
+        ] {
+            let raw = format!(r#"{{"image":"ubuntu:24.04","features":{{"{bad}":{{}}}}}}"#);
+            assert!(
+                parse_config(&raw, "demo").is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_www_authenticate_bearer_extracts_fields_and_rejects_http() {
+        let ok = parse_www_authenticate_bearer(
+            r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:devcontainers/features/node:pull""#,
+        )
+        .expect("valid bearer");
+        assert_eq!(ok.realm, "https://ghcr.io/token");
+        assert_eq!(ok.service.as_deref(), Some("ghcr.io"));
+        assert_eq!(
+            ok.scope.as_deref(),
+            Some("repository:devcontainers/features/node:pull")
+        );
+        assert!(parse_www_authenticate_bearer(
+            r#"Bearer realm="http://insecure.example/token",service="x""#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn generate_features_dockerfile_escapes_env_and_restores_user() {
+        let mut opts = BTreeMap::new();
+        opts.insert("VERSION".to_owned(), "20's".to_owned());
+        let df = generate_features_dockerfile(
+            "ubuntu:24.04",
+            Some("vscode"),
+            None,
+            Some("vscode"),
+            &[("ghcr.io/devcontainers/features/node:1".to_owned(), opts)],
+        )
+        .expect("dockerfile");
+        assert!(df.starts_with("FROM ubuntu:24.04\nUSER root\n"));
+        assert!(df.contains("COPY feat_0 /tmp/nvsc-features/feat_0\n"));
+        assert!(df.contains("VERSION='20'\\''s'"));
+        assert!(df.contains("_REMOTE_USER='vscode'"));
+        assert!(df.ends_with("USER vscode\n"));
+    }
+
+    fn make_tar_entry(name: &str, typeflag: u8, body: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        let size_oct = format!("{:011o}\0", body.len());
+        header[124..136].copy_from_slice(size_oct.as_bytes());
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(b"ustar\0");
+        let mut out = header.to_vec();
+        out.extend_from_slice(body);
+        let rem = body.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn extract_feature_tar_safely_extracts_and_rejects_traversal() {
+        use std::io::Write as _;
+        let tmp_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("nvsc-feat-test-{}", crate::docker::random_token()));
+        let mut tar = make_tar_entry("./install.sh", b'0', b"#!/bin/sh\necho ok\n");
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar).expect("gz write");
+        let gz_bytes = gz.finish().expect("gz finish");
+
+        extract_feature_tar_bytes(&gz_bytes, &tmp_root).expect("extract valid gz tar");
+        assert_eq!(
+            fs::read_to_string(tmp_root.join("install.sh")).expect("read install.sh"),
+            "#!/bin/sh\necho ok\n"
+        );
+
+        let mut bad_tar = make_tar_entry("../escape.sh", b'0', b"bad");
+        bad_tar.extend_from_slice(&[0u8; 1024]);
+        assert!(extract_feature_tar_bytes(&bad_tar, &tmp_root).is_err());
+
+        let mut sym_tar = make_tar_entry("link", b'2', b"");
+        sym_tar.extend_from_slice(&[0u8; 1024]);
+        assert!(extract_feature_tar_bytes(&sym_tar, &tmp_root).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }
