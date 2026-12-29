@@ -427,16 +427,25 @@ mod tests {
     }
     #[test]
     fn whitespace_only_state_file_loads_as_none_and_empty_recent() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let base = scratch();
-        std::fs::write(path(&base), "   \n\t  ").unwrap();
-        assert_eq!(load(&base), None);
-        assert!(load_recent(&base).is_empty());
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let state_file = path(&vendor);
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        std::fs::write(&state_file, "   \n\t  ").unwrap();
+        assert_eq!(load(&vendor), None);
+        assert!(load_recent(&vendor).is_empty());
+        std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
     fn record_recent_dedupes_across_local_wsl_and_ssh_entries() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
         let local = RecentEntry::Local {
             path: base.join("proj"),
         };
@@ -448,11 +457,12 @@ mod tests {
             host: "dev@host".to_owned(),
             path: "/srv/app".to_owned(),
         };
-        record_recent(&base, local.clone());
-        record_recent(&base, wsl.clone());
-        record_recent(&base, ssh.clone());
-        let list = record_recent(&base, wsl.clone());
+        record_recent(&vendor, local.clone());
+        record_recent(&vendor, wsl.clone());
+        record_recent(&vendor, ssh.clone());
+        let list = record_recent(&vendor, wsl.clone());
         assert_eq!(list, vec![wsl, ssh, local]);
+        std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }
 }
