@@ -317,6 +317,67 @@
           void vscode.window.showWarningMessage('No active SSH tunnel found for ' + answer.host + '.');
         }
       }));
+      const sshRemoveRequests = new Map();
+      const sshPubkeyRequests = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.removeSshHost', async () => {
+        const listId = crypto.randomUUID();
+        const listRes = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            sshLists.delete(listId);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          sshLists.set(listId, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('ssh-list', { id: listId }));
+        });
+        if (listRes.error) { void vscode.window.showErrorMessage('SSH: ' + listRes.error); return; }
+        const hosts = Array.isArray(listRes.hosts) ? listRes.hosts : [];
+        if (hosts.length === 0) {
+          void vscode.window.showInformationMessage('No SSH hosts found in ~/.ssh/config.');
+          return;
+        }
+        const host = await vscode.window.showQuickPick(hosts, { placeHolder: 'Select an SSH host to remove from ~/.ssh/config' });
+        if (!host) return;
+        const confirmed = await vscode.window.showWarningMessage(
+          'Remove SSH host "' + host + '" from ~/.ssh/config?',
+          { modal: true },
+          'Remove'
+        );
+        if (confirmed !== 'Remove') return;
+        const id = crypto.randomUUID();
+        const res = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            sshRemoveRequests.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          sshRemoveRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('ssh-remove-host', { id, host }));
+        });
+        if (res.error) { void vscode.window.showErrorMessage('SSH: ' + res.error); return; }
+        void vscode.window.showInformationMessage('Removed SSH host "' + (res.host || host) + '" from ~/.ssh/config.');
+      }));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.copySshPublicKey', async () => {
+        const id = crypto.randomUUID();
+        const res = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            sshPubkeyRequests.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          sshPubkeyRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('ssh-read-pubkey', { id }));
+        });
+        if (res.error || !res.key) {
+          const action = await vscode.window.showWarningMessage(
+            'SSH: ' + (res.error || 'No SSH public key found in ~/.ssh.'),
+            'Open Local Terminal'
+          );
+          if (action === 'Open Local Terminal') {
+            void vscode.commands.executeCommand('native-vscode.newLocalTerminal');
+          }
+          return;
+        }
+        await vscode.env.clipboard.writeText(res.key);
+        void vscode.window.showInformationMessage('Copied SSH public key (' + (res.name || '~/.ssh') + ') to clipboard.');
+      }));
       // Local Windows ConPTY integrated terminal backed by /terminal/ws.
       const localTerminalInfoRequests = new Map();
       const localTerminals = new Map();
@@ -1176,6 +1237,16 @@
           sshAddRequests.delete(data.id);
           return;
         }
+        if (matches(data, 'ssh-remove-host-result')) {
+          sshRemoveRequests.get(data.id)?.({ host: data.host, error: data.error });
+          sshRemoveRequests.delete(data.id);
+          return;
+        }
+        if (matches(data, 'ssh-read-pubkey-result')) {
+          sshPubkeyRequests.get(data.id)?.({ name: data.name, key: data.key, error: data.error });
+          sshPubkeyRequests.delete(data.id);
+          return;
+        }
         if (matches(data, 'ssh-reconnect-result')) {
           sshReconnectRequests.get(data.id)?.({ host: data.host, reconnected: Boolean(data.reconnected), error: data.error });
           sshReconnectRequests.delete(data.id);
@@ -1306,7 +1377,7 @@
               matches(data, 'update-check') || matches(data, 'update-apply') ||
               matches(data, 'wait-done') || matches(data, 'roots') ||
               matches(data, 'wsl-list') || matches(data, 'open-wsl') ||
-              matches(data, 'ssh-list') || matches(data, 'ssh-add-host') || matches(data, 'ssh-reconnect') || matches(data, 'open-ssh') ||
+              matches(data, 'ssh-list') || matches(data, 'ssh-add-host') || matches(data, 'ssh-remove-host') || matches(data, 'ssh-read-pubkey') || matches(data, 'ssh-reconnect') || matches(data, 'open-ssh') ||
               matches(data, 'container-list') || matches(data, 'container-list-all') || matches(data, 'container-stop') || matches(data, 'container-remove') || matches(data, 'container-start') || matches(data, 'container-logs') || matches(data, 'open-container') ||
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
@@ -1324,7 +1395,7 @@
           !(matches(event.data, 'response') || matches(event.data, 'drop') ||
             matches(event.data, 'update') || matches(event.data, 'update-progress') || matches(event.data, 'devcontainer-progress') || matches(event.data, 'devcontainer-log') ||
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
-            matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-reconnect-result') ||
+            matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-remove-host-result') || matches(event.data, 'ssh-read-pubkey-result') || matches(event.data, 'ssh-reconnect-result') ||
             matches(event.data, 'container-list-result') || matches(event.data, 'container-manage-result') ||
             matches(event.data, 'ssh-forward-result') ||
             matches(event.data, 'local-terminal-info-result') || matches(event.data, 'local-terminal-set-default-result') || matches(event.data, 'local-terminal-profiles-path-result') ||
@@ -1944,6 +2015,22 @@
       }).then(
         value => answer({ host: value?.host }),
         error => answer({ error: String(error) }));
+    };
+    if (matches(data, 'ssh-remove-host')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      request('ssh-remove-host', '', {
+        host: typeof data.host === 'string' ? data.host : ''
+      }).then(
+        value => postToFrames(message('ssh-remove-host-result', { id: data.id, host: value?.host })),
+        error => postToFrames(message('ssh-remove-host-result', { id: data.id, error: String(error) }))
+      );
+    };
+    if (matches(data, 'ssh-read-pubkey')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      request('ssh-read-pubkey', '').then(
+        value => postToFrames(message('ssh-read-pubkey-result', { id: data.id, name: value?.name, key: value?.key })),
+        error => postToFrames(message('ssh-read-pubkey-result', { id: data.id, error: String(error) }))
+      );
     };
     const localTermSockets = globalThis.__nativeLocalTerminals || (globalThis.__nativeLocalTerminals = new Map());
     if (matches(data, 'local-terminal-info')) return () => {

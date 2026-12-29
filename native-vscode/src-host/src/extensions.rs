@@ -49,6 +49,14 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "native-vscode.addSshHost",
             "Remote-SSH: Add New SSH Host...",
         ),
+        (
+            "native-vscode.removeSshHost",
+            "Remote-SSH: Remove SSH Host...",
+        ),
+        (
+            "native-vscode.copySshPublicKey",
+            "Remote-SSH: Copy SSH Public Key",
+        ),
         ("native-vscode.reconnectSsh", "Remote-SSH: Reconnect"),
         (
             "native-vscode.attachContainer",
@@ -839,6 +847,14 @@ mod tests {
             (
                 "native-vscode.addSshHost",
                 "Remote-SSH: Add New SSH Host...",
+            ),
+            (
+                "native-vscode.removeSshHost",
+                "Remote-SSH: Remove SSH Host...",
+            ),
+            (
+                "native-vscode.copySshPublicKey",
+                "Remote-SSH: Copy SSH Public Key",
             ),
             ("native-vscode.reconnectSsh", "Remote-SSH: Reconnect"),
             (

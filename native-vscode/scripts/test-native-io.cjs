@@ -137,6 +137,8 @@ async function main() {
       calls.push(request);
       if (request.op === 'wsl-list') return new Response(JSON.stringify({ distros: ['Ubuntu-26.04', 'Debian'] }));
       if (request.op === 'ssh-list') return new Response(JSON.stringify({ hosts: ['user@example.com'] }));
+      if (request.op === 'ssh-remove-host') return new Response(JSON.stringify({ host: request.host }));
+      if (request.op === 'ssh-read-pubkey') return new Response(JSON.stringify({ name: 'id_ed25519.pub', key: 'ssh-ed25519 AAAAC3NzaC1 sample@host' }));
       if (request.op === 'container-list' || request.op === 'container-list-all') {
         return new Response(JSON.stringify({
           containers: [
@@ -685,6 +687,14 @@ async function main() {
   assert.equal(calls.at(-1).shell, 'custom-bash');
   const termPathRes = await sendToHost('local-terminal-profiles-path', {});
   assert(termPathRes.path.endsWith('local-terminal-profiles.json'));
+  assert(registered.findLast(([name]) => name === 'native-vscode.removeSshHost'), 'removeSshHost must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.copySshPublicKey'), 'copySshPublicKey must be registered');
+  const sshRmRes = await sendToHost('ssh-remove-host', { host: 'my-devbox' });
+  assert.equal(sshRmRes.host, 'my-devbox');
+  assert.equal(calls.at(-1).host, 'my-devbox');
+  const sshPubRes = await sendToHost('ssh-read-pubkey', {});
+  assert.equal(sshPubRes.name, 'id_ed25519.pub');
+  assert(sshPubRes.key.startsWith('ssh-ed25519 '));
   const warnBeforeReconnect = warnings.length;
   await reconnectSsh[1]();
   for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));

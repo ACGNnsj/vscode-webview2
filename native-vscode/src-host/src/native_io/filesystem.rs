@@ -312,6 +312,28 @@ impl NativeIo {
                 Err(message) => error(StatusCode::BAD_REQUEST, &message),
             };
         }
+        if op == Some("ssh-remove-host") && !binary {
+            let host = data["host"].as_str().unwrap_or("").trim();
+            return match crate::ssh::remove_config_host(host) {
+                Ok(removed) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "host": removed })).unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::BAD_REQUEST, &message),
+            };
+        }
+        if op == Some("ssh-read-pubkey") && !binary {
+            return match crate::ssh::read_default_ssh_public_key() {
+                Ok((name, key)) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "name": name, "key": key }))
+                        .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(message) => error(StatusCode::NOT_FOUND, &message),
+            };
+        }
         if (op == Some("container-list") || op == Some("container-list-all")) && !binary {
             let result = if op == Some("container-list-all") {
                 crate::docker::list_all_containers()
