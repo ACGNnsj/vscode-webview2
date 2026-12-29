@@ -64,6 +64,12 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 - WSL 窗口里不挂 Windows 原生文件选择器，对话框回退到 Workbench 自带的远端选择器。
 - 已知限制：这一阶段只打开一个文件夹（`--goto`、`--diff`、文件参数、`--wait` 与 `--remote` 互斥）；窗口内切换文件夹暂不生效。
 
+## 本地 ConPTY 终端、SSH 与 Dev Containers
+
+- **本地 Windows ConPTY 终端**：宿主通过回环 WebSocket (`/terminal/ws`) 承载原生 ConPTY 会话，自动注入 `TERM=xterm-256color`、`COLORTERM=truecolor`、`PYTHONUTF8=1` 并同步 OSC 0 / OSC 2 动态标题。命令面板提供 `Terminal: New Local Terminal`、`Terminal: New Local Terminal With Profile...`、`Terminal: Select Default Local Shell Profile...`、`Terminal: Configure Local Shell Profiles`（编辑数据根下的 `local-terminal-profiles.json`，支持自定义 `id`/`label`/`executable`/`args`/`env`），资源管理器右键菜单提供 `Open in Local Terminal`。
+- **Remote-SSH**：支持 `~/.ssh/config`（含 `Include` 与通配符）、`Remote-SSH: Connect to Host...`、`Remote-SSH: Add New SSH Host...`、`Remote-SSH: Remove SSH Host...`、`Remote-SSH: Copy SSH Public Key`、`Remote-SSH: Open SSH Configuration File` 与 `Remote-SSH: Reconnect`，并支持 `SSH_ASKPASS` 交互式主机密钥与密码/2FA 认证。
+- **Dev Containers**：支持 `image`、`build.dockerfile`、`dockerComposeFile` + `service`/`runServices`、`features`（OCI 公开/私有 Registry 与本地特性，自动读取 `$DOCKER_CONFIG/config.json` / `~/.docker/config.json` 的 `auths`/`credHelpers`/`credsStore`）、`devcontainer-feature.json` 元数据合并、`installsAfter` 拓扑排序与 Compose 联动；命令面板内置 `Reopen in Container`、`Rebuild Container`、`Add Dev Container Configuration Files...`、`Open Container Configuration File`、`Start & Attach Stopped Container...`、`Stop Container...`、`Remove Container...`、`View Container Logs...` 与 `Show Container Log`。
+
 ## 数据目录
 
 宿主把可写状态集中在一个数据根里，runtime（vendor 与脚本）保持只读：

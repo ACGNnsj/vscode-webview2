@@ -74,6 +74,13 @@
 - [ ] 命令面板 `Open Folder in WSL`：选中发行版并输入 Linux 绝对路径后以新窗口打开；WSL 窗口里的 Open Folder 走 Workbench 自带选择器而不是 Windows 弹窗
 - [ ] 不设 `VSCODE_WSL_SERVER_TAR`（先关掉该发行版的 WSL 会话并删掉 `~/.native-vscode-server/bin/<commit>`，保证干净状态）：首次连接从 Release 下载 `wslServer` 载荷并校验，随后正常装进 WSL；载荷缺失或哈希不符时窗口给出明确错误；每个失败用例前都重置该状态
 
+## 6.5 本地 ConPTY 终端、SSH 与 Dev Containers
+
+- [ ] 本地窗口：`Terminal: New Local Terminal` 启动默认 Shell（中文 UTF-8 与 truecolor 正常），`Terminal: Select Default Local Shell Profile...` 重启后保留选择
+- [ ] `Terminal: Configure Local Shell Profiles` 创建/打开 `local-terminal-profiles.json`，新增自定义 Profile（含 `args`/`env`）后可在 Profile 列表启动；资源管理器右键 `Open in Local Terminal` 在目标目录打开终端；OSC 标题切换正常同步
+- [ ] SSH：`Remote-SSH: Add New SSH Host...` 写入 `~/.ssh/config`、`Remove SSH Host...` 安全移除、`Copy SSH Public Key` 复制 `~/.ssh/id_*.pub`、`Reconnect` 触发隧道重连
+- [ ] Dev Containers：含 `features`（OCI/本地）与 `dockerComposeFile` 的工作区可正常 `Reopen in Container` / `Rebuild Container`；`Start & Attach Stopped Container...`、`Stop Container...`、`Remove Container...`、`View Container Logs...` 均可正常执行
+
 ## 7. 发布产物
 
 - [ ] `node native-vscode/scripts/package-release.cjs` 成功

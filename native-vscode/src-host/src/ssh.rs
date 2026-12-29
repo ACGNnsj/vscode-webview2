@@ -444,6 +444,151 @@ pub fn add_config_host_from_command(command: &str, alias: Option<&str>) -> Resul
     append_ssh_config_entry(&config_path, &entry, chosen_alias)
 }
 
+fn remove_ssh_config_host_text(content: &str, alias: &str) -> Result<String, String> {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut skipping_block = false;
+    let mut found = false;
+
+    for raw_line in content.lines() {
+        let stripped = strip_ssh_comment(raw_line).trim();
+        let directive = stripped.split_once(|c: char| c.is_whitespace() || c == '=');
+        if let Some((keyword, rest)) = directive {
+            if keyword.eq_ignore_ascii_case("host") {
+                let tokens: Vec<&str> = rest
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+                    .split_whitespace()
+                    .collect();
+                if tokens.contains(&alias) {
+                    found = true;
+                    let remaining: Vec<&str> =
+                        tokens.into_iter().filter(|tok| *tok != alias).collect();
+                    if remaining.is_empty() {
+                        skipping_block = true;
+                        continue;
+                    }
+                    skipping_block = false;
+                    out_lines.push(format!("Host {}", remaining.join(" ")));
+                    continue;
+                }
+                skipping_block = false;
+            } else if keyword.eq_ignore_ascii_case("match") {
+                skipping_block = false;
+            }
+        }
+        if !skipping_block {
+            out_lines.push(raw_line.to_owned());
+        }
+    }
+
+    if !found {
+        return Err(format!(
+            "SSH host '{alias}' not found in ~/.ssh/config (it may be defined in an Included file)"
+        ));
+    }
+
+    let mut collapsed: Vec<String> = Vec::with_capacity(out_lines.len());
+    let mut prev_blank = false;
+    for line in out_lines {
+        let blank = line.trim().is_empty();
+        if blank && (prev_blank || collapsed.is_empty()) {
+            continue;
+        }
+        prev_blank = blank;
+        collapsed.push(line);
+    }
+    while collapsed.last().is_some_and(|l| l.trim().is_empty()) {
+        collapsed.pop();
+    }
+    if collapsed.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{}\n", collapsed.join("\n")))
+    }
+}
+
+fn remove_ssh_config_entry(config_path: &Path, alias: &str) -> Result<String, String> {
+    validate_ssh_host(alias)?;
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| "invalid ~/.ssh/config path".to_owned())?;
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|e| format!("inspect ~/.ssh directory: {e}"))?;
+    if is_reparse_point(&parent_meta) || !parent_meta.is_dir() {
+        return Err("~/.ssh is not a regular directory".to_owned());
+    }
+    let meta =
+        std::fs::symlink_metadata(config_path).map_err(|e| format!("inspect ~/.ssh/config: {e}"))?;
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return Err("~/.ssh/config is not a regular file".to_owned());
+    }
+    if meta.len() > 512 * 1024 {
+        return Err("~/.ssh/config exceeds 512 KiB size limit".to_owned());
+    }
+    let existing =
+        std::fs::read_to_string(config_path).map_err(|e| format!("read ~/.ssh/config: {e}"))?;
+    let updated = remove_ssh_config_host_text(&existing, alias)?;
+    std::fs::write(config_path, updated.as_bytes())
+        .map_err(|e| format!("write ~/.ssh/config: {e}"))?;
+    Ok(alias.to_owned())
+}
+
+pub fn remove_config_host(alias: &str) -> Result<String, String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "USERPROFILE/HOME is not set".to_owned())?;
+    let config_path = PathBuf::from(home).join(".ssh").join("config");
+    remove_ssh_config_entry(&config_path, alias)
+}
+
+fn read_ssh_public_key_from_dir(ssh_dir: &Path) -> Result<(String, String), String> {
+    const CANDIDATES: &[&str] = &["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"];
+    const VALID_PREFIXES: &[&str] = &["ssh-", "ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"];
+
+    let dir_meta = match std::fs::symlink_metadata(ssh_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("No SSH public key found in ~/.ssh (directory does not exist)".to_owned());
+        }
+        Err(e) => return Err(format!("inspect ~/.ssh directory: {e}")),
+    };
+    if is_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+        return Err("~/.ssh is not a regular directory".to_owned());
+    }
+
+    for name in CANDIDATES {
+        let path = ssh_dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&meta) || !meta.is_file() || meta.len() > 16 * 1024 {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && VALID_PREFIXES
+                    .iter()
+                    .any(|prefix| trimmed.starts_with(prefix))
+            {
+                return Ok(((*name).to_owned(), trimmed.to_owned()));
+            }
+        }
+    }
+    Err(
+        "No SSH public key found in ~/.ssh (checked id_ed25519.pub, id_ecdsa.pub, id_rsa.pub)"
+            .to_owned(),
+    )
+}
+
+pub fn read_default_ssh_public_key() -> Result<(String, String), String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "USERPROFILE/HOME is not set".to_owned())?;
+    read_ssh_public_key_from_dir(&PathBuf::from(home).join(".ssh"))
+}
+
 fn collect_config_hosts(
     source: &impl SshConfigSource,
     config_path: &Path,
@@ -2907,6 +3052,54 @@ mod tests {
             body.contains("Host mybox\n    HostName 192.168.1.10\n    User dev\n    Port 2200\n")
         );
         assert!(append_ssh_config_entry(&cfg, &entry, "mybox").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn removes_single_and_multi_alias_ssh_hosts_cleanly() {
+        let sample = concat!(
+            "Host alpha\n",
+            "    HostName 10.0.0.1\n",
+            "    User alice\n\n",
+            "Host beta gamma\n",
+            "    HostName 10.0.0.2\n\n",
+            "Match host *.internal\n",
+            "    User ops\n",
+        );
+        let after_alpha = remove_ssh_config_host_text(sample, "alpha").unwrap();
+        assert!(!after_alpha.contains("Host alpha"));
+        assert!(!after_alpha.contains("10.0.0.1"));
+        assert!(after_alpha.contains("Host beta gamma"));
+        assert!(after_alpha.contains("Match host *.internal"));
+
+        let after_beta = remove_ssh_config_host_text(&after_alpha, "beta").unwrap();
+        assert!(after_beta.contains("Host gamma\n"));
+        assert!(after_beta.contains("10.0.0.2"));
+
+        assert!(remove_ssh_config_host_text(&after_beta, "missing").is_err());
+    }
+
+    #[test]
+    fn reads_default_ssh_public_key_in_preference_order() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp")
+            .join(format!("ssh-pubkey-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_ssh_public_key_from_dir(&dir).is_err());
+
+        std::fs::write(dir.join("id_rsa.pub"), "ssh-rsa AAAAB3NzaC1 sample@host\n").unwrap();
+        let (name, key) = read_ssh_public_key_from_dir(&dir).unwrap();
+        assert_eq!(name, "id_rsa.pub");
+        assert!(key.starts_with("ssh-rsa "));
+
+        std::fs::write(
+            dir.join("id_ed25519.pub"),
+            "ssh-ed25519 AAAAC3NzaC1 ed@host\n",
+        )
+        .unwrap();
+        let (name2, key2) = read_ssh_public_key_from_dir(&dir).unwrap();
+        assert_eq!(name2, "id_ed25519.pub");
+        assert!(key2.starts_with("ssh-ed25519 "));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
