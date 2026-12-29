@@ -326,10 +326,34 @@ impl Drop for ChildKillGuard {
     }
 }
 
+fn append_bounded(out: &mut Vec<u8>, data: &[u8], limit: usize, keep_tail: bool) {
+    if limit == 0 || data.is_empty() {
+        return;
+    }
+    if !keep_tail {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&data[..data.len().min(remaining)]);
+        }
+        return;
+    }
+    if data.len() >= limit {
+        out.clear();
+        out.extend_from_slice(&data[data.len() - limit..]);
+        return;
+    }
+    let overflow = (out.len() + data.len()).saturating_sub(limit);
+    if overflow > 0 {
+        out.drain(..overflow);
+    }
+    out.extend_from_slice(data);
+}
+
 fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
     name: &str,
     pipe: Option<R>,
     cancel: Arc<AtomicBool>,
+    keep_tail: bool,
 ) -> Result<std::sync::mpsc::Receiver<Vec<u8>>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -342,10 +366,7 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let remaining = MAX_DOCKER_CLI_OUTPUT.saturating_sub(out.len());
-                            if remaining > 0 {
-                                out.extend_from_slice(&chunk[..n.min(remaining)]);
-                            }
+                            append_bounded(&mut out, &chunk[..n], MAX_DOCKER_CLI_OUTPUT, keep_tail)
                         }
                     }
                 }
@@ -360,6 +381,7 @@ fn run_docker_cli_capture(
     args: &[&str],
     action: &str,
     timeout: Duration,
+    keep_tail: bool,
 ) -> Result<(String, String), String> {
     let mut cmd = std::process::Command::new("docker");
     cmd.args(args)
@@ -373,15 +395,20 @@ fn run_docker_cli_capture(
     let stdout_pipe = child.as_mut().and_then(|c| c.stdout.take());
     let stderr_pipe = child.as_mut().and_then(|c| c.stderr.take());
     let cancel = Arc::new(AtomicBool::new(false));
-    let stdout_rx = spawn_bounded_pipe_reader("docker-stdout", stdout_pipe, Arc::clone(&cancel))?;
-    let stderr_rx =
-        match spawn_bounded_pipe_reader("docker-stderr", stderr_pipe, Arc::clone(&cancel)) {
-            Ok(rx) => rx,
-            Err(err) => {
-                cancel.store(true, Ordering::Release);
-                return Err(err);
-            }
-        };
+    let stdout_rx =
+        spawn_bounded_pipe_reader("docker-stdout", stdout_pipe, Arc::clone(&cancel), keep_tail)?;
+    let stderr_rx = match spawn_bounded_pipe_reader(
+        "docker-stderr",
+        stderr_pipe,
+        Arc::clone(&cancel),
+        keep_tail,
+    ) {
+        Ok(rx) => rx,
+        Err(err) => {
+            cancel.store(true, Ordering::Release);
+            return Err(err);
+        }
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
         let Some(proc_handle) = child.as_mut() else {
@@ -437,7 +464,7 @@ fn run_docker_cli_with_timeout(
     action: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    run_docker_cli_capture(args, action, timeout).map(|(stdout, _)| stdout)
+    run_docker_cli_capture(args, action, timeout, false).map(|(stdout, _)| stdout)
 }
 
 fn clamp_log_tail(tail: u32) -> u32 {
@@ -448,13 +475,46 @@ fn clamp_log_tail(tail: u32) -> u32 {
     }
 }
 
-fn combine_log_streams(stdout: &str, stderr: &str) -> String {
-    match (stdout.trim_end(), stderr.trim_end()) {
-        ("", "") => String::new(),
-        (out, "") => out.to_owned(),
-        ("", err) => err.to_owned(),
-        (out, err) => format!("{out}\n{err}"),
+fn extract_rfc3339_prefix(line: &str) -> Option<&str> {
+    let token = line.split_whitespace().next()?;
+    let bytes = token.as_bytes();
+    if bytes.len() >= 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && (bytes[10] == b'T' || bytes[10] == b't')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+    {
+        Some(token)
+    } else {
+        None
     }
+}
+
+fn merge_timestamped_log_streams(stdout: &str, stderr: &str) -> String {
+    let out_trimmed = stdout.trim_end();
+    let err_trimmed = stderr.trim_end();
+    if out_trimmed.is_empty() {
+        return err_trimmed.to_owned();
+    }
+    if err_trimmed.is_empty() {
+        return out_trimmed.to_owned();
+    }
+    let mut entries: Vec<(Option<&str>, u8, usize, &str)> = Vec::new();
+    for (idx, line) in out_trimmed.lines().enumerate() {
+        entries.push((extract_rfc3339_prefix(line), 0, idx, line));
+    }
+    for (idx, line) in err_trimmed.lines().enumerate() {
+        entries.push((extract_rfc3339_prefix(line), 1, idx, line));
+    }
+    if entries.iter().all(|(ts, _, _, _)| ts.is_some()) {
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    }
+    entries
+        .into_iter()
+        .map(|(_, _, _, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn list_containers_with_mode(include_all: bool) -> Result<Vec<DockerContainer>, String> {
@@ -504,16 +564,17 @@ pub fn start_container(container: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetches recent logs for a Docker container via `docker logs --tail`.
+/// Fetches recent logs for a Docker container via `docker logs --timestamps --tail`.
 pub fn container_logs(container: &str, tail: u32) -> Result<String, String> {
     validate_container(container)?;
     let tail_str = clamp_log_tail(tail).to_string();
     let (stdout, stderr) = run_docker_cli_capture(
-        &["logs", "--tail", &tail_str, "--", container],
+        &["logs", "--timestamps", "--tail", &tail_str, "--", container],
         "logs",
         MANAGE_TIMEOUT,
+        true,
     )?;
-    Ok(combine_log_streams(&stdout, &stderr))
+    Ok(merge_timestamped_log_streams(&stdout, &stderr))
 }
 
 fn spawn_container_cleanup(container: String, user: Option<String>, token_name: String) {
@@ -1718,13 +1779,28 @@ mod tests {
     }
 
     #[test]
-    fn container_log_helpers_clamp_tail_and_combine_streams() {
+    fn container_log_helpers_clamp_tail_merge_timestamps_and_keep_tail() {
         assert_eq!(clamp_log_tail(0), DEFAULT_LOG_TAIL);
         assert_eq!(clamp_log_tail(50), 50);
         assert_eq!(clamp_log_tail(99999), MAX_LOG_TAIL);
-        assert_eq!(combine_log_streams("", ""), "");
-        assert_eq!(combine_log_streams("out\n", ""), "out");
-        assert_eq!(combine_log_streams("", "err\n"), "err");
-        assert_eq!(combine_log_streams("out\n", "err\n"), "out\nerr");
+        assert_eq!(merge_timestamped_log_streams("", ""), "");
+        assert_eq!(merge_timestamped_log_streams("out\n", ""), "out");
+        assert_eq!(merge_timestamped_log_streams("", "err\n"), "err");
+        let out = "2026-12-30T01:00:01.000Z first\n2026-12-30T01:00:03.000Z third\n";
+        let err = "2026-12-30T01:00:02.000Z second\n";
+        assert_eq!(
+            merge_timestamped_log_streams(out, err),
+            "2026-12-30T01:00:01.000Z first\n2026-12-30T01:00:02.000Z second\n2026-12-30T01:00:03.000Z third"
+        );
+
+        let mut tail_buf = Vec::new();
+        append_bounded(&mut tail_buf, b"abcdef", 5, true);
+        assert_eq!(tail_buf, b"bcdef");
+        append_bounded(&mut tail_buf, b"gh", 5, true);
+        assert_eq!(tail_buf, b"defgh");
+
+        let mut head_buf = Vec::new();
+        append_bounded(&mut head_buf, b"abcdef", 5, false);
+        assert_eq!(head_buf, b"abcde");
     }
 }

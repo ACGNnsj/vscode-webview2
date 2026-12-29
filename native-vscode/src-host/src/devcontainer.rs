@@ -357,9 +357,16 @@ where
 }
 
 fn expand_basic_vars(value: &str, basename: &str, container_folder: &str) -> String {
+    let container_basename = container_folder
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(basename);
     value
         .replace("${localWorkspaceFolderBasename}", basename)
         .replace("${containerWorkspaceFolder}", container_folder)
+        .replace("${containerWorkspaceFolderBasename}", container_basename)
 }
 
 fn expand_vars_with_env<F>(
@@ -2158,10 +2165,11 @@ where
     if let Some(arr) = obj.get("runArgs").and_then(Value::as_array) {
         for item in arr {
             if let Some(arg) = item.as_str() {
-                run_args.push(expand_basic_vars(
+                run_args.push(expand_vars_with_env(
                     arg,
                     workspace_basename,
                     &workspace_folder,
+                    &lookup_local_env,
                 ));
             }
         }
@@ -5544,5 +5552,31 @@ mod tests {
         for (reg, realm) in denied {
             assert!(!is_trusted_token_realm(reg, realm), "{reg} -> {realm}");
         }
+    }
+
+    #[test]
+    fn expands_container_workspace_basename_and_run_args_local_env() {
+        let raw = r#"{
+            "image": "ubuntu:24.04",
+            "workspaceFolder": "/workspaces/custom-app",
+            "containerEnv": {
+                "APP_NAME": "${containerWorkspaceFolderBasename}",
+                "LOCAL_NAME": "${localWorkspaceFolderBasename}"
+            },
+            "runArgs": ["--hostname", "${localEnv:DEV_HOST:devbox}"]
+        }"#;
+        let cfg = parse_config_with_env(raw, "host-repo", |key| {
+            (key == "DEV_HOST").then(|| "my-node".to_owned())
+        })
+        .expect("parse");
+        assert_eq!(
+            cfg.container_env.get("APP_NAME").map(String::as_str),
+            Some("custom-app")
+        );
+        assert_eq!(
+            cfg.container_env.get("LOCAL_NAME").map(String::as_str),
+            Some("host-repo")
+        );
+        assert_eq!(cfg.run_args, vec!["--hostname", "my-node"]);
     }
 }
