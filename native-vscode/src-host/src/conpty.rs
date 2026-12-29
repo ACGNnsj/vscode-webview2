@@ -186,22 +186,18 @@ fn is_valid_shell_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn default_shell_pref_path() -> Option<PathBuf> {
+fn terminal_config_path(filename: &str) -> Option<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(
-            PathBuf::from(local)
-                .join("native-vscode")
-                .join("local-terminal-profile.json"),
-        );
+        return Some(PathBuf::from(local).join("native-vscode").join(filename));
     }
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .filter(|v| !v.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".native-vscode")
-                .join("local-terminal-profile.json")
-        })
+        .map(|home| PathBuf::from(home).join(".native-vscode").join(filename))
+}
+
+pub fn default_shell_pref_path() -> Option<PathBuf> {
+    terminal_config_path("local-terminal-profile.json")
 }
 
 pub fn load_default_shell_from(path: &Path) -> Option<String> {
@@ -241,21 +237,7 @@ pub fn save_default_shell(shell_id: &str) -> Result<String, String> {
 }
 
 pub fn custom_profiles_path() -> Option<PathBuf> {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return Some(
-            PathBuf::from(local)
-                .join("native-vscode")
-                .join("local-terminal-profiles.json"),
-        );
-    }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .filter(|v| !v.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".native-vscode")
-                .join("local-terminal-profiles.json")
-        })
+    terminal_config_path("local-terminal-profiles.json")
 }
 
 fn is_safe_shell_string(s: &str) -> bool {
@@ -264,6 +246,72 @@ fn is_safe_shell_string(s: &str) -> bool {
 
 /// Parses custom shell profiles from JSON (`{"profiles": [...]}`).
 /// When `check_exists` is true, each executable must either exist on disk or resolve via `PATH`.
+fn resolve_custom_executable(exe_raw: &str, check_exists: bool) -> Option<String> {
+    if !check_exists {
+        return Some(exe_raw.to_owned());
+    }
+    if Path::new(exe_raw).is_file() {
+        return Some(exe_raw.to_owned());
+    }
+    find_in_path(exe_raw).map(|found| found.to_string_lossy().into_owned())
+}
+
+fn parse_single_custom_profile(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    check_exists: bool,
+) -> Option<ShellProfile> {
+    let id = obj
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_shell_id(s))?;
+    let exe_raw = obj
+        .get("executable")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_shell_string(s))?;
+    let executable = resolve_custom_executable(exe_raw, check_exists)?;
+    let label = obj
+        .get("label")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_shell_string(s))
+        .unwrap_or(id)
+        .to_owned();
+    let args = obj
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|s| is_safe_shell_string(s))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let env = obj
+        .get("env")
+        .and_then(serde_json::Value::as_object)
+        .map(|env_obj| {
+            env_obj
+                .iter()
+                .filter_map(|(k, v)| {
+                    let vs = v.as_str()?;
+                    (!k.is_empty() && !k.contains('=') && !k.contains('\0') && !vs.contains('\0'))
+                        .then(|| (k.clone(), vs.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ShellProfile {
+        id: id.to_owned(),
+        label,
+        executable,
+        args,
+        env,
+    })
+}
+
 pub fn parse_custom_profiles_json(raw: &str, check_exists: bool) -> Vec<ShellProfile> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
@@ -271,77 +319,11 @@ pub fn parse_custom_profiles_json(raw: &str, check_exists: bool) -> Vec<ShellPro
     let Some(items) = val.get("profiles").and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = obj
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| is_valid_shell_id(s))
-        else {
-            continue;
-        };
-        let Some(exe_raw) = obj
-            .get("executable")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && is_safe_shell_string(s))
-        else {
-            continue;
-        };
-        let executable = if check_exists {
-            let p = Path::new(exe_raw);
-            if p.is_file() {
-                exe_raw.to_owned()
-            } else if let Some(found) = find_in_path(exe_raw) {
-                found.to_string_lossy().into_owned()
-            } else {
-                continue;
-            }
-        } else {
-            exe_raw.to_owned()
-        };
-        let label = obj
-            .get("label")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && is_safe_shell_string(s))
-            .unwrap_or(id)
-            .to_owned();
-        let args = obj
-            .get("args")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .filter(|s| is_safe_shell_string(s))
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut env = BTreeMap::new();
-        if let Some(env_obj) = obj.get("env").and_then(serde_json::Value::as_object) {
-            for (k, v) in env_obj {
-                if let Some(vs) = v.as_str() {
-                    if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !vs.contains('\0')
-                    {
-                        env.insert(k.clone(), vs.to_owned());
-                    }
-                }
-            }
-        }
-        out.push(ShellProfile {
-            id: id.to_owned(),
-            label,
-            executable,
-            args,
-            env,
-        });
-    }
-    out
+    items
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .filter_map(|obj| parse_single_custom_profile(obj, check_exists))
+        .collect()
 }
 
 pub fn load_custom_profiles_from(path: &Path) -> Vec<ShellProfile> {
