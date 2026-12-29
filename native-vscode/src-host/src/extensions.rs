@@ -76,7 +76,11 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
         ),
         (
             "native-vscode.newLocalTerminalWithProfile",
-            "Terminal: Select Local Shell Profile...",
+            "Terminal: New Local Terminal With Profile...",
+        ),
+        (
+            "native-vscode.setDefaultLocalShell",
+            "Terminal: Select Default Local Shell Profile...",
         ),
         (
             "native-vscode.showDevContainerLog",
@@ -816,7 +820,11 @@ mod tests {
             ),
             (
                 "native-vscode.newLocalTerminalWithProfile",
-                "Terminal: Select Local Shell Profile...",
+                "Terminal: New Local Terminal With Profile...",
+            ),
+            (
+                "native-vscode.setDefaultLocalShell",
+                "Terminal: Select Default Local Shell Profile...",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
         ] {

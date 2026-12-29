@@ -599,6 +599,7 @@ async function main() {
   assert(reconnectSsh, 'Remote-SSH: Reconnect must be registered');
   assert(registered.findLast(([name]) => name === 'native-vscode.newLocalTerminal'), 'newLocalTerminal must be registered');
   assert(registered.findLast(([name]) => name === 'native-vscode.newLocalTerminalWithProfile'), 'newLocalTerminalWithProfile must be registered');
+  assert(registered.findLast(([name]) => name === 'native-vscode.setDefaultLocalShell'), 'setDefaultLocalShell must be registered');
   const warnBeforeReconnect = warnings.length;
   await reconnectSsh[1]();
   for (let round = 0; round < 5; round++) await new Promise(resolve => setImmediate(resolve));

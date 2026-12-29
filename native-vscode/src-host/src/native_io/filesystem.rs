@@ -245,13 +245,34 @@ impl NativeIo {
         }
         if op == Some("terminal-info") && !binary {
             let shells = crate::conpty::detect_available_shells();
+            let default_shell = crate::conpty::load_default_shell();
             let key = crate::conpty::global().key();
             return reply(
                 StatusCode::OK,
-                serde_json::to_vec(&serde_json::json!({ "shells": shells, "key": key }))
-                    .unwrap_or_default(),
+                serde_json::to_vec(&serde_json::json!({
+                    "shells": shells,
+                    "defaultShell": default_shell,
+                    "key": key,
+                }))
+                .unwrap_or_default(),
                 "application/json",
             );
+        }
+        if op == Some("terminal-set-default") && !binary {
+            let shell = data["shell"].as_str().unwrap_or("");
+            return match crate::conpty::save_default_shell(shell) {
+                Ok(saved) => reply(
+                    StatusCode::OK,
+                    serde_json::to_vec(&serde_json::json!({ "defaultShell": saved }))
+                        .unwrap_or_default(),
+                    "application/json",
+                ),
+                Err(error) => reply(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap_or_default(),
+                    "application/json",
+                ),
+            };
         }
         if op == Some("ssh-list") && !binary {
             let hosts = crate::ssh::list_config_hosts();

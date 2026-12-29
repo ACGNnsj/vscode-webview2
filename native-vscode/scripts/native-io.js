@@ -385,11 +385,45 @@
           return;
         }
         const pick = await vscode.window.showQuickPick(
-          shells.map(sh => ({ label: sh.label, description: sh.executable, shellId: sh.id })),
+          shells.map(sh => ({
+            label: sh.label,
+            description: (info.defaultShell === sh.id ? '(default) ' : '') + sh.executable,
+            shellId: sh.id
+          })),
           { placeHolder: 'Select a local shell profile' }
         );
         if (!pick) return;
         openLocalTerminal(pick.shellId, pick.label);
+      }));
+      const localTerminalSetDefaultRequests = new Map();
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.setDefaultLocalShell', async () => {
+        const info = await fetchLocalTerminalInfo();
+        if (info.error) { void vscode.window.showErrorMessage('Terminal: ' + info.error); return; }
+        const shells = Array.isArray(info.shells) ? info.shells : [];
+        if (shells.length === 0) {
+          void vscode.window.showWarningMessage('No supported local shells found.');
+          return;
+        }
+        const pick = await vscode.window.showQuickPick(
+          shells.map(sh => ({
+            label: sh.label,
+            description: (info.defaultShell === sh.id ? '(current default) ' : '') + sh.executable,
+            shellId: sh.id
+          })),
+          { placeHolder: 'Select default local shell profile' }
+        );
+        if (!pick) return;
+        const id = crypto.randomUUID();
+        const saved = await new Promise(resolve => {
+          const timer = setTimeout(() => {
+            localTerminalSetDefaultRequests.delete(id);
+            resolve({ error: 'the host did not answer' });
+          }, 10000);
+          localTerminalSetDefaultRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+          channel.postMessage(message('local-terminal-set-default', { id, shell: pick.shellId }));
+        });
+        if (saved.error) { void vscode.window.showErrorMessage('Terminal: ' + saved.error); return; }
+        void vscode.window.showInformationMessage('Default local terminal shell set to ' + pick.label + '.');
       }));
       // Attach to Running Container: the host runs `docker ps` and owns `docker exec`.
       const containerLists = new Map();
@@ -925,8 +959,20 @@
           return;
         }
         if (matches(data, 'local-terminal-info-result')) {
-          localTerminalInfoRequests.get(data.id)?.({ shells: Array.isArray(data.shells) ? data.shells : [], error: data.error });
+          localTerminalInfoRequests.get(data.id)?.({
+            shells: Array.isArray(data.shells) ? data.shells : [],
+            defaultShell: typeof data.defaultShell === 'string' ? data.defaultShell : '',
+            error: data.error
+          });
           localTerminalInfoRequests.delete(data.id);
+          return;
+        }
+        if (matches(data, 'local-terminal-set-default-result')) {
+          localTerminalSetDefaultRequests.get(data.id)?.({
+            defaultShell: typeof data.defaultShell === 'string' ? data.defaultShell : '',
+            error: data.error
+          });
+          localTerminalSetDefaultRequests.delete(data.id);
           return;
         }
         if (matches(data, 'local-terminal-data')) {
@@ -1024,7 +1070,7 @@
               matches(data, 'reopen-devcontainer') || matches(data, 'rebuild-devcontainer') || matches(data, 'reopen-locally') ||
               matches(data, 'ssh-forward-add') || matches(data, 'ssh-forward-list') ||
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
-              matches(data, 'local-terminal-info') || matches(data, 'local-terminal-open') ||
+              matches(data, 'local-terminal-info') || matches(data, 'local-terminal-set-default') || matches(data, 'local-terminal-open') ||
               matches(data, 'local-terminal-input') || matches(data, 'local-terminal-resize') || matches(data, 'local-terminal-close') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder') || matches(data, 'open-ssh-config')) parent.postMessage(data, origin);
         };
@@ -1040,7 +1086,7 @@
             matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-reconnect-result') ||
             matches(event.data, 'container-list-result') ||
             matches(event.data, 'ssh-forward-result') ||
-            matches(event.data, 'local-terminal-info-result') ||
+            matches(event.data, 'local-terminal-info-result') || matches(event.data, 'local-terminal-set-default-result') ||
             matches(event.data, 'local-terminal-data') ||
             matches(event.data, 'local-terminal-exit'))) return;
       // The official iframe forwards parent messages to its worker itself; only
@@ -1639,8 +1685,24 @@
     if (matches(data, 'local-terminal-info')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
       request('terminal-info', '').then(
-        value => postToFrames(message('local-terminal-info-result', { id: data.id, shells: value?.shells || [] })),
+        value => postToFrames(message('local-terminal-info-result', {
+          id: data.id,
+          shells: value?.shells || [],
+          defaultShell: value?.defaultShell || ''
+        })),
         error => postToFrames(message('local-terminal-info-result', { id: data.id, error: String(error) }))
+      );
+    };
+    if (matches(data, 'local-terminal-set-default')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      request('terminal-set-default', '', {
+        shell: typeof data.shell === 'string' ? data.shell : ''
+      }).then(
+        value => postToFrames(message('local-terminal-set-default-result', {
+          id: data.id,
+          defaultShell: value?.defaultShell || ''
+        })),
+        error => postToFrames(message('local-terminal-set-default-result', { id: data.id, error: String(error) }))
       );
     };
     if (matches(data, 'local-terminal-open')) return () => {
