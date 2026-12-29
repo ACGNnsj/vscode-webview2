@@ -105,6 +105,20 @@ where
                 let handler = handler.clone();
                 async move {
                     if req.headers().contains_key(header::UPGRADE) {
+                        #[cfg(windows)]
+                        if req.uri().path() == "/terminal/ws" {
+                            return Ok::<_, Infallible>(upgrade(
+                                &mut req,
+                                authority,
+                                |socket| async move {
+                                    crate::conpty::serve_terminal_ws(
+                                        socket,
+                                        crate::conpty::global(),
+                                    )
+                                    .await;
+                                },
+                            ));
+                        }
                         return Ok::<_, Infallible>(upgrade(&mut req, authority, handler));
                     }
                     let response = match proxy(
