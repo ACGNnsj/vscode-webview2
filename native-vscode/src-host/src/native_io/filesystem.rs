@@ -317,8 +317,7 @@ impl NativeIo {
             return match crate::ssh::remove_config_host(host) {
                 Ok(removed) => reply(
                     StatusCode::OK,
-                    serde_json::to_vec(&serde_json::json!({ "host": removed }))
-                        .unwrap_or_default(),
+                    serde_json::to_vec(&serde_json::json!({ "host": removed })).unwrap_or_default(),
                     "application/json",
                 ),
                 Err(message) => error(StatusCode::BAD_REQUEST, &message),

@@ -516,8 +516,8 @@ fn remove_ssh_config_entry(config_path: &Path, alias: &str) -> Result<String, St
     if is_reparse_point(&parent_meta) || !parent_meta.is_dir() {
         return Err("~/.ssh is not a regular directory".to_owned());
     }
-    let meta =
-        std::fs::symlink_metadata(config_path).map_err(|e| format!("inspect ~/.ssh/config: {e}"))?;
+    let meta = std::fs::symlink_metadata(config_path)
+        .map_err(|e| format!("inspect ~/.ssh/config: {e}"))?;
     if is_reparse_point(&meta) || !meta.is_file() {
         return Err("~/.ssh/config is not a regular file".to_owned());
     }
