@@ -794,7 +794,7 @@
         if (matches(data, 'update')) { showUpdate(data); return; }
         if (matches(data, 'update-progress')) { showUpdateProgress(data); return; }
         if (matches(data, 'devcontainer-progress') && typeof data.stage === 'string') {
-          vscode.window.setStatusBarMessage?.('$(sync~spin) Dev Container: ' + data.stage, 30000);
+          if (data.stage.trim()) vscode.window.setStatusBarMessage?.('$(sync~spin) Dev Container: ' + data.stage, 30000);
           return;
         }
         if (matches(data, 'devcontainer-log') && typeof data.line === 'string') {

@@ -3743,4 +3743,39 @@ mod tests {
         );
         assert!(invalid.is_err());
     }
+    #[test]
+    fn shutdown_registry_waits_for_last_window_and_clears_none_policy() {
+        let mut reg = ShutdownRegistry::default();
+        let target = ShutdownTarget::StopContainer("nvsc-demo".to_owned());
+        reg.set_policy("nvsc-demo".to_owned(), Some(target.clone()));
+        assert_eq!(reg.release_if_unused("nvsc-demo", &["nvsc-demo"]), None);
+        assert_eq!(
+            reg.release_if_unused("nvsc-demo", &[]),
+            Some(target.clone())
+        );
+        assert_eq!(reg.release_if_unused("nvsc-demo", &[]), None);
+
+        reg.set_policy("nvsc-demo".to_owned(), Some(target));
+        reg.set_policy("nvsc-demo".to_owned(), None);
+        assert_eq!(reg.release_if_unused("nvsc-demo", &[]), None);
+    }
+
+    #[test]
+    fn truncate_log_line_preserves_utf8_boundaries() {
+        let prefix = "a".repeat(MAX_LOG_LINE_BYTES - 1);
+        let input = format!("{prefix}中");
+        let truncated = truncate_log_line(&input);
+        assert!(truncated.len() <= MAX_LOG_LINE_BYTES);
+        assert_eq!(truncated, prefix);
+    }
+
+    #[test]
+    fn config_id_changes_when_extra_creation_settings_change() {
+        let ws = Path::new(r"C:\work\demo");
+        let raw = r#"{"image":"ubuntu:24.04","containerEnv":{"TOKEN":"${localEnv:T}"}}"#;
+        let id1 = config_id(ws, raw, Some("\0ce=TOKEN=v1"));
+        let id2 = config_id(ws, raw, Some("\0ce=TOKEN=v2"));
+        assert_ne!(id1, id2);
+        assert_eq!(id1.len(), 16);
+    }
 }
