@@ -1472,18 +1472,21 @@ async fn invoke_docker_cred_helper(helper: &str, registry: &str) -> Option<Strin
     cmd.arg("get")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(registry.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-    let output = tokio::time::timeout(DOCKER_CRED_HELPER_TIMEOUT, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
+    let output = tokio::time::timeout(DOCKER_CRED_HELPER_TIMEOUT, async {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(registry.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1504,6 +1507,60 @@ async fn resolve_docker_registry_auth(registry: &str) -> Option<String> {
     }
     let helper = resolve_docker_cred_helper_name(&raw, registry)?;
     invoke_docker_cred_helper(&helper, registry).await
+}
+
+fn extract_host_no_port(host_or_url: &str) -> Option<String> {
+    let rest = host_or_url
+        .strip_prefix("https://")
+        .or_else(|| host_or_url.strip_prefix("http://"))
+        .unwrap_or(host_or_url);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = if authority.starts_with('[') {
+        authority.split(']').next()?.trim_start_matches('[')
+    } else {
+        authority.split(':').next()?
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    (!lower.is_empty()).then_some(lower)
+}
+
+fn is_trusted_token_realm(registry: &str, realm: &str) -> bool {
+    const SHARED_SUFFIXES: &[&str] = &[
+        "amazonaws.com",
+        "azurecr.io",
+        "pkg.dev",
+        "gcr.io",
+        "run.app",
+        "cloudfront.net",
+        "herokuapp.com",
+        "github.io",
+    ];
+    let Some(reg_host) = extract_host_no_port(registry) else {
+        return false;
+    };
+    let Some(realm_host) = extract_host_no_port(realm) else {
+        return false;
+    };
+    if realm_host == reg_host {
+        return true;
+    }
+    if matches!(
+        reg_host.as_str(),
+        "registry-1.docker.io" | "index.docker.io" | "docker.io"
+    ) && realm_host == "auth.docker.io"
+    {
+        return true;
+    }
+    if realm_host.ends_with(&format!(".{reg_host}")) {
+        return true;
+    }
+    if realm_host.contains('.')
+        && !SHARED_SUFFIXES.contains(&realm_host.as_str())
+        && reg_host.ends_with(&format!(".{realm_host}"))
+    {
+        return true;
+    }
+    false
 }
 
 async fn fetch_oci_bearer_token(
@@ -1569,7 +1626,10 @@ async fn fetch_and_extract_oci_feature(
                 .flatten()
         });
         if let Some(challenge) = challenge {
-            let token = fetch_oci_bearer_token(&challenge, basic_auth.as_deref()).await?;
+            let token_basic = basic_auth
+                .as_deref()
+                .filter(|_| is_trusted_token_realm(registry, &challenge.realm));
+            let token = fetch_oci_bearer_token(&challenge, token_basic).await?;
             let retry =
                 run_curl_request(&manifest_url, &accept, Some(&token), false, 1024 * 1024).await?;
             code = retry.0;
@@ -5460,5 +5520,26 @@ mod tests {
             Some("desktop")
         );
         assert_eq!(encode_base64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn trusted_token_realm_allows_same_host_and_known_auth_hosts_only() {
+        let allowed = [
+            ("ghcr.io", "https://ghcr.io/token"),
+            ("registry-1.docker.io", "https://auth.docker.io/token"),
+            ("registry.gitlab.com", "https://gitlab.com/jwt/auth"),
+            ("corp.example.com:5000", "https://auth.corp.example.com/token"),
+        ];
+        for (reg, realm) in allowed {
+            assert!(is_trusted_token_realm(reg, realm), "{reg} -> {realm}");
+        }
+        let denied = [
+            ("ghcr.io", "https://evil.example.com/token"),
+            ("myreg.azurecr.io", "https://other.azurecr.io/oauth2/token"),
+            ("myreg.azurecr.io", "https://azurecr.io/oauth2/token"),
+        ];
+        for (reg, realm) in denied {
+            assert!(!is_trusted_token_realm(reg, realm), "{reg} -> {realm}");
+        }
     }
 }

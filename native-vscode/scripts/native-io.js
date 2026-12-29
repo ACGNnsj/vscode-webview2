@@ -1442,9 +1442,9 @@
   function workspaceRoot() {
     return JSON.parse(document.getElementById('vscode-workbench-web-configuration').getAttribute('data-settings')).folderUri;
   }
-  async function request(op, path, { bytes, to, create, overwrite, recursive, rootIndex, toRootIndex } = {}) {
+  async function request(op, path, { bytes, to, create, overwrite, recursive, rootIndex, toRootIndex, container, force } = {}) {
     try {
-      const metadata = JSON.stringify({ op, path, to, create, overwrite, recursive, rootIndex, toRootIndex });
+      const metadata = JSON.stringify({ op, path, to, create, overwrite, recursive, rootIndex, toRootIndex, container, force });
       let body = metadata;
       let contentType = 'application/json';
       if (op === 'write') {
@@ -1715,6 +1715,9 @@
   // Frame-checked messages: each one only runs for the extension-host iframe
   // and after the browser's own dispatch was stopped.
   const frameAction = data => {
+    const postToFrames = payload => {
+      for (const frame of frames()) frame.source.postMessage(payload, frame.target);
+    };
     if (matches(data, 'update-download')) return () => globalThis.__nativeUpdateDownload?.();
     if (matches(data, 'update-check')) return () => globalThis.__nativeUpdateCheck?.();
     if (matches(data, 'update-apply')) return () => globalThis.__nativeUpdateApply?.();
@@ -1881,9 +1884,6 @@
         error => answer({ error: String(error) }));
     };
     const localTermSockets = globalThis.__nativeLocalTerminals || (globalThis.__nativeLocalTerminals = new Map());
-    const postToFrames = payload => {
-      for (const frame of frames()) frame.source.postMessage(payload, frame.target);
-    };
     if (matches(data, 'local-terminal-info')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
       request('terminal-info', '').then(
