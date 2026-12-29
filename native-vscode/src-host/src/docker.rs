@@ -365,7 +365,9 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
                 while !cancel.load(Ordering::Acquire) {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => append_bounded(&mut out, &chunk[..n], MAX_DOCKER_CLI_OUTPUT, keep_tail),
+                        Ok(n) => {
+                            append_bounded(&mut out, &chunk[..n], MAX_DOCKER_CLI_OUTPUT, keep_tail)
+                        }
                     }
                 }
             }
@@ -401,12 +403,12 @@ fn run_docker_cli_capture(
         Arc::clone(&cancel),
         keep_tail,
     ) {
-            Ok(rx) => rx,
-            Err(err) => {
-                cancel.store(true, Ordering::Release);
-                return Err(err);
-            }
-        };
+        Ok(rx) => rx,
+        Err(err) => {
+            cancel.store(true, Ordering::Release);
+            return Err(err);
+        }
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
         let Some(proc_handle) = child.as_mut() else {
