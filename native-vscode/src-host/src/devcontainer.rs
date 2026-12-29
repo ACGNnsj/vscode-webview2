@@ -3618,8 +3618,8 @@ async fn reopen_compose_container<F: FnMut(&str)>(
     tokio::task::spawn_blocking(move || {
         validate_compose_config_json(&cfg_json_for_val, &ws_for_val)
     })
-        .await
-        .map_err(|e| format!("validate compose config: {e}"))??;
+    .await
+    .map_err(|e| format!("validate compose config: {e}"))??;
 
     let mut ps_all_args = compose_base.clone();
     ps_all_args.push("ps".to_owned());
@@ -5145,7 +5145,9 @@ mod tests {
         assert_eq!(meta.cap_add, vec!["SYS_PTRACE"]);
         assert_eq!(meta.security_opt, vec!["seccomp=unconfined"]);
         assert_eq!(
-            meta.container_env.get("DOCKER_HOST_MODE").map(String::as_str),
+            meta.container_env
+                .get("DOCKER_HOST_MODE")
+                .map(String::as_str),
             Some("dind")
         );
         assert_eq!(meta.extensions, vec!["ms-azuretools.vscode-docker"]);
@@ -5169,7 +5171,10 @@ mod tests {
             ..FeatureMetadata::default()
         };
         let items = vec![
-            ("ghcr.io/devcontainers/features/node:1".to_owned(), node_meta),
+            (
+                "ghcr.io/devcontainers/features/node:1".to_owned(),
+                node_meta,
+            ),
             (
                 "ghcr.io/devcontainers/features/common-utils:2".to_owned(),
                 common_meta,
@@ -5200,10 +5205,18 @@ mod tests {
         meta.init = true;
 
         merge_feature_metadata_into_config(&mut cfg, &[meta]);
-        assert_eq!(cfg.container_env.get("FOO").map(String::as_str), Some("user-val"));
-        assert_eq!(cfg.container_env.get("BAR").map(String::as_str), Some("bar-val"));
+        assert_eq!(
+            cfg.container_env.get("FOO").map(String::as_str),
+            Some("user-val")
+        );
+        assert_eq!(
+            cfg.container_env.get("BAR").map(String::as_str),
+            Some("bar-val")
+        );
         assert!(cfg.init);
-        assert!(cfg.extensions.contains(&"rust-lang.rust-analyzer".to_owned()));
+        assert!(cfg
+            .extensions
+            .contains(&"rust-lang.rust-analyzer".to_owned()));
         assert_eq!(cfg.settings.get("a"), Some(&Value::from(1)));
         assert_eq!(cfg.settings.get("b"), Some(&Value::Bool(true)));
     }
@@ -5231,13 +5244,8 @@ mod tests {
         meta.cap_add.push("SYS_PTRACE".to_owned());
         let yaml = generate_compose_features_override("app", "nvsc-dev-feat-abc", &[meta])
             .expect("override yaml");
-        assert!(yaml.contains("services:
-  app:
-    image: nvsc-dev-feat-abc
-"));
-        assert!(yaml.contains("    init: true
-"));
-        assert!(yaml.contains("      - SYS_PTRACE
-"));
+        assert!(yaml.contains("services:\n  app:\n    image: nvsc-dev-feat-abc\n"));
+        assert!(yaml.contains("    init: true\n"));
+        assert!(yaml.contains("      - SYS_PTRACE\n"));
     }
 }
