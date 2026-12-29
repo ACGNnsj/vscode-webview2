@@ -704,6 +704,281 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureMetadata {
+    pub id: Option<String>,
+    pub installs_after: Vec<String>,
+    pub container_env: BTreeMap<String, String>,
+    pub cap_add: Vec<String>,
+    pub security_opt: Vec<String>,
+    pub privileged: bool,
+    pub init: bool,
+    pub extensions: Vec<String>,
+    pub settings: serde_json::Map<String, Value>,
+}
+
+pub fn parse_feature_metadata(raw: &str) -> Result<FeatureMetadata, String> {
+    let stripped = strip_jsonc(raw);
+    let val: Value = serde_json::from_str(&stripped)
+        .map_err(|e| format!("invalid devcontainer-feature.json: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "devcontainer-feature.json must be a JSON object".to_owned())?;
+    let mut meta = FeatureMetadata {
+        id: obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        privileged: obj
+            .get("privileged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        init: obj.get("init").and_then(Value::as_bool).unwrap_or(false),
+        ..FeatureMetadata::default()
+    };
+    if let Some(arr) = obj.get("installsAfter").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(dep) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                meta.installs_after.push(dep.to_owned());
+            }
+        }
+    }
+    if let Some(env_obj) = obj.get("containerEnv").and_then(Value::as_object) {
+        for (k, v) in env_obj {
+            if validate_env_key(k).is_ok() {
+                if let Some(val_str) = v.as_str() {
+                    meta.container_env.insert(k.clone(), val_str.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(arr) = obj.get("capAdd").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(cap) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if validate_cap_add(cap).is_ok() && !meta.cap_add.iter().any(|c| c == cap) {
+                    meta.cap_add.push(cap.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(arr) = obj.get("securityOpt").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(opt) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if validate_safe_token(opt, "securityOpt").is_ok()
+                    && !meta.security_opt.iter().any(|o| o == opt)
+                {
+                    meta.security_opt.push(opt.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(arr) = obj
+        .get("customizations")
+        .and_then(|c| c.get("vscode"))
+        .and_then(|v| v.get("extensions"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(ext) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if validate_extension_id(ext) && !meta.extensions.iter().any(|e| e == ext) {
+                    meta.extensions.push(ext.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(settings_obj) = obj
+        .get("customizations")
+        .and_then(|c| c.get("vscode"))
+        .and_then(|v| v.get("settings"))
+        .and_then(Value::as_object)
+    {
+        meta.settings = settings_obj.clone();
+    }
+    Ok(meta)
+}
+
+fn feature_ref_matches_dep(feat_ref: &str, feat_id: Option<&str>, dep: &str) -> bool {
+    let strip_tag = |r: &str| match r.rsplit_once(':') {
+        Some((base, tag)) if !tag.contains('/') => base,
+        _ => r,
+    };
+    if feat_ref == dep || strip_tag(feat_ref) == strip_tag(dep) {
+        return true;
+    }
+    if let Some(id) = feat_id {
+        if dep == id || dep.rsplit('/').next() == Some(id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Topologically orders feature indices according to `installsAfter` dependencies,
+/// preserving deterministic order and safely breaking cycles.
+pub fn order_features_by_installs_after(items: &[(String, FeatureMetadata)]) -> Vec<usize> {
+    let n = items.len();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree = vec![0usize; n];
+    for (i, (_ref, meta)) in items.iter().enumerate() {
+        for dep in &meta.installs_after {
+            for (j, (other_ref, other_meta)) in items.iter().enumerate() {
+                if i != j
+                    && feature_ref_matches_dep(other_ref, other_meta.id.as_deref(), dep)
+                    && !deps[j].contains(&i)
+                {
+                    deps[j].push(i);
+                    in_degree[i] += 1;
+                }
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    while order.len() < n {
+        let next = (0..n).find(|&i| !placed[i] && in_degree[i] == 0);
+        let chosen = match next {
+            Some(idx) => idx,
+            None => match (0..n).find(|&i| !placed[i]) {
+                Some(idx) => idx,
+                None => break,
+            },
+        };
+        placed[chosen] = true;
+        order.push(chosen);
+        for &dependent in &deps[chosen] {
+            in_degree[dependent] = in_degree[dependent].saturating_sub(1);
+        }
+    }
+    order
+}
+
+/// Merges `devcontainer-feature.json` metadata into `config`; user-specified
+/// `devcontainer.json` `containerEnv` and `settings` keys take precedence.
+pub fn merge_feature_metadata_into_config(
+    config: &mut DevContainerConfig,
+    metas: &[FeatureMetadata],
+) {
+    for meta in metas {
+        for (k, v) in &meta.container_env {
+            config
+                .container_env
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for cap in &meta.cap_add {
+            if !config.cap_add.iter().any(|c| c == cap) {
+                config.cap_add.push(cap.clone());
+            }
+        }
+        for opt in &meta.security_opt {
+            if !config.security_opt.iter().any(|o| o == opt) {
+                config.security_opt.push(opt.clone());
+            }
+        }
+        config.privileged |= meta.privileged;
+        config.init |= meta.init;
+        for ext in &meta.extensions {
+            if !config.extensions.iter().any(|e| e == ext) {
+                config.extensions.push(ext.clone());
+            }
+        }
+        for (k, v) in &meta.settings {
+            config
+                .settings
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+    }
+}
+
+/// Extracts `(base_image, has_build)` for `service` from `docker compose config --format json`.
+pub fn extract_compose_service_image(
+    compose_json: &str,
+    service: &str,
+    project_name: &str,
+) -> Result<(String, bool), String> {
+    let root: Value = serde_json::from_str(compose_json)
+        .map_err(|e| format!("parse docker compose config json: {e}"))?;
+    let svc = root
+        .get("services")
+        .and_then(|s| s.get(service))
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("compose service '{service}' not found in config"))?;
+    let has_build = svc.get("build").is_some_and(|v| !v.is_null());
+    let image = svc
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{project_name}-{service}"));
+    validate_safe_token(&image, "compose service image")?;
+    Ok((image, has_build))
+}
+
+/// Generates a minimal Docker Compose override YAML swapping `service`'s image
+/// to the derived features image and applying merged feature runtime flags.
+pub fn generate_compose_features_override(
+    service: &str,
+    derived_image: &str,
+    metas: &[FeatureMetadata],
+) -> Result<String, String> {
+    validate_safe_token(service, "service")?;
+    validate_safe_token(derived_image, "derived image")?;
+    let mut yaml = format!("services:\n  {service}:\n    image: {derived_image}\n");
+    let mut caps = Vec::new();
+    let mut sec_opts = Vec::new();
+    let mut envs = BTreeMap::new();
+    let mut privileged = false;
+    let mut init = false;
+    for meta in metas {
+        for c in &meta.cap_add {
+            if !caps.iter().any(|x| x == c) {
+                caps.push(c.clone());
+            }
+        }
+        for o in &meta.security_opt {
+            if !sec_opts.iter().any(|x| x == o) {
+                sec_opts.push(o.clone());
+            }
+        }
+        for (k, v) in &meta.container_env {
+            envs.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        privileged |= meta.privileged;
+        init |= meta.init;
+    }
+    if privileged {
+        yaml.push_str("    privileged: true\n");
+    }
+    if init {
+        yaml.push_str("    init: true\n");
+    }
+    if !caps.is_empty() {
+        yaml.push_str("    cap_add:\n");
+        for cap in caps {
+            yaml.push_str(&format!("      - {cap}\n"));
+        }
+    }
+    if !sec_opts.is_empty() {
+        yaml.push_str("    security_opt:\n");
+        for opt in sec_opts {
+            let escaped = opt.replace('"', "\\\"");
+            yaml.push_str(&format!("      - \"{escaped}\"\n"));
+        }
+    }
+    if !envs.is_empty() {
+        yaml.push_str("    environment:\n");
+        for (k, v) in envs {
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+            yaml.push_str(&format!("      {k}: \"{escaped}\"\n"));
+        }
+    }
+    Ok(yaml)
+}
+
 pub fn generate_features_dockerfile(
     base_image: &str,
     remote_user: Option<&str>,
@@ -1210,15 +1485,17 @@ async fn build_image_with_features(
     id: &str,
     rebuild: bool,
     on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<FeatureMetadata>), String> {
     let derived_tag = format!("nvsc-dev-feat-{}", &id[..12]);
-    if !rebuild {
+    let image_exists = if rebuild {
+        false
+    } else {
         let inspect = vec![
             "image".to_owned(),
             "inspect".to_owned(),
             derived_tag.clone(),
         ];
-        if run_docker_bounded(
+        run_docker_bounded(
             &inspect,
             None,
             "check cached feature image",
@@ -1226,28 +1503,6 @@ async fn build_image_with_features(
         )
         .await
         .is_ok()
-        {
-            return Ok(derived_tag);
-        }
-    }
-    let base_user = {
-        let inspect_user = vec![
-            "image".to_owned(),
-            "inspect".to_owned(),
-            "--format".to_owned(),
-            "{{.Config.User}}".to_owned(),
-            base_image.to_owned(),
-        ];
-        run_docker_bounded(
-            &inspect_user,
-            None,
-            "inspect base image user",
-            DOCKER_LIST_TIMEOUT,
-        )
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
     };
     let nonce = crate::docker::random_token();
     let stage_dir = std::env::temp_dir().join(format!("nvsc-dev-feat-{nonce}"));
@@ -1255,10 +1510,11 @@ async fn build_image_with_features(
         .await
         .map_err(|e| format!("create feature build staging dir: {e}"))?;
 
-    let build_res: Result<String, String> = async {
-        let mut feature_list: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    let build_res: Result<(String, Vec<FeatureMetadata>), String> = async {
+        let mut staged: Vec<(PathBuf, String, BTreeMap<String, String>, FeatureMetadata)> =
+            Vec::new();
         for (idx, (feat_ref, options)) in config.features.iter().enumerate() {
-            let feat_dir = stage_dir.join(format!("feat_{idx}"));
+            let feat_dir = stage_dir.join(format!("raw_{idx}"));
             match parse_feature_reference(feat_ref)? {
                 FeatureSource::Local(rel) => {
                     let ws = workspace.to_path_buf();
@@ -1295,15 +1551,61 @@ async fn build_image_with_features(
                     "Dev Container feature '{feat_ref}' missing install.sh"
                 ));
             }
-            feature_list.push((feat_ref.clone(), options.clone()));
+            let meta_path = feat_dir.join("devcontainer-feature.json");
+            let meta = match tokio::fs::read_to_string(&meta_path).await {
+                Ok(raw_meta) => parse_feature_metadata(&raw_meta)?,
+                Err(_) => FeatureMetadata::default(),
+            };
+            staged.push((feat_dir, feat_ref.clone(), options.clone(), meta));
         }
+
+        let order_input: Vec<(String, FeatureMetadata)> = staged
+            .iter()
+            .map(|(_, r, _, m)| (r.clone(), m.clone()))
+            .collect();
+        let order = order_features_by_installs_after(&order_input);
+        let mut ordered_features = Vec::with_capacity(order.len());
+        let mut ordered_metas = Vec::with_capacity(order.len());
+        for (new_idx, old_idx) in order.into_iter().enumerate() {
+            let (raw_dir, feat_ref, options, meta) = &staged[old_idx];
+            let target_dir = stage_dir.join(format!("feat_{new_idx}"));
+            tokio::fs::rename(raw_dir, &target_dir)
+                .await
+                .map_err(|e| format!("reorder staged feature {feat_ref}: {e}"))?;
+            ordered_features.push((feat_ref.clone(), options.clone()));
+            ordered_metas.push(meta.clone());
+        }
+
+        if image_exists {
+            return Ok((derived_tag, ordered_metas));
+        }
+
+        let base_user = {
+            let inspect_user = vec![
+                "image".to_owned(),
+                "inspect".to_owned(),
+                "--format".to_owned(),
+                "{{.Config.User}}".to_owned(),
+                base_image.to_owned(),
+            ];
+            run_docker_bounded(
+                &inspect_user,
+                None,
+                "inspect base image user",
+                DOCKER_LIST_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        };
         let restore_user = config.container_user.as_deref().or(base_user.as_deref());
         let dockerfile_content = generate_features_dockerfile(
             base_image,
             config.remote_user.as_deref(),
             config.container_user.as_deref(),
             restore_user,
-            &feature_list,
+            &ordered_features,
         )?;
         let df_path = stage_dir.join("Dockerfile");
         tokio::fs::write(&df_path, dockerfile_content)
@@ -1328,7 +1630,7 @@ async fn build_image_with_features(
             on_log,
         )
         .await?;
-        Ok(derived_tag)
+        Ok((derived_tag, ordered_metas))
     }
     .await;
 
@@ -2908,7 +3210,7 @@ where
     let loaded = tokio::task::spawn_blocking(move || load_workspace_config(ws_owned))
         .await
         .map_err(|e| format!("load devcontainer config: {e}"))??;
-    let config = loaded.config;
+    let mut config = loaded.config;
     let id = loaded.id;
     let container_name = loaded.container_name;
     let exec_user = config
@@ -2934,6 +3236,7 @@ where
             &loaded.compose_project,
             &id,
             &loaded.canonical_ws,
+            &loaded.config_dir,
             exec_user,
             rebuild,
             &mut report,
@@ -3102,7 +3405,7 @@ where
         base_image_tag
     } else {
         report("Installing Dev Container features...");
-        build_image_with_features(
+        let (derived, metas) = build_image_with_features(
             &base_image_tag,
             &config,
             workspace,
@@ -3111,7 +3414,9 @@ where
             rebuild,
             Some(log_cb),
         )
-        .await?
+        .await?;
+        merge_feature_metadata_into_config(&mut config, &metas);
+        derived
     };
 
     let env_file = if config.container_env.is_empty() {
@@ -3267,16 +3572,18 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn reopen_compose_container<F: FnMut(&str)>(
-    config: &DevContainerConfig,
+    base_config: &DevContainerConfig,
     compose_files: &[PathBuf],
     project_name: &str,
     config_id: &str,
     canonical_ws: &Path,
+    config_dir: &Path,
     exec_user: Option<String>,
     rebuild: bool,
     on_progress: &mut F,
     on_log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<DevContainerReady, String> {
+    let mut config = base_config.clone();
     let service = config
         .service
         .as_deref()
@@ -3306,8 +3613,11 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         DOCKER_LIST_TIMEOUT,
     )
     .await?;
+    let cfg_json_for_val = cfg_json.clone();
     let ws_for_val = canonical_ws.to_path_buf();
-    tokio::task::spawn_blocking(move || validate_compose_config_json(&cfg_json, &ws_for_val))
+    tokio::task::spawn_blocking(move || {
+        validate_compose_config_json(&cfg_json_for_val, &ws_for_val)
+    })
         .await
         .map_err(|e| format!("validate compose config: {e}"))??;
 
@@ -3368,24 +3678,78 @@ async fn reopen_compose_container<F: FnMut(&str)>(
         .await?;
     }
 
+    let mut effective_compose_files = compose_files.to_vec();
+    let mut temp_override_file: Option<PathBuf> = None;
+    if !config.features.is_empty() {
+        let (svc_image, has_build) =
+            extract_compose_service_image(&cfg_json, service, project_name)?;
+        if has_build && !rebuild {
+            let mut build_svc = compose_base.clone();
+            build_svc.push("build".to_owned());
+            build_svc.push(service.to_owned());
+            run_docker_streaming(
+                &build_svc,
+                None,
+                &format!("build compose base service {service}"),
+                DOCKER_BUILD_TIMEOUT,
+                Some(on_log),
+            )
+            .await?;
+        }
+        on_progress("Installing Dev Container features...");
+        let (derived_tag, metas) = build_image_with_features(
+            &svc_image,
+            &config,
+            canonical_ws,
+            config_dir,
+            config_id,
+            rebuild,
+            Some(on_log),
+        )
+        .await?;
+        merge_feature_metadata_into_config(&mut config, &metas);
+        let override_yaml = generate_compose_features_override(service, &derived_tag, &metas)?;
+        let override_path = std::env::temp_dir().join(format!(
+            "nvsc-compose-feat-{}.yml",
+            crate::docker::random_token()
+        ));
+        tokio::fs::write(&override_path, override_yaml)
+            .await
+            .map_err(|e| format!("write compose features override: {e}"))?;
+        effective_compose_files.push(override_path.clone());
+        temp_override_file = Some(override_path);
+    }
+
     on_progress(if rebuild {
         "Rebuilding Docker Compose services..."
     } else {
         "Starting Docker Compose services..."
     });
-    let up_args = build_compose_up_args(compose_files, project_name, rebuild, &config.run_services);
+    let mut up_args = build_compose_up_args(
+        &effective_compose_files,
+        project_name,
+        rebuild && temp_override_file.is_none(),
+        &config.run_services,
+    );
+    if rebuild && temp_override_file.is_some() {
+        up_args.push("--force-recreate".to_owned());
+    }
     crate::host_log!(
         "INFO",
         "devcontainer: bringing up compose project {project_name} (service={service})"
     );
-    run_docker_streaming(
+    let up_result = run_docker_streaming(
         &up_args,
         None,
         &format!("docker compose up ({project_name})"),
         DOCKER_BUILD_TIMEOUT,
         Some(on_log),
     )
-    .await?;
+    .await;
+    if let Some(ref ov_path) = temp_override_file {
+        let _ = tokio::fs::remove_file(ov_path).await;
+    }
+    up_result?;
 
     // Post-start lookup requires a running container (no `-a`).
     let mut ps_running_args = compose_base.clone();
@@ -4751,5 +5115,129 @@ mod tests {
         assert!(extract_feature_tar_bytes(&sym_tar, &tmp_root).is_err());
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn parse_feature_metadata_extracts_env_caps_extensions_and_installs_after() {
+        let raw = r#"{
+            "id": "docker-in-docker",
+            "installsAfter": ["ghcr.io/devcontainers/features/common-utils"],
+            "privileged": true,
+            "init": true,
+            "capAdd": ["SYS_PTRACE"],
+            "securityOpt": ["seccomp=unconfined"],
+            "containerEnv": { "DOCKER_HOST_MODE": "dind" },
+            "customizations": {
+                "vscode": {
+                    "extensions": ["ms-azuretools.vscode-docker"],
+                    "settings": { "docker.showStartPage": false }
+                }
+            }
+        }"#;
+        let meta = parse_feature_metadata(raw).expect("valid feature metadata");
+        assert_eq!(meta.id.as_deref(), Some("docker-in-docker"));
+        assert_eq!(
+            meta.installs_after,
+            vec!["ghcr.io/devcontainers/features/common-utils"]
+        );
+        assert!(meta.privileged);
+        assert!(meta.init);
+        assert_eq!(meta.cap_add, vec!["SYS_PTRACE"]);
+        assert_eq!(meta.security_opt, vec!["seccomp=unconfined"]);
+        assert_eq!(
+            meta.container_env.get("DOCKER_HOST_MODE").map(String::as_str),
+            Some("dind")
+        );
+        assert_eq!(meta.extensions, vec!["ms-azuretools.vscode-docker"]);
+        assert_eq!(
+            meta.settings.get("docker.showStartPage"),
+            Some(&Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn order_features_by_installs_after_respects_dependencies_and_breaks_cycles() {
+        let mut node_meta = FeatureMetadata {
+            id: Some("node".to_owned()),
+            ..FeatureMetadata::default()
+        };
+        node_meta
+            .installs_after
+            .push("ghcr.io/devcontainers/features/common-utils".to_owned());
+        let common_meta = FeatureMetadata {
+            id: Some("common-utils".to_owned()),
+            ..FeatureMetadata::default()
+        };
+        let items = vec![
+            ("ghcr.io/devcontainers/features/node:1".to_owned(), node_meta),
+            (
+                "ghcr.io/devcontainers/features/common-utils:2".to_owned(),
+                common_meta,
+            ),
+        ];
+        assert_eq!(order_features_by_installs_after(&items), vec![1, 0]);
+    }
+
+    #[test]
+    fn merge_feature_metadata_preserves_user_overrides() {
+        let mut cfg = parse_config(
+            r#"{
+                "image": "ubuntu:24.04",
+                "containerEnv": { "FOO": "user-val" },
+                "customizations": { "vscode": { "settings": { "a": 1 } } }
+            }"#,
+            "demo",
+        )
+        .expect("cfg");
+        let mut meta = FeatureMetadata::default();
+        meta.container_env
+            .insert("FOO".to_owned(), "feat-val".to_owned());
+        meta.container_env
+            .insert("BAR".to_owned(), "bar-val".to_owned());
+        meta.extensions.push("rust-lang.rust-analyzer".to_owned());
+        meta.settings.insert("a".to_owned(), Value::from(2));
+        meta.settings.insert("b".to_owned(), Value::Bool(true));
+        meta.init = true;
+
+        merge_feature_metadata_into_config(&mut cfg, &[meta]);
+        assert_eq!(cfg.container_env.get("FOO").map(String::as_str), Some("user-val"));
+        assert_eq!(cfg.container_env.get("BAR").map(String::as_str), Some("bar-val"));
+        assert!(cfg.init);
+        assert!(cfg.extensions.contains(&"rust-lang.rust-analyzer".to_owned()));
+        assert_eq!(cfg.settings.get("a"), Some(&Value::from(1)));
+        assert_eq!(cfg.settings.get("b"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn extract_compose_service_image_and_generate_override_yaml() {
+        let cfg_json = r#"{
+            "services": {
+                "app": { "image": "node:20", "build": { "context": "." } },
+                "worker": { "build": { "context": "." } }
+            }
+        }"#;
+        assert_eq!(
+            extract_compose_service_image(cfg_json, "app", "proj").expect("app"),
+            ("node:20".to_owned(), true)
+        );
+        assert_eq!(
+            extract_compose_service_image(cfg_json, "worker", "proj").expect("worker"),
+            ("proj-worker".to_owned(), true)
+        );
+        let mut meta = FeatureMetadata {
+            init: true,
+            ..FeatureMetadata::default()
+        };
+        meta.cap_add.push("SYS_PTRACE".to_owned());
+        let yaml = generate_compose_features_override("app", "nvsc-dev-feat-abc", &[meta])
+            .expect("override yaml");
+        assert!(yaml.contains("services:
+  app:
+    image: nvsc-dev-feat-abc
+"));
+        assert!(yaml.contains("    init: true
+"));
+        assert!(yaml.contains("      - SYS_PTRACE
+"));
     }
 }
