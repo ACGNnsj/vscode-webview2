@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-30
+
+### Added
+
+- Added native **Windows ARM64** (`win32-arm64` / `aarch64-pc-windows-msvc`) support across the Rust host (dynamic `arch`, extension gallery `getTargetPlatform` / `canInstall`, WSL `linux-arm64` server selection, updater `--platform`), portable build (`build-native.cjs --arch arm64` with pinned Node.js `v24.22.3` `win-arm64` checksums and `vscode-reh-win32-arm64`), multi-arch release packager & manifest merge (`package-release.cjs --arch` / `--merge`), Inno Setup installer (`/DAppArch=arm64`), Scoop/WinGet manifest tooling, and native `windows-11-arm` CI & Release runners (#289).
+- Added Command Palette recent workspaces management (`File: Open Recent Native Workspace...`, `File: Open Recent Native Workspace in New Window...`, `File: Clear Recent Native Workspaces...`) with Windows Jump List sync and remote `.code-workspace` support (#287).
+- Added `--wait` (`-w`) support alongside `--remote` (`wsl+`, `ssh-remote+`, `attached-container+`) for `--goto`, `--diff`, folder, and `.code-workspace` opens, and enriched `native-vscode --status` with saved recent workspace count and remote CLI tool availability (`wsl`, `ssh`, `docker`) (#288).
+- Added Dev Containers `Start & Attach Stopped Container...` and `View Container Logs...` commands (newest 2 MiB tail with chronological `--timestamps` stdout/stderr merge), hardened the Docker CLI runner, and expanded `${containerWorkspaceFolderBasename}` and `runArgs` `${localEnv:VAR[:default]}` (#284, #286).
+- Added `Remote-SSH: Remove SSH Host...` and `Remote-SSH: Copy SSH Public Key` commands (#285).
+
 ## [0.10.0] - 2026-12-30
 
 ### Added
