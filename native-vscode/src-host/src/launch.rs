@@ -201,7 +201,7 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     let mut show_versions = false;
     let mut pre_release = false;
     let mut has_launch_flag = false;
-    let mut has_local_folder_uri = false;
+    let mut has_local_uri = false;
     let mut i = 0;
     while i < args.len() {
         let text = args[i].to_string_lossy();
@@ -282,12 +282,14 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--folder-uri" => {
                 has_launch_flag = true;
                 let (consumed, is_local) = parse_folder_uri(args, i, &mut req)?;
-                has_local_folder_uri |= is_local;
+                has_local_uri |= is_local;
                 i += consumed;
             }
             "--file-uri" => {
                 has_launch_flag = true;
-                i += parse_file_uri_flag(args, i, &mut req)?;
+                let (consumed, is_local) = parse_file_uri_flag(args, i, &mut req)?;
+                has_local_uri |= is_local;
+                i += consumed;
             }
             "--open-url" => {
                 has_launch_flag = true;
@@ -374,9 +376,9 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             classify_path(&mut req, arg)?;
         }
     }
-    if has_local_folder_uri && req.remote.is_some() {
+    if has_local_uri && req.remote.is_some() {
         return Err(format!(
-            "--folder-uri with file:// cannot be combined with --remote\n{USAGE}"
+            "local file:// URI flags cannot be combined with --remote\n{USAGE}"
         ));
     }
     validate_request(&req)?;
@@ -547,7 +549,7 @@ fn parse_file_uri_flag(
     args: &[std::ffi::OsString],
     index: usize,
     req: &mut OpenRequest,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let Some(value) = operand(args, index + 1) else {
         return Err(format!("--file-uri needs a value\n{USAGE}"));
     };
@@ -560,7 +562,7 @@ fn parse_file_uri_flag(
             .goto
             .unwrap_or_else(|| remote_req.path.to_string_lossy().into_owned());
         req.goto = Some(spec);
-        return Ok(1);
+        return Ok((1, false));
     }
     if let Some((path, goto)) = parse_file_uri(&value, true) {
         if goto.is_none()
@@ -572,7 +574,7 @@ fn parse_file_uri_flag(
                 return Err(format!("only one workspace file can open\n{USAGE}"));
             }
             req.workspace_file = Some(path);
-            return Ok(1);
+            return Ok((1, true));
         }
         if goto.is_some() && req.goto.is_some() {
             return Err(format!("--goto specified more than once\n{USAGE}"));
@@ -581,7 +583,7 @@ fn parse_file_uri_flag(
             req.goto = goto;
         }
         req.files.push(path);
-        return Ok(1);
+        return Ok((1, true));
     }
     Err(format!(
         "invalid --file-uri: {}\n{USAGE}",

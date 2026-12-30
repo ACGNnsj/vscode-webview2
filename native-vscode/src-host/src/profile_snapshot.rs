@@ -60,7 +60,7 @@ fn validate_snippet_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.contains(['/', '\\', '\0'])
+        || name.contains(['/', '\\', ':', '\0'])
         || name.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(format!("invalid snippet filename in snapshot: {name:?}"));
@@ -142,6 +142,9 @@ pub fn export_to_file(data_root_dir: &Path, output_path: &Path) -> Result<Export
     let mut json = serde_json::to_string_pretty(&snapshot)
         .map_err(|err| format!("serialize snapshot: {err}"))?;
     json.push('\n');
+    if json.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err("exported profile snapshot exceeds the 16 MiB limit".to_owned());
+    }
     let target = std::path::absolute(output_path)
         .map_err(|err| format!("resolve {}: {err}", output_path.display()))?;
     data_root::write_atomic(&target, &json)
@@ -311,6 +314,14 @@ mod tests {
         )
         .unwrap();
         assert!(import_from_file(&dir, &bad_snippet).is_err());
+
+        let drive_snippet = dir.join("drive-snippet.json");
+        fs::write(
+            &drive_snippet,
+            r#"{"schemaVersion":1,"hostVersion":"0.11.1","snippets":{"C:escape.json":"{}"}}"#,
+        )
+        .unwrap();
+        assert!(import_from_file(&dir, &drive_snippet).is_err());
 
         let bad_schema = dir.join("bad-schema.json");
         fs::write(
