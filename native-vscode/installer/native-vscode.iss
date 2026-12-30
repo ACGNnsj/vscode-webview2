@@ -1,6 +1,6 @@
 ; Optional per-user installer around the portable tree.
 ; Build from the repository root after build-native.cjs:
-;   iscc /DAppVersion=0.11.1 /DAppArch=x64 /DSourceDir=<abs path to native-vscode\dist> native-vscode\installer\native-vscode.iss
+;   iscc /DAppVersion=0.12.0 /DAppArch=x64 /DSourceDir=<abs path to native-vscode\dist> native-vscode\installer\native-vscode.iss
 ; The release workflow does this automatically and attaches the setup exe.
 
 #ifndef AppVersion
@@ -38,6 +38,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed={#InnoArch}
 ArchitecturesInstallIn64BitMode={#InnoArch}
 WizardStyle=modern
+ShowLanguageDialog=auto
 Compression=lzma2
 SolidCompression=yes
 OutputDir=..\release
@@ -140,9 +141,10 @@ procedure InitializeWizard;
 var
   ErrorCode: Integer;
 begin
-  if WebView2RuntimeInstalled then
+  // Never prompt or open a browser during /SILENT or /VERYSILENT installs
+  // (e.g. WinGet's SilentWithProgress runs /SILENT without /SUPPRESSMSGBOXES).
+  if WizardSilent or WebView2RuntimeInstalled then
     exit;
-  // SuppressibleMsgBox keeps silent installs non-interactive.
   if SuppressibleMsgBox(CustomMessage('WebView2Prompt'), mbConfirmation, MB_YESNO, IDNO) = IDYES then
     ShellExec('open', WebView2Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
@@ -162,19 +164,19 @@ begin
         SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
       if ResultCode = 0 then
         SaveStringToFile(ExpandConstant('{app}\.path-registered'), '', False)
-      else if ResultCode <> 3 then
+      else if (ResultCode <> 3) and (not WizardSilent) then
         SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
-    end else
+    end else if not WizardSilent then
       SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
   end;
   if WizardIsTaskSelected('protocol') then begin
     if Exec(ExpandConstant('{app}\native-vscode.exe'), '--register-protocol', '',
         SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
       SaveStringToFile(ExpandConstant('{app}\.protocol-registered'), '', False)
-    else
+    else if not WizardSilent then
       SuppressibleMsgBox(CustomMessage('ProtocolError'), mbError, MB_OK, IDOK);
   end;
-  if not WizardIsTaskSelected('prettier') then
+  if WizardSilent or (not WizardIsTaskSelected('prettier')) then
     exit;
   // Mirrors launch.cmd's first-run preparation; without network the editor
   // still runs, just without the pinned Prettier extension.
@@ -206,7 +208,7 @@ begin
   end;
   if Removed then
     DeleteFile(ExpandConstant('{app}\' + Marker))
-  else begin
+  else if not UninstallSilent then begin
     ErrorText := CustomMessage('UnregisterError');
     StringChange(ErrorText, '[description]', CustomMessage(DescriptionKey));
     SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
