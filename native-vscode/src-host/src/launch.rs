@@ -1830,6 +1830,7 @@ mod tests {
             LaunchArgs::Version => Err("unexpected version".into()),
             LaunchArgs::Status => Err("unexpected status".into()),
             LaunchArgs::Extension(_) => Err("unexpected extension action".into()),
+            LaunchArgs::Profile(_) => Err("unexpected profile action".into()),
         }
     }
 

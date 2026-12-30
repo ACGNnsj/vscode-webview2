@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn startup_perf_round_trips_and_formats_compactly() {
-        let root = std::env::temp_dir().join(format!("native-perf-test-{}", std::process::id()));
+        let root = test_root("perf-test");
         let _ = std::fs::remove_dir_all(&root);
         let marks = vec![
             ("P2 start-desktop".to_owned(), 12),
