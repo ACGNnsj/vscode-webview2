@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-30
+
+### Fixed
+
+- Fixed portable release packaging (`package-release.cjs`) silently emitting uncompressed POSIX `ustar` tarballs instead of Deflate-compressed ZIP archives when staging with a `.zip.tmp` extension under `bsdtar -a`, cutting portable `.zip` sizes by ~65% (~738 MiB → ~240 MiB) and restoring Windows Explorer extraction compatibility; added `.staging-<name>.zip` staging, explicit `--format zip`, and `PK\x03\x04` magic-byte verification (#291).
+- Expanded mirrored non-runtime exclusions in `package-release.cjs` and `native-vscode.iss` (`*.tsbuildinfo`, `*.lib`, `*.exp`, `*.obj`, `*.ilk`, `*win32-ia32*`, `*linux-arm*`, `*alpine*`, `*musl*`, `*freebsd*`, `*sunos*`, `*openbsd*`) while preserving TypeScript `lib.*.d.ts` files (#291).
+
 ## [0.11.0] - 2026-12-30
 
 ### Added
