@@ -69,6 +69,7 @@ function run(command, args, cwd) {
 async function assertZipMagic(filePath) {
   // eslint-disable-next-line security/detect-non-literal-fs-filename
   const handle = await fs.open(filePath, 'r'); // nosemgrep
+  // eslint-disable-next-line security-node/detect-unhandled-async-errors
   try {
     const header = Buffer.alloc(4);
     const { bytesRead } = await handle.read(header, 0, 4, 0);

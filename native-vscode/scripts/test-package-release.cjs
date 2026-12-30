@@ -100,7 +100,8 @@ async function main() {
     });
     assert.deepEqual(result.manifest.wslServer, result.manifest.linuxServers['linux-x64']);
     assert.deepEqual(
-      (await fs.readdir(out)).filter((name) => name.endsWith('.tmp') || name.startsWith('.staging-')),
+      // eslint-disable-next-line security/detect-non-literal-fs-filename
+      (await fs.readdir(out)).filter((name) => name.endsWith('.tmp') || name.startsWith('.staging-')), // nosemgrep
       [],
       'the packager left a staging file'
     );
