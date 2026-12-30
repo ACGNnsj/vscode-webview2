@@ -5,7 +5,7 @@
 use super::*;
 use native_vscode_host::{
     desktop::{install_root, runtime_root},
-    launch::{self as cli, ExtensionAction, LaunchArgs},
+    launch::{self as cli, ExtensionAction, LaunchArgs, ProfileAction},
 };
 use std::ffi::OsString;
 use windows::core::PCWSTR;
@@ -302,7 +302,10 @@ pub(crate) fn run_shell_registration(
         "--unregister-path" => {
             native_vscode_host::shell_integration::unregister_path(&cli_bin_dir()?)
         }
-        "--unregister-protocol" => native_vscode_host::shell_integration::unregister_protocol(),
+        "--unregister-protocol" => {
+            let exe = std::env::current_exe()?;
+            native_vscode_host::shell_integration::unregister_protocol(&exe)
+        }
         // Unregistration must work even when the runtime payload is gone.
         _ => native_vscode_host::shell_integration::unregister(),
     };
@@ -859,6 +862,7 @@ pub(crate) struct StatusInfo {
     pub extensions_count: Option<usize>,
     pub recent_workspaces_count: Option<usize>,
     pub remote_tools: Option<(bool, bool, bool)>,
+    pub last_startup_perf: Option<String>,
 }
 
 pub(crate) fn format_status(info: &StatusInfo) -> String {
@@ -897,6 +901,9 @@ pub(crate) fn format_status(info: &StatusInfo) -> String {
             label(ssh),
             label(docker)
         ));
+    }
+    if let Some(perf) = &info.last_startup_perf {
+        lines.push(format!("Last startup: {perf}"));
     }
     lines.join("\n")
 }
@@ -985,6 +992,10 @@ fn status_report() -> String {
         tool_on_path("ssh.exe"),
         tool_on_path("docker.exe"),
     ));
+    let last_startup_perf = data_root
+        .as_deref()
+        .and_then(native_vscode_host::desktop::read_last_startup_perf)
+        .map(|marks| native_vscode_host::desktop::format_startup_perf(&marks));
     let info = StatusInfo {
         host_version: env!("CARGO_PKG_VERSION").to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -997,6 +1008,7 @@ fn status_report() -> String {
         extensions_count,
         recent_workspaces_count,
         remote_tools,
+        last_startup_perf,
     };
     format_status(&info)
 }
@@ -1148,6 +1160,74 @@ fn run_extension_action(
     }
 }
 
+fn run_profile_action(
+    action: ProfileAction,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let install = install_root()?;
+    let data_root = std::env::var_os(DATA_ROOT_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| install.join(".srv-data"));
+    match action {
+        ProfileAction::Export(path) => {
+            let summary =
+                match native_vscode_host::profile_snapshot::export_to_file(&data_root, &path) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("export profile: {error}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "Exported profile snapshot to {} (settings: {}, keybindings: {}, snippets: {}, extensions: {})",
+                path.display(),
+                if summary.has_settings { "yes" } else { "no" },
+                if summary.has_keybindings { "yes" } else { "no" },
+                summary.snippets_count,
+                summary.extensions_count
+            );
+        }
+        ProfileAction::Import(path) => {
+            let summary =
+                match native_vscode_host::profile_snapshot::import_from_file(&data_root, &path) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("import profile: {error}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "Imported profile snapshot from {} (settings: {}, keybindings: {}, snippets: {})",
+                path.display(),
+                if summary.restored_settings {
+                    "restored"
+                } else {
+                    "skipped"
+                },
+                if summary.restored_keybindings {
+                    "restored"
+                } else {
+                    "skipped"
+                },
+                summary.restored_snippets
+            );
+            if !summary.missing_extensions.is_empty() {
+                println!("Missing extensions ({}):", summary.missing_extensions.len());
+                for ext in &summary.missing_extensions {
+                    if ext.version.is_empty() {
+                        println!("  native-vscode --install-extension {}", ext.id);
+                    } else {
+                        println!(
+                            "  native-vscode --install-extension {}@{}",
+                            ext.id, ext.version
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parses the command line; None means a one-shot CLI action completed.
 pub(crate) fn launch_request(
     args: &[OsString],
@@ -1174,6 +1254,10 @@ pub(crate) fn launch_request(
         }
         LaunchArgs::Extension(action) => {
             run_extension_action(action)?;
+            Ok(None)
+        }
+        LaunchArgs::Profile(action) => {
+            run_profile_action(action)?;
             Ok(None)
         }
         LaunchArgs::Open(req) => Ok(Some(*req)),

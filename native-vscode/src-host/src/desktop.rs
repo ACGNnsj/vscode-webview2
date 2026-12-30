@@ -62,21 +62,81 @@ const BRIDGE_PORT: u16 = 51789;
 
 static PERF_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static PERF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static PERF_DATA_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static PERF_MARKS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u64)>>> =
+    std::sync::OnceLock::new();
+
+const LAST_STARTUP_PERF_FILE: &str = "last-startup-perf.json";
 
 /// Cold-start timing origin (P1); called on the first line of main().
 pub fn perf_init() {
     let _ = PERF_T0.set(std::time::Instant::now());
 }
 
-/// Emit one relative-ms timing point when VSCODE_PERF_TIMING is set.
+/// Records the data root where cold-start timing telemetry will be flushed.
+pub fn perf_set_data_root(data_root: &Path) {
+    let _ = PERF_DATA_ROOT.set(data_root.to_path_buf());
+}
+
+/// Emit one relative-ms timing point; records first-occurrence cold-start
+/// timings and flushes them to `<data_root>/rust-host/last-startup-perf.json`
+/// once the initial window becomes ready (`P6 window-ready`).
 pub fn perf_mark(label: &str) {
+    let Some(origin) = PERF_T0.get() else {
+        return;
+    };
+    let elapsed_ms = origin.elapsed().as_millis() as u64;
     let on = PERF_ON
         .get_or_init(|| std::env::var_os("VSCODE_PERF_TIMING").is_some_and(|value| value != "0"));
     if *on {
-        if let Some(origin) = PERF_T0.get() {
-            crate::host_log!("INFO", "[perf] {label} {}ms", origin.elapsed().as_millis());
-        }
+        crate::host_log!("INFO", "[perf] {label} {elapsed_ms}ms");
     }
+    let marks = PERF_MARKS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let snapshot = if let Ok(mut guard) = marks.lock() {
+        if !guard.iter().any(|(existing, _)| existing == label) {
+            guard.push((label.to_owned(), elapsed_ms));
+            (label == "P6 window-ready").then(|| guard.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let (Some(entries), Some(root)) = (snapshot, PERF_DATA_ROOT.get()) {
+        let _ = write_startup_perf(root, &entries);
+    }
+}
+
+/// Writes cold-start timing entries atomically for `--status` diagnostics.
+pub fn write_startup_perf(data_root: &Path, marks: &[(String, u64)]) -> std::io::Result<()> {
+    let path = crate::data_root::state_of(data_root).join(LAST_STARTUP_PERF_FILE);
+    let payload = serde_json::json!({ "marks": marks });
+    crate::data_root::write_atomic(&path, &format!("{payload}\n"))
+}
+
+/// Reads the most recent cold-start timing breakdown if recorded.
+pub fn read_last_startup_perf(data_root: &Path) -> Option<Vec<(String, u64)>> {
+    let path = crate::data_root::state_of(data_root).join(LAST_STARTUP_PERF_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let entries = value.get("marks")?.as_array()?;
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let pair = entry.as_array()?;
+        let label = pair.first()?.as_str()?.to_owned();
+        let ms = pair.get(1)?.as_u64()?;
+        parsed.push((label, ms));
+    }
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+/// Formats startup timing pairs as a compact one-line breakdown for `--status`.
+pub fn format_startup_perf(marks: &[(String, u64)]) -> String {
+    marks
+        .iter()
+        .map(|(label, ms)| format!("{label} {ms}ms"))
+        .collect::<Vec<_>>()
+        .join(" -> ")
 }
 pub struct Desktop {
     pub url: String,
@@ -255,6 +315,25 @@ impl Drop for Desktop {
 mod tests {
     use super::*;
     use std::{fs, process};
+
+    #[test]
+    fn startup_perf_round_trips_and_formats_compactly() {
+        let root = std::env::temp_dir().join(format!("native-perf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let marks = vec![
+            ("P2 start-desktop".to_owned(), 12),
+            ("P3 bridge-ready".to_owned(), 48),
+            ("P6 window-ready".to_owned(), 310),
+        ];
+        write_startup_perf(&root, &marks).unwrap();
+        let loaded = read_last_startup_perf(&root).unwrap();
+        assert_eq!(loaded, marks);
+        assert_eq!(
+            format_startup_perf(&loaded),
+            "P2 start-desktop 12ms -> P3 bridge-ready 48ms -> P6 window-ready 310ms"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn test_root(name: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

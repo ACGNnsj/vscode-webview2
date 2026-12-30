@@ -61,6 +61,7 @@ DescriptionPath=PATH entry
 DescriptionProtocol=native-vscode:// protocol handler
 WebView2Prompt=native-vscode needs the Microsoft Edge WebView2 Runtime, which is not installed. Open the Microsoft download page now?
 PathError=native-vscode could not be added to PATH.
+ProtocolError=native-vscode:// protocol handler could not be registered.
 PrettierError=The pinned Prettier extension could not be prepared. native-vscode still runs without it.
 UnregisterError=The [description] added by this installation could not be removed. Remove it manually if it is still present.
 UninstallDataPrompt=Remove native-vscode user data (.srv-data)? Choosing No keeps your settings and cached data.
@@ -75,6 +76,7 @@ chinesesimplified.DescriptionPath=PATH 环境变量
 chinesesimplified.DescriptionProtocol=native-vscode:// 协议处理器
 chinesesimplified.WebView2Prompt=native-vscode 需要 Microsoft Edge WebView2 运行时，但当前未安装。是否立即打开 Microsoft 下载页面？
 chinesesimplified.PathError=无法将 native-vscode 添加到 PATH。
+chinesesimplified.ProtocolError=无法注册 native-vscode:// 协议处理器。
 chinesesimplified.PrettierError=无法准备固定版本的 Prettier 扩展。native-vscode 仍可在没有该扩展的情况下运行。
 chinesesimplified.UnregisterError=本安装添加的[description]无法移除。如仍然存在，请手动删除。
 chinesesimplified.UninstallDataPrompt=是否删除 native-vscode 的用户数据（.srv-data）？选择“否”可保留设置和缓存数据。
@@ -104,8 +106,6 @@ Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runh
 ; Marks the registration as owned by this installation, so its uninstall
 ; only removes what it added.
 Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
-Filename: "{app}\native-vscode.exe"; Parameters: "--register-protocol"; Flags: runhidden waituntilterminated; Tasks: protocol
-Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.protocol-registered"""; Flags: runhidden; Tasks: protocol
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -166,6 +166,13 @@ begin
         SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
     end else
       SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
+  end;
+  if WizardIsTaskSelected('protocol') then begin
+    if Exec(ExpandConstant('{app}\native-vscode.exe'), '--register-protocol', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      SaveStringToFile(ExpandConstant('{app}\.protocol-registered'), '', False)
+    else
+      SuppressibleMsgBox(CustomMessage('ProtocolError'), mbError, MB_OK, IDOK);
   end;
   if not WizardIsTaskSelected('prettier') then
     exit;

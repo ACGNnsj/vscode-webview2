@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --export-profile <file>   export default profile settings, keybindings, snippets & extensions\n  --import-profile <file>   import a profile snapshot exported by --export-profile\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -93,11 +93,18 @@ pub enum ExtensionAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileAction {
+    Export(PathBuf),
+    Import(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchArgs {
     Help,
     Version,
     Status,
     Extension(ExtensionAction),
+    Profile(ProfileAction),
     // Boxed: OpenRequest carries every launch option, and the enum is
     // returned by value on the hot startup path.
     Open(Box<OpenRequest>),
@@ -190,9 +197,11 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     // are Linux folders or Windows paths, wherever it appears on the line.
     let mut positionals: Vec<std::ffi::OsString> = Vec::new();
     let mut ext_action: Option<PendingExtension> = None;
+    let mut profile_action: Option<ProfileAction> = None;
     let mut show_versions = false;
     let mut pre_release = false;
     let mut has_launch_flag = false;
+    let mut has_local_folder_uri = false;
     let mut i = 0;
     while i < args.len() {
         let text = args[i].to_string_lossy();
@@ -234,6 +243,26 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 ext_action = Some(PendingExtension::Uninstall(id));
                 i += 1;
             }
+            "--export-profile" => {
+                if profile_action.is_some() {
+                    return Err(format!("specify only one profile snapshot action\n{USAGE}"));
+                }
+                let Some(path) = operand(args, i + 1) else {
+                    return Err(format!("--export-profile needs a value\n{USAGE}"));
+                };
+                profile_action = Some(ProfileAction::Export(PathBuf::from(path)));
+                i += 1;
+            }
+            "--import-profile" => {
+                if profile_action.is_some() {
+                    return Err(format!("specify only one profile snapshot action\n{USAGE}"));
+                }
+                let Some(path) = operand(args, i + 1) else {
+                    return Err(format!("--import-profile needs a value\n{USAGE}"));
+                };
+                profile_action = Some(ProfileAction::Import(PathBuf::from(path)));
+                i += 1;
+            }
             "-g" | "--goto" => {
                 has_launch_flag = true;
                 i += parse_goto(args, i, &mut req)?;
@@ -252,7 +281,9 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             }
             "--folder-uri" => {
                 has_launch_flag = true;
-                i += parse_folder_uri(args, i, &mut req)?;
+                let (consumed, is_local) = parse_folder_uri(args, i, &mut req)?;
+                has_local_folder_uri |= is_local;
+                i += consumed;
             }
             "--file-uri" => {
                 has_launch_flag = true;
@@ -264,7 +295,10 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                     return Err(format!("--open-url needs a value\n{USAGE}"));
                 };
                 if !is_protocol_url(&value) {
-                    return Err(format!("invalid protocol URL: {value}\n{USAGE}"));
+                    return Err(format!(
+                        "invalid protocol URL: {}\n{USAGE}",
+                        redact_url_for_error(&value)
+                    ));
                 }
                 positionals.push(std::ffi::OsString::from(value));
                 i += 1;
@@ -296,6 +330,19 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         }
         i += 1;
     }
+    if let Some(action) = profile_action {
+        if ext_action.is_some()
+            || show_versions
+            || pre_release
+            || has_launch_flag
+            || !positionals.is_empty()
+        {
+            return Err(format!(
+                "profile snapshot flags cannot be combined with other options\n{USAGE}"
+            ));
+        }
+        return Ok(LaunchArgs::Profile(action));
+    }
     if let Some(ext) = finish_extension_action(
         ext_action,
         show_versions,
@@ -326,6 +373,11 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         } else {
             classify_path(&mut req, arg)?;
         }
+    }
+    if has_local_folder_uri && req.remote.is_some() {
+        return Err(format!(
+            "--folder-uri with file:// cannot be combined with --remote\n{USAGE}"
+        ));
     }
     validate_request(&req)?;
     Ok(LaunchArgs::Open(Box::new(req)))
@@ -438,17 +490,26 @@ fn apply_remote_target(req: &mut OpenRequest, target: RemoteTarget) -> Result<()
     }
 }
 
+/// Strips query string and fragment before interpolating a rejected URL/URI
+/// into an error message, so tokens or secrets never leak to stderr or logs.
+fn redact_url_for_error(raw: &str) -> &str {
+    raw.split(['?', '#']).next().unwrap_or(raw)
+}
+
 fn parse_folder_uri(
     args: &[std::ffi::OsString],
     index: usize,
     req: &mut OpenRequest,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let Some(value) = operand(args, index + 1) else {
         return Err(format!("--folder-uri needs a value\n{USAGE}"));
     };
-    if let Some(remote_req) = parse_vscode_remote_uri(&value) {
+    if let Some(remote_req) = parse_vscode_remote_uri(&value, true) {
         if remote_req.goto.is_some() {
-            return Err(format!("invalid --folder-uri: {value}\n{USAGE}"));
+            return Err(format!(
+                "invalid --folder-uri: {}\n{USAGE}",
+                redact_url_for_error(&value)
+            ));
         }
         apply_remote_target(req, remote_req.remote)?;
         if !req.folders.is_empty() || req.workspace_file.is_some() {
@@ -465,13 +526,21 @@ fn parse_folder_uri(
         } else {
             req.folders.push(remote_req.path);
         }
-        return Ok(1);
+        return Ok((1, false));
     }
     if let Some((path, _)) = parse_file_uri(&value, false) {
+        if req.remote.is_some() {
+            return Err(format!(
+                "--folder-uri with file:// cannot be combined with --remote\n{USAGE}"
+            ));
+        }
         req.folders.push(path);
-        return Ok(1);
+        return Ok((1, true));
     }
-    Err(format!("invalid --folder-uri: {value}\n{USAGE}"))
+    Err(format!(
+        "invalid --folder-uri: {}\n{USAGE}",
+        redact_url_for_error(&value)
+    ))
 }
 
 fn parse_file_uri_flag(
@@ -482,7 +551,7 @@ fn parse_file_uri_flag(
     let Some(value) = operand(args, index + 1) else {
         return Err(format!("--file-uri needs a value\n{USAGE}"));
     };
-    if let Some(remote_req) = parse_vscode_remote_uri(&value) {
+    if let Some(remote_req) = parse_vscode_remote_uri(&value, false) {
         apply_remote_target(req, remote_req.remote)?;
         if req.goto.is_some() {
             return Err(format!("--goto specified more than once\n{USAGE}"));
@@ -514,13 +583,19 @@ fn parse_file_uri_flag(
         req.files.push(path);
         return Ok(1);
     }
-    Err(format!("invalid --file-uri: {value}\n{USAGE}"))
+    Err(format!(
+        "invalid --file-uri: {}\n{USAGE}",
+        redact_url_for_error(&value)
+    ))
 }
 
 fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
     if is_vscode_remote_url(text) {
         let Some(remote_req) = vscode_remote_url_request(text) else {
-            return Err(format!("invalid vscode:// URL: {text}\n{USAGE}"));
+            return Err(format!(
+                "invalid vscode:// URL: {}\n{USAGE}",
+                redact_url_for_error(text)
+            ));
         };
         if req.remote.is_some() {
             return Err(format!("--remote specified more than once\n{USAGE}"));
@@ -550,7 +625,10 @@ fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
         return Ok(());
     }
     let Some((path, goto)) = vscode_url_request(text) else {
-        return Err(format!("invalid vscode:// URL: {text}\n{USAGE}"));
+        return Err(format!(
+            "invalid vscode:// URL: {}\n{USAGE}",
+            redact_url_for_error(text)
+        ));
     };
     if goto.is_some() && req.goto.is_some() {
         return Err(format!("--goto specified more than once\n{USAGE}"));
@@ -994,12 +1072,13 @@ pub struct VscodeRemoteRequest {
 /// (such as `?windowId=_blank`) are ignored; percent-encoded authorities (such
 /// as `ssh-remote%2Bhost`) and paths are decoded and validated through the
 /// same distro/host and Linux path rules as `--remote`.
-fn parse_remote_authority_and_path(body: &str) -> Option<VscodeRemoteRequest> {
+fn parse_remote_authority_and_path(body: &str, allow_root: bool) -> Option<VscodeRemoteRequest> {
     let without_query = body.split(['?', '#']).next()?;
     let slash = without_query.find('/')?;
     let raw_authority = &without_query[..slash];
     let raw_path_with_loc = &without_query[slash..];
-    if raw_authority.is_empty() || raw_path_with_loc.len() <= 1 {
+    let min_len = if allow_root { 1 } else { 2 };
+    if raw_authority.is_empty() || raw_path_with_loc.len() < min_len {
         return None;
     }
     let authority = percent_decode(raw_authority)?;
@@ -1026,12 +1105,12 @@ pub fn vscode_remote_url_request(spec: &str) -> Option<VscodeRemoteRequest> {
     {
         return None;
     }
-    parse_remote_authority_and_path(rest.get(14..)?)
+    parse_remote_authority_and_path(rest.get(14..)?, false)
 }
 
 /// Parse a `vscode-remote://<authority>/<path>[:line[:col]]` URI for
 /// `--folder-uri` / `--file-uri`.
-pub fn parse_vscode_remote_uri(spec: &str) -> Option<VscodeRemoteRequest> {
+pub fn parse_vscode_remote_uri(spec: &str, allow_root: bool) -> Option<VscodeRemoteRequest> {
     if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
@@ -1041,7 +1120,7 @@ pub fn parse_vscode_remote_uri(spec: &str) -> Option<VscodeRemoteRequest> {
     {
         return None;
     }
-    parse_remote_authority_and_path(spec.get(16..)?)
+    parse_remote_authority_and_path(spec.get(16..)?, allow_root)
 }
 
 /// Parse a `file:///<path>[:line[:col]]` URI for `--folder-uri` / `--file-uri`.
@@ -2573,6 +2652,94 @@ mod tests {
         assert!(parse_args(&[
             std::ffi::OsString::from("--folder-uri"),
             std::ffi::OsString::from("http://example.com/foo"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn redacts_query_and_fragment_from_rejected_url_errors() {
+        let open_err = parse_args(&[
+            std::ffi::OsString::from("--open-url"),
+            std::ffi::OsString::from("https://example.com/cb?token=secret123#frag456"),
+        ])
+        .unwrap_err();
+        assert!(open_err.contains("https://example.com/cb"));
+        assert!(!open_err.contains("secret123"));
+        assert!(!open_err.contains("frag456"));
+
+        let folder_err = parse_args(&[
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("http://example.com/x?api_key=topsecret"),
+        ])
+        .unwrap_err();
+        assert!(!folder_err.contains("topsecret"));
+
+        let proto_err = parse_args(&[std::ffi::OsString::from(
+            "native-vscode://vscode-remote/bad+host/app?code=oauth999",
+        )])
+        .unwrap_err();
+        assert!(!proto_err.contains("oauth999"));
+    }
+
+    #[test]
+    fn rejects_local_folder_uri_with_remote_and_allows_remote_root() {
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--remote"),
+            std::ffi::OsString::from("wsl+Ubuntu"),
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("file:///C:/work"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("file:///C:/work"),
+            std::ffi::OsString::from("--remote"),
+            std::ffi::OsString::from("wsl+Ubuntu"),
+        ])
+        .is_err());
+
+        let root = parse_args(&[
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("vscode-remote://wsl+Ubuntu/"),
+        ])
+        .unwrap();
+        match root {
+            LaunchArgs::Open(req) => {
+                assert_eq!(req.folders, vec![PathBuf::from("/")]);
+            }
+            _ => panic!("expected Open"),
+        }
+    }
+
+    #[test]
+    fn parses_profile_snapshot_flags_and_rejects_conflicts() {
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--export-profile"),
+                std::ffi::OsString::from("backup.json"),
+            ])
+            .unwrap(),
+            LaunchArgs::Profile(ProfileAction::Export(PathBuf::from("backup.json")))
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--import-profile"),
+                std::ffi::OsString::from("backup.json"),
+            ])
+            .unwrap(),
+            LaunchArgs::Profile(ProfileAction::Import(PathBuf::from("backup.json")))
+        );
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--export-profile"),
+            std::ffi::OsString::from("a.json"),
+            std::ffi::OsString::from("--import-profile"),
+            std::ffi::OsString::from("b.json"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--export-profile"),
+            std::ffi::OsString::from("a.json"),
+            std::ffi::OsString::from("--new-window"),
         ])
         .is_err());
     }
