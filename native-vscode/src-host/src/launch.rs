@@ -905,6 +905,22 @@ pub fn parse_line_col(spec: &str) -> Option<(String, Option<u32>, Option<u32>)> 
     }
 }
 
+/// Formats `decoded:line[:col]` and verifies `parse_line_col` round-trips at
+/// the same boundary (rejecting encoded `:<digits>` filenames).
+fn format_validated_goto(decoded: &str, line: Option<u32>, col: Option<u32>) -> Option<Option<String>> {
+    let Some(line) = line else {
+        return Some(None);
+    };
+    let formatted = match col {
+        Some(col) => format!("{decoded}:{line}:{col}"),
+        None => format!("{decoded}:{line}"),
+    };
+    if parse_line_col(&formatted) != Some((decoded.to_owned(), Some(line), col)) {
+        return None;
+    }
+    Some(Some(formatted))
+}
+
 /// Percent-decode a URI path component. `+` stays literal, as in a path.
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
@@ -957,21 +973,7 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
     if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let goto = match line {
-        Some(line) => {
-            let formatted = match col {
-                Some(col) => format!("{decoded}:{line}:{col}"),
-                None => format!("{decoded}:{line}"),
-            };
-            // Reject encoded `:<digits>` filenames whose decoded goto string
-            // would be re-split at a different boundary by `parse_line_col`.
-            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
-                return None;
-            }
-            Some(formatted)
-        }
-        None => None,
-    };
+    let goto = format_validated_goto(&decoded, line, col)?;
     Some((PathBuf::from(decoded), goto))
 }
 
@@ -1001,21 +1003,7 @@ fn parse_remote_authority_and_path(body: &str) -> Option<VscodeRemoteRequest> {
     let (raw_path, line, col) = parse_line_col(raw_path_with_loc)?;
     let decoded = percent_decode(&raw_path)?;
     crate::wsl::validate_linux_path(&decoded).ok()?;
-    let goto = match line {
-        Some(line) => {
-            let formatted = match col {
-                Some(col) => format!("{decoded}:{line}:{col}"),
-                None => format!("{decoded}:{line}"),
-            };
-            // Reject encoded `:<digits>` filenames whose decoded goto string
-            // would be re-split at a different boundary by `parse_line_col`.
-            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
-                return None;
-            }
-            Some(formatted)
-        }
-        None => None,
-    };
+    let goto = format_validated_goto(&decoded, line, col)?;
     Some(VscodeRemoteRequest {
         remote,
         path: PathBuf::from(decoded),
@@ -1083,19 +1071,7 @@ pub fn parse_file_uri(spec: &str, allow_line_col: bool) -> Option<(PathBuf, Opti
     if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let goto = match line {
-        Some(line) => {
-            let formatted = match col {
-                Some(col) => format!("{decoded}:{line}:{col}"),
-                None => format!("{decoded}:{line}"),
-            };
-            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
-                return None;
-            }
-            Some(formatted)
-        }
-        None => None,
-    };
+    let goto = format_validated_goto(&decoded, line, col)?;
     Some((PathBuf::from(decoded), goto))
 }
 

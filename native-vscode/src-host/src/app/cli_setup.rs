@@ -273,7 +273,7 @@ pub(crate) fn run_shell_registration(
         std::process::exit(2);
     }
     let result = match flag.as_str() {
-        "--register-shell" => {
+        "--register-shell" | "--register-protocol" => {
             let runtime = runtime_root()?;
             let install = install_root()?;
             if std::env::var_os(DATA_ROOT_ENV).is_none() {
@@ -283,7 +283,12 @@ pub(crate) fn run_shell_registration(
                 .map_or_else(|| runtime.join("vendor"), PathBuf::from)
                 .canonicalize()?;
             let data_root = native_vscode_host::data_root::root(&vendor);
-            native_vscode_host::shell_integration::register(&std::env::current_exe()?, &data_root)
+            let exe = std::env::current_exe()?;
+            if flag == "--register-protocol" {
+                native_vscode_host::shell_integration::register_protocol(&exe, &data_root)
+            } else {
+                native_vscode_host::shell_integration::register(&exe, &data_root)
+            }
         }
         "--register-path" => {
             let added = native_vscode_host::shell_integration::register_path(&cli_bin_dir()?)?;
@@ -296,21 +301,6 @@ pub(crate) fn run_shell_registration(
         }
         "--unregister-path" => {
             native_vscode_host::shell_integration::unregister_path(&cli_bin_dir()?)
-        }
-        "--register-protocol" => {
-            let runtime = runtime_root()?;
-            let install = install_root()?;
-            if std::env::var_os(DATA_ROOT_ENV).is_none() {
-                std::env::set_var(DATA_ROOT_ENV, install.join(".srv-data"));
-            }
-            let vendor = std::env::var_os("VSCODE_VENDOR")
-                .map_or_else(|| runtime.join("vendor"), PathBuf::from)
-                .canonicalize()?;
-            let data_root = native_vscode_host::data_root::root(&vendor);
-            native_vscode_host::shell_integration::register_protocol(
-                &std::env::current_exe()?,
-                &data_root,
-            )
         }
         "--unregister-protocol" => native_vscode_host::shell_integration::unregister_protocol(),
         // Unregistration must work even when the runtime payload is gone.

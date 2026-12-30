@@ -292,22 +292,26 @@ fn menu(path: &str, label: &str, command_line: &str, icon: &str) -> io::Result<(
     result
 }
 
+fn write_open_handler(root: HKEY, command_line: &str, icon: &str) -> io::Result<()> {
+    let icon_key = open(root, "DefaultIcon")?;
+    let icon_result = set(icon_key, "", icon);
+    close(icon_key);
+    icon_result?;
+    let shell = open(root, "shell")?;
+    let open_key = open(shell, "open");
+    close(shell);
+    let open_key = open_key?;
+    let result = command(open_key, command_line);
+    close(open_key);
+    result
+}
+
 fn progid(name: &str, label: &str, command_line: &str, icon: &str) -> io::Result<()> {
     // A ProgID's handler lives at shell\open\command.
     let root = open(HKEY_CURRENT_USER, &format!("Software\\Classes\\{name}"))?;
     let result = (|| {
         set(root, "", label)?;
-        let icon_key = open(root, "DefaultIcon")?;
-        let icon_result = set(icon_key, "", icon);
-        close(icon_key);
-        icon_result?;
-        let shell = open(root, "shell")?;
-        let open_key = open(shell, "open");
-        close(shell);
-        let open_key = open_key?;
-        let result = command(open_key, command_line);
-        close(open_key);
-        result
+        write_open_handler(root, command_line, icon)
     })();
     close(root);
     result
@@ -365,17 +369,7 @@ pub fn register_protocol(executable: &Path, data_root: &Path) -> io::Result<()> 
     let result = (|| {
         set(root, "", "URL:Native VS Code")?;
         set(root, "URL Protocol", "")?;
-        let icon_key = open(root, "DefaultIcon")?;
-        let icon_result = set(icon_key, "", &icon);
-        close(icon_key);
-        icon_result?;
-        let shell = open(root, "shell")?;
-        let open_key = open(shell, "open");
-        close(shell);
-        let open_key = open_key?;
-        let result = command(open_key, &cmd);
-        close(open_key);
-        result
+        write_open_handler(root, &cmd, &icon)
     })();
     close(root);
     result?;
@@ -531,7 +525,9 @@ pub fn unregister() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_path_entry, command_line, protocol_command_line, remove_path_entry, EXTENSIONS};
+    use super::{
+        add_path_entry, command_line, protocol_command_line, remove_path_entry, EXTENSIONS,
+    };
     use std::path::Path;
 
     #[test]
