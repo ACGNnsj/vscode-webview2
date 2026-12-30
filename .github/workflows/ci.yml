@@ -68,7 +68,7 @@ jobs:
       - name: Build the host
         run: cargo build --locked --release --target ${{ matrix.target }} --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
       - name: Verify static CRT (no VCRUNTIME140 imports)
-        run: node native-vscode/scripts/check-pe-imports.cjs native-vscode/src-host/target/${{ matrix.target }}/release/native-vscode.exe
+        run: node native-vscode/scripts/check-pe-imports.cjs native-vscode/src-host/target/${{ matrix.target }}/release/native-vscode-host.exe
       - name: Run the test suite
         run: cargo test --locked --release --target ${{ matrix.target }} --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
       - name: Lint
