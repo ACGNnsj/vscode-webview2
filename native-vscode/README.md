@@ -134,7 +134,7 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 
 ## 发行打包
 
-`node native-vscode/scripts/package-release.cjs [--arch x64|arm64]` 把 `native-vscode/dist/` 打成 `native-vscode/release/native-vscode-<版本>-win32-<arch>.zip`，并写出 `release-manifest.json`（记录上游固定提交、宿主 Git 提交、产物大小与 SHA-256）。产物只在本机生成，对外分发前必须先解决 #24 的许可路径确认。
+`node native-vscode/scripts/package-release.cjs [--arch x64|arm64]` 把 `native-vscode/dist/` 打成 `native-vscode/release/native-vscode-<版本>-win32-<arch>.zip`，并写出 `release-manifest-win32-<arch>.json`（`x64` 或 `--merge` 同时写出 `release-manifest.json`）（记录上游固定提交、宿主 Git 提交、产物大小与 SHA-256）。产物只在本机生成，对外分发前必须先解决 #24 的许可路径确认。
 
 ```powershell
 Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm SHA256

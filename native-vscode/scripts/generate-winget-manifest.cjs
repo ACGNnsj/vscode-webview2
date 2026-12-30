@@ -184,11 +184,11 @@ if (require.main === module) {
     return sha256File(setupExe);
   })();
   const arm64SetupSha256 = opts.get('arm64-setup-sha256') || (() => {
-    const arm64Exe = opts.get('arm64-setup-exe')
-      ? path.resolve(opts.get('arm64-setup-exe'))
-      : path.join(REPO_ROOT, 'native-vscode/release', `native-vscode-${version}-win32-arm64-setup.exe`);
+    const explicit = opts.get('arm64-setup-exe');
+    if (explicit) return sha256File(path.resolve(explicit));
+    const defaultArm64Exe = path.join(REPO_ROOT, 'native-vscode/release', `native-vscode-${version}-win32-arm64-setup.exe`);
     try {
-      return sha256File(arm64Exe);
+      return sha256File(defaultArm64Exe);
     } catch (error) {
       if (error && error.code === 'ENOENT') return '';
       throw error;
