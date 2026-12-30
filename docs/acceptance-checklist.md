@@ -61,7 +61,7 @@
 - [ ] 无人认领 `.code-workspace` 时双击用本应用打开；已装官方 VS Code 关联时不被抢占
 - [ ] `native-vscode --version` 与 `native-vscode --status` 正确输出宿主版本、上游 commit、安装方式、数据根与 `host.log` 状态；命令面板 `Open native-vscode Host Log` / `Open native-vscode Logs Folder` 可正常打开
 - [ ] `vscode://vscode-remote/wsl+<发行版>/...` 与 `vscode://vscode-remote/ssh-remote+<主机>/...` 协议链接可打开对应远程工作区或定位文件
-- [ ] 固定到任务栏后 Jump List 显示最近本地/WSL/SSH 工作区与 New Window；手动移除的条目刷新后不回来
+- [ ] 固定到任务栏后 Jump List 显示最近本地/WSL/SSH/Dev Container 工作区与 New Window；手动移除的条目刷新后不回来；命令面板 `File: Open Recent Native Workspace...`、`File: Open Recent Native Workspace in New Window...` 与 `File: Clear Recent Native Workspaces...` 可正常打开、清理失效条目并同步 Jump List
 
 ## 6. WSL 远程窗口
 

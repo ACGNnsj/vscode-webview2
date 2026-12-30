@@ -128,6 +128,7 @@ pub struct NativeIo {
     script: String,
     transfers: Limiter,
     external: ExternalFiles,
+    vendor: Option<PathBuf>,
 }
 
 /// One allowed workspace root: its finalized path, the directory handle that
@@ -260,7 +261,14 @@ impl NativeIo {
     /// Opens several workspace roots. Every root gets its own proven path and
     /// handle chain; requests address one by index.
     pub fn with_roots(roots: impl IntoIterator<Item = PathBuf>, origin: &str) -> io::Result<Self> {
-        Self::with_shared_roots(roots, origin, None, None)
+        Self::with_shared_roots(roots, origin, None, None, None)
+    }
+
+    /// Attaches the runtime vendor directory so recent-workspace operations can
+    /// read and update `workspace-state.json` and refresh the taskbar Jump List.
+    pub fn with_vendor(mut self, vendor: PathBuf) -> Self {
+        self.vendor = Some(vendor);
+        self
     }
 
     /// A second file service for one window. It owns its roots, watches and
@@ -273,6 +281,7 @@ impl NativeIo {
             &self.origin,
             Some(self.channel.clone()),
             Some(self.external.clone()),
+            self.vendor.clone(),
         )
     }
 
@@ -281,6 +290,7 @@ impl NativeIo {
         origin: &str,
         channel: Option<String>,
         external: Option<ExternalFiles>,
+        vendor: Option<PathBuf>,
     ) -> io::Result<Self> {
         let uri: wry::http::Uri = origin.parse().map_err(io::Error::other)?;
         if uri.scheme_str() != Some("http")
@@ -312,6 +322,7 @@ impl NativeIo {
             script,
             transfers: Limiter::new(16),
             external: external.unwrap_or_default(),
+            vendor,
         })
     }
 

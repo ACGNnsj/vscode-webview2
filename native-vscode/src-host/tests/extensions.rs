@@ -12,6 +12,7 @@ mod extensions;
 mod host_log;
 #[path = "../src/native_io.rs"]
 mod native_io;
+use native_vscode_host::{jump_list, workspace_state};
 #[path = "../src/remote_proxy.rs"]
 mod remote_proxy;
 #[path = "../src/remote_server.rs"]

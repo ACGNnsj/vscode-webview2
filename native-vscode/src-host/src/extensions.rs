@@ -119,6 +119,18 @@ pub(crate) fn native_reveal_contribution(manifest: &mut Value) {
             "Dev Containers: View Container Logs...",
         ),
         ("native-vscode.reopenLocally", "Reopen Folder Locally"),
+        (
+            "native-vscode.openRecentWorkspace",
+            "File: Open Recent Native Workspace...",
+        ),
+        (
+            "native-vscode.openRecentWorkspaceNewWindow",
+            "File: Open Recent Native Workspace in New Window...",
+        ),
+        (
+            "native-vscode.clearRecentWorkspaces",
+            "File: Clear Recent Native Workspaces...",
+        ),
         ("native-vscode.openHostLog", "Open native-vscode Host Log"),
         (
             "native-vscode.openLogsFolder",
@@ -898,6 +910,18 @@ mod tests {
                 "Dev Containers: View Container Logs...",
             ),
             ("native-vscode.reopenLocally", "Reopen Folder Locally"),
+            (
+                "native-vscode.openRecentWorkspace",
+                "File: Open Recent Native Workspace...",
+            ),
+            (
+                "native-vscode.openRecentWorkspaceNewWindow",
+                "File: Open Recent Native Workspace in New Window...",
+            ),
+            (
+                "native-vscode.clearRecentWorkspaces",
+                "File: Clear Recent Native Workspaces...",
+            ),
         ] {
             assert!(commands
                 .iter()

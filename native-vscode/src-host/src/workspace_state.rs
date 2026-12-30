@@ -212,6 +212,147 @@ pub fn record_recent(vendor: &Path, entry: RecentEntry) -> Vec<RecentEntry> {
     recent
 }
 
+/// Parses a recent entry from either the persisted JSON format (`wsl`/`ssh`/`container`)
+/// or the structured API format (`kind`: `local`/`wsl`/`ssh`/`container`).
+pub fn recent_entry_from_json(value: &serde_json::Value) -> Option<RecentEntry> {
+    let path = value.get("path")?.as_str()?;
+    let kind = value.get("kind").and_then(serde_json::Value::as_str);
+    if kind == Some("container") || value.get("container").is_some() {
+        let container = value.get("container")?.as_str()?;
+        if crate::docker::validate_container(container).is_err() || !path.starts_with('/') {
+            return None;
+        }
+        return Some(RecentEntry::Container {
+            container: container.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    if kind == Some("ssh") || value.get("ssh").is_some() || value.get("host").is_some() {
+        let host = value
+            .get("ssh")
+            .or_else(|| value.get("host"))
+            .and_then(serde_json::Value::as_str)?;
+        if crate::ssh::validate_ssh_host(host).is_err() || !path.starts_with('/') {
+            return None;
+        }
+        return Some(RecentEntry::Ssh {
+            host: host.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    if kind == Some("wsl") || value.get("wsl").is_some() || value.get("distro").is_some() {
+        let distro = value
+            .get("wsl")
+            .or_else(|| value.get("distro"))
+            .and_then(serde_json::Value::as_str)?;
+        if distro.is_empty() || !path.starts_with('/') {
+            return None;
+        }
+        return Some(RecentEntry::Wsl {
+            distro: distro.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    if path.is_empty() {
+        return None;
+    }
+    Some(RecentEntry::Local {
+        path: PathBuf::from(path),
+    })
+}
+
+fn posix_label(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed
+            .rsplit('/')
+            .next()
+            .filter(|part| !part.is_empty())
+            .unwrap_or(trimmed)
+            .to_owned()
+    }
+}
+
+/// Serializes one recent entry into a UI-friendly JSON summary for the Workbench.
+pub fn recent_entry_summary(entry: &RecentEntry) -> serde_json::Value {
+    match entry {
+        RecentEntry::Local { path } => {
+            let raw = path.to_string_lossy().into_owned();
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| raw.clone());
+            serde_json::json!({
+                "kind": "local",
+                "path": raw,
+                "label": label,
+                "exists": path.exists(),
+            })
+        }
+        RecentEntry::Wsl { distro, path } => serde_json::json!({
+            "kind": "wsl",
+            "distro": distro,
+            "path": path,
+            "label": posix_label(path),
+            "exists": true,
+        }),
+        RecentEntry::Ssh { host, path } => serde_json::json!({
+            "kind": "ssh",
+            "host": host,
+            "path": path,
+            "label": posix_label(path),
+            "exists": true,
+        }),
+        RecentEntry::Container { container, path } => serde_json::json!({
+            "kind": "container",
+            "container": container,
+            "path": path,
+            "label": posix_label(path),
+            "exists": true,
+        }),
+    }
+}
+
+/// Removes one matching entry from the recent list and returns what remains.
+pub fn remove_recent(vendor: &Path, target: &RecentEntry) -> Vec<RecentEntry> {
+    retain_recent(vendor, |entry| entry != target)
+}
+
+/// Clears all entries from the recent list, returning the count removed.
+pub fn clear_recent(vendor: &Path) -> usize {
+    let _lock = StateLock::acquire();
+    let recent = load_recent(vendor);
+    let removed = recent.len();
+    if removed > 0 {
+        write_state(vendor, load(vendor), &[]);
+    }
+    removed
+}
+
+/// Removes local entries whose path no longer exists on disk, keeping remote entries.
+pub fn prune_missing_recent(vendor: &Path) -> (usize, Vec<RecentEntry>) {
+    let _lock = StateLock::acquire();
+    let recent = load_recent(vendor);
+    let kept: Vec<RecentEntry> = recent
+        .iter()
+        .filter(|entry| match entry {
+            RecentEntry::Local { path } => path.exists(),
+            RecentEntry::Wsl { .. } | RecentEntry::Ssh { .. } | RecentEntry::Container { .. } => {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    let removed = recent.len().saturating_sub(kept.len());
+    if removed > 0 {
+        write_state(vendor, load(vendor), &kept);
+    }
+    (removed, kept)
+}
+
 /// First existing folder wins; callers order candidates by priority.
 pub fn resolve(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_dir()).cloned()
@@ -462,6 +603,53 @@ mod tests {
         record_recent(&vendor, ssh.clone());
         let list = record_recent(&vendor, wsl.clone());
         assert_eq!(list, vec![wsl, ssh, local]);
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn recent_summary_remove_prune_and_clear_work() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let existing = base.join("existing-repo");
+        let ephemeral = base.join("temp-repo");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::create_dir(&ephemeral).unwrap();
+
+        let local_keep = RecentEntry::Local {
+            path: existing.clone(),
+        };
+        let local_gone = RecentEntry::Local {
+            path: ephemeral.clone(),
+        };
+        let ssh = RecentEntry::Ssh {
+            host: "prod".to_owned(),
+            path: "/srv/web".to_owned(),
+        };
+        record_recent(&vendor, local_keep.clone());
+        record_recent(&vendor, local_gone.clone());
+        record_recent(&vendor, ssh.clone());
+
+        let summary = recent_entry_summary(&ssh);
+        assert_eq!(summary["kind"], "ssh");
+        assert_eq!(summary["host"], "prod");
+        assert_eq!(summary["label"], "web");
+        assert_eq!(recent_entry_from_json(&summary), Some(ssh.clone()));
+
+        std::fs::remove_dir(&ephemeral).unwrap();
+        let (pruned, remaining) = prune_missing_recent(&vendor);
+        assert_eq!(pruned, 1);
+        assert_eq!(remaining, vec![ssh.clone(), local_keep.clone()]);
+
+        let after_remove = remove_recent(&vendor, &ssh);
+        assert_eq!(after_remove, vec![local_keep]);
+
+        let cleared = clear_recent(&vendor);
+        assert_eq!(cleared, 1);
+        assert!(load_recent(&vendor).is_empty());
+
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
     }

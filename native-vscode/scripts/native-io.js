@@ -710,6 +710,146 @@
       context.subscriptions.push(vscode.commands.registerCommand('native-vscode.reopenLocally', async () => {
         channel.postMessage(message('reopen-locally', {}));
       }));
+      const recentWorkspaceRequests = new Map();
+      const requestRecentWorkspaces = (kind, payload) => new Promise(resolve => {
+        const id = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          recentWorkspaceRequests.delete(id);
+          resolve({ error: 'the host did not answer' });
+        }, 10000);
+        recentWorkspaceRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+        channel.postMessage(message(kind, { id, ...payload }));
+      });
+      const formatRecentWorkspaceTag = entry => {
+        if (entry.kind === 'wsl') return 'WSL: ' + (entry.distro || '');
+        if (entry.kind === 'ssh') return 'SSH: ' + (entry.host || '');
+        if (entry.kind === 'container') return 'Container: ' + (entry.container || '');
+        return entry.exists === false ? 'Local (missing)' : 'Local';
+      };
+      const formatRecentWorkspaceItem = entry => ({
+        label: entry.label || entry.path || '',
+        description: formatRecentWorkspaceTag(entry),
+        detail: entry.path || '',
+        entry
+      });
+      const openRecentWorkspaceEntry = (entry, newWindow) => {
+        const flag = Boolean(newWindow);
+        if (entry.kind === 'wsl' && entry.distro && entry.path) {
+          channel.postMessage(message('open-wsl', { distro: entry.distro, folder: entry.path, newWindow: flag }));
+          return;
+        }
+        if (entry.kind === 'ssh' && entry.host && entry.path) {
+          channel.postMessage(message('open-ssh', { host: entry.host, folder: entry.path, newWindow: flag }));
+          return;
+        }
+        if (entry.kind === 'container' && entry.container && entry.path) {
+          channel.postMessage(message('open-container', { container: entry.container, folder: entry.path, newWindow: flag }));
+          return;
+        }
+        if (entry.kind === 'local' && entry.path) {
+          channel.postMessage(message('open-local', { path: entry.path, newWindow: flag }));
+        }
+      };
+      const pickAndOpenRecentWorkspace = async newWindow => {
+        const answer = await requestRecentWorkspaces('recent-workspaces-list');
+        if (answer.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + answer.error); return; }
+        const entries = Array.isArray(answer.entries) ? answer.entries : [];
+        if (entries.length === 0) {
+          void vscode.window.showInformationMessage('No recent native workspaces found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          entries.map(formatRecentWorkspaceItem),
+          {
+            placeHolder: newWindow
+              ? 'Select a recent workspace to open in a new window'
+              : 'Select a recent workspace to open'
+          }
+        );
+        if (!choice) return;
+        if (choice.entry.kind === 'local' && choice.entry.exists === false) {
+          const action = await vscode.window.showWarningMessage(
+            'Recent workspace no longer exists: ' + choice.entry.path,
+            'Remove from Recent'
+          );
+          if (action === 'Remove from Recent') {
+            const removed = await requestRecentWorkspaces('recent-workspaces-remove', { entry: choice.entry });
+            if (removed.error) {
+              void vscode.window.showErrorMessage('Recent Workspaces: ' + removed.error);
+            } else {
+              void vscode.window.showInformationMessage('Removed missing workspace from recent list.');
+            }
+          }
+          return;
+        }
+        openRecentWorkspaceEntry(choice.entry, newWindow);
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openRecentWorkspace', () => pickAndOpenRecentWorkspace(false)));
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.openRecentWorkspaceNewWindow', () => pickAndOpenRecentWorkspace(true)));
+      const pruneMissingRecentWorkspaces = async () => {
+        const result = await requestRecentWorkspaces('recent-workspaces-clear', { missingOnly: true });
+        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
+        const count = typeof result.removed === 'number' ? result.removed : 0;
+        void vscode.window.showInformationMessage(
+          count > 0 ? ('Removed ' + count + ' missing recent workspace(s).') : 'No missing local workspaces found.'
+        );
+      };
+      const removeSingleRecentWorkspace = async () => {
+        const answer = await requestRecentWorkspaces('recent-workspaces-list');
+        if (answer.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + answer.error); return; }
+        const entries = Array.isArray(answer.entries) ? answer.entries : [];
+        if (entries.length === 0) {
+          void vscode.window.showInformationMessage('No recent native workspaces found.');
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(
+          entries.map(formatRecentWorkspaceItem),
+          { placeHolder: 'Select a recent workspace to remove' }
+        );
+        if (!choice) return;
+        const result = await requestRecentWorkspaces('recent-workspaces-remove', { entry: choice.entry });
+        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
+        void vscode.window.showInformationMessage('Removed ' + (choice.label || choice.detail) + ' from recent workspaces.');
+      };
+      const clearAllRecentWorkspaces = async () => {
+        const confirm = await vscode.window.showWarningMessage(
+          'Clear all recent native workspaces from Command Palette and taskbar Jump List?',
+          'Clear All'
+        );
+        if (confirm !== 'Clear All') return;
+        const result = await requestRecentWorkspaces('recent-workspaces-clear', { missingOnly: false });
+        if (result.error) { void vscode.window.showErrorMessage('Recent Workspaces: ' + result.error); return; }
+        const count = typeof result.removed === 'number' ? result.removed : 0;
+        void vscode.window.showInformationMessage(
+          count > 0 ? ('Cleared ' + count + ' recent workspace(s).') : 'Recent workspaces list is already empty.'
+        );
+      };
+      context.subscriptions.push(vscode.commands.registerCommand('native-vscode.clearRecentWorkspaces', async () => {
+        const mode = await vscode.window.showQuickPick(
+          [
+            {
+              label: 'Remove Missing Local Entries',
+              description: 'Prune local folders or workspace files that no longer exist',
+              action: 'prune'
+            },
+            {
+              label: 'Remove a Single Entry...',
+              description: 'Choose one recent local or remote workspace to remove',
+              action: 'remove-one'
+            },
+            {
+              label: 'Clear All Recent Workspaces',
+              description: 'Clear the entire recent list and taskbar Jump List',
+              action: 'clear-all'
+            }
+          ],
+          { placeHolder: 'Manage recent native workspaces' }
+        );
+        if (!mode) return;
+        if (mode.action === 'prune') { await pruneMissingRecentWorkspaces(); return; }
+        if (mode.action === 'remove-one') { await removeSingleRecentWorkspace(); return; }
+        await clearAllRecentWorkspaces();
+      }));
       let devContainerLogChannel;
       const getDevContainerLogChannel = () => {
         if (!devContainerLogChannel && typeof vscode.window.createOutputChannel === 'function') {
@@ -1308,6 +1448,15 @@
           containerManageRequests.delete(data.id);
           return;
         }
+        if (matches(data, 'recent-workspaces-result')) {
+          recentWorkspaceRequests.get(data.id)?.({
+            entries: Array.isArray(data.entries) ? data.entries : [],
+            removed: typeof data.removed === 'number' ? data.removed : undefined,
+            error: data.error
+          });
+          recentWorkspaceRequests.delete(data.id);
+          return;
+        }
         if (matches(data, 'wsl-list-result')) {
           wslLists.get(data.id)?.({ distros: Array.isArray(data.distros) ? data.distros : [], error: data.error });
           wslLists.delete(data.id);
@@ -1384,6 +1533,7 @@
               matches(data, 'ssh-forward-stop') || matches(data, 'ssh-forward-detect') ||
               matches(data, 'local-terminal-info') || matches(data, 'local-terminal-set-default') || matches(data, 'local-terminal-profiles-path') || matches(data, 'local-terminal-open') ||
               matches(data, 'local-terminal-input') || matches(data, 'local-terminal-resize') || matches(data, 'local-terminal-close') ||
+              matches(data, 'recent-workspaces-list') || matches(data, 'recent-workspaces-remove') || matches(data, 'recent-workspaces-clear') || matches(data, 'open-local') ||
               matches(data, 'open-host-log') || matches(data, 'open-logs-folder') || matches(data, 'open-ssh-config')) parent.postMessage(data, origin);
         };
       }
@@ -1397,6 +1547,7 @@
             matches(event.data, 'wait') || matches(event.data, 'wsl-list-result') ||
             matches(event.data, 'ssh-list-result') || matches(event.data, 'ssh-add-host-result') || matches(event.data, 'ssh-remove-host-result') || matches(event.data, 'ssh-read-pubkey-result') || matches(event.data, 'ssh-reconnect-result') ||
             matches(event.data, 'container-list-result') || matches(event.data, 'container-manage-result') ||
+            matches(event.data, 'recent-workspaces-result') ||
             matches(event.data, 'ssh-forward-result') ||
             matches(event.data, 'local-terminal-info-result') || matches(event.data, 'local-terminal-set-default-result') || matches(event.data, 'local-terminal-profiles-path-result') ||
             matches(event.data, 'local-terminal-data') ||
@@ -1896,6 +2047,27 @@
         value => answer({ containers: value?.containers }),
         error => answer({ error: String(error) }));
     };
+    if (matches(data, 'recent-workspaces-list') || matches(data, 'recent-workspaces-remove') || matches(data, 'recent-workspaces-clear')) return () => {
+      if (typeof data.id !== 'string' || data.id.length >= 128) return;
+      const op = matches(data, 'recent-workspaces-list') ? 'recent-workspaces-list'
+        : matches(data, 'recent-workspaces-remove') ? 'recent-workspaces-remove' : 'recent-workspaces-clear';
+      const payload = op === 'recent-workspaces-remove'
+        ? { entry: data.entry }
+        : op === 'recent-workspaces-clear'
+          ? { missingOnly: Boolean(data.missingOnly) }
+          : undefined;
+      request(op, '', payload).then(
+        value => postToFrames(message('recent-workspaces-result', {
+          id: data.id,
+          entries: Array.isArray(value?.entries) ? value.entries : [],
+          removed: typeof value?.removed === 'number' ? value.removed : undefined
+        })),
+        error => postToFrames(message('recent-workspaces-result', {
+          id: data.id,
+          error: String(error)
+        }))
+      );
+    };
     if (matches(data, 'container-stop') || matches(data, 'container-remove') || matches(data, 'container-start') || matches(data, 'container-logs')) return () => {
       if (typeof data.id !== 'string' || data.id.length >= 128) return;
       const op = matches(data, 'container-stop') ? 'container-stop'
@@ -2165,14 +2337,19 @@
         })
         .catch(error => answer({ error: String(error) }));
     };
+    if (matches(data, 'open-local')) return () => {
+      if (typeof data.path === 'string' && data.path.length > 0) {
+        webview.postMessage(JSON.stringify(message('native-io-open-local', { path: data.path, newWindow: Boolean(data.newWindow) })));
+      }
+    };
     if (matches(data, 'open-ssh')) return () => {
       if (typeof data.host === 'string' && typeof data.folder === 'string') {
-        webview.postMessage(JSON.stringify(message('native-io-open-ssh', { host: data.host, folder: data.folder })));
+        webview.postMessage(JSON.stringify(message('native-io-open-ssh', { host: data.host, folder: data.folder, newWindow: Boolean(data.newWindow) })));
       }
     };
     if (matches(data, 'open-container')) return () => {
       if (typeof data.container === 'string' && typeof data.folder === 'string') {
-        webview.postMessage(JSON.stringify(message('native-io-open-container', { container: data.container, folder: data.folder })));
+        webview.postMessage(JSON.stringify(message('native-io-open-container', { container: data.container, folder: data.folder, newWindow: Boolean(data.newWindow) })));
       }
     };
     if (matches(data, 'reopen-devcontainer')) return () => {
@@ -2186,7 +2363,7 @@
     };
     if (matches(data, 'open-wsl')) return () => {
       if (typeof data.distro === 'string' && typeof data.folder === 'string') {
-        webview.postMessage(JSON.stringify(message('native-io-open-wsl', { distro: data.distro, folder: data.folder })));
+        webview.postMessage(JSON.stringify(message('native-io-open-wsl', { distro: data.distro, folder: data.folder, newWindow: Boolean(data.newWindow) })));
       }
     };
     if (matches(data, 'wait-done')) return () => {
