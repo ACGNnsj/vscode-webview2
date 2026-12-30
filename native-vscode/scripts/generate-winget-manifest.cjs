@@ -21,7 +21,7 @@ const PACKAGE_ID = 'ACGNnsj.NativeVSCode';
 const PRODUCT_CODE = '{7B0E4A52-6C9D-4E1B-9A3F-2D8C5F1E0B64}_is1';
 const MANIFEST_VERSION = '1.10.0';
 
-const ALLOWED_FLAGS = new Set(['version', 'setup-exe', 'setup-sha256', 'release-date', 'out-dir']);
+const ALLOWED_FLAGS = new Set(['version', 'setup-exe', 'setup-sha256', 'arm64-setup-exe', 'arm64-setup-sha256', 'release-date', 'out-dir']);
 
 function parseArgs(argv) {
   const opts = new Map();
@@ -53,13 +53,25 @@ function sha256File(filePath) {
   return hash.digest('hex').toUpperCase();
 }
 
-function renderManifests({ version, setupSha256, releaseDate }) {
+function renderManifests({ version, setupSha256, arm64SetupSha256, releaseDate }) {
   assert.match(version, /^\d+\.\d+\.\d+$/, `invalid release version: ${version}`);
   const sha = String(setupSha256 || '').trim().toUpperCase();
   assert.match(sha, /^[0-9A-F]{64}$/, `invalid setup sha256: ${sha}`);
+  const arm64Sha = arm64SetupSha256 ? String(arm64SetupSha256).trim().toUpperCase() : '';
+  if (arm64Sha) {
+    assert.match(arm64Sha, /^[0-9A-F]{64}$/, `invalid arm64 setup sha256: ${arm64Sha}`);
+  }
   assert.match(releaseDate, /^\d{4}-\d{2}-\d{2}$/, `invalid release date: ${releaseDate}`);
 
   const installerUrl = `${REPO_URL}/releases/download/v${version}/native-vscode-${version}-win32-x64-setup.exe`;
+  const arm64InstallerUrl = `${REPO_URL}/releases/download/v${version}/native-vscode-${version}-win32-arm64-setup.exe`;
+  const arm64InstallerLines = arm64Sha
+    ? [
+      `- Architecture: arm64`,
+      `  InstallerUrl: ${arm64InstallerUrl}`,
+      `  InstallerSha256: ${arm64Sha}`,
+    ]
+    : [];
 
   return {
     [`${PACKAGE_ID}.yaml`]: [
@@ -100,6 +112,7 @@ function renderManifests({ version, setupSha256, releaseDate }) {
       `- Architecture: x64`,
       `  InstallerUrl: ${installerUrl}`,
       `  InstallerSha256: ${sha}`,
+      ...arm64InstallerLines,
       `ManifestType: installer`,
       `ManifestVersion: ${MANIFEST_VERSION}`,
       '',
@@ -145,8 +158,8 @@ function renderManifests({ version, setupSha256, releaseDate }) {
   };
 }
 
-function generateWingetManifests({ version, setupSha256, releaseDate, outDir }) {
-  const files = renderManifests({ version, setupSha256, releaseDate });
+function generateWingetManifests({ version, setupSha256, arm64SetupSha256, releaseDate, outDir }) {
+  const files = renderManifests({ version, setupSha256, arm64SetupSha256, releaseDate });
   const targetDir = path.join(outDir, 'manifests', 'a', 'ACGNnsj', 'NativeVSCode', version);
   fs.mkdirSync(targetDir, { recursive: true });
   const written = [];
@@ -170,12 +183,23 @@ if (require.main === module) {
       : path.join(REPO_ROOT, 'native-vscode/release', `native-vscode-${version}-win32-x64-setup.exe`);
     return sha256File(setupExe);
   })();
+  const arm64SetupSha256 = opts.get('arm64-setup-sha256') || (() => {
+    const explicit = opts.get('arm64-setup-exe');
+    if (explicit) return sha256File(path.resolve(explicit));
+    const defaultArm64Exe = path.join(REPO_ROOT, 'native-vscode/release', `native-vscode-${version}-win32-arm64-setup.exe`);
+    try {
+      return sha256File(defaultArm64Exe);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return '';
+      throw error;
+    }
+  })();
   const releaseDate = opts.get('release-date') || new Date().toISOString().slice(0, 10);
   const outDir = opts.get('out-dir')
     ? path.resolve(opts.get('out-dir'))
     : path.join(REPO_ROOT, 'native-vscode/release/winget');
 
-  const result = generateWingetManifests({ version, setupSha256, releaseDate, outDir });
+  const result = generateWingetManifests({ version, setupSha256, arm64SetupSha256, releaseDate, outDir });
   console.log(JSON.stringify(result, null, 2));
 }
 

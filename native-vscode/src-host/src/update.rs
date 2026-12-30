@@ -47,6 +47,14 @@ pub struct Pending {
 /// are errors: the caller decides whether to stay silent (startup) or report
 /// them (a manual check). `check` is the blocking wrapper for callers that
 /// are not already inside an async context.
+fn host_target_platform() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "win32-arm64"
+    } else {
+        "win32-x64"
+    }
+}
+
 pub async fn check_async(
     vendor: &Path,
     scripts: &Path,
@@ -63,6 +71,8 @@ pub async fn check_async(
         .arg("check")
         .arg("--current")
         .arg(current)
+        .arg("--platform")
+        .arg(host_target_platform())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -140,6 +150,8 @@ pub async fn download_async(
         .arg("download")
         .arg("--current")
         .arg(current)
+        .arg("--platform")
+        .arg(host_target_platform())
         .current_dir(directory)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

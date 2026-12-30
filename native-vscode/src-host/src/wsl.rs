@@ -432,16 +432,19 @@ impl WslManager {
     }
 
     /// Makes sure the distro has the server for the pinned commit: installs
-    /// from `VSCODE_LINUX_SERVER_TAR_X64` / `VSCODE_WSL_SERVER_TAR` when set,
-    /// otherwise from the release's verified linux-x64 server payload.
+    /// from the matching `VSCODE_LINUX_SERVER_TAR_*` override when set,
+    /// otherwise from the release's verified Linux server payload matching
+    /// this host architecture (`linux-arm64` on ARM64, `linux-x64` on x64).
     async fn ensure_server(&self, distro: &str) -> Result<(), String> {
         if server_installed(distro, &self.commit).await {
             return Ok(());
         }
-        let tarball = self
-            .server_cache
-            .ensure(&self.commit, LinuxArch::X64)
-            .await?;
+        let arch = if cfg!(target_arch = "aarch64") {
+            LinuxArch::Arm64
+        } else {
+            LinuxArch::X64
+        };
+        let tarball = self.server_cache.ensure(&self.commit, arch).await?;
         install_server(distro, &self.commit, &tarball).await
     }
 

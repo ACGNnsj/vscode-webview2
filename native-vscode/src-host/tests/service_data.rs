@@ -1512,11 +1512,12 @@ mod safety {
         }
         assert!(saw_metadata);
 
+        let target_platform = native_vscode_host::service_data::host_target_platform();
         let yes = data
             .route(
                 "extensions",
                 "canInstall",
-                &Value::Array(vec![json!({"identifier": {"id": "example.demo"}, "allTargetPlatforms": ["win32-x64"]}).into()]),
+                &Value::Array(vec![json!({"identifier": {"id": "example.demo"}, "allTargetPlatforms": [target_platform]}).into()]),
             )
             .unwrap()
             .unwrap()

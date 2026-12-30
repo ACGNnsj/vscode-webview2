@@ -12,6 +12,8 @@ const { spawn } = require('node:child_process');
 const script = path.join(__dirname, 'update.cjs');
 const payload = Buffer.from('native-vscode release payload');
 const digest = crypto.createHash('sha256').update(payload).digest('hex');
+const winArm64Payload = Buffer.from('native-vscode win32-arm64 release payload');
+const winArm64Digest = crypto.createHash('sha256').update(winArm64Payload).digest('hex');
 const wslPayload = Buffer.from('linux server payload');
 const wslDigest = crypto.createHash('sha256').update(wslPayload).digest('hex');
 const wslFile = 'vscode-reh-linux-x64-abc.tar.gz';
@@ -58,6 +60,7 @@ async function main() {
           // The API digest is deliberately wrong: the manifest is the authority.
           { name: 'release-manifest.json', browser_download_url: manifestUrl, digest: 'sha256:' + 'b'.repeat(64), size: 1 },
           { name: 'native-vscode-9.9.9-win32-x64.zip', browser_download_url: base + '/artifact.zip' },
+          { name: 'native-vscode-9.9.9-win32-arm64.zip', browser_download_url: base + '/artifact-arm64.zip' },
           { name: wslFile, browser_download_url: base + '/wsl.tar.gz' },
           { name: arm64File, browser_download_url: base + '/arm64.tar.gz' }
         ]
@@ -79,6 +82,11 @@ async function main() {
       response.end(payload);
       return;
     }
+    if (request.url === '/artifact-arm64.zip') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      response.end(winArm64Payload);
+      return;
+    }
     if (request.url === '/wsl.tar.gz') {
       response.writeHead(200, { 'content-type': 'application/octet-stream' });
       response.end(wslPayload);
@@ -96,37 +104,37 @@ async function main() {
   base = 'http://127.0.0.1:' + server.address().port;
   manifestUrl = base + '/release-manifest.json';
   try {
-    const same = await answer(await run(['check', '--current', '9.9.9', '--repo', repo, '--api-base', base], directory));
+    const same = await answer(await run(['check', '--current', '9.9.9', '--platform', 'win32-x64', '--repo', repo, '--api-base', base], directory));
     assert.equal(same.update, false, 'the same version is not an update');
 
-    const older = await answer(await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory));
+    const older = await answer(await run(['check', '--current', '9.9.8', '--platform', 'win32-x64', '--repo', repo, '--api-base', base], directory));
     assert.equal(older.update, true);
     assert.equal(older.version, '9.9.9');
     assert.equal(older.sha256, digest, 'the hash comes from the manifest');
     assert.equal(older.bytes, payload.length, 'the size comes from the manifest');
     assert.match(older.url, /artifact[.]zip$/);
 
-    const newer = await answer(await run(['check', '--current', '10.0.0', '--repo', repo, '--api-base', base], directory));
+    const newer = await answer(await run(['check', '--current', '10.0.0', '--platform', 'win32-x64', '--repo', repo, '--api-base', base], directory));
     assert.equal(newer.update, false, 'a newer local build is not an update');
 
-    const offline = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', 'http://127.0.0.1:1'], directory);
+    const offline = await run(['check', '--current', '9.9.8', '--platform', 'win32-x64', '--repo', repo, '--api-base', 'http://127.0.0.1:1'], directory);
     assert.notEqual(offline.status, 0, 'an offline check fails');
     assert.equal(offline.stdout, '', 'an offline check stays silent');
 
     // A redirect is followed only when every hop stays on the allowlist.
     manifestUrl = base + '/redirect-manifest.json';
-    const redirected = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory);
+    const redirected = await run(['check', '--current', '9.9.8', '--platform', 'win32-x64', '--repo', repo, '--api-base', base], directory);
     assert.notEqual(redirected.status, 0, 'a redirect off the allowlist fails');
     assert.match(redirected.stderr, /refusing to fetch example[.]com/);
     manifestUrl = base + '/release-manifest.json';
 
     manifest = 'not json';
-    const broken = await run(['check', '--current', '9.9.8', '--repo', repo, '--api-base', base], directory);
+    const broken = await run(['check', '--current', '9.9.8', '--platform', 'win32-x64', '--repo', repo, '--api-base', base], directory);
     assert.notEqual(broken.status, 0, 'a broken manifest fails');
     assert.equal(broken.stdout, '', 'a broken manifest stays silent');
     manifest = good;
 
-    const downloaded = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
+    const downloaded = await run(['download', '--platform', 'win32-x64', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.equal(downloaded.status, 0, downloaded.stderr);
     const published = JSON.parse(downloaded.stdout);
     assert.equal(published.version, '9.9.9', 'the version comes from the manifest');
@@ -137,24 +145,24 @@ async function main() {
 
     fs.rmSync(target, { force: true });
     manifest = { version: good.version, artifact: { ...good.artifact, sha256: 'c'.repeat(64) } };
-    const wrongHash = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
+    const wrongHash = await run(['download', '--platform', 'win32-x64', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.notEqual(wrongHash.status, 0, 'a wrong hash fails');
     assert.deepEqual(staging(), [], 'the staging file is deleted');
     assert.equal(fs.existsSync(target), false, 'nothing is published');
 
     manifest = { version: good.version, artifact: { ...good.artifact, bytes: payload.length + 1 } };
-    const wrongSize = await run(['download', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
+    const wrongSize = await run(['download', '--platform', 'win32-x64', '--repo', repo, '--api-base', base, '--out', 'artifact.zip'], directory);
     assert.notEqual(wrongSize.status, 0, 'a wrong size fails');
     assert.deepEqual(staging(), [], 'the staging file is deleted');
     assert.equal(fs.existsSync(target), false, 'nothing is published');
 
     const folder = path.join(directory, 'folder');
     fs.mkdirSync(folder);
-    const blocked = await run(['download', '--repo', repo, '--api-base', base, '--out', 'folder'], directory);
+    const blocked = await run(['download', '--platform', 'win32-x64', '--repo', repo, '--api-base', base, '--out', 'folder'], directory);
     assert.notEqual(blocked.status, 0, 'an output that is a directory fails');
     assert.deepEqual(staging(), [], 'the staging file is deleted');
 
-    const escaped = await run(['download', '--repo', repo, '--api-base', base, '--out', '../escape.zip'], directory);
+    const escaped = await run(['download', '--platform', 'win32-x64', '--repo', repo, '--api-base', base, '--out', '../escape.zip'], directory);
     assert.notEqual(escaped.status, 0, 'an output outside the directory fails');
     assert.equal(fs.existsSync(path.join(directory, '..', 'escape.zip')), false, 'nothing is written outside');
 
@@ -212,6 +220,29 @@ async function main() {
     const missing = await run(['wsl-server', '--repo', repo, '--api-base', base, '--upstream-commit', upstream, '--out', 'wsl.tar.gz'], directory);
     assert.notEqual(missing.status, 0, 'a release without the WSL payload fails');
     assert.match(missing.stderr, /VSCODE_WSL_SERVER_TAR/);
+
+    // Windows ARM64 host updates: fail cleanly on x64-only manifests and pick
+    // the win32-arm64 entry when present in manifest.artifacts.
+    const arm64Missing = await run(['check', '--current', '9.9.8', '--platform', 'win32-arm64', '--repo', repo, '--api-base', base], directory);
+    assert.notEqual(arm64Missing.status, 0, 'arm64 check must fail on x64-only manifest');
+    assert.match(arm64Missing.stderr, /win32-arm64/);
+    manifest = {
+      version: good.version,
+      artifact: good.artifact,
+      artifacts: {
+        'win32-x64': good.artifact,
+        'win32-arm64': { file: 'native-vscode-9.9.9-win32-arm64.zip', bytes: winArm64Payload.length, sha256: winArm64Digest },
+      },
+    };
+    const arm64Check = await answer(await run(['check', '--current', '9.9.8', '--platform', 'win32-arm64', '--repo', repo, '--api-base', base], directory));
+    assert.equal(arm64Check.update, true);
+    assert.equal(arm64Check.sha256, winArm64Digest);
+    assert.match(arm64Check.url, /artifact-arm64[.]zip$/);
+    const arm64Dl = await answer(await run(['download', '--current', '9.9.8', '--platform', 'win32-arm64', '--repo', repo, '--api-base', base, '--out', 'arm64.zip'], directory));
+    assert.equal(arm64Dl.sha256, winArm64Digest);
+    assert.equal(arm64Dl.bytes, winArm64Payload.length);
+    assert.equal(arm64Dl.artifact, 'native-vscode-9.9.9-win32-arm64.zip');
+    fs.rmSync(path.join(directory, 'arm64.zip'), { force: true });
   } finally {
     server.close();
     fs.rmSync(directory, { recursive: true, force: true });

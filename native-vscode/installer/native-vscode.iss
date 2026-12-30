@@ -9,6 +9,16 @@
 #ifndef SourceDir
   #define SourceDir "..\dist"
 #endif
+#ifndef AppArch
+  #define AppArch "x64"
+#endif
+#if AppArch == "arm64"
+  #define InnoArch "arm64"
+  #define ExcludedWinArch "*win32-x64*"
+#else
+  #define InnoArch "x64compatible"
+  #define ExcludedWinArch "*win32-arm64*"
+#endif
 
 [Setup]
 AppId={{7B0E4A52-6C9D-4E1B-9A3F-2D8C5F1E0B64}
@@ -25,13 +35,13 @@ DefaultDirName={autopf}\native-vscode
 DefaultGroupName=native-vscode
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#InnoArch}
+ArchitecturesInstallIn64BitMode={#InnoArch}
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 OutputDir=..\release
-OutputBaseFilename=native-vscode-{#AppVersion}-win32-x64-setup
+OutputBaseFilename=native-vscode-{#AppVersion}-win32-{#AppArch}-setup
 UninstallDisplayName=native-vscode
 UninstallDisplayIcon={app}\native-vscode.exe
 CloseApplications=yes
@@ -76,7 +86,7 @@ Name: "prettier"; Description: "{cm:TaskPrettier}"; Flags: unchecked
 ; The portable tree itself; per-machine state a dev run left behind stays out.
 ; The prebuild exclusions mirror package-release.cjs: this installer is
 ; win32-x64 only, and Inno's "*" also matches path separators.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,*win32-arm64*,*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,{#ExcludedWinArch},*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
 
 [Icons]
 ; The AppUserModelID matches jump_list::APP_USER_MODEL_ID, so a pinned

@@ -17,6 +17,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Returns the Node.js / VS Code architecture tag for the compiled host.
+pub fn host_node_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// Returns the VS Code gallery target platform for this Windows host build.
+pub fn host_target_platform() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "win32-arm64"
+    } else {
+        "win32-x64"
+    }
+}
+
 pub struct Data {
     environment: Value,
     extensions: crate::extensions::Extensions,
@@ -166,7 +184,7 @@ impl Data {
             LockedPath::directory(&state.join(directory), true)?;
         }
         let r = |p: &str| uri(&state.join(p), authority);
-        let mut environment = json!({"pid":std::process::id(),"execPath":vendor.join("vscode-server/node.exe"),"os":1,"arch":std::env::consts::ARCH.replace("x86_64","x64"),"marks":[],"useHostProxy":false,"profiles":{"home":r("profiles"),"all":[]},"isUnsupportedGlibc":false});
+        let mut environment = json!({"pid":std::process::id(),"execPath":vendor.join("vscode-server/node.exe"),"os":1,"arch":host_node_arch(),"marks":[],"useHostProxy":false,"profiles":{"home":r("profiles"),"all":[]},"isUnsupportedGlibc":false});
         environment["profiles"]["all"] = Value::Array(profile_list(&state, authority)?);
         environment["appRoot"] = uri(&vendor.join("vscode-server"), authority);
         for (key, file) in [
@@ -579,7 +597,7 @@ impl Data {
                     _ => Err(invalid()),
                 };
             }
-            "getTargetPlatform" => return Ok(Some(json!("win32-x64").into())),
+            "getTargetPlatform" => return Ok(Some(json!(host_target_platform()).into())),
             "getExtensionsControlManifest" => {
                 return Ok(Some(
                     json!({"malicious":[],"deprecated":{},"search":[]}).into(),
@@ -974,10 +992,11 @@ impl Data {
                             .collect()
                     })
                     .unwrap_or_default();
+                let target_platform = host_target_platform();
                 let compatible = platforms.is_empty()
                     || platforms
                         .iter()
-                        .any(|p| p == "win32-x64" || p == "universal" || p == "undefined");
+                        .any(|p| p == target_platform || p == "universal" || p == "undefined");
                 if compatible {
                     return Ok(Some(json!(true).into()));
                 }
@@ -985,7 +1004,10 @@ impl Data {
                     .as_str()
                     .or_else(|| extension["identifier"]["id"].as_str())
                     .unwrap_or("extension");
-                return Ok(Some(json!({"value": format!("The '{name}' extension is not available for the win32-x64 platform.")}).into()));
+                let msg = format!(
+                    "The '{name}' extension is not available for the {target_platform} platform."
+                );
+                return Ok(Some(json!({"value": msg}).into()));
             }
             "installFromGallery"
             | "installGalleryExtensions"
