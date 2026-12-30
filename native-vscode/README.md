@@ -6,7 +6,7 @@ Rust/wry 启动官方 Web Workbench，校验 Workbench 签名并按需拉起官�
 
 ## 启动
 
-准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell 和 Windows 自带的 tar.exe（bsdtar，用于解压官方 Server 包）。Web 与 Windows x64 Server 都使用 VS Code 1.151.1 / commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`。
+准备 Windows WebView2 Runtime、Node.js/npm、Git、Cargo、curl、Windows PowerShell 和 Windows 自带的 tar.exe（bsdtar，用于解压官方 Server 包）。Web 与 Windows（x64 / ARM64）Server 都使用 VS Code 1.151.1 / commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`。
 
 从仓库根目录一条命令构建并启动便携目录：
 
@@ -134,7 +134,7 @@ if ($LASTEXITCODE) { throw "VSIX install failed: $LASTEXITCODE" }
 
 ## 发行打包
 
-`node native-vscode/scripts/package-release.cjs` 把 `native-vscode/dist/` 打成 `native-vscode/release/native-vscode-<版本>-win32-x64.zip`，并写出 `release-manifest.json`（记录上游固定提交、宿主 Git 提交、产物大小与 SHA-256）。产物只在本机生成，对外分发前必须先解决 #24 的许可路径确认。
+`node native-vscode/scripts/package-release.cjs [--arch x64|arm64]` 把 `native-vscode/dist/` 打成 `native-vscode/release/native-vscode-<版本>-win32-<arch>.zip`，并写出 `release-manifest.json`（记录上游固定提交、宿主 Git 提交、产物大小与 SHA-256）。产物只在本机生成，对外分发前必须先解决 #24 的许可路径确认。
 
 ```powershell
 Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm SHA256
@@ -160,7 +160,7 @@ Get-FileHash native-vscode/release/native-vscode-0.3.27-win32-x64.zip -Algorithm
 
 发布产物是自包含目录树：解压后宿主与 `vendor`、`scripts` 同级即可运行，不能只拷 `native-vscode.exe`。运行前需要 Windows WebView2 Runtime（见「启动」）。
 
-Release 同时附带可选的按用户安装包 `native-vscode-<版本>-win32-x64-setup.exe`（Inno Setup）：装到 `%LOCALAPPDATA%\Programs\native-vscode`，不需要管理员；可选桌面图标与资源管理器右键菜单，卸载时清理 HKCU 注册。缺少 WebView2 Runtime 时安装向导会提示并打开微软下载页。安装包只在 CI 构建 Release 时生成，本地复现：`iscc /DAppVersion=<版本> /DSourceDir=<dist 绝对路径> native-vscode/installer/native-vscode.iss`。
+Release 同时附带可选的按用户安装包 `native-vscode-<版本>-win32-<arch>-setup.exe`（`x64` / `arm64`，Inno Setup）：装到 `%LOCALAPPDATA%\Programs\native-vscode`，不需要管理员；可选桌面图标与资源管理器右键菜单，卸载时清理 HKCU 注册。缺少 WebView2 Runtime 时安装向导会提示并打开微软下载页。安装包只在 CI 构建 Release 时生成，本地复现：`iscc /DAppVersion=<版本> /DAppArch=<x64|arm64> /DSourceDir=<dist 绝对路径> native-vscode/installer/native-vscode.iss`。
 
 安装：
 

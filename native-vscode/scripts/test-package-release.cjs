@@ -6,10 +6,10 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const build = require('./build-native.cjs');
-const { packageRelease, hostVersion } = require('./package-release.cjs');
+const { packageRelease, mergeReleaseManifests, hostVersion } = require('./package-release.cjs');
 
-async function fakeDist(root) {
-  for (const relative of build.REQUIRED_FILES) {
+async function fakeDist(root, arch = 'x64') {
+  for (const relative of build.requiredFilesFor(arch)) {
     const file = path.join(root, relative);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, '');
@@ -160,6 +160,53 @@ async function main() {
     // The release notes point at these, so the archive itself must carry them.
     for (const name of ['LICENSE', 'LICENSE.txt', 'ThirdPartyNotices.txt']) {
       assert.ok(entries.includes(`./${name}`), `the zip lost ${name}`);
+    }
+    // ARM64 packaging keeps win32-arm64 prebuilds, drops win32-x64 prebuilds,
+    // and merges cleanly with the x64 manifest into release-manifest.json.
+    const armScratch = await fs.mkdtemp(path.join(os.tmpdir(), 'native-release-arm64-'));
+    try {
+      const armDist = path.join(armScratch, 'dist');
+      await fakeDist(armDist, 'arm64');
+      const armGit = (...args) => {
+        const res = spawnSync('git', args, { cwd: armScratch, encoding: 'utf8' });
+        assert.equal(res.status, 0, res.stderr);
+        return res.stdout.trim();
+      };
+      armGit('init', '-q');
+      armGit('add', '-A');
+      armGit('-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-qm', 'fixture');
+      const armResult = await packageRelease({ dist: armDist, out, repo: armScratch, arch: 'arm64', skipLinuxServers: true });
+      assert.ok(armResult.zip.endsWith('-win32-arm64.zip'));
+      assert.equal(armResult.manifest.platform, 'win32-arm64');
+      assert.deepEqual(armResult.manifest.artifacts['win32-arm64'], armResult.manifest.artifact);
+      const armListed = spawnSync(build.TAR, ['-tf', armResult.zip], { encoding: 'utf8' });
+      assert.equal(armListed.status, 0, armListed.stderr);
+      const armEntries = armListed.stdout.split(/\r?\n/).filter(Boolean);
+      assert.ok(armEntries.every((entry) => !entry.includes('/prebuilds/win32-x64/')), 'arm64 zip carries win32-x64 prebuilds');
+      assert.ok(armEntries.some((entry) => entry.endsWith('/prebuilds/win32-arm64/conpty/conpty.node')), 'arm64 zip lost win32-arm64 prebuild');
+
+      // Align gitCommit in the x64 fixture manifest so mergeReleaseManifests succeeds.
+      const x64ManifestPath = path.join(out, 'release-manifest-win32-x64.json');
+      const x64Data = JSON.parse(await fs.readFile(x64ManifestPath, 'utf8'));
+      x64Data.gitCommit = armResult.manifest.gitCommit;
+      await fs.writeFile(x64ManifestPath, JSON.stringify(x64Data, null, 2) + '\n');
+      process.env.LINUX_SERVER_MANIFEST_X64 = JSON.stringify(x64Descriptor);
+      process.env.LINUX_SERVER_MANIFEST_ARM64 = JSON.stringify(arm64Descriptor);
+      try {
+        const merged = await mergeReleaseManifests({ out });
+        assert.equal(merged.manifest.platform, 'win32-x64');
+        assert.deepEqual(merged.manifest.artifact, merged.manifest.artifacts['win32-x64']);
+        assert.equal(merged.manifest.artifacts['win32-arm64'].file, path.basename(armResult.zip));
+        assert.equal(merged.manifest.artifacts['win32-arm64'].sha256, armResult.sha256);
+        assert.deepEqual(merged.manifest.linuxServers['linux-arm64'], {
+          file: arm64Descriptor.file, bytes: arm64Descriptor.bytes, sha256: arm64Descriptor.sha256,
+        });
+      } finally {
+        delete process.env.LINUX_SERVER_MANIFEST_X64;
+        delete process.env.LINUX_SERVER_MANIFEST_ARM64;
+      }
+    } finally {
+      await fs.rm(armScratch, { recursive: true, force: true });
     }
     console.log(JSON.stringify({ mode: 'package-release', zip: path.basename(result.zip), sha256: result.sha256, entries: entries.length }));
   } finally {

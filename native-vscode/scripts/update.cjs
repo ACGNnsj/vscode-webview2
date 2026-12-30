@@ -32,8 +32,12 @@ function allowedHost(hostname, options) {
   catch { return false; }
 }
 
+function defaultHostPlatform() {
+  return process.arch === 'arm64' ? 'win32-arm64' : 'win32-x64';
+}
+
 function parseArgs(argv) {
-  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', upstreamCommit: '', out: '', arch: 'linux-x64' };
+  const options = { command: argv[0], repo: process.env.VSCODE_UPDATE_REPO || REPO, api: process.env.VSCODE_UPDATE_API_BASE || API, current: '', upstreamCommit: '', out: '', arch: 'linux-x64', platform: defaultHostPlatform() };
   for (let index = 1; index < argv.length; index++) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -48,6 +52,13 @@ function parseArgs(argv) {
         throw new Error('unsupported Linux server architecture: ' + value + ' (expected linux-x64 or linux-arm64)');
       }
       options.arch = value;
+      index++;
+    }
+    else if (flag === '--platform') {
+      if (value !== 'win32-x64' && value !== 'win32-arm64') {
+        throw new Error('unsupported Windows host platform: ' + value + ' (expected win32-x64 or win32-arm64)');
+      }
+      options.platform = value;
       index++;
     }
     else throw new Error('unknown option: ' + flag);
@@ -114,14 +125,27 @@ async function latestRelease(options) {
   return fetchJson(options.api + '/repos/' + options.repo + '/releases/latest', options);
 }
 
+function selectArtifact(manifest, platform) {
+  const target = platform || defaultHostPlatform();
+  const entry = target === 'win32-arm64'
+    ? manifest?.artifacts?.['win32-arm64']
+    : (manifest?.artifacts?.['win32-x64'] || manifest?.artifact);
+  if (!entry || typeof entry !== 'object') {
+    throw new Error('manifest has no ' + target + ' artifact');
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(entry.sha256))) throw new Error('manifest has no artifact sha256');
+  if (!Number.isSafeInteger(entry.bytes) || entry.bytes <= 0) throw new Error('manifest has no artifact size');
+  return entry;
+}
+
 async function readManifest(release, options) {
   const asset = (release.assets || []).find(item => item.name === MANIFEST);
   if (!asset) throw new Error('release has no ' + MANIFEST);
   const manifest = await fetchJson(asset.browser_download_url, options);
-  const artifact = manifest && manifest.artifact;
   if (!manifest || typeof manifest.version !== 'string' || !manifest.version) throw new Error('manifest has no version');
-  if (!artifact || !/^[0-9a-f]{64}$/.test(String(artifact.sha256))) throw new Error('manifest has no artifact sha256');
-  if (!Number.isSafeInteger(artifact.bytes) || artifact.bytes <= 0) throw new Error('manifest has no artifact size');
+  // Validate the default artifact (or target platform artifact for check/download).
+  const checkPlatform = options.command === 'wsl-server' ? 'win32-x64' : options.platform;
+  selectArtifact(manifest, checkPlatform);
   return manifest;
 }
 
@@ -140,12 +164,13 @@ function compareVersions(left, right) {
 async function check(options) {
   const release = await latestRelease(options);
   const manifest = await readManifest(release, options);
-  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
+  const artifact = selectArtifact(manifest, options.platform);
+  const asset = (release.assets || []).find(item => item.name === artifact.file);
   const result = {
     update: compareVersions(manifest.version, options.current) > 0,
     version: manifest.version,
-    sha256: manifest.artifact.sha256,
-    bytes: manifest.artifact.bytes,
+    sha256: artifact.sha256,
+    bytes: artifact.bytes,
     url: asset ? asset.browser_download_url : ''
   };
   process.stdout.write(JSON.stringify(result));
@@ -218,9 +243,10 @@ async function downloadEntry(meta, asset, options, out, manifest) {
 async function download(options) {
   const release = await latestRelease(options);
   const manifest = await readManifest(release, options);
-  const asset = (release.assets || []).find(item => item.name === manifest.artifact.file);
-  if (!asset) throw new Error('release has no ' + manifest.artifact.file);
-  await downloadEntry(manifest.artifact, asset, options, options.out, manifest);
+  const artifact = selectArtifact(manifest, options.platform);
+  const asset = (release.assets || []).find(item => item.name === artifact.file);
+  if (!asset) throw new Error('release has no ' + artifact.file);
+  await downloadEntry(artifact, asset, options, options.out, manifest);
 }
 
 // The Linux vscode-server payload WSL and SSH windows run (the manifest
@@ -265,4 +291,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { compareVersions, parseArgs, wslServer, main };
+module.exports = { compareVersions, parseArgs, selectArtifact, wslServer, main };

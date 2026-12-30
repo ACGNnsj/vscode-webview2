@@ -34,19 +34,19 @@ VS Code 1.151.1(commit `5333c1dd678257d8b3d71cbd683e0923ad2d3d0d`),Node 24.22.3�
 
 ## 环境要求
 
-- 使用:Windows 10/11 x64。WebView2 Runtime 随 Windows 11 与较新的 Windows 10 提供,缺失时安装 Microsoft Edge WebView2 Runtime 即可。
+- 使用:Windows 10/11（x64 与 ARM64）。WebView2 Runtime 随 Windows 11 与较新的 Windows 10 提供,缺失时安装 Microsoft Edge WebView2 Runtime 即可。
 - 从源码构建另需:Node.js/npm、Git、Cargo、curl、Windows PowerShell,以及 Windows 自带的 `tar.exe`。
 
 ## 快速开始
 
-- **安装包（推荐）**：从 [Releases](../../releases) 下载 `native-vscode-<版本>-win32-x64-setup.exe` 运行（仅当前用户安装，无需管理员权限，默认可勾选资源管理器右键菜单与 `PATH`）。
+- **安装包（推荐）**：从 [Releases](../../releases) 下载对应架构的安装包（`native-vscode-<版本>-win32-x64-setup.exe` 或 `native-vscode-<版本>-win32-arm64-setup.exe`）运行（仅当前用户安装，无需管理员权限，默认可勾选资源管理器右键菜单与 `PATH`）。
 - **Scoop**：
   ```powershell
   scoop bucket add native-vscode https://github.com/ACGNnsj/vscode-webview2
   scoop install native-vscode/native-vscode
   ```
   数据目录 `.srv-data` 自动持久化，`scoop update native-vscode` 升级时不会丢失设置与扩展。
-- **便携版**：从 [Releases](../../releases) 下载 `native-vscode-<版本>-win32-x64.zip`，解压到任意目录，双击 `native-vscode.exe`（也可以把项目文件夹拖给它，或作为参数传入）。
+- **便携版**：从 [Releases](../../releases) 下载 `native-vscode-<版本>-win32-x64.zip`（或 `win32-arm64.zip`），解压到任意目录，双击 `native-vscode.exe`（也可以把项目文件夹拖给它，或作为参数传入）。
 
 `launch.cmd`(解压目录根下)会在首次运行时通过官方 Server CLI 安装并校验固定版本的 Prettier 扩展(需要联网),然后启动宿主:
 

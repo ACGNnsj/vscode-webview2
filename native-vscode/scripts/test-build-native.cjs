@@ -122,6 +122,39 @@ async function main() {
     assert.equal(preserved.extensionsGallery.serviceUrl, 'https://registry.example/gallery');
     assert.deepEqual(preserved.linkProtectionTrustedDomains, ['https://example.com']);
 
+    // Windows ARM64 config and layout checks.
+    assert.equal(build.normalizeArch('x64'), 'x64');
+    assert.equal(build.normalizeArch('aarch64'), 'arm64');
+    assert.equal(build.normalizeArch('win32-arm64'), 'arm64');
+    assert.throws(() => build.normalizeArch('ia32'), /unsupported Windows architecture/);
+    assert.equal(build.cliArch(['--arch', 'arm64']), 'arm64');
+    assert.equal(build.cliArch(['--arch', 'x64']), 'x64');
+    const arm64Cfg = build.archConfig('arm64');
+    assert.equal(arm64Cfg.platform, 'win32-arm64');
+    assert.equal(arm64Cfg.cargoTarget, 'aarch64-pc-windows-msvc');
+    assert.equal(arm64Cfg.gulpTask, 'vscode-reh-win32-arm64');
+    assert.match(arm64Cfg.node.sha256, /^[0-9a-f]{64}$/);
+    assert.match(arm64Cfg.nodeExeSha256, /^[0-9a-f]{64}$/);
+    assert.notEqual(arm64Cfg.nodeExeSha256, build.NODE_EXE_SHA256);
+    const arm64Files = build.requiredFilesFor('arm64');
+    assert.ok(arm64Files.includes('vendor/vscode-server/node_modules/node-pty/prebuilds/win32-arm64/conpty.node'));
+    assert.ok(!arm64Files.includes('vendor/vscode-server/node_modules/node-pty/prebuilds/win32-x64/conpty.node'));
+    const arm64Root = path.join(root, 'arm64-dist');
+    for (const relative of arm64Files) {
+      const file = path.join(arm64Root, relative);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      const value = relative === 'vendor/vscode-web/package.json'
+        ? JSON.stringify({ version: build.VERSION })
+        : relative === 'vendor/vscode-server/product.json'
+          ? JSON.stringify({ version: build.VERSION, commit: build.COMMIT, extensionsGallery: build.OPEN_VSX_GALLERY })
+          : relative === 'runtime-manifest.json'
+            ? JSON.stringify({ upstream: { version: build.VERSION, commit: build.COMMIT }, prettier: { sha256: 'a'.repeat(64) } })
+            : '';
+      await fs.writeFile(file, value);
+    }
+    await build.assertLayout(arm64Root, 'arm64');
+    await assert.rejects(build.assertLayout(arm64Root, 'x64'), /win32-x64/);
+
     console.log('PASS build-native layout, node pin, extraction and rollback checks');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
