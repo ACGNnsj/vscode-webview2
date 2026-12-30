@@ -1694,7 +1694,13 @@ mod tests {
         assert!(parse(&["--remote", "wsl+Ub", "/home/me", "/home/other"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-g", "a.txt:1"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "relative/path"]).is_err());
-        assert!(parse(&["--remote", "wsl+Ub", "/home/me", "-w"]).is_err());
+        match parse(&["--remote", "wsl+Ub", "/home/me", "-w"]) {
+            Ok(LaunchArgs::Open(req)) => {
+                assert!(req.wait);
+                assert_eq!(req.folders, vec![PathBuf::from("/home/me")]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
     #[test]
     fn remote_requests_accept_code_workspace_files() {
