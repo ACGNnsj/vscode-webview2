@@ -2,7 +2,9 @@
 //! message handlers that feed them. Jobs run on dedicated threads so the
 //! WebView2 message thread stays free.
 
-use super::cli_setup::{container_workbench_url, ssh_workbench_url, wsl_workbench_url};
+use super::cli_setup::{
+    container_workbench_url, remote_workbench_workspace_url, ssh_workbench_url, wsl_workbench_url,
+};
 use super::*;
 use native_vscode_host::launch::{self as cli};
 impl App {
