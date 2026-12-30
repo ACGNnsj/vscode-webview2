@@ -545,8 +545,8 @@ pub fn unregister() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_path_entry, command_line, protocol_command_line, protocol_owned_by,
-        remove_path_entry, EXTENSIONS,
+        add_path_entry, command_line, protocol_command_line, protocol_owned_by, remove_path_entry,
+        EXTENSIONS,
     };
     use std::path::Path;
 

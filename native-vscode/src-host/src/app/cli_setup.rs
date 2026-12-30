@@ -1171,12 +1171,12 @@ fn run_profile_action(
         ProfileAction::Export(path) => {
             let summary =
                 match native_vscode_host::profile_snapshot::export_to_file(&data_root, &path) {
-                Ok(summary) => summary,
-                Err(error) => {
-                    eprintln!("export profile: {error}");
-                    std::process::exit(1);
-                }
-            };
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        eprintln!("export profile: {error}");
+                        std::process::exit(1);
+                    }
+                };
             println!(
                 "Exported profile snapshot to {} (settings: {}, keybindings: {}, snippets: {}, extensions: {})",
                 path.display(),
@@ -1189,12 +1189,12 @@ fn run_profile_action(
         ProfileAction::Import(path) => {
             let summary =
                 match native_vscode_host::profile_snapshot::import_from_file(&data_root, &path) {
-                Ok(summary) => summary,
-                Err(error) => {
-                    eprintln!("import profile: {error}");
-                    std::process::exit(1);
-                }
-            };
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        eprintln!("import profile: {error}");
+                        std::process::exit(1);
+                    }
+                };
             println!(
                 "Imported profile snapshot from {} (settings: {}, keybindings: {}, snippets: {})",
                 path.display(),

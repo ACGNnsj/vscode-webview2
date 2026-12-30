@@ -138,8 +138,7 @@ pub fn collect_snapshot(data_root_dir: &Path) -> io::Result<ProfileSnapshot> {
 
 /// Exports the default profile snapshot atomically to `output_path`.
 pub fn export_to_file(data_root_dir: &Path, output_path: &Path) -> Result<ExportSummary, String> {
-    let snapshot =
-        collect_snapshot(data_root_dir).map_err(|err| format!("read profile: {err}"))?;
+    let snapshot = collect_snapshot(data_root_dir).map_err(|err| format!("read profile: {err}"))?;
     let mut json = serde_json::to_string_pretty(&snapshot)
         .map_err(|err| format!("serialize snapshot: {err}"))?;
     json.push('\n');
@@ -158,8 +157,8 @@ pub fn export_to_file(data_root_dir: &Path, output_path: &Path) -> Result<Export
 /// Imports a snapshot from `input_path` into `<data_root>/rust-host/profiles/default`
 /// and reports which extensions from the snapshot are not yet installed.
 pub fn import_from_file(data_root_dir: &Path, input_path: &Path) -> Result<ImportSummary, String> {
-    let meta = fs::metadata(input_path)
-        .map_err(|err| format!("read {}: {err}", input_path.display()))?;
+    let meta =
+        fs::metadata(input_path).map_err(|err| format!("read {}: {err}", input_path.display()))?;
     if meta.len() > MAX_SNAPSHOT_BYTES {
         return Err(format!(
             "snapshot {} exceeds the 16 MiB limit",
@@ -312,7 +311,11 @@ mod tests {
         assert!(import_from_file(&dir, &bad_snippet).is_err());
 
         let bad_schema = dir.join("bad-schema.json");
-        fs::write(&bad_schema, r#"{"schemaVersion":99,"hostVersion":"0.11.1"}"#).unwrap();
+        fs::write(
+            &bad_schema,
+            r#"{"schemaVersion":99,"hostVersion":"0.11.1"}"#,
+        )
+        .unwrap();
         assert!(import_from_file(&dir, &bad_schema).is_err());
 
         let _ = fs::remove_dir_all(&dir);
