@@ -187,7 +187,12 @@ if (require.main === module) {
     const arm64Exe = opts.get('arm64-setup-exe')
       ? path.resolve(opts.get('arm64-setup-exe'))
       : path.join(REPO_ROOT, 'native-vscode/release', `native-vscode-${version}-win32-arm64-setup.exe`);
-    return fs.existsSync(arm64Exe) ? sha256File(arm64Exe) : '';
+    try {
+      return sha256File(arm64Exe);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return '';
+      throw error;
+    }
   })();
   const releaseDate = opts.get('release-date') || new Date().toISOString().slice(0, 10);
   const outDir = opts.get('out-dir')
