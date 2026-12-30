@@ -907,7 +907,11 @@ pub fn parse_line_col(spec: &str) -> Option<(String, Option<u32>, Option<u32>)> 
 
 /// Formats `decoded:line[:col]` and verifies `parse_line_col` round-trips at
 /// the same boundary (rejecting encoded `:<digits>` filenames).
-fn format_validated_goto(decoded: &str, line: Option<u32>, col: Option<u32>) -> Option<Option<String>> {
+fn format_validated_goto(
+    decoded: &str,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> Option<Option<String>> {
     let Some(line) = line else {
         return Some(None);
     };
