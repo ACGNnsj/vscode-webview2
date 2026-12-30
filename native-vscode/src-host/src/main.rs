@@ -79,7 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // Explorer integration is an explicit one-shot action: a portable copy
     // must never modify the registry just by starting.
-    if run_shell_registration(&mut args)? {
+    if run_shell_registration(&mut args) {
         return Ok(());
     }
     let Some(mut req) = launch_request(&args)? else {

@@ -1,0 +1,144 @@
+name: installer-smoke
+
+# Verifies that the published Windows Inno Setup installer completes unattended
+# (/VERYSILENT and /SILENT) install and uninstall cleanly without hanging, and
+# captures full Inno Setup /LOG output for diagnosis.
+
+on:
+  pull_request:
+    paths:
+      - "native-vscode/installer/**"
+      - ".github/workflows/installer-smoke.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to test (leave blank for latest release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  silent-install:
+    name: unattended Inno Setup smoke test (x64)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download setup installer from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $workDir = Join-Path $env:RUNNER_TEMP 'installer-smoke'
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) {
+            $tag = gh release view --repo "${{ github.repository }}" --json tagName --jq .tagName
+          }
+          if (-not $tag) { throw 'Could not determine release tag' }
+          Write-Host "Testing release tag: $tag"
+          gh release download $tag --repo "${{ github.repository }}" --pattern '*-win32-x64-setup.exe' --dir $workDir
+          $setup = Get-ChildItem $workDir -Filter '*-win32-x64-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw "Setup exe not found for tag $tag" }
+          Write-Host "Downloaded: $($setup.FullName) ($($setup.Length) bytes)"
+          "SETUP_EXE=$($setup.FullName)" >> $env:GITHUB_ENV
+          "WORK_DIR=$workDir" >> $env:GITHUB_ENV
+
+      - name: Run /VERYSILENT and /SILENT install + uninstall smoke tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $timeoutSec = 180
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\native-vscode'
+          $uninstallReg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B0E4A52-6C9D-4E1B-9A3F-2D8C5F1E0B64}_is1'
+
+          function Invoke-Timed {
+            param(
+              [string]$Label,
+              [string]$FilePath,
+              [string[]]$ArgumentList,
+              [string]$LogPath
+            )
+            Write-Host "=== [$Label] Starting: $FilePath $($ArgumentList -join ' ') ==="
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru
+            if (-not $proc.WaitForExit($timeoutSec * 1000)) {
+              $sw.Stop()
+              Write-Host "::error::[$Label] Timed out after $($sw.Elapsed.TotalSeconds.ToString('F1'))s!"
+              Write-Host "=== Active matching processes ==="
+              Get-Process | Where-Object { $_.ProcessName -match 'setup|native-vscode|is-|unins|cmd|powershell|pwsh' } |
+                Format-Table Id, ProcessName, StartTime, MainWindowTitle -AutoSize | Out-String | Write-Host
+              if (Test-Path $LogPath) {
+                Write-Host "=== Tail of $LogPath ==="
+                Get-Content $LogPath -Tail 120 | Write-Host
+              }
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              throw "[$Label] hung and exceeded ${timeoutSec}s timeout"
+            }
+            $sw.Stop()
+            Write-Host "=== [$Label] Exited with code $($proc.ExitCode) in $($sw.Elapsed.TotalSeconds.ToString('F1'))s ==="
+            if (Test-Path $LogPath) {
+              Write-Host "=== Log: $LogPath ==="
+              Get-Content $LogPath | Write-Host
+            } else {
+              Write-Host "::warning::Log file not found: $LogPath"
+            }
+            if ($proc.ExitCode -ne 0) {
+              throw "[$Label] failed with exit code $($proc.ExitCode)"
+            }
+          }
+
+          function Assert-Installed {
+            param([string]$Mode)
+            foreach ($rel in @('native-vscode.exe', 'unins000.exe', 'vendor\vscode-web\package.json', '.shell-registered', '.path-registered', '.protocol-registered')) {
+              $p = Join-Path $installDir $rel
+              if (-not (Test-Path $p)) {
+                throw "[$Mode] Expected installed file missing: $p"
+              }
+            }
+            if (-not (Test-Path $uninstallReg)) {
+              throw "[$Mode] Uninstall registry key missing: $uninstallReg"
+            }
+            $entry = Get-ItemProperty $uninstallReg
+            Write-Host "[$Mode] Verified ARP entry: DisplayName=$($entry.DisplayName), DisplayVersion=$($entry.DisplayVersion), Publisher=$($entry.Publisher)"
+          }
+
+          foreach ($mode in @(
+            @{ Name = 'VERYSILENT'; Switch = '/VERYSILENT' },
+            @{ Name = 'SILENT'; Switch = '/SILENT' }
+          )) {
+            $installLog = Join-Path $env:WORK_DIR "$($mode.Name.ToLower())-install.log"
+            $uninstallLog = Join-Path $env:WORK_DIR "$($mode.Name.ToLower())-uninstall.log"
+
+            Invoke-Timed -Label "$($mode.Name) install" -FilePath $env:SETUP_EXE `
+              -ArgumentList @($mode.Switch, '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$installLog") `
+              -LogPath $installLog
+            Assert-Installed -Mode $mode.Name
+
+            $unins = Join-Path $installDir 'unins000.exe'
+            Invoke-Timed -Label "$($mode.Name) uninstall" -FilePath $unins `
+              -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$uninstallLog") `
+              -LogPath $uninstallLog
+
+            # Inno Setup spawns a copy of unins000.exe from %TEMP% to delete the
+            # install directory after the primary process returns; give it a moment.
+            Start-Sleep -Seconds 3
+            if (Test-Path $uninstallReg) {
+              throw "[$($mode.Name)] Uninstall registry key still present after uninstall"
+            }
+          }
+
+      - name: Upload installer logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-smoke-logs
+          path: ${{ env.WORK_DIR }}/*.log
+          if-no-files-found: ignore

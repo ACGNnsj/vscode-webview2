@@ -249,9 +249,7 @@ pub(crate) fn cli_bin_dir() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(exe.parent().unwrap_or_else(|| Path::new(".")).join("bin"))
 }
-pub(crate) fn run_shell_registration(
-    args: &mut Vec<OsString>,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn run_shell_registration(args: &mut Vec<OsString>) -> bool {
     const FLAGS: [&str; 6] = [
         "--register-shell",
         "--unregister-shell",
@@ -264,7 +262,7 @@ pub(crate) fn run_shell_registration(
         .iter()
         .position(|arg| FLAGS.iter().any(|flag| arg == flag))
     else {
-        return Ok(false);
+        return false;
     };
     let flag = args[index].to_string_lossy().into_owned();
     args.remove(index);
@@ -272,7 +270,9 @@ pub(crate) fn run_shell_registration(
         eprintln!("{flag} takes no other arguments\n{}", cli::USAGE);
         std::process::exit(2);
     }
-    let result = match flag.as_str() {
+    // Never return Err to main(): these one-shot flags run during silent
+    // installs/uninstalls, where report_startup_error's MessageBoxW would hang.
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = (|| match flag.as_str() {
         "--register-shell" | "--register-protocol" => {
             let runtime = runtime_root()?;
             let install = install_root()?;
@@ -285,10 +285,11 @@ pub(crate) fn run_shell_registration(
             let data_root = native_vscode_host::data_root::root(&vendor);
             let exe = std::env::current_exe()?;
             if flag == "--register-protocol" {
-                native_vscode_host::shell_integration::register_protocol(&exe, &data_root)
+                native_vscode_host::shell_integration::register_protocol(&exe, &data_root)?;
             } else {
-                native_vscode_host::shell_integration::register(&exe, &data_root)
+                native_vscode_host::shell_integration::register(&exe, &data_root)?;
             }
+            Ok(())
         }
         "--register-path" => {
             let added = native_vscode_host::shell_integration::register_path(&cli_bin_dir()?)?;
@@ -300,20 +301,34 @@ pub(crate) fn run_shell_registration(
             Ok(())
         }
         "--unregister-path" => {
-            native_vscode_host::shell_integration::unregister_path(&cli_bin_dir()?)
+            native_vscode_host::shell_integration::unregister_path(&cli_bin_dir()?)?;
+            Ok(())
         }
         "--unregister-protocol" => {
             let exe = std::env::current_exe()?;
-            native_vscode_host::shell_integration::unregister_protocol(&exe)
+            native_vscode_host::shell_integration::unregister_protocol(&exe)?;
+            Ok(())
         }
         // Unregistration must work even when the runtime payload is gone.
-        _ => native_vscode_host::shell_integration::unregister(),
-    };
+        _ => {
+            native_vscode_host::shell_integration::unregister()?;
+            Ok(())
+        }
+    })();
     if let Err(error) = result {
-        eprintln!("shell integration: {error}");
+        let message = format!("shell integration ({flag}): {error}");
+        let log_root = std::env::var_os(DATA_ROOT_ENV)
+            .map(PathBuf::from)
+            .or_else(|| install_root().ok().map(|install| install.join(".srv-data")));
+        if let Some(root) = log_root {
+            native_vscode_host::host_log::append_if_uninitialized(&root, "ERROR", &message);
+        } else {
+            native_vscode_host::host_log::write("ERROR", &message);
+        }
+        eprintln!("{message}");
         std::process::exit(1);
     }
-    Ok(true)
+    true
 }
 /// Forwards the request to a running instance; true means this process is done.
 pub(crate) fn handoff_to_running(data_root: &Path, vendor: &Path, req: &cli::OpenRequest) -> bool {
