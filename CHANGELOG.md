@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-30
+
+### Added
+
+- Added repeatable `--disable-extension <id>` (and `--disable-extension=<id>`), `--folder-uri` / `--file-uri` (`file://` and `vscode-remote://`, including remote root `/`), `--open-url`, `native-vscode://` custom URL protocol support, `--register-protocol` / `--unregister-protocol` (with HKCU ownership check), and Inno Setup `protocol` task (#293, #294).
+- Added portable profile snapshot backup and restore via `--export-profile <file>` and `--import-profile <file>` (`settings.json`, `keybindings.json`, `snippets/*`, and installed extension list with missing-extension install hints, 16 MiB cap, and strict snippet filename validation) (#294).
+- Persisted cold-start phase timings (`P2`..`P6`) to `<data_root>/rust-host/last-startup-perf.json` and surfaced them as `Last startup:` in `native-vscode --status` (#294).
+
+### Fixed
+
+- Redacted `?query` and `#fragment` from rejected URL/URI error diagnostics, rejected local `file://` URI flags combined with `--remote`, and moved Inno Setup `.protocol-registered` marker creation into `CurStepChanged(ssPostInstall)` on exit code 0 (#294).
+- Prevented Inno Setup silent installs/uninstalls (`/SILENT` without `/SUPPRESSMSGBOXES`, e.g. WinGet `SilentWithProgress`) from showing modal message boxes or running interactive/network post-install prompts, and synced `README.md` with the new CLI options.
+
 ## [0.11.1] - 2026-12-30
 
 ### Fixed
