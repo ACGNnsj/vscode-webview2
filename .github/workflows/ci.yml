@@ -9,11 +9,13 @@ on:
   pull_request:
     paths:
       - "native-vscode/**"
+      - ".cargo/**"
       - ".github/workflows/ci.yml"
   push:
     branches: [master]
     paths:
       - "native-vscode/**"
+      - ".cargo/**"
       - ".github/workflows/ci.yml"
   schedule:
     - cron: "0 18 * * *"
@@ -65,6 +67,8 @@ jobs:
         run: cargo fmt --manifest-path native-vscode/src-host/Cargo.toml -- --check
       - name: Build the host
         run: cargo build --locked --release --target ${{ matrix.target }} --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
+      - name: Verify static CRT (no VCRUNTIME140 imports)
+        run: node native-vscode/scripts/check-pe-imports.cjs native-vscode/src-host/target/${{ matrix.target }}/release/native-vscode-host.exe
       - name: Run the test suite
         run: cargo test --locked --release --target ${{ matrix.target }} --manifest-path native-vscode/src-host/Cargo.toml --target-dir native-vscode/src-host/target
       - name: Lint

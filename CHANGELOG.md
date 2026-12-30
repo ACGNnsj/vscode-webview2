@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-30
+
+### Fixed
+
+- Statically linked the MSVC C runtime (`-C target-feature=+crt-static` via `.cargo/config.toml`) for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` so `native-vscode.exe` no longer dynamically depends on `VCRUNTIME140.dll` / `VCRUNTIME140_1.dll` on clean Windows installations (including Windows Sandbox and WinGet unattended validation), with a CI PE import check (`check-pe-imports.cjs`) guarding against regressions.
+- Made `--register-*` / `--unregister-*` CLI registration infallible in `cli_setup.rs` so errors log to `host.log` + stderr and exit cleanly instead of triggering `MessageBoxW`, added Inno Setup `Log(...)` diagnostics and `installer-smoke.yml`, and synced `generate-winget-manifest.cjs` with explicit silent switches (#296).
+
 ## [0.12.0] - 2026-12-30
 
 ### Added
