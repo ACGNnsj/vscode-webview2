@@ -62,7 +62,7 @@ cargo run --locked --manifest-path native-vscode/src-host/Cargo.toml
 - 同一发行版的多个窗口复用同一份 server 与代理端口；宿主退出时一并关闭。
 - 命令面板的 `Open Folder in WSL` 先列出已安装的发行版，再输入 Linux 绝对路径，以新窗口打开。
 - WSL 窗口里不挂 Windows 原生文件选择器，对话框回退到 Workbench 自带的远端选择器。
-- 已知限制：这一阶段只打开一个文件夹（`--goto`、`--diff`、文件参数、`--wait` 与 `--remote` 互斥）；窗口内切换文件夹暂不生效。
+- 支持与 `--goto`、`--diff`、`.code-workspace` 及 `--wait`（`-w`）组合使用（例如在远端窗口中用作 `git commit` 编辑器）；位置文件参数请改用 `--goto` 或 `--diff`。
 
 ## 本地 ConPTY 终端、SSH 与 Dev Containers
 

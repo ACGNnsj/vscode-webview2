@@ -785,6 +785,8 @@ mod tests {
                 true,
             )),
             extensions_count: Some(4),
+            recent_workspaces_count: Some(3),
+            remote_tools: Some((true, true, false)),
         };
         let rendered = app::cli_setup::format_status(&info);
         assert!(rendered.contains("Version:      native-vscode 0.4.3 (x86_64)"));
@@ -792,6 +794,10 @@ mod tests {
         assert!(rendered.contains("Install kind: Scoop"));
         assert!(rendered.contains("host.log (exists)"));
         assert!(rendered.contains("Extensions:   4 installed"));
+        assert!(rendered.contains("Recent:       3 saved"));
+        assert!(
+            rendered.contains("Remote tools: wsl (available), ssh (available), docker (not found)")
+        );
     }
 
     #[test]
