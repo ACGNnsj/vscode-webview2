@@ -90,7 +90,7 @@ fn read_installed_extensions(state_dir: &Path) -> Vec<ExtensionEntry> {
             })
         })
         .collect();
-    rows.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
+    rows.sort_by_key(|a| a.id.to_ascii_lowercase());
     rows.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
     rows
 }
