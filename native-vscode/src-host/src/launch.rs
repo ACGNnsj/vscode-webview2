@@ -516,11 +516,11 @@ fn validate_request(req: &OpenRequest) -> Result<(), String> {
     }
     if req.remote.is_some() {
         // A remote window opens one Linux folder or `.code-workspace`,
-        // optionally with a --goto/--diff position; positional files and
-        // --wait still assume Windows paths.
-        if !req.files.is_empty() || req.wait {
+        // optionally with `--goto`/`--diff` and `--wait`; positional files
+        // still assume Windows paths.
+        if !req.files.is_empty() {
             return Err(format!(
-                "--remote cannot open files or wait for a remote editor\n{USAGE}"
+                "--remote cannot open positional files; use --goto or --diff\n{USAGE}"
             ));
         }
         if req.workspace_file.is_none()
@@ -1802,8 +1802,20 @@ mod tests {
         assert!(parse(&["--remote", "wsl+Ub", "-g", "a.rs:1"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "-g", ":::"]).is_err());
         assert!(parse(&["--remote", "wsl+Ub", "-d", "/home/me/a.rs", "b.rs"]).is_err());
-        // --wait stays refused under --remote.
-        assert!(parse(&["--remote", "wsl+Ub", "-g", "/home/me/a.rs", "-w"]).is_err());
+        // --wait is supported with --remote --goto / --diff / folder.
+        let wait_req = match parse(&["--remote", "wsl+Ub", "-g", "/home/me/a.rs:3", "-w"]) {
+            Ok(LaunchArgs::Open(req)) => req,
+            other => panic!("expected remote --wait to succeed: {other:?}"),
+        };
+        assert!(wait_req.wait);
+        assert_eq!(wait_paths(&wait_req), vec![PathBuf::from("/home/me/a.rs")]);
+        let wait_url = with_wait(
+            "http://localhost:51789/?wsl=Ub".to_owned(),
+            &wait_req,
+            "wait-remote-1",
+        );
+        assert!(wait_url.contains("nativeWait=wait-remote-1"));
+        assert!(wait_url.contains("nativeWaitPath=%2Fhome%2Fme%2Fa.rs"));
     }
     #[test]
     fn positional_order_is_preserved_for_urls_and_paths() {

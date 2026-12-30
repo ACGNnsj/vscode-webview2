@@ -849,6 +849,8 @@ pub(crate) struct StatusInfo {
     pub data_root: Option<PathBuf>,
     pub host_log: Option<(PathBuf, bool)>,
     pub extensions_count: Option<usize>,
+    pub recent_workspaces_count: Option<usize>,
+    pub remote_tools: Option<(bool, bool, bool)>,
 }
 
 pub(crate) fn format_status(info: &StatusInfo) -> String {
@@ -876,7 +878,38 @@ pub(crate) fn format_status(info: &StatusInfo) -> String {
     if let Some(count) = info.extensions_count {
         lines.push(format!("Extensions:   {count} installed"));
     }
+    if let Some(count) = info.recent_workspaces_count {
+        lines.push(format!("Recent:       {count} saved"));
+    }
+    if let Some((wsl, ssh, docker)) = info.remote_tools {
+        let label = |ok: bool| if ok { "available" } else { "not found" };
+        lines.push(format!(
+            "Remote tools: wsl ({}), ssh ({}), docker ({})",
+            label(wsl),
+            label(ssh),
+            label(docker)
+        ));
+    }
     lines.join("\n")
+}
+
+fn tool_on_path(binary: &str) -> bool {
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_env).any(|dir| dir.join(binary).is_file())
+}
+
+fn count_recent_workspaces(data_root: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(
+        native_vscode_host::data_root::state_of(data_root).join("workspace-state.json"),
+    )
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("recent")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
 }
 
 fn detect_install_kind(install: Option<&Path>) -> &'static str {
@@ -938,6 +971,12 @@ fn status_report() -> String {
         (path, exists)
     });
     let extensions_count = data_root.as_deref().and_then(count_installed_extensions);
+    let recent_workspaces_count = data_root.as_deref().and_then(count_recent_workspaces);
+    let remote_tools = Some((
+        tool_on_path("wsl.exe"),
+        tool_on_path("ssh.exe"),
+        tool_on_path("docker.exe"),
+    ));
     let info = StatusInfo {
         host_version: env!("CARGO_PKG_VERSION").to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -948,6 +987,8 @@ fn status_report() -> String {
         data_root,
         host_log,
         extensions_count,
+        recent_workspaces_count,
+        remote_tools,
     };
     format_status(&info)
 }
