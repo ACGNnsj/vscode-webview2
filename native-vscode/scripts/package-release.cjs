@@ -11,6 +11,32 @@ const build = require('./build-native.cjs');
 
 const NATIVE = path.resolve(__dirname, '..');
 
+// Non-runtime artifacts and foreign-platform prebuilds excluded from both the
+// portable zip and native-vscode.iss. TypeScript .d.ts files are intentionally
+// kept because VS Code's built-in TS language server requires lib.*.d.ts.
+const COMMON_EXCLUDES = [
+  '.srv-data',
+  'native-vscode.exe.WebView2',
+  '*.pdb',
+  '*.map',
+  '*.tsbuildinfo',
+  '*.lib',
+  '*.exp',
+  '*.obj',
+  '*.ilk',
+  '*win32-ia32*',
+  '*darwin-*',
+  '*linux-x64*',
+  '*linux-arm*',
+  '*android-*',
+  '*ios-*',
+  '*alpine*',
+  '*musl*',
+  '*freebsd*',
+  '*sunos*',
+  '*openbsd*',
+];
+
 async function hostVersion() {
   const cargo = await fs.readFile(path.join(NATIVE, 'src-host/Cargo.toml'), 'utf8');
   const match = /^\s*version\s*=\s*"([^"]+)"/m.exec(cargo);
@@ -38,6 +64,23 @@ function run(command, args, cwd) {
     child.on('error', reject);
     child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(command + ' exited with ' + code))));
   });
+}
+
+async function assertZipMagic(filePath) {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename
+  const handle = await fs.open(filePath, 'r'); // nosemgrep
+  // eslint-disable-next-line security-node/detect-unhandled-async-errors
+  try {
+    const header = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(header, 0, 4, 0);
+    assert.equal(bytesRead, 4, 'the staged archive is shorter than a ZIP header');
+    assert.ok(
+      header[0] === 0x50 && header[1] === 0x4b && header[2] === 0x03 && header[3] === 0x04,
+      'the staged archive does not start with a PK\\x03\\x04 ZIP header'
+    );
+  } finally {
+    await handle.close();
+  }
 }
 
 function isValidArtifact(entry) {
@@ -114,22 +157,25 @@ async function packageRelease(options = {}) {
   await fs.mkdir(out, { recursive: true });
   const name = 'native-vscode-' + version + '-' + platform;
   const zip = path.join(out, name + '.zip');
-  const stage = path.join(out, '.' + name + '.zip.tmp');
+  // Keep a .zip suffix on the staging file AND pass --format zip explicitly:
+  // bsdtar -a infers the format from the filename extension, so a .zip.tmp
+  // suffix silently falls back to an uncompressed POSIX ustar tar archive.
+  const stage = path.join(out, '.staging-' + name + '.zip');
   const archManifestPath = path.join(out, 'release-manifest-' + platform + '.json');
   const manifestPath = arch === 'x64' ? path.join(out, 'release-manifest.json') : archManifestPath;
   await fs.rm(stage, { force: true });
   // bsdtar writes the zip from the portable tree itself, so unzipping into an
   // empty directory yields the runnable host next to its vendor and scripts.
-  // The two excluded names are state a test run leaves behind: the WebView2 user
-  // profile and the extension host's .srv-data. Both are recreated on first launch.
-  // Performance (#141): each artifact targets one Windows architecture only.
-  // Debug symbols (*.pdb), source maps (*.map) and prebuilds for other
-  // platforms stay out of the zip; the packed dist is untouched. bsdtar
-  // matches '*' across '/', so the patterns below hit at any depth, while the
-  // target architecture's own prebuilds are kept.
+  // The two runtime-state exclusions are recreated on first launch, and each
+  // artifact targets one Windows architecture only. bsdtar matches '*' across
+  // '/', so the patterns below hit at any depth, while the target
+  // architecture's own prebuilds are kept.
   const excludedWinArch = arch === 'arm64' ? '*win32-x64*' : '*win32-arm64*';
-  await run(build.TAR, ['-a', '-c', '-f', stage, '-C', dist, '--exclude', '.srv-data', '--exclude', 'native-vscode.exe.WebView2', '--exclude', '*.pdb', '--exclude', '*.map', '--exclude', excludedWinArch, '--exclude', '*darwin-*', '--exclude', '*linux-x64*', '--exclude', '*linux-arm64*', '--exclude', '*android-*', '--exclude', '*ios-*', '.'], out);
-  // Verify the staged archive before it replaces the previous release.
+  const excludeArgs = [...COMMON_EXCLUDES, excludedWinArch].flatMap((pattern) => ['--exclude', pattern]);
+  await run(build.TAR, ['-a', '-c', '--format', 'zip', '-f', stage, '-C', dist, ...excludeArgs, '.'], out);
+  // Verify the staged archive is a real ZIP and readable before replacing the
+  // previous release.
+  await assertZipMagic(stage);
   const listed = spawnSync(build.TAR, ['-tf', stage], { encoding: 'utf8' });
   assert.equal(listed.status, 0, 'the staged archive is not readable: ' + listed.stderr);
   const sha256 = await build.sha256File(stage);
@@ -244,4 +290,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { packageRelease, mergeReleaseManifests, hostVersion, gitCommit, parseCliArgs, main };
+module.exports = { COMMON_EXCLUDES, assertZipMagic, packageRelease, mergeReleaseManifests, hostVersion, gitCommit, parseCliArgs, main };
