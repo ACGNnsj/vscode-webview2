@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const build = require('./build-native.cjs');
-const { packageRelease, mergeReleaseManifests, hostVersion } = require('./package-release.cjs');
+const { assertZipMagic, packageRelease, mergeReleaseManifests, hostVersion } = require('./package-release.cjs');
 
 async function fakeDist(root, arch = 'x64') {
   for (const relative of build.requiredFilesFor(arch)) {
@@ -26,22 +26,36 @@ async function fakeDist(root, arch = 'x64') {
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, '');
   }
-  // Perf S1 (#141): debug symbols, source maps and non-target prebuilds
-  // must not ship; the win32-x64 prebuild must stay.
+  // Perf S1 (#141): debug symbols, source maps, build artifacts and non-target
+  // prebuilds must not ship; target prebuilds and TypeScript lib.*.d.ts stay.
   for (const sample of [
     'vendor/node_modules/node-pty/prebuilds/win32-x64/conpty/conpty.pdb',
+    'vendor/node_modules/node-pty/prebuilds/win32-x64/conpty/conpty.lib',
+    'vendor/node_modules/node-pty/prebuilds/win32-x64/conpty/conpty.exp',
+    'vendor/node_modules/node-pty/prebuilds/win32-ia32/conpty/conpty.node',
     'vendor/node_modules/node-pty/prebuilds/win32-arm64/conpty/conpty.pdb',
     'vendor/node_modules/node-pty/prebuilds/win32-arm64/conpty/conpty.node',
     'vendor/node_modules/node-pty/prebuilds/win32-x64/conpty/conpty.node',
     'vendor/node_modules/node-pty/prebuilds/darwin-x64/pty.node',
     'vendor/node_modules/node-pty/prebuilds/linux-x64/pty.node',
+    'vendor/node_modules/node-pty/prebuilds/linux-armhf/pty.node',
+    'vendor/node_modules/node-pty/prebuilds/alpine-x64/pty.node',
     'vendor/node_modules/xterm/dist/a.js.map',
+    'vendor/node_modules/xterm/dist/tsconfig.tsbuildinfo',
     'vendor/node_modules/xterm/dist/a.js',
+    'vendor/vscode-server/extensions/node_modules/typescript/lib/lib.es2022.d.ts',
   ]) {
     const file = path.join(root, sample);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, 'x');
   }
+}
+
+function normalizeEntries(stdout) {
+  return stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((entry) => entry.replace(/^\.\//, ''));
 }
 
 async function main() {
@@ -74,6 +88,7 @@ async function main() {
     delete process.env.LINUX_SERVER_MANIFEST_X64;
     delete process.env.LINUX_SERVER_MANIFEST_ARM64;
     assert.ok(result.zip.endsWith('.zip'));
+    await assertZipMagic(result.zip);
     assert.equal(result.sha256, await build.sha256File(result.zip));
     assert.equal(result.manifest.artifact.sha256, result.sha256);
     assert.equal(result.manifest.upstream.commit, build.COMMIT);
@@ -85,7 +100,7 @@ async function main() {
     });
     assert.deepEqual(result.manifest.wslServer, result.manifest.linuxServers['linux-x64']);
     assert.deepEqual(
-      (await fs.readdir(out)).filter((name) => name.endsWith('.tmp')),
+      (await fs.readdir(out)).filter((name) => name.endsWith('.tmp') || name.startsWith('.staging-')),
       [],
       'the packager left a staging file'
     );
@@ -139,11 +154,12 @@ async function main() {
     // and merges cleanly with the x64 manifest into release-manifest.json.
     const armResult = await packageRelease({ dist: armDist, out, repo: scratch, arch: 'arm64', skipLinuxServers: true });
     assert.ok(armResult.zip.endsWith('-win32-arm64.zip'));
+    await assertZipMagic(armResult.zip);
     assert.equal(armResult.manifest.platform, 'win32-arm64');
     assert.deepEqual(armResult.manifest.artifacts['win32-arm64'], armResult.manifest.artifact);
     const armListed = spawnSync(build.TAR, ['-tf', armResult.zip], { encoding: 'utf8' });
     assert.equal(armListed.status, 0, armListed.stderr);
-    const armEntries = armListed.stdout.split(/\r?\n/).filter(Boolean);
+    const armEntries = normalizeEntries(armListed.stdout);
     assert.ok(armEntries.every((entry) => !entry.includes('/prebuilds/win32-x64/')), 'arm64 zip carries win32-x64 prebuilds');
     assert.ok(armEntries.some((entry) => entry.endsWith('/prebuilds/win32-arm64/conpty/conpty.node')), 'arm64 zip lost win32-arm64 prebuild');
     process.env.LINUX_SERVER_MANIFEST_X64 = JSON.stringify(x64Descriptor);
@@ -173,21 +189,26 @@ async function main() {
     }
     const listed = spawnSync(build.TAR, ['-tf', result.zip], { encoding: 'utf8' });
     assert.equal(listed.status, 0, listed.stderr);
-    const entries = listed.stdout.split(/\r?\n/).filter(Boolean);
+    const entries = normalizeEntries(listed.stdout);
     assert.ok(entries.length > 0, 'the zip has no entries');
-    assert.ok(entries.includes('./native-vscode.exe'), entries.slice(0, 3).join(' '));
+    assert.ok(entries.includes('native-vscode.exe'), entries.slice(0, 3).join(' '));
     assert.ok(entries.every((entry) => !entry.startsWith('/')), entries.slice(0, 3).join(' '));
     assert.ok(entries.every((entry) => !/\.srv-data|WebView2/.test(entry)), 'the zip carries launch state');
     assert.ok(entries.every((entry) => !entry.endsWith('.pdb')), 'the zip carries debug symbols');
     assert.ok(entries.every((entry) => !entry.endsWith('.map')), 'the zip carries source maps');
+    assert.ok(entries.every((entry) => !entry.endsWith('.tsbuildinfo')), 'the zip carries tsbuildinfo');
+    assert.ok(entries.every((entry) => !/\.(lib|exp|obj|ilk)$/.test(entry)), 'the zip carries native link artifacts');
     assert.ok(entries.every((entry) => !entry.includes('/prebuilds/win32-arm64/')), 'the zip carries win32-arm64 prebuilds');
+    assert.ok(entries.every((entry) => !entry.includes('/prebuilds/win32-ia32/')), 'the zip carries win32-ia32 prebuilds');
     assert.ok(entries.every((entry) => !entry.includes('/prebuilds/darwin-')), 'the zip carries darwin prebuilds');
     assert.ok(entries.every((entry) => !entry.includes('/prebuilds/linux-')), 'the zip carries linux prebuilds');
+    assert.ok(entries.every((entry) => !entry.includes('/prebuilds/alpine-')), 'the zip carries alpine prebuilds');
     assert.ok(entries.some((entry) => entry.endsWith('/prebuilds/win32-x64/conpty/conpty.node')), 'the zip lost the win32-x64 prebuild');
     assert.ok(entries.some((entry) => entry.endsWith('/xterm/dist/a.js')), 'the zip lost runtime files');
+    assert.ok(entries.some((entry) => entry.endsWith('/typescript/lib/lib.es2022.d.ts')), 'the zip lost TypeScript lib .d.ts');
     // The release notes point at these, so the archive itself must carry them.
     for (const name of ['LICENSE', 'LICENSE.txt', 'ThirdPartyNotices.txt']) {
-      assert.ok(entries.includes(`./${name}`), `the zip lost ${name}`);
+      assert.ok(entries.includes(name), `the zip lost ${name}`);
     }
     console.log(JSON.stringify({ mode: 'package-release', zip: path.basename(result.zip), sha256: result.sha256, entries: entries.length }));
   } finally {

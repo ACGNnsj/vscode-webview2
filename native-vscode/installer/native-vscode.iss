@@ -84,9 +84,9 @@ Name: "prettier"; Description: "{cm:TaskPrettier}"; Flags: unchecked
 
 [Files]
 ; The portable tree itself; per-machine state a dev run left behind stays out.
-; The prebuild exclusions mirror package-release.cjs: this installer is
-; win32-x64 only, and Inno's "*" also matches path separators.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,{#ExcludedWinArch},*darwin-*,*linux-x64*,*linux-arm64*,*android-*,*ios-*"
+; The prebuild exclusions mirror package-release.cjs: this installer targets
+; a single Windows architecture, and Inno's "*" also matches path separators.
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".srv-data,.srv-data\*,native-vscode.exe.WebView2,native-vscode.exe.WebView2\*,*.pdb,*.map,*.tsbuildinfo,*.lib,*.exp,*.obj,*.ilk,{#ExcludedWinArch},*win32-ia32*,*darwin-*,*linux-x64*,*linux-arm*,*android-*,*ios-*,*alpine*,*musl*,*freebsd*,*sunos*,*openbsd*"
 
 [Icons]
 ; The AppUserModelID matches jump_list::APP_USER_MODEL_ID, so a pinned
