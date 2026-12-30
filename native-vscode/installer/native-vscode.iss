@@ -143,8 +143,15 @@ var
 begin
   // Never prompt or open a browser during /SILENT or /VERYSILENT installs
   // (e.g. WinGet's SilentWithProgress runs /SILENT without /SUPPRESSMSGBOXES).
-  if WizardSilent or WebView2RuntimeInstalled then
+  if WizardSilent then begin
+    Log('InitializeWizard: silent mode; skipping WebView2 prompt');
     exit;
+  end;
+  if WebView2RuntimeInstalled then begin
+    Log('InitializeWizard: WebView2 Runtime detected');
+    exit;
+  end;
+  Log('InitializeWizard: WebView2 Runtime not detected; prompting user');
   if SuppressibleMsgBox(CustomMessage('WebView2Prompt'), mbConfirmation, MB_YESNO, IDNO) = IDYES then
     ShellExec('open', WebView2Url, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
 end;
@@ -156,30 +163,47 @@ var
 begin
   if CurStep <> ssPostInstall then
     exit;
+  Log('CurStepChanged(ssPostInstall): starting post-install hooks');
   if WizardIsTaskSelected('addtopath') then begin
     // The marker records ownership, so it is written only when this run
     // actually added the entry: exit code 0 means added, 3 means it was
     // already on PATH (not ours to remove on uninstall).
+    Log('CurStepChanged(ssPostInstall): running --register-path');
     if Exec(ExpandConstant('{app}\native-vscode.exe'), '--register-path', '',
         SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+      Log(Format('CurStepChanged(ssPostInstall): --register-path exited with %d', [ResultCode]));
       if ResultCode = 0 then
         SaveStringToFile(ExpandConstant('{app}\.path-registered'), '', False)
       else if (ResultCode <> 3) and (not WizardSilent) then
         SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
-    end else if not WizardSilent then
-      SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
+    end else begin
+      Log(Format('CurStepChanged(ssPostInstall): failed to launch --register-path (%d)', [ResultCode]));
+      if not WizardSilent then
+        SuppressibleMsgBox(CustomMessage('PathError'), mbError, MB_OK, IDOK);
+    end;
   end;
   if WizardIsTaskSelected('protocol') then begin
+    Log('CurStepChanged(ssPostInstall): running --register-protocol');
     if Exec(ExpandConstant('{app}\native-vscode.exe'), '--register-protocol', '',
-        SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-      SaveStringToFile(ExpandConstant('{app}\.protocol-registered'), '', False)
-    else if not WizardSilent then
-      SuppressibleMsgBox(CustomMessage('ProtocolError'), mbError, MB_OK, IDOK);
+        SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+      Log(Format('CurStepChanged(ssPostInstall): --register-protocol exited with %d', [ResultCode]));
+      if ResultCode = 0 then
+        SaveStringToFile(ExpandConstant('{app}\.protocol-registered'), '', False)
+      else if not WizardSilent then
+        SuppressibleMsgBox(CustomMessage('ProtocolError'), mbError, MB_OK, IDOK);
+    end else begin
+      Log(Format('CurStepChanged(ssPostInstall): failed to launch --register-protocol (%d)', [ResultCode]));
+      if not WizardSilent then
+        SuppressibleMsgBox(CustomMessage('ProtocolError'), mbError, MB_OK, IDOK);
+    end;
   end;
-  if WizardSilent or (not WizardIsTaskSelected('prettier')) then
+  if WizardSilent or (not WizardIsTaskSelected('prettier')) then begin
+    Log('CurStepChanged(ssPostInstall): skipping prettier task');
     exit;
+  end;
   // Mirrors launch.cmd's first-run preparation; without network the editor
   // still runs, just without the pinned Prettier extension.
+  Log('CurStepChanged(ssPostInstall): running prepare-runtime.ps1');
   Parameters := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\scripts\prepare-runtime.ps1') +
     '" -RuntimeRoot "' + ExpandConstant('{app}') + '" -DataRoot "' + GetDataRoot('') + '"';
   if (not Exec('powershell.exe', Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
