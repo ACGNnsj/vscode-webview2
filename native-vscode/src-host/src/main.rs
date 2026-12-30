@@ -105,6 +105,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let update_vendor = vendor.clone();
     let update_scripts = runtime.join("scripts");
     let data_root = native_vscode_host::data_root::root(&vendor);
+    native_vscode_host::desktop::perf_set_data_root(&data_root);
     if req.read_stdin {
         let mut stdin = std::io::stdin().lock();
         let path = cli::materialize_stdin(&data_root, &mut stdin)?;
@@ -802,6 +803,9 @@ mod tests {
             extensions_count: Some(4),
             recent_workspaces_count: Some(3),
             remote_tools: Some((true, true, false)),
+            last_startup_perf: Some(
+                "total 420ms (P2 start-desktop 120ms, P6 window-ready 420ms)".into(),
+            ),
         };
         let rendered = app::cli_setup::format_status(&info);
         assert!(rendered.contains("Version:      native-vscode 0.4.3 (x86_64)"));
@@ -813,6 +817,7 @@ mod tests {
         assert!(
             rendered.contains("Remote tools: wsl (available), ssh (available), docker (not found)")
         );
+        assert!(rendered.contains("Last startup: total 420ms"));
     }
 
     #[test]

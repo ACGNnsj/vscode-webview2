@@ -377,8 +377,27 @@ pub fn register_protocol(executable: &Path, data_root: &Path) -> io::Result<()> 
     Ok(())
 }
 
-/// Removes the `native-vscode://` custom URL protocol handler under HKCU.
-pub fn unregister_protocol() -> io::Result<()> {
+/// Returns whether a registered protocol command belongs to `executable`.
+pub fn protocol_owned_by(existing_command: &str, executable: &Path) -> bool {
+    let trimmed = existing_command.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let prefix = quote(executable).to_lowercase();
+    let lower = trimmed.to_lowercase();
+    lower == prefix || lower.starts_with(&format!("{prefix} "))
+}
+
+/// Removes the `native-vscode://` custom URL protocol handler under HKCU when
+/// it still points at `executable` (so uninstalling one copy does not wipe
+/// another installation's handler).
+pub fn unregister_protocol(executable: &Path) -> io::Result<()> {
+    let cmd_key = format!("Software\\Classes\\{PROTOCOL_SCHEME}\\shell\\open\\command");
+    if let Some((_, existing)) = query_string(HKEY_CURRENT_USER, &cmd_key, "")? {
+        if !protocol_owned_by(&existing, executable) {
+            return Ok(());
+        }
+    }
     let path = wide(&format!("Software\\Classes\\{PROTOCOL_SCHEME}"));
     // SAFETY: path is a live NUL-terminated string.
     let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
@@ -526,7 +545,8 @@ pub fn unregister() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_path_entry, command_line, protocol_command_line, remove_path_entry, EXTENSIONS,
+        add_path_entry, command_line, protocol_command_line, protocol_owned_by, remove_path_entry,
+        EXTENSIONS,
     };
     use std::path::Path;
 
@@ -580,6 +600,13 @@ mod tests {
             ),
             r#""C:\Apps\Native VS Code\native-vscode.exe" --data-root "D:\data" --open-url "%1""#
         );
+        let exe = Path::new(r"C:\Apps\Native VS Code\native-vscode.exe");
+        let cmd = protocol_command_line(exe, Path::new(r"D:\data"));
+        assert!(protocol_owned_by(&cmd, exe));
+        assert!(!protocol_owned_by(
+            &cmd,
+            Path::new(r"D:\Other\native-vscode.exe")
+        ));
     }
 
     #[test]
