@@ -54,9 +54,11 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 [CustomMessages]
 TaskShellContext=Add Explorer context menu entries (current user)
 TaskAddToPath=Add native-vscode to PATH (current user)
+TaskProtocol=Register native-vscode:// URL protocol handler (current user)
 TaskPrettier=Install the pinned Prettier extension now (needs network)
 DescriptionShellContext=Explorer context menu entries
 DescriptionPath=PATH entry
+DescriptionProtocol=native-vscode:// protocol handler
 WebView2Prompt=native-vscode needs the Microsoft Edge WebView2 Runtime, which is not installed. Open the Microsoft download page now?
 PathError=native-vscode could not be added to PATH.
 PrettierError=The pinned Prettier extension could not be prepared. native-vscode still runs without it.
@@ -66,9 +68,11 @@ UninstallDataError=Some native-vscode user data (.srv-data) could not be deleted
 
 chinesesimplified.TaskShellContext=添加资源管理器右键菜单项（仅当前用户）
 chinesesimplified.TaskAddToPath=将 native-vscode 添加到 PATH（仅当前用户）
+chinesesimplified.TaskProtocol=注册 native-vscode:// 协议处理器（仅当前用户）
 chinesesimplified.TaskPrettier=立即安装固定版本的 Prettier 扩展（需要联网）
 chinesesimplified.DescriptionShellContext=资源管理器右键菜单项
 chinesesimplified.DescriptionPath=PATH 环境变量
+chinesesimplified.DescriptionProtocol=native-vscode:// 协议处理器
 chinesesimplified.WebView2Prompt=native-vscode 需要 Microsoft Edge WebView2 运行时，但当前未安装。是否立即打开 Microsoft 下载页面？
 chinesesimplified.PathError=无法将 native-vscode 添加到 PATH。
 chinesesimplified.PrettierError=无法准备固定版本的 Prettier 扩展。native-vscode 仍可在没有该扩展的情况下运行。
@@ -80,6 +84,7 @@ chinesesimplified.UninstallDataError=部分 native-vscode 用户数据（.srv-da
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Name: "shellcontext"; Description: "{cm:TaskShellContext}"
 Name: "addtopath"; Description: "{cm:TaskAddToPath}"
+Name: "protocol"; Description: "{cm:TaskProtocol}"
 Name: "prettier"; Description: "{cm:TaskPrettier}"; Flags: unchecked
 
 [Files]
@@ -99,6 +104,8 @@ Filename: "{app}\native-vscode.exe"; Parameters: "--register-shell"; Flags: runh
 ; Marks the registration as owned by this installation, so its uninstall
 ; only removes what it added.
 Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.shell-registered"""; Flags: runhidden; Tasks: shellcontext
+Filename: "{app}\native-vscode.exe"; Parameters: "--register-protocol"; Flags: runhidden waituntilterminated; Tasks: protocol
+Filename: "{cmd}"; Parameters: "/c type nul > ""{app}\.protocol-registered"""; Flags: runhidden; Tasks: protocol
 Filename: "{app}\native-vscode.exe"; Description: "Launch native-vscode"; Flags: nowait postinstall skipifsilent
 
 [Code]
@@ -206,6 +213,7 @@ begin
     // when the install actually created the registration.
     UnregisterOwned('--unregister-shell', '.shell-registered', 'DescriptionShellContext');
     UnregisterOwned('--unregister-path', '.path-registered', 'DescriptionPath');
+    UnregisterOwned('--unregister-protocol', '.protocol-registered', 'DescriptionProtocol');
   end else if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then begin
     if DirExists(ExpandConstant('{app}\.srv-data')) and
        (MsgBox(CustomMessage('UninstallDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then begin

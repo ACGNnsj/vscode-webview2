@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --disable-extensions      disable all installed user extensions\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -250,6 +250,25 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 has_launch_flag = true;
                 i += parse_remote(args, i, &mut req)?;
             }
+            "--folder-uri" => {
+                has_launch_flag = true;
+                i += parse_folder_uri(args, i, &mut req)?;
+            }
+            "--file-uri" => {
+                has_launch_flag = true;
+                i += parse_file_uri_flag(args, i, &mut req)?;
+            }
+            "--open-url" => {
+                has_launch_flag = true;
+                let Some(value) = operand(args, i + 1) else {
+                    return Err(format!("--open-url needs a value\n{USAGE}"));
+                };
+                if !is_protocol_url(&value) {
+                    return Err(format!("invalid protocol URL: {value}\n{USAGE}"));
+                }
+                positionals.push(std::ffi::OsString::from(value));
+                i += 1;
+            }
             "--add" | "-a" => {
                 has_launch_flag = true;
                 req.add = true;
@@ -290,24 +309,17 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     // behaves identically in either argument order.
     for arg in &positionals {
         let text = arg.to_string_lossy();
-        if text
-            .get(..9)
-            .is_some_and(|p| p.eq_ignore_ascii_case("vscode://"))
-            && is_vscode_remote_url(&text)
-        {
+        if is_protocol_url(&text) && is_vscode_remote_url(&text) {
             parse_vscode_url(&text, &mut req)?;
         }
     }
     // One ordered pass keeps the payload's file order identical to the line.
     for arg in &positionals {
         let text = arg.to_string_lossy();
-        // OS `vscode://` links arrive as one positional argument; map them
-        // onto the same open/goto request a CLI launch builds, so handoff and
-        // cold start share one path (ticket #156).
-        if text
-            .get(..9)
-            .is_some_and(|p| p.eq_ignore_ascii_case("vscode://"))
-        {
+        // OS `vscode://` and `native-vscode://` links arrive as one positional
+        // argument (or via `--open-url`); map them onto the same open/goto
+        // request a CLI launch builds, so handoff and cold start share one path.
+        if is_protocol_url(&text) {
             if !is_vscode_remote_url(&text) {
                 parse_vscode_url(&text, &mut req)?;
             }
@@ -385,10 +397,124 @@ fn parse_remote(
     Ok(1)
 }
 
+/// Strips `vscode://` or `native-vscode://` (case-insensitively) and returns
+/// the remainder of the URL.
+fn strip_protocol_scheme(spec: &str) -> Option<&str> {
+    if spec
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vscode://"))
+    {
+        return Some(&spec[9..]);
+    }
+    if spec
+        .get(..16)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("native-vscode://"))
+    {
+        return Some(&spec[16..]);
+    }
+    None
+}
+
+fn is_protocol_url(spec: &str) -> bool {
+    strip_protocol_scheme(spec).is_some()
+}
+
 fn is_vscode_remote_url(spec: &str) -> bool {
-    spec.get(9..)
+    strip_protocol_scheme(spec)
         .and_then(|rest| rest.get(..14))
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vscode-remote/"))
+}
+
+fn apply_remote_target(req: &mut OpenRequest, target: RemoteTarget) -> Result<(), String> {
+    match &req.remote {
+        Some(existing) if *existing != target => {
+            Err(format!("--remote specified more than once\n{USAGE}"))
+        }
+        Some(_) => Ok(()),
+        None => {
+            req.remote = Some(target);
+            Ok(())
+        }
+    }
+}
+
+fn parse_folder_uri(
+    args: &[std::ffi::OsString],
+    index: usize,
+    req: &mut OpenRequest,
+) -> Result<usize, String> {
+    let Some(value) = operand(args, index + 1) else {
+        return Err(format!("--folder-uri needs a value\n{USAGE}"));
+    };
+    if let Some(remote_req) = parse_vscode_remote_uri(&value) {
+        if remote_req.goto.is_some() {
+            return Err(format!("invalid --folder-uri: {value}\n{USAGE}"));
+        }
+        apply_remote_target(req, remote_req.remote)?;
+        if !req.folders.is_empty() || req.workspace_file.is_some() {
+            return Err(format!(
+                "only one folder or workspace can open with --remote\n{USAGE}"
+            ));
+        }
+        if remote_req
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("code-workspace"))
+        {
+            req.workspace_file = Some(remote_req.path);
+        } else {
+            req.folders.push(remote_req.path);
+        }
+        return Ok(1);
+    }
+    if let Some((path, _)) = parse_file_uri(&value, false) {
+        req.folders.push(path);
+        return Ok(1);
+    }
+    Err(format!("invalid --folder-uri: {value}\n{USAGE}"))
+}
+
+fn parse_file_uri_flag(
+    args: &[std::ffi::OsString],
+    index: usize,
+    req: &mut OpenRequest,
+) -> Result<usize, String> {
+    let Some(value) = operand(args, index + 1) else {
+        return Err(format!("--file-uri needs a value\n{USAGE}"));
+    };
+    if let Some(remote_req) = parse_vscode_remote_uri(&value) {
+        apply_remote_target(req, remote_req.remote)?;
+        if req.goto.is_some() {
+            return Err(format!("--goto specified more than once\n{USAGE}"));
+        }
+        let spec = remote_req
+            .goto
+            .unwrap_or_else(|| remote_req.path.to_string_lossy().into_owned());
+        req.goto = Some(spec);
+        return Ok(1);
+    }
+    if let Some((path, goto)) = parse_file_uri(&value, true) {
+        if goto.is_none()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("code-workspace"))
+        {
+            if req.workspace_file.is_some() {
+                return Err(format!("only one workspace file can open\n{USAGE}"));
+            }
+            req.workspace_file = Some(path);
+            return Ok(1);
+        }
+        if goto.is_some() && req.goto.is_some() {
+            return Err(format!("--goto specified more than once\n{USAGE}"));
+        }
+        if goto.is_some() {
+            req.goto = goto;
+        }
+        req.files.push(path);
+        return Ok(1);
+    }
+    Err(format!("invalid --file-uri: {value}\n{USAGE}"))
 }
 
 fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
@@ -599,6 +725,34 @@ pub fn take_disable_extensions(args: &mut Vec<std::ffi::OsString>) -> bool {
     args.len() != before
 }
 
+/// Removes every `--disable-extension <id>` (or `--disable-extension=<id>`)
+/// before normal argument parsing. A bare flag without a value is left behind
+/// so `parse_args` rejects it as an unknown option.
+pub fn take_disable_extension_ids(args: &mut Vec<std::ffi::OsString>) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let text = args[i].to_string_lossy();
+        if text == "--disable-extension" {
+            if let Some(value) = operand(args, i + 1) {
+                args.remove(i + 1);
+                args.remove(i);
+                ids.push(value);
+                continue;
+            }
+        } else if let Some(rest) = text.strip_prefix("--disable-extension=") {
+            if !rest.is_empty() {
+                let value = rest.to_owned();
+                args.remove(i);
+                ids.push(value);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ids
+}
+
 /// Reads standard input (up to 16 MiB) into a temporary file under
 /// `<data_root>/stdin/` so `native-vscode -` can open it in the Workbench.
 pub fn materialize_stdin(data_root: &Path, reader: &mut dyn Read) -> io::Result<PathBuf> {
@@ -751,6 +905,26 @@ pub fn parse_line_col(spec: &str) -> Option<(String, Option<u32>, Option<u32>)> 
     }
 }
 
+/// Formats `decoded:line[:col]` and verifies `parse_line_col` round-trips at
+/// the same boundary (rejecting encoded `:<digits>` filenames).
+fn format_validated_goto(
+    decoded: &str,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> Option<Option<String>> {
+    let Some(line) = line else {
+        return Some(None);
+    };
+    let formatted = match col {
+        Some(col) => format!("{decoded}:{line}:{col}"),
+        None => format!("{decoded}:{line}"),
+    };
+    if parse_line_col(&formatted) != Some((decoded.to_owned(), Some(line), col)) {
+        return None;
+    }
+    Some(Some(formatted))
+}
+
 /// Percent-decode a URI path component. `+` stays literal, as in a path.
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
@@ -778,7 +952,7 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
     if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
-    let rest = spec.get(9..)?;
+    let rest = strip_protocol_scheme(spec)?;
     let lower = rest.to_ascii_lowercase();
     let raw = if lower.starts_with("file://") {
         &rest[7..]
@@ -803,21 +977,7 @@ pub fn vscode_url_request(spec: &str) -> Option<(PathBuf, Option<String>)> {
     if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let goto = match line {
-        Some(line) => {
-            let formatted = match col {
-                Some(col) => format!("{decoded}:{line}:{col}"),
-                None => format!("{decoded}:{line}"),
-            };
-            // Reject encoded `:<digits>` filenames whose decoded goto string
-            // would be re-split at a different boundary by `parse_line_col`.
-            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
-                return None;
-            }
-            Some(formatted)
-        }
-        None => None,
-    };
+    let goto = format_validated_goto(&decoded, line, col)?;
     Some((PathBuf::from(decoded), goto))
 }
 
@@ -834,20 +994,7 @@ pub struct VscodeRemoteRequest {
 /// (such as `?windowId=_blank`) are ignored; percent-encoded authorities (such
 /// as `ssh-remote%2Bhost`) and paths are decoded and validated through the
 /// same distro/host and Linux path rules as `--remote`.
-pub fn vscode_remote_url_request(spec: &str) -> Option<VscodeRemoteRequest> {
-    if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return None;
-    }
-    if !spec
-        .get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vscode://"))
-    {
-        return None;
-    }
-    if !is_vscode_remote_url(spec) {
-        return None;
-    }
-    let body = spec.get(23..)?;
+fn parse_remote_authority_and_path(body: &str) -> Option<VscodeRemoteRequest> {
     let without_query = body.split(['?', '#']).next()?;
     let slash = without_query.find('/')?;
     let raw_authority = &without_query[..slash];
@@ -860,26 +1007,76 @@ pub fn vscode_remote_url_request(spec: &str) -> Option<VscodeRemoteRequest> {
     let (raw_path, line, col) = parse_line_col(raw_path_with_loc)?;
     let decoded = percent_decode(&raw_path)?;
     crate::wsl::validate_linux_path(&decoded).ok()?;
-    let goto = match line {
-        Some(line) => {
-            let formatted = match col {
-                Some(col) => format!("{decoded}:{line}:{col}"),
-                None => format!("{decoded}:{line}"),
-            };
-            // Reject encoded `:<digits>` filenames whose decoded goto string
-            // would be re-split at a different boundary by `parse_line_col`.
-            if parse_line_col(&formatted) != Some((decoded.clone(), Some(line), col)) {
-                return None;
-            }
-            Some(formatted)
-        }
-        None => None,
-    };
+    let goto = format_validated_goto(&decoded, line, col)?;
     Some(VscodeRemoteRequest {
         remote,
         path: PathBuf::from(decoded),
         goto,
     })
+}
+
+pub fn vscode_remote_url_request(spec: &str) -> Option<VscodeRemoteRequest> {
+    if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let rest = strip_protocol_scheme(spec)?;
+    if !rest
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vscode-remote/"))
+    {
+        return None;
+    }
+    parse_remote_authority_and_path(rest.get(14..)?)
+}
+
+/// Parse a `vscode-remote://<authority>/<path>[:line[:col]]` URI for
+/// `--folder-uri` / `--file-uri`.
+pub fn parse_vscode_remote_uri(spec: &str) -> Option<VscodeRemoteRequest> {
+    if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if !spec
+        .get(..16)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vscode-remote://"))
+    {
+        return None;
+    }
+    parse_remote_authority_and_path(spec.get(16..)?)
+}
+
+/// Parse a `file:///<path>[:line[:col]]` URI for `--folder-uri` / `--file-uri`.
+pub fn parse_file_uri(spec: &str, allow_line_col: bool) -> Option<(PathBuf, Option<String>)> {
+    if spec.len() > 2048 || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if !spec
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let rest = spec.get(7..)?.split(['?', '#']).next()?;
+    let (raw_path, line, col) = if allow_line_col {
+        parse_line_col(rest)?
+    } else {
+        (rest.to_owned(), None, None)
+    };
+    let mut decoded = percent_decode(&raw_path)?;
+    if decoded.is_empty() || decoded.trim_matches(|c| c == '/' || c == '\\').is_empty() {
+        return None;
+    }
+    let bytes = decoded.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        decoded.remove(0);
+    } else if !decoded.starts_with('/') {
+        // UNC path: `file://server/share/dir` -> `//server/share/dir`.
+        decoded = format!("//{decoded}");
+    }
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let goto = format_validated_goto(&decoded, line, col)?;
+    Some((PathBuf::from(decoded), goto))
 }
 
 /// Build the official Web `?payload=` JSON for an open request: a list of
@@ -2269,5 +2466,114 @@ mod tests {
         let file = materialize_stdin(&root, &mut cursor).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "hello from stdin\n");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn takes_repeatable_disable_extension_ids() {
+        let mut args = vec![
+            std::ffi::OsString::from("--disable-extension"),
+            std::ffi::OsString::from("ms-python.python"),
+            std::ffi::OsString::from("--disable-extension=esbenp.prettier-vscode"),
+            std::ffi::OsString::from("--status"),
+        ];
+        let ids = take_disable_extension_ids(&mut args);
+        assert_eq!(
+            ids,
+            vec![
+                "ms-python.python".to_owned(),
+                "esbenp.prettier-vscode".to_owned(),
+            ]
+        );
+        assert_eq!(args, vec![std::ffi::OsString::from("--status")]);
+
+        // A bare `--disable-extension` with no value stays behind so parse_args rejects it.
+        let mut bare = vec![std::ffi::OsString::from("--disable-extension")];
+        assert!(take_disable_extension_ids(&mut bare).is_empty());
+        assert!(parse_args(&bare).is_err());
+    }
+
+    #[test]
+    fn parses_native_vscode_protocol_urls_and_open_url_flag() {
+        let parsed = parse_args(&[
+            std::ffi::OsString::from("--open-url"),
+            std::ffi::OsString::from("native-vscode://file/C:/work/main.rs:42:5"),
+        ])
+        .unwrap();
+        match parsed {
+            LaunchArgs::Open(req) => {
+                assert_eq!(req.files, vec![PathBuf::from("C:/work/main.rs")]);
+                assert_eq!(req.goto.as_deref(), Some("C:/work/main.rs:42:5"));
+            }
+            _ => panic!("expected Open"),
+        }
+
+        let remote = parse_args(&[std::ffi::OsString::from(
+            "native-vscode://vscode-remote/wsl+Ubuntu/home/me/app",
+        )])
+        .unwrap();
+        match remote {
+            LaunchArgs::Open(req) => {
+                assert_eq!(
+                    req.remote,
+                    Some(RemoteTarget::Wsl {
+                        distro: "Ubuntu".to_owned()
+                    })
+                );
+                assert_eq!(req.folders, vec![PathBuf::from("/home/me/app")]);
+            }
+            _ => panic!("expected Open"),
+        }
+
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--open-url"),
+            std::ffi::OsString::from("https://example.com"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_folder_uri_and_file_uri_flags() {
+        let local = parse_args(&[
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("file:///C:/work/my%20app"),
+            std::ffi::OsString::from("--file-uri"),
+            std::ffi::OsString::from("file:///C:/work/my%20app/lib.rs:12:3"),
+        ])
+        .unwrap();
+        match local {
+            LaunchArgs::Open(req) => {
+                assert_eq!(req.folders, vec![PathBuf::from("C:/work/my app")]);
+                assert_eq!(req.files, vec![PathBuf::from("C:/work/my app/lib.rs")]);
+                assert_eq!(req.goto.as_deref(), Some("C:/work/my app/lib.rs:12:3"));
+            }
+            _ => panic!("expected Open"),
+        }
+
+        let remote = parse_args(&[
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("vscode-remote://ssh-remote%2Bbox/srv/app"),
+            std::ffi::OsString::from("--file-uri"),
+            std::ffi::OsString::from("vscode-remote://ssh-remote%2Bbox/srv/app/main.rs:9"),
+        ])
+        .unwrap();
+        match remote {
+            LaunchArgs::Open(req) => {
+                assert_eq!(
+                    req.remote,
+                    Some(RemoteTarget::Ssh {
+                        host: "box".to_owned()
+                    })
+                );
+                assert_eq!(req.folders, vec![PathBuf::from("/srv/app")]);
+                assert_eq!(req.goto.as_deref(), Some("/srv/app/main.rs:9"));
+            }
+            _ => panic!("expected Open"),
+        }
+
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--folder-uri"),
+            std::ffi::OsString::from("http://example.com/foo"),
+        ])
+        .is_err());
     }
 }
