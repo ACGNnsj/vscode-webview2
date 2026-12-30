@@ -62,6 +62,21 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if cli::take_disable_extensions(&mut args) {
         std::env::set_var(native_vscode_host::data_root::DISABLE_EXTENSIONS_ENV, "1");
     }
+    let disabled_ids = cli::take_disable_extension_ids(&mut args);
+    if !disabled_ids.is_empty() {
+        let mut merged = std::env::var(native_vscode_host::data_root::DISABLED_EXTENSION_IDS_ENV)
+            .unwrap_or_default();
+        for id in disabled_ids {
+            if !merged.is_empty() {
+                merged.push(',');
+            }
+            merged.push_str(&id);
+        }
+        std::env::set_var(
+            native_vscode_host::data_root::DISABLED_EXTENSION_IDS_ENV,
+            merged,
+        );
+    }
     // Explorer integration is an explicit one-shot action: a portable copy
     // must never modify the registry just by starting.
     if run_shell_registration(&mut args)? {

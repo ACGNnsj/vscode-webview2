@@ -18,6 +18,7 @@ use windows_sys::Win32::{
 
 pub const FILE_PROGID: &str = "NativeVSCode.File";
 pub const WORKSPACE_PROGID: &str = "NativeVSCode.Workspace";
+pub const PROTOCOL_SCHEME: &str = "native-vscode";
 const MENU: &str = "native-vscode";
 
 /// Extensions offered through "Open with" only; the user's default stays.
@@ -347,6 +348,53 @@ pub fn command_line(executable: &Path, data_root: &Path, operand: &str) -> Strin
     )
 }
 
+/// The `native-vscode://` URL protocol handler command line.
+pub fn protocol_command_line(executable: &Path, data_root: &Path) -> String {
+    command_line(executable, data_root, "--open-url \"%1\"")
+}
+
+/// Registers the `native-vscode://` custom URL protocol handler under HKCU.
+pub fn register_protocol(executable: &Path, data_root: &Path) -> io::Result<()> {
+    let data_root = std::path::absolute(data_root)?;
+    let cmd = protocol_command_line(executable, &data_root);
+    let icon = format!("{},0", quote(executable));
+    let root = open(
+        HKEY_CURRENT_USER,
+        &format!("Software\\Classes\\{PROTOCOL_SCHEME}"),
+    )?;
+    let result = (|| {
+        set(root, "", "URL:Native VS Code")?;
+        set(root, "URL Protocol", "")?;
+        let icon_key = open(root, "DefaultIcon")?;
+        let icon_result = set(icon_key, "", &icon);
+        close(icon_key);
+        icon_result?;
+        let shell = open(root, "shell")?;
+        let open_key = open(shell, "open");
+        close(shell);
+        let open_key = open_key?;
+        let result = command(open_key, &cmd);
+        close(open_key);
+        result
+    })();
+    close(root);
+    result?;
+    notify();
+    Ok(())
+}
+
+/// Removes the `native-vscode://` custom URL protocol handler under HKCU.
+pub fn unregister_protocol() -> io::Result<()> {
+    let path = wide(&format!("Software\\Classes\\{PROTOCOL_SCHEME}"));
+    // SAFETY: path is a live NUL-terminated string.
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
+    if status != 0 && status != 2 && status != 3 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    notify();
+    Ok(())
+}
+
 fn notify() {
     // Explorer caches associations; tell it they changed.
     // SAFETY: no data buffers are passed (SHCNF_IDLIST with null items).
@@ -483,7 +531,7 @@ pub fn unregister() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_path_entry, command_line, remove_path_entry, EXTENSIONS};
+    use super::{add_path_entry, command_line, protocol_command_line, remove_path_entry, EXTENSIONS};
     use std::path::Path;
 
     #[test]
@@ -524,6 +572,17 @@ mod tests {
         assert!(
             command_line(Path::new("a.exe"), Path::new(r"D:\"), "\"%V\\\\\"")
                 .contains(r#"--data-root "D:\\" "%V\\""#)
+        );
+    }
+
+    #[test]
+    fn protocol_command_line_passes_open_url_operand() {
+        assert_eq!(
+            protocol_command_line(
+                Path::new(r"C:\Apps\Native VS Code\native-vscode.exe"),
+                Path::new(r"D:\data"),
+            ),
+            r#""C:\Apps\Native VS Code\native-vscode.exe" --data-root "D:\data" --open-url "%1""#
         );
     }
 

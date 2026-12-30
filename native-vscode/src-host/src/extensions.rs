@@ -189,7 +189,11 @@ impl Extensions {
         if crate::data_root::extensions_disabled() {
             return Ok(Value::Array(Vec::new()));
         }
-        Ok(Value::Array(self.inventory(directory)?))
+        let disabled = crate::data_root::disabled_extension_ids();
+        Ok(Value::Array(filter_disabled_ids(
+            self.inventory(directory)?,
+            &disabled,
+        )))
     }
 
     /// Merges new metadata into the stored extension row matching id and
@@ -425,16 +429,17 @@ impl Extensions {
     /// collisions. This is the untyped `getInstalled` answer upstream
     /// sends, and the base list `scanned_in` reshapes into manifests.
     pub fn installed_all_in(&self, directory: &Path) -> io::Result<Value> {
+        let disabled = crate::data_root::disabled_extension_ids();
         let mut result = if crate::data_root::extensions_disabled() {
             Vec::new()
         } else {
-            self.inventory(directory)?
+            filter_disabled_ids(self.inventory(directory)?, &disabled)
         };
         let user_ids: HashSet<String> = result
             .iter()
             .filter_map(|extension| extension["identifier"]["id"].as_str().map(str::to_owned))
             .collect();
-        for extension in self.builtin_inventory()? {
+        for extension in filter_disabled_ids(self.builtin_inventory()?, &disabled) {
             let id = extension["identifier"]["id"].as_str().unwrap_or_default();
             if !user_ids.contains(id) {
                 result.push(extension);
@@ -788,9 +793,35 @@ fn uri(path: &Path, authority: &str) -> Value {
     json!({"$mid":1,"scheme":"vscode-remote","authority":authority,"path":text,"query":"","fragment":""})
 }
 
+fn filter_disabled_ids(entries: Vec<Value>, disabled: &HashSet<String>) -> Vec<Value> {
+    if disabled.is_empty() {
+        return entries;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry["identifier"]["id"]
+                .as_str()
+                .is_none_or(|id| !disabled.contains(&id.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_disabled_ids_drops_matching_entries_case_insensitively() {
+        let entries = vec![
+            serde_json::json!({ "identifier": { "id": "esbenp.prettier-vscode" } }),
+            serde_json::json!({ "identifier": { "id": "rust-lang.rust-analyzer" } }),
+        ];
+        let disabled = crate::data_root::parse_disabled_extension_ids("ESBENP.PRETTIER-VSCODE");
+        let kept = super::filter_disabled_ids(entries, &disabled);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["identifier"]["id"], "rust-lang.rust-analyzer");
+    }
 
     #[test]
     fn manifest_contributes_ssh_folder_command() {

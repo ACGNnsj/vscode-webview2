@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 pub const EXTENSIONS_DIR_ENV: &str = "VSCODE_EXTENSIONS_DIR";
 /// Disables loading user-installed extensions when set to `1` or `true`.
 pub const DISABLE_EXTENSIONS_ENV: &str = "VSCODE_DISABLE_EXTENSIONS";
+/// Comma-separated list of extension IDs disabled via `--disable-extension`.
+pub const DISABLED_EXTENSION_IDS_ENV: &str = "VSCODE_DISABLE_EXTENSION_IDS";
 
 /// Everything the host persists lives under one writable root: the bridge state,
 /// the extension host logs, the terminal state and the WebView2 profile.
@@ -79,6 +81,23 @@ pub fn extensions_disabled() -> bool {
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+/// Parses a comma-separated list of disabled extension IDs into lowercase set entries.
+pub fn parse_disabled_extension_ids(raw: &str) -> std::collections::HashSet<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Extension IDs disabled via `--disable-extension <id>` (lowercased).
+pub fn disabled_extension_ids() -> std::collections::HashSet<String> {
+    std::env::var(DISABLED_EXTENSION_IDS_ENV)
+        .ok()
+        .map(|raw| parse_disabled_extension_ids(&raw))
+        .unwrap_or_default()
+}
+
 /// The extension host log directory.
 pub fn eh_logs(vendor: &Path) -> PathBuf {
     root(vendor).join("eh-logs")
@@ -129,6 +148,15 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_comma_separated_disabled_extension_ids() {
+        let ids = parse_disabled_extension_ids("ms-python.python, , Prettier.Prettier-VSCode ,");
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("ms-python.python"));
+        assert!(ids.contains("prettier.prettier-vscode"));
+        assert!(parse_disabled_extension_ids(" , ").is_empty());
     }
 
     #[test]
