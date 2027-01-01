@@ -1,5 +1,6 @@
 use serde_json::json;
 use std::{
+    ffi::OsString,
     io::{self, Error},
     path::Path,
     process::Stdio,
@@ -11,6 +12,59 @@ use tokio::{
     process::Command,
     time::timeout,
 };
+
+/// Set to `1` or `true` to force-preload `scripts/jupyter-zeromq.cjs` even when
+/// no Jupyter extension is detected in the user extensions directory.
+pub const JUPYTER_ZEROMQ_ENV: &str = "VSCODE_JUPYTER_ZEROMQ";
+
+/// Returns whether the user extensions directory contains a `ms-toolsai.jupyter*`
+/// extension folder or an `extensions.json` index referencing Jupyter.
+pub fn has_jupyter_extension(extensions_dir: &Path) -> bool {
+    if let Ok(entries) = std::fs::read_dir(extensions_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("ms-toolsai.jupyter")
+            {
+                return true;
+            }
+        }
+    }
+    std::fs::read_to_string(extensions_dir.join("extensions.json"))
+        .is_ok_and(|contents| contents.to_ascii_lowercase().contains("jupyter"))
+}
+
+/// Decides whether `scripts/jupyter-zeromq.cjs` should be preloaded for the
+/// Extension Host process.
+pub fn should_preload_jupyter_zeromq(extensions_dir: &Path, env_value: Option<&str>) -> bool {
+    if env_value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")) {
+        return true;
+    }
+    has_jupyter_extension(extensions_dir)
+}
+
+/// Builds the Node.js CLI arguments for launching the Extension Host.
+pub fn extension_host_args(
+    vendor: &Path,
+    logs: &Path,
+    extensions_dir: &Path,
+    env_value: Option<&str>,
+) -> Vec<OsString> {
+    let out = vendor.join("vscode-server").join("out");
+    let mut args = Vec::new();
+    if should_preload_jupyter_zeromq(extensions_dir, env_value) {
+        args.push(OsString::from("--require"));
+        args.push(vendor.join("../scripts/jupyter-zeromq.cjs").into_os_string());
+    }
+    args.push(out.join("bootstrap-fork.js").into_os_string());
+    args.push(OsString::from("--type=extensionHost"));
+    args.push(OsString::from("--transformURIs"));
+    args.push(OsString::from("--logsPath"));
+    args.push(logs.to_path_buf().into_os_string());
+    args
+}
 
 pub struct ExtensionHost {
     pub pipe: NamedPipeServer,
@@ -51,6 +105,9 @@ impl ExtensionHost {
         let compile_cache = crate::data_root::root(vendor).join("node-compile-cache");
         let compile_cache = std::path::absolute(&compile_cache).unwrap_or(compile_cache);
         let _ = tokio::fs::create_dir_all(&compile_cache).await;
+        let extensions_dir = crate::data_root::extensions_dir(&crate::data_root::state(vendor));
+        let jupyter_env = std::env::var(JUPYTER_ZEROMQ_ENV).ok();
+        let args = extension_host_args(vendor, &logs, &extensions_dir, jupyter_env.as_deref());
         let mut command = Command::new(server.join("node.exe"));
         command.env("NODE_COMPILE_CACHE", &compile_cache);
         for name in [
@@ -65,11 +122,7 @@ impl ExtensionHost {
         }
         command
             .current_dir(&out)
-            .arg("--require")
-            .arg(vendor.join("../scripts/jupyter-zeromq.cjs"))
-            .arg(out.join("bootstrap-fork.js"))
-            .args(["--type=extensionHost", "--transformURIs", "--logsPath"])
-            .arg(logs)
+            .args(args)
             .env(
                 "VSCODE_ESM_ENTRYPOINT",
                 "vs/workbench/api/node/extensionHostProcess",

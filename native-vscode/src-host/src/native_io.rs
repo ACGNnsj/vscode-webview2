@@ -50,7 +50,8 @@ use std::{
 };
 #[allow(unused_imports)]
 pub use webview::{
-    disable_browser_accelerators, enable_non_client_region, watch_navigation_completed,
+    disable_browser_accelerators, enable_non_client_region, set_memory_usage_target_level,
+    watch_navigation_completed,
 };
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,

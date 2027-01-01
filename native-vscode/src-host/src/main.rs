@@ -537,9 +537,14 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Resized(size) => {
                 self.refresh_monitors(event_loop);
                 self.sync_chrome(id, false);
+                let mut memory_transition = None;
                 if let Some(page) = self.pages.get_mut(&id) {
                     self.geometry_dirty = true;
-                    if !page.window.is_maximized() && page.window.is_minimized() != Some(true) {
+                    let minimized = page.window.is_minimized() == Some(true);
+                    memory_transition = page
+                        .memory_policy
+                        .set_minimized(minimized, std::time::Instant::now());
+                    if !page.window.is_maximized() && !minimized {
                         page.geometry.size = size;
                         if let Ok(position) = page.window.outer_position() {
                             if window_state::on_screen(&self.monitors, position.x, position.y) {
@@ -547,6 +552,9 @@ impl ApplicationHandler<AppEvent> for App {
                             }
                         }
                     }
+                }
+                if let Some(level) = memory_transition {
+                    self.apply_memory_level(id, level);
                 }
             }
             WindowEvent::Moved(position) => {
@@ -562,13 +570,39 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Focused(_) if self.restoring_session => (),
             WindowEvent::Focused(true) => {
+                let transition = self.pages.get_mut(&id).and_then(|page| {
+                    page.memory_policy
+                        .set_focused(true, std::time::Instant::now())
+                });
+                if let Some(level) = transition {
+                    self.apply_memory_level(id, level);
+                }
                 if self.active_window != Some(id) {
                     self.active_window = Some(id);
                     self.save_session();
                 }
             }
-            WindowEvent::Focused(false) if self.geometry_dirty => self.save_session(),
+            WindowEvent::Focused(false) => {
+                let transition = self.pages.get_mut(&id).and_then(|page| {
+                    page.memory_policy
+                        .set_focused(false, std::time::Instant::now())
+                });
+                if let Some(level) = transition {
+                    self.apply_memory_level(id, level);
+                }
+                if self.geometry_dirty {
+                    self.save_session();
+                }
+            }
             _ => (),
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_memory_policies();
+        match self.next_memory_poll_deadline() {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }

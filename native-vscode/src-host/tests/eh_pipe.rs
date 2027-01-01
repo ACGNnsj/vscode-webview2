@@ -63,3 +63,68 @@ fn launches_plain_node_and_reads_ready_on_rust_owned_pipe() {
             assert!(eh.child.try_wait().unwrap().is_some());
         });
 }
+
+fn temp_extensions_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "native-vscode-eh-pipe-{label}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn has_jupyter_require(args: &[std::ffi::OsString]) -> bool {
+    args.windows(2).any(|pair| {
+        pair[0] == "--require"
+            && pair[1]
+                .to_string_lossy()
+                .ends_with("scripts/jupyter-zeromq.cjs")
+    })
+}
+
+#[test]
+fn extension_host_args_omits_jupyter_preload_by_default() {
+    let ext_dir = temp_extensions_dir("default");
+    let vendor = PathBuf::from("vendor");
+    let logs = PathBuf::from("logs");
+    let args = eh_pipe::extension_host_args(&vendor, &logs, &ext_dir, None);
+    let _ = std::fs::remove_dir_all(&ext_dir);
+    assert!(!has_jupyter_require(&args));
+}
+
+#[test]
+fn extension_host_args_injects_jupyter_preload_when_extension_dir_exists() {
+    let ext_dir = temp_extensions_dir("ext-dir");
+    std::fs::create_dir_all(ext_dir.join("ms-toolsai.jupyter-2026.1.0")).unwrap();
+    let vendor = PathBuf::from("vendor");
+    let logs = PathBuf::from("logs");
+    let args = eh_pipe::extension_host_args(&vendor, &logs, &ext_dir, None);
+    let _ = std::fs::remove_dir_all(&ext_dir);
+    assert!(has_jupyter_require(&args));
+}
+
+#[test]
+fn extension_host_args_injects_jupyter_preload_when_extensions_json_mentions_jupyter() {
+    let ext_dir = temp_extensions_dir("ext-json");
+    std::fs::write(
+        ext_dir.join("extensions.json"),
+        r#"[{"identifier":{"id":"ms-toolsai.jupyter"}}]"#,
+    )
+    .unwrap();
+    let vendor = PathBuf::from("vendor");
+    let logs = PathBuf::from("logs");
+    let args = eh_pipe::extension_host_args(&vendor, &logs, &ext_dir, None);
+    let _ = std::fs::remove_dir_all(&ext_dir);
+    assert!(has_jupyter_require(&args));
+}
+
+#[test]
+fn extension_host_args_injects_jupyter_preload_when_env_forces_it() {
+    let ext_dir = temp_extensions_dir("env-force");
+    let vendor = PathBuf::from("vendor");
+    let logs = PathBuf::from("logs");
+    let args = eh_pipe::extension_host_args(&vendor, &logs, &ext_dir, Some("1"));
+    let _ = std::fs::remove_dir_all(&ext_dir);
+    assert!(has_jupyter_require(&args));
+}
