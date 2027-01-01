@@ -126,6 +126,7 @@ pub(crate) struct Page {
     pub(crate) maximized: bool,
     pub(crate) geometry: WindowGeometry,
     pub(crate) memory_policy: native_vscode_host::memory_policy::WindowMemoryPolicy,
+    pub(crate) crash_recovery: native_vscode_host::crash_recovery::CrashRecoveryPolicy,
 }
 pub(crate) enum Chrome {
     Ready,
@@ -184,6 +185,11 @@ pub(crate) enum AppEvent {
     /// The downloaded update finished staging, or failed with a reason.
     UpdateStaged(Result<PathBuf, String>),
     PageReady(WindowId),
+    /// A WebView2 child or browser process failed for this window.
+    ProcessFailed(
+        WindowId,
+        native_vscode_host::crash_recovery::ProcessFailureKind,
+    ),
     /// Bounded fallback that ends the restore quiet period if a page stalls.
     RestoreSettled,
 }

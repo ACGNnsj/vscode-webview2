@@ -654,6 +654,51 @@ pub fn watch_navigation_completed(
     unsafe { core.add_NavigationCompleted(&handler, &mut token) }
 }
 
+pub(super) fn map_process_failed_kind(
+    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
+) -> crate::crash_recovery::ProcessFailureKind {
+    use crate::crash_recovery::ProcessFailureKind;
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            ProcessFailureKind::BrowserProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+            ProcessFailureKind::RenderProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            ProcessFailureKind::RenderProcessUnresponsive
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+        | COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => {
+            ProcessFailureKind::GpuOrUtilityProcessExited
+        }
+        _ => ProcessFailureKind::Other,
+    }
+}
+
+/// Reports WebView2 process failures (browser exit, renderer exit, hang, GPU or
+/// utility exit) back to the host event loop for graded recovery.
+pub fn watch_process_failed(
+    webview: &WebView,
+    on_failed: impl Fn(crate::crash_recovery::ProcessFailureKind) + 'static,
+) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment; the handler runs
+    // on the same apartment and only owns the callback.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        if let Some(args) = args {
+            // SAFETY: WebView2 hands a live arguments object to its callback.
+            unsafe { args.ProcessFailedKind(&mut kind)? };
+        }
+        on_failed(map_process_failed_kind(kind));
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: WebView2 keeps its own reference to the handler for the life of the webview.
+    unsafe { core.add_ProcessFailed(&handler, &mut token) }
+}
+
 pub(super) fn post(core: &ICoreWebView2, value: &Value) -> windows::core::Result<()> {
     // SAFETY: serialized JSON and live apartment-bound WebView2 instance.
     unsafe { core.PostWebMessageAsJson(&HSTRING::from(value.to_string())) }
