@@ -109,3 +109,12 @@ node native-vscode/scripts/benchmark-electron.cjs `
 - [ ] **稳态常驻内存**（启动静置 40s，整棵进程树 `PrivateUsage` 合计，禁止 raw RSS 求和）≤ 官方 Electron VS Code 的 70%；多窗口内存增量 Δ ≤ 75%
 - [ ] **安装包与解压磁盘占用**（Setup / ZIP 与解压目录）≤ 官方 Electron VS Code 的 60%（不含系统共享 WebView2 Runtime）
 - [ ] CI `gate`（`x64` & `arm64`）全绿，静态 CRT 与 PE 导入表检查（零 `VCRUNTIME140*`）持续通过
+
+## 9. Windows 原生集成体验（对照官方 Electron VS Code）
+
+在同台 Windows 11 机器（推荐双屏混合 DPI，如主屏 150%、副屏 100%）与深色主题下，与官方 Electron VS Code 逐项录屏/实测对照：
+
+- [ ] **深色冷启动 0 帧白屏录屏**：使用 60fps 屏幕录制（OBS / Xbox Game Bar）分别冷启动 `native-vscode.exe` 与官方 `Code.exe` 各 3 次；逐帧检查窗口首现至 `code/didStartWorkbench` 全程，确认 `native-vscode` 首帧即与主题背景色一致、无纯白/高对比闪帧（0 帧白屏），主观首帧观感不逊于官方 Electron VS Code
+- [ ] **Win11 圆角/暗色边框与混合 DPI 拖拽**：在 Win11 深色模式下核对未最大化窗口具备原生圆角与暗色标题栏/边框（`DWM` 属性生效），最大化后圆角正确收起；将窗口在 100% 与 150% DPI 显示器间来回拖拽及 `Win+Left`/`Win+Right` 贴边分屏，确认标题栏按钮、菜单命中区与正文缩放无模糊、裁剪或跳变，体验与官方 `Code.exe` 一致或更跟手
+- [ ] **进程退出自愈与熔断**：在编辑器已打开状态下通过任务管理器强制结束 WebView2 子进程（或 `msedgewebview2.exe` 渲染进程），验证宿主能自动检测退出并触发恢复/重建而无需手工重启整个应用；连续触发异常退出至熔断阈值后停止无限重启循环，记录清晰诊断到 `host.log` 并给出可操作提示，对比官方 `Code.exe` 崩溃恢复不出现白屏卡死
+- [ ] **任务栏进度/角标/Jump List 与 Toast 协议唤起**：触发 Dev Container 构建或更新下载时确认任务栏图标同步显示进度态（结束后清除）；固定到任务栏后右键 Jump List 可见最近本地/WSL/SSH/Dev Container 工作区与 `New Window`；在更新下载就绪后弹出原生 Toast 通知，点击通知或 `Restart to Update` 按钮经 `native-vscode://action/apply-update` 协议成功唤起/聚焦已运行宿主窗口（AUMID 均为 `NativeVSCode.Desktop`，不分裂出双任务栏图标）

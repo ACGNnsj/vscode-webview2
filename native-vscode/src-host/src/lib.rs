@@ -6,11 +6,13 @@
 pub mod bridge;
 pub mod bridge_ws;
 pub mod conpty;
+pub mod crash_recovery;
 pub mod data_root;
 #[cfg(windows)]
 pub mod desktop;
 pub mod devcontainer;
 pub mod docker;
+pub mod dwm_appearance;
 pub mod eh_frame;
 #[cfg(windows)]
 pub mod eh_pipe;
@@ -46,6 +48,7 @@ pub mod static_assets;
 pub mod taskbar;
 #[cfg(windows)]
 pub mod terminal;
+pub mod toast;
 pub mod uninstall_metadata;
 pub mod update;
 pub mod vsda;

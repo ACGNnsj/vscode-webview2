@@ -40,6 +40,7 @@ pub struct OpenRequest {
     pub wait: bool,
     pub new_window: bool,
     pub reuse_window: bool,
+    pub action: Option<String>,
 }
 
 /// The backend a request targets: WSL distro, SSH host, or Docker container.
@@ -592,6 +593,23 @@ fn parse_file_uri_flag(
 }
 
 fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
+    if let Some(rest) = strip_protocol_scheme(text) {
+        if let Some(action) = rest
+            .strip_prefix("action/")
+            .or_else(|| rest.strip_prefix("ACTION/"))
+        {
+            let normalized = action.trim_end_matches('/').to_ascii_lowercase();
+            if matches!(normalized.as_str(), "apply-update" | "focus-window") {
+                req.action = Some(normalized);
+                return Ok(());
+            }
+            return Err(format!(
+                "unsupported native-vscode action URL: {}
+{USAGE}",
+                redact_url_for_error(text)
+            ));
+        }
+    }
     if is_vscode_remote_url(text) {
         let Some(remote_req) = vscode_remote_url_request(text) else {
             return Err(format!(
@@ -1586,6 +1604,7 @@ pub fn encode_request(req: &OpenRequest) -> String {
         "wait": req.wait,
         "new_window": req.new_window,
         "reuse_window": req.reuse_window,
+        "action": req.action,
     })
     .to_string()
 }
@@ -1624,6 +1643,7 @@ pub fn decode_request(text: &str) -> Option<OpenRequest> {
         wait: v["wait"].as_bool().unwrap_or(false),
         new_window: v["new_window"].as_bool().unwrap_or(false),
         reuse_window: v["reuse_window"].as_bool().unwrap_or(false),
+        action: v["action"].as_str().map(|s| s.to_owned()),
     })
 }
 

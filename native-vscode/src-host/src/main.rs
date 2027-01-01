@@ -403,9 +403,11 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
             AppEvent::UpdateStaged(result) => self.on_update_staged(result),
             AppEvent::PageReady(id) => {
+                self.reveal_window_ready(id);
                 self.on_page_ready(id);
                 self.on_restore_ready();
             }
+            AppEvent::ProcessFailed(id, kind) => self.on_process_failed(event_loop, id, kind),
             AppEvent::RestoreSettled => self.on_restore_settled(),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),
@@ -568,6 +570,9 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.on_scale_factor_changed(id, scale_factor);
+            }
             WindowEvent::Focused(_) if self.restoring_session => (),
             WindowEvent::Focused(true) => {
                 let transition = self.pages.get_mut(&id).and_then(|page| {
@@ -599,8 +604,9 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_first_frame_reveals();
         self.poll_memory_policies();
-        match self.next_memory_poll_deadline() {
+        match self.next_poll_deadline() {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -954,6 +960,7 @@ mod tests {
             wait: false,
             new_window: false,
             reuse_window: false,
+            action: None,
         };
         grant_request_files(&native_io, &request, "localhost:51789");
         let external = native_io.external_files();
@@ -997,6 +1004,7 @@ mod tests {
             wait: false,
             new_window: false,
             reuse_window: false,
+            action: None,
         };
         assert!(grant_request_files(&native_io, &request, "localhost:51789"));
         assert!(native_io.external_files().lock().unwrap().is_empty());
@@ -1463,6 +1471,8 @@ mod tests {
                 x,
                 y: 40,
                 maximized: false,
+                theme_background: None,
+                theme_is_dark: None,
             },
             active,
         }

@@ -100,18 +100,94 @@ impl App {
         #[cfg(not(windows))]
         let _ = (id, progress);
     }
+    pub(crate) fn set_taskbar_overlay(
+        &self,
+        id: WindowId,
+        overlay: native_vscode_host::taskbar::TaskbarOverlay,
+    ) {
+        #[cfg(windows)]
+        if let Some(page) = self.pages.get(&id) {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = page.window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    native_vscode_host::taskbar::set_overlay_icon(win32.hwnd.get(), overlay);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, overlay);
+    }
     pub(crate) fn sync_taskbar_progress(&self, id: WindowId) {
-        let progress = if self.update_busy || self.devcontainer_busy.contains(&id) {
+        let busy =
+            self.update_busy || self.update_apply_busy || self.devcontainer_busy.contains(&id);
+        let is_remote = self
+            .pages
+            .get(&id)
+            .is_some_and(|page| page.remote.is_some());
+        let progress = if busy {
             native_vscode_host::taskbar::TaskbarProgress::Indeterminate
         } else {
             native_vscode_host::taskbar::TaskbarProgress::None
         };
         self.set_taskbar_progress(id, progress);
+        let overlay =
+            native_vscode_host::taskbar::TaskbarOverlay::from_state(false, busy, is_remote);
+        self.set_taskbar_overlay(id, overlay);
     }
     pub(crate) fn sync_all_taskbar_progress(&self) {
         for id in self.pages.keys().copied() {
             self.sync_taskbar_progress(id);
         }
+    }
+    pub(crate) fn apply_window_appearance(
+        window: &Window,
+        spec: native_vscode_host::dwm_appearance::DwmAppearanceSpec,
+    ) {
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    native_vscode_host::dwm_appearance::apply_window_appearance(
+                        win32.hwnd.get(),
+                        spec,
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (window, spec);
+    }
+    pub(crate) fn on_scale_factor_changed(&mut self, id: WindowId, scale_factor: f64) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        let inner = page.window.inner_size();
+        let Some(update) = page
+            .dpi_sync
+            .on_scale_factor_changed(scale_factor, (inner.width, inner.height))
+        else {
+            return;
+        };
+        let bounds = wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                update.physical_size.0,
+                update.physical_size.1,
+            )),
+        };
+        if let Err(error) = page.webview.set_bounds(bounds) {
+            crate::host_log!("WARN", "sync WebView2 bounds on DPI change: {error}");
+        }
+        crate::host_log!(
+            "INFO",
+            "DPI changed: scale={} physical={}x{} logical={}x{}",
+            update.scale_factor,
+            update.physical_size.0,
+            update.physical_size.1,
+            update.logical_size.0,
+            update.logical_size.1
+        );
     }
     pub(crate) fn apply_memory_level(
         &self,
@@ -150,6 +226,159 @@ impl App {
             .filter_map(|page| page.memory_policy.next_transition_at())
             .min()
     }
+    pub(crate) fn reveal_window_ready(&mut self, id: WindowId) {
+        let revealed = self
+            .pages
+            .get_mut(&id)
+            .is_some_and(|page| page.first_frame_reveal.mark_ready());
+        if revealed {
+            if let Some(page) = self.pages.get(&id) {
+                page.window.set_visible(true);
+            }
+            self.sync_taskbar_progress(id);
+        }
+    }
+    pub(crate) fn poll_first_frame_reveals(&mut self) {
+        let now = std::time::Instant::now();
+        let revealed: Vec<WindowId> = self
+            .pages
+            .iter_mut()
+            .filter_map(|(&id, page)| {
+                if page.first_frame_reveal.poll(now) {
+                    page.window.set_visible(true);
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in revealed {
+            self.sync_taskbar_progress(id);
+        }
+    }
+    pub(crate) fn next_poll_deadline(&self) -> Option<std::time::Instant> {
+        let reveal_deadline = self
+            .pages
+            .values()
+            .filter_map(|page| page.first_frame_reveal.deadline())
+            .min();
+        match (self.next_memory_poll_deadline(), reveal_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+    pub(crate) fn on_process_failed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        kind: native_vscode_host::crash_recovery::ProcessFailureKind,
+    ) {
+        use native_vscode_host::crash_recovery::RecoveryAction;
+        let Some((action, closing, url, geometry)) = self.pages.get_mut(&id).map(|page| {
+            let action = page
+                .crash_recovery
+                .record_failure(kind, std::time::Instant::now());
+            let url = page
+                .current_url
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let geometry = window_state::WindowState {
+                width: page.geometry.size.width,
+                height: page.geometry.size.height,
+                x: page.geometry.position.x,
+                y: page.geometry.position.y,
+                maximized: page.window.is_maximized(),
+                theme_background: page.theme_background,
+                theme_is_dark: page.theme_is_dark,
+            };
+            (action, page.closing, url, geometry)
+        }) else {
+            return;
+        };
+        if closing {
+            return;
+        }
+        match action {
+            RecoveryAction::LogSilently => {
+                crate::host_log!(
+                    "INFO",
+                    "WebView2 process event ({}): logged silently",
+                    kind.label()
+                );
+            }
+            RecoveryAction::WarnUnresponsive => {
+                crate::host_log!(
+                    "WARN",
+                    "WebView2 process ({}) exceeded unresponsive threshold; degrading safely",
+                    kind.label()
+                );
+            }
+            RecoveryAction::CircuitOpen => {
+                crate::host_log!(
+                    "ERROR",
+                    "WebView2 recovery circuit open ({}): skipping auto-recovery",
+                    kind.label()
+                );
+                self.set_taskbar_progress(
+                    id,
+                    native_vscode_host::taskbar::TaskbarProgress::Error(1, 1),
+                );
+                self.set_taskbar_overlay(id, native_vscode_host::taskbar::TaskbarOverlay::Error);
+            }
+            RecoveryAction::ReloadWebView => {
+                crate::host_log!(
+                    "WARN",
+                    "WebView2 process ({}): reloading webview",
+                    kind.label()
+                );
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.webview.reload() {
+                        crate::host_log!("ERROR", "reload WebView2 after crash: {error}");
+                    }
+                }
+            }
+            RecoveryAction::RecreateWebView => {
+                crate::host_log!(
+                    "ERROR",
+                    "WebView2 process ({}): recreating window session",
+                    kind.label()
+                );
+                let saved_active = self.active_window == Some(id);
+                let Some(old_page) = self.pages.remove(&id) else {
+                    return;
+                };
+                if self.open_new_with_geometry(event_loop, &url, Some(geometry)) {
+                    if let Some(new_id) = self.last_opened_window {
+                        if let Some(new_page) = self.pages.get_mut(&new_id) {
+                            new_page.crash_recovery = old_page.crash_recovery;
+                        }
+                        for waiter_window in self.wait_windows.values_mut() {
+                            if *waiter_window == id {
+                                *waiter_window = new_id;
+                            }
+                        }
+                        if saved_active {
+                            self.active_window = Some(new_id);
+                        }
+                    }
+                    self.save_session();
+                } else {
+                    crate::host_log!(
+                        "ERROR",
+                        "failed to recreate WebView2 window for {}; falling back to reload",
+                        native_vscode_host::host_log::loggable_url(&url)
+                    );
+                    if let Err(error) = old_page.webview.reload() {
+                        crate::host_log!("ERROR", "fallback reload WebView2 after crash: {error}");
+                    }
+                    self.pages.insert(id, old_page);
+                }
+            }
+        }
+    }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // A veto clears this flag through CloseCancelled, so a later
         // confirmed close sets it again.
@@ -165,6 +394,8 @@ impl App {
                     x: page.geometry.position.x,
                     y: page.geometry.position.y,
                     maximized: page.window.is_maximized(),
+                    theme_background: page.theme_background,
+                    theme_is_dark: page.theme_is_dark,
                 },
             );
         }
@@ -349,7 +580,7 @@ impl App {
             crate::host_log!("WARN", "ignore new window request: window limit reached");
             return false;
         }
-        let state = match saved_geometry {
+        let mut state = match saved_geometry {
             Some(geometry) => resolve_window_state(event_loop, Some(geometry)),
             None => {
                 // No geometry of its own: start from the shared last-normal
@@ -359,6 +590,13 @@ impl App {
                 self.cascade_new_window(event_loop, state)
             }
         };
+        if state.theme_background.is_none() || state.theme_is_dark.is_none() {
+            if let Some(saved) = window_state::load(&self.backend.data_root) {
+                state.theme_background = state.theme_background.or(saved.theme_background);
+                state.theme_is_dark = state.theme_is_dark.or(saved.theme_is_dark);
+            }
+        }
+        let (theme_bg, theme_is_dark) = window_state::resolve_theme(Some(&state));
         let (size, position, maximized) = (
             PhysicalSize::new(state.width, state.height),
             PhysicalPosition::new(state.x, state.y),
@@ -369,7 +607,8 @@ impl App {
                 .with_title("native-vscode")
                 .with_decorations(false)
                 .with_inner_size(size)
-                .with_position(position),
+                .with_position(position)
+                .with_visible(false),
         ) {
             Ok(window) => window,
             Err(error) => {
@@ -384,6 +623,14 @@ impl App {
             size: window.inner_size(),
             position: window.outer_position().unwrap_or(position),
         };
+        let dpi_sync = native_vscode_host::dwm_appearance::DpiSyncState::new(
+            window.scale_factor(),
+            (geometry.size.width, geometry.size.height),
+        );
+        Self::apply_window_appearance(
+            &window,
+            native_vscode_host::dwm_appearance::DwmAppearanceSpec::for_theme(theme_is_dark),
+        );
         window.set_maximized(maximized);
         let events = self.events.clone();
         let ipc_events = self.events.clone();
@@ -444,6 +691,7 @@ impl App {
             };
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
+            .with_background_color((theme_bg[0], theme_bg[1], theme_bg[2], 255))
             .with_devtools(true)
             .with_initialization_script(format!(
                 "if(location.origin==={origin:?})globalThis.__nativeConnectionToken='{native_token}';"
@@ -611,6 +859,18 @@ impl App {
                 crate::host_log!("ERROR", "watch Workbench navigation: {error}");
             }
         }
+        {
+            let events = self.events.clone();
+            if let Err(error) =
+                native_vscode_host::native_io::watch_process_failed(&webview, move |label| {
+                    let kind =
+                        native_vscode_host::crash_recovery::ProcessFailureKind::from_label(label);
+                    let _ = events.send_event(AppEvent::ProcessFailed(id, kind));
+                })
+            {
+                crate::host_log!("ERROR", "watch WebView2 process failures: {error}");
+            }
+        }
         let native_io = match service.attach(
             &webview,
             {
@@ -704,12 +964,21 @@ impl App {
                 maximized: false,
                 geometry,
                 memory_policy: native_vscode_host::memory_policy::WindowMemoryPolicy::default(),
+                first_frame_reveal: window_state::FirstFrameReveal::new(
+                    std::time::Instant::now(),
+                    window_state::DEFAULT_REVEAL_TIMEOUT,
+                ),
+                theme_background: state.theme_background,
+                theme_is_dark: state.theme_is_dark,
+                dpi_sync,
+                crash_recovery: native_vscode_host::crash_recovery::CrashRecoveryPolicy::default(),
             },
         );
         // A release check that finished before this window opened still counts.
         if let Some(update) = &self.update {
             self.hint_update(id, update);
         }
+        self.sync_taskbar_progress(id);
         if !self.restoring_session {
             self.save_session();
         }
@@ -741,6 +1010,8 @@ impl App {
                     x: page.geometry.position.x,
                     y: page.geometry.position.y,
                     maximized: page.window.is_maximized(),
+                    theme_background: page.theme_background,
+                    theme_is_dark: page.theme_is_dark,
                 },
                 active: self.active_window == Some(*id),
             })

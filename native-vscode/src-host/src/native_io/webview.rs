@@ -654,6 +654,46 @@ pub fn watch_navigation_completed(
     unsafe { core.add_NavigationCompleted(&handler, &mut token) }
 }
 
+fn classify_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> &'static str {
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "browser-process-exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "render-process-exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            "render-process-unresponsive"
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+        | COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => {
+            "gpu-or-utility-process-exited"
+        }
+        _ => "other",
+    }
+}
+
+/// Reports WebView2 process failures (browser exit, renderer exit, hang, GPU or
+/// utility exit) back to the host event loop for graded recovery.
+pub fn watch_process_failed(
+    webview: &WebView,
+    on_failed: impl Fn(&'static str) + 'static,
+) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment; the handler runs
+    // on the same apartment and only owns the callback.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            on_failed("other");
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        // SAFETY: WebView2 hands a live arguments object to its callback.
+        unsafe { args.ProcessFailedKind(&mut kind)? };
+        on_failed(classify_process_failed_kind(kind));
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: WebView2 keeps its own reference to the handler for the life of the webview.
+    unsafe { core.add_ProcessFailed(&handler, &mut token) }
+}
+
 pub(super) fn post(core: &ICoreWebView2, value: &Value) -> windows::core::Result<()> {
     // SAFETY: serialized JSON and live apartment-bound WebView2 instance.
     unsafe { core.PostWebMessageAsJson(&HSTRING::from(value.to_string())) }

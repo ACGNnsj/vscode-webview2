@@ -144,6 +144,8 @@ mod tests {
                 x,
                 y: 40,
                 maximized: false,
+                theme_background: None,
+                theme_is_dark: None,
             },
             active,
         }

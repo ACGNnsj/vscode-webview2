@@ -33,8 +33,121 @@ use crate::workspace_state::RecentEntry;
 
 pub const APP_USER_MODEL_ID: &str = "NativeVSCode.Desktop";
 
-/// The jump list shows at most this many workspaces.
+/// The jump list shows at most this many local recent workspaces.
 pub const RECENT_LIMIT: usize = 10;
+
+/// The jump list shows at most this many remote recent workspaces.
+pub const REMOTE_LIMIT: usize = 5;
+
+/// The jump list shows at most this many quick tasks.
+pub const TASK_LIMIT: usize = 8;
+
+/// Maximum number of recent remote quick-launch items added under Tasks.
+const REMOTE_TASK_LIMIT: usize = 2;
+
+/// One structured task entry in the Windows Jump List.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpListTask {
+    pub title: String,
+    pub tooltip: String,
+    pub args: String,
+}
+
+/// Returns whether a recent entry targets a remote environment (WSL, SSH, or Container).
+pub fn is_remote_entry(item: &RecentEntry) -> bool {
+    matches!(
+        item,
+        RecentEntry::Wsl { .. } | RecentEntry::Ssh { .. } | RecentEntry::Container { .. }
+    )
+}
+
+/// Partitions and deduplicates recent entries into `(local, remote)` lists,
+/// respecting `local_limit` and `remote_limit`.
+pub type FormattedRecentItem = (String, String, String);
+
+pub fn partition_recent(
+    entries: &[RecentEntry],
+    data_root: &Path,
+    local_limit: usize,
+    remote_limit: usize,
+) -> (Vec<FormattedRecentItem>, Vec<FormattedRecentItem>) {
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+    let mut seen_local = std::collections::HashSet::new();
+    let mut seen_remote = std::collections::HashSet::new();
+    for item in entries {
+        let formatted = format_item(item, data_root);
+        if is_remote_entry(item) {
+            if remote.len() < remote_limit && seen_remote.insert(formatted.2.clone()) {
+                remote.push(formatted);
+            }
+        } else {
+            let key = formatted.2.to_ascii_lowercase();
+            if local.len() < local_limit && seen_local.insert(key) {
+                local.push(formatted);
+            }
+        }
+    }
+    (local, remote)
+}
+
+fn push_unique_task(
+    tasks: &mut Vec<JumpListTask>,
+    seen: &mut std::collections::HashSet<String>,
+    title: String,
+    tooltip: String,
+    args: String,
+) -> bool {
+    if tasks.len() >= TASK_LIMIT {
+        return false;
+    }
+    if seen.insert(args.to_ascii_lowercase()) {
+        tasks.push(JumpListTask {
+            title,
+            tooltip,
+            args,
+        });
+        return true;
+    }
+    false
+}
+
+/// Builds the Jump List quick tasks: always includes `"New Window"` and
+/// `"Reuse Window"`, followed by up to two deduplicated recent remote shortcuts.
+pub fn build_tasks(data_root: &Path, remote_entries: &[RecentEntry]) -> Vec<JumpListTask> {
+    let mut tasks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    push_unique_task(
+        &mut tasks,
+        &mut seen,
+        "New Window".to_owned(),
+        "Open a new Native VS Code window".to_owned(),
+        format!("--data-root {} --new-window", quote(data_root)),
+    );
+    push_unique_task(
+        &mut tasks,
+        &mut seen,
+        "Reuse Window".to_owned(),
+        "Focus or reuse the active Native VS Code window".to_owned(),
+        format!("--data-root {} --reuse-window", quote(data_root)),
+    );
+
+    let mut remote_added = 0usize;
+    for item in remote_entries {
+        if remote_added >= REMOTE_TASK_LIMIT || tasks.len() >= TASK_LIMIT {
+            break;
+        }
+        if !is_remote_entry(item) {
+            continue;
+        }
+        let (title, tooltip, args) = format_item(item, data_root);
+        if push_unique_task(&mut tasks, &mut seen, title, tooltip, args) {
+            remote_added += 1;
+        }
+    }
+    tasks
+}
 
 // System.Title ({F29F85E0-4FF9-1068-AB91-08002B27B3D9}, 2)
 const PKEY_TITLE: PROPERTYKEY = PROPERTYKEY {
@@ -94,56 +207,55 @@ fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()
     // state lock, so it never overwrites an entry recorded meanwhile.
     let kept = crate::workspace_state::retain_recent(vendor, |item| {
         let (_, _, args) = format_item(item, data_root);
-        !removed_by_user(
-            &removed_args,
-            &args,
-            matches!(
-                item,
-                RecentEntry::Wsl { .. } | RecentEntry::Ssh { .. } | RecentEntry::Container { .. }
-            ),
-        )
+        !removed_by_user(&removed_args, &args, is_remote_entry(item))
     });
 
-    let recent_collection: IObjectCollection =
-        unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };
-    let limit = (min_slots as usize).min(RECENT_LIMIT);
-    let mut added = 0usize;
-    for item in &kept {
-        if added >= limit {
-            break;
-        }
-        let (title, tooltip, args) = format_item(item, data_root);
-        let link = build_shell_link(exe, &args, &title, &tooltip)?;
-        unsafe { recent_collection.AddObject(&link)? };
-        added += 1;
-    }
-    if added > 0 {
-        let array: IObjectArray = recent_collection.cast()?;
-        let category = HSTRING::from("Recent");
-        // Privacy settings can turn recent-item tracking off; the tasks below
-        // are still committed then.
-        let appended = unsafe { list.AppendCategory(PCWSTR(category.as_ptr()), &array) };
-        if let Err(error) = appended {
-            if error.code() != windows::Win32::Foundation::E_ACCESSDENIED {
-                return Err(error);
-            }
-        }
-    }
+    let local_limit = (min_slots as usize).min(RECENT_LIMIT);
+    let remote_limit = (min_slots as usize).min(REMOTE_LIMIT);
+    let (local_items, remote_items) = partition_recent(&kept, data_root, local_limit, remote_limit);
+
+    append_category(&list, exe, "Recent", &local_items)?;
+    append_category(&list, exe, "Recent Remote", &remote_items)?;
 
     let tasks: IObjectCollection =
         unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };
-    let new_window = format!("--data-root {} --new-window", quote(data_root));
-    let link = build_shell_link(
-        exe,
-        &new_window,
-        "New Window",
-        "Open a new Native VS Code window",
-    )?;
-    unsafe { tasks.AddObject(&link)? };
+    let remote_task_source: &[RecentEntry] = if min_slots == 0 { &[] } else { &kept };
+    for task in build_tasks(data_root, remote_task_source) {
+        let link = build_shell_link(exe, &task.args, &task.title, &task.tooltip)?;
+        unsafe { tasks.AddObject(&link)? };
+    }
     let tasks_array: IObjectArray = tasks.cast()?;
     unsafe { list.AddUserTasks(&tasks_array)? };
 
     unsafe { list.CommitList()? };
+    Ok(())
+}
+
+fn append_category(
+    list: &ICustomDestinationList,
+    exe: &Path,
+    name: &str,
+    items: &[FormattedRecentItem],
+) -> windows::core::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let collection: IObjectCollection =
+        unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };
+    for (title, tooltip, args) in items {
+        let link = build_shell_link(exe, args, title, tooltip)?;
+        unsafe { collection.AddObject(&link)? };
+    }
+    let array: IObjectArray = collection.cast()?;
+    let category = HSTRING::from(name);
+    // Privacy settings can turn recent-item tracking off; the tasks below
+    // are still committed then.
+    let appended = unsafe { list.AppendCategory(PCWSTR(category.as_ptr()), &array) };
+    if let Err(error) = appended {
+        if error.code() != windows::Win32::Foundation::E_ACCESSDENIED {
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
@@ -332,7 +444,10 @@ fn quote(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_item, quote, removed_by_user, RecentEntry};
+    use super::{
+        build_tasks, format_item, is_remote_entry, partition_recent, quote, removed_by_user,
+        RecentEntry,
+    };
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -398,5 +513,93 @@ mod tests {
             r#"--remote wsl+Ubuntu "/home/me/app""#,
             true
         ));
+    }
+
+    #[test]
+    fn partition_recent_groups_deduplicates_and_caps() {
+        let root = Path::new(r"D:\data");
+        let entries = vec![
+            RecentEntry::Local {
+                path: PathBuf::from(r"D:\work\App"),
+            },
+            RecentEntry::Local {
+                path: PathBuf::from(r"D:\work\app"),
+            },
+            RecentEntry::Local {
+                path: PathBuf::from(r"D:\work\two"),
+            },
+            RecentEntry::Wsl {
+                distro: "Ubuntu".into(),
+                path: "/home/me/api".into(),
+            },
+            RecentEntry::Wsl {
+                distro: "Ubuntu".into(),
+                path: "/home/me/api".into(),
+            },
+            RecentEntry::Ssh {
+                host: "dev@box".into(),
+                path: "/srv/web".into(),
+            },
+            RecentEntry::Container {
+                container: "devbox".into(),
+                path: "/workspace".into(),
+            },
+        ];
+
+        assert!(!is_remote_entry(&entries[0]));
+        assert!(is_remote_entry(&entries[3]));
+        assert!(is_remote_entry(&entries[5]));
+        assert!(is_remote_entry(&entries[6]));
+
+        let (local, remote) = partition_recent(&entries, root, 2, 2);
+        assert_eq!(local.len(), 2);
+        assert_eq!(local[0].0, "App");
+        assert_eq!(local[1].0, "two");
+        assert_eq!(remote.len(), 2);
+        assert_eq!(remote[0].0, "api [WSL: Ubuntu]");
+        assert_eq!(remote[1].0, "web [SSH: dev@box]");
+    }
+
+    #[test]
+    fn build_tasks_includes_window_and_deduplicated_remote_shortcuts() {
+        let root = Path::new(r"D:\data");
+        let entries = vec![
+            RecentEntry::Local {
+                path: PathBuf::from(r"D:\work\ignored"),
+            },
+            RecentEntry::Wsl {
+                distro: "Ubuntu".into(),
+                path: "/home/me/one".into(),
+            },
+            RecentEntry::Wsl {
+                distro: "Ubuntu".into(),
+                path: "/home/me/one".into(),
+            },
+            RecentEntry::Ssh {
+                host: "dev@box".into(),
+                path: "/srv/two".into(),
+            },
+            RecentEntry::Container {
+                container: "c1".into(),
+                path: "/app".into(),
+            },
+        ];
+
+        let tasks = build_tasks(root, &entries);
+        assert_eq!(tasks.len(), 4);
+        assert_eq!(tasks[0].title, "New Window");
+        assert_eq!(tasks[0].args, r#"--data-root "D:\data" --new-window"#);
+        assert_eq!(tasks[1].title, "Reuse Window");
+        assert_eq!(tasks[1].args, r#"--data-root "D:\data" --reuse-window"#);
+        assert_eq!(tasks[2].title, "one [WSL: Ubuntu]");
+        assert_eq!(
+            tasks[2].args,
+            r#"--data-root "D:\data" --remote wsl+Ubuntu "/home/me/one""#
+        );
+        assert_eq!(tasks[3].title, "two [SSH: dev@box]");
+        assert_eq!(
+            tasks[3].args,
+            r#"--data-root "D:\data" --remote ssh-remote+dev@box "/srv/two""#
+        );
     }
 }
