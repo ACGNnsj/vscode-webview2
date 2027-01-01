@@ -95,6 +95,22 @@ impl App {
         mut request: cli::OpenRequest,
         reply: std::sync::mpsc::Sender<cli::ControlReply>,
     ) {
+        if let Some(action) = request.action.as_deref() {
+            if let Some(page) = self
+                .active_window
+                .or_else(|| self.pages.keys().next().copied())
+                .and_then(|id| self.pages.get(&id))
+            {
+                page.window.set_visible(true);
+                page.window.set_minimized(false);
+                page.window.focus_window();
+            }
+            if action == "apply-update" {
+                self.request_update_apply(event_loop);
+            }
+            let _ = reply.send(cli::ControlReply::Accept);
+            return;
+        }
         if let Some(missing) = Self::missing_handoff_target(&request) {
             crate::host_log!("WARN", "workspace does not exist: {}", missing.display());
             let _ = reply.send(cli::ControlReply::Reject);

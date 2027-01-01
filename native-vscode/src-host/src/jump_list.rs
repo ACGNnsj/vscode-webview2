@@ -89,31 +89,43 @@ pub fn partition_recent(
     (local, remote)
 }
 
+fn push_unique_task(
+    tasks: &mut Vec<JumpListTask>,
+    seen: &mut std::collections::HashSet<String>,
+    title: String,
+    tooltip: String,
+    args: String,
+) -> bool {
+    if tasks.len() >= TASK_LIMIT {
+        return false;
+    }
+    if seen.insert(args.to_ascii_lowercase()) {
+        tasks.push(JumpListTask {
+            title,
+            tooltip,
+            args,
+        });
+        return true;
+    }
+    false
+}
+
 /// Builds the Jump List quick tasks: always includes `"New Window"` and
 /// `"Reuse Window"`, followed by up to two deduplicated recent remote shortcuts.
 pub fn build_tasks(data_root: &Path, remote_entries: &[RecentEntry]) -> Vec<JumpListTask> {
     let mut tasks = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut push_unique = |title: String, tooltip: String, args: String| {
-        if tasks.len() >= TASK_LIMIT {
-            return;
-        }
-        let key = args.to_ascii_lowercase();
-        if seen.insert(key) {
-            tasks.push(JumpListTask {
-                title,
-                tooltip,
-                args,
-            });
-        }
-    };
 
-    push_unique(
+    push_unique_task(
+        &mut tasks,
+        &mut seen,
         "New Window".to_owned(),
         "Open a new Native VS Code window".to_owned(),
         format!("--data-root {} --new-window", quote(data_root)),
     );
-    push_unique(
+    push_unique_task(
+        &mut tasks,
+        &mut seen,
         "Reuse Window".to_owned(),
         "Focus or reuse the active Native VS Code window".to_owned(),
         format!("--data-root {} --reuse-window", quote(data_root)),
@@ -128,9 +140,7 @@ pub fn build_tasks(data_root: &Path, remote_entries: &[RecentEntry]) -> Vec<Jump
             continue;
         }
         let (title, tooltip, args) = format_item(item, data_root);
-        let before = tasks.len();
-        push_unique(title, tooltip, args);
-        if tasks.len() > before {
+        if push_unique_task(&mut tasks, &mut seen, title, tooltip, args) {
             remote_added += 1;
         }
     }
@@ -207,7 +217,8 @@ fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()
 
     let tasks: IObjectCollection =
         unsafe { CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)? };
-    for task in build_tasks(data_root, &kept) {
+    let remote_task_source: &[RecentEntry] = if min_slots == 0 { &[] } else { &kept };
+    for task in build_tasks(data_root, remote_task_source) {
         let link = build_shell_link(exe, &task.args, &task.title, &task.tooltip)?;
         unsafe { tasks.AddObject(&link)? };
     }

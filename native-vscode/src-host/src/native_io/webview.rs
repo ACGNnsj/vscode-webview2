@@ -686,11 +686,13 @@ pub fn watch_process_failed(
     // on the same apartment and only owns the callback.
     let core = unsafe { webview.controller().CoreWebView2()? };
     let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            on_failed(crate::crash_recovery::ProcessFailureKind::Other);
+            return Ok(());
+        };
         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-        if let Some(args) = args {
-            // SAFETY: WebView2 hands a live arguments object to its callback.
-            unsafe { args.ProcessFailedKind(&mut kind)? };
-        }
+        // SAFETY: WebView2 hands a live arguments object to its callback.
+        unsafe { args.ProcessFailedKind(&mut kind)? };
         on_failed(map_process_failed_kind(kind));
         Ok(())
     }));

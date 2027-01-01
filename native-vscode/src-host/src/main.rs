@@ -960,6 +960,7 @@ mod tests {
             wait: false,
             new_window: false,
             reuse_window: false,
+            action: None,
         };
         grant_request_files(&native_io, &request, "localhost:51789");
         let external = native_io.external_files();
@@ -1003,6 +1004,7 @@ mod tests {
             wait: false,
             new_window: false,
             reuse_window: false,
+            action: None,
         };
         assert!(grant_request_files(&native_io, &request, "localhost:51789"));
         assert!(native_io.external_files().lock().unwrap().is_empty());

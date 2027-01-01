@@ -227,19 +227,33 @@ impl App {
             .min()
     }
     pub(crate) fn reveal_window_ready(&mut self, id: WindowId) {
-        if let Some(page) = self.pages.get_mut(&id) {
-            page.crash_recovery.mark_stable(std::time::Instant::now());
-            if page.first_frame_reveal.mark_ready() {
+        let revealed = self
+            .pages
+            .get_mut(&id)
+            .is_some_and(|page| page.first_frame_reveal.mark_ready());
+        if revealed {
+            if let Some(page) = self.pages.get(&id) {
                 page.window.set_visible(true);
             }
+            self.sync_taskbar_progress(id);
         }
     }
     pub(crate) fn poll_first_frame_reveals(&mut self) {
         let now = std::time::Instant::now();
-        for page in self.pages.values_mut() {
-            if page.first_frame_reveal.poll(now) {
-                page.window.set_visible(true);
-            }
+        let revealed: Vec<WindowId> = self
+            .pages
+            .iter_mut()
+            .filter_map(|(&id, page)| {
+                if page.first_frame_reveal.poll(now) {
+                    page.window.set_visible(true);
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in revealed {
+            self.sync_taskbar_progress(id);
         }
     }
     pub(crate) fn next_poll_deadline(&self) -> Option<std::time::Instant> {
@@ -308,6 +322,14 @@ impl App {
                     "WebView2 recovery circuit open ({}): skipping auto-recovery",
                     kind.label()
                 );
+                self.set_taskbar_progress(
+                    id,
+                    native_vscode_host::taskbar::TaskbarProgress::Error(1, 1),
+                );
+                self.set_taskbar_overlay(
+                    id,
+                    native_vscode_host::taskbar::TaskbarOverlay::Error,
+                );
             }
             RecoveryAction::ReloadWebView => {
                 crate::host_log!(
@@ -328,18 +350,34 @@ impl App {
                     kind.label()
                 );
                 let saved_active = self.active_window == Some(id);
+                let Some(old_page) = self.pages.remove(&id) else {
+                    return;
+                };
                 if self.open_new_with_geometry(event_loop, &url, Some(geometry)) {
-                    self.pages.remove(&id);
-                    if saved_active {
-                        self.active_window = self.last_opened_window;
+                    if let Some(new_id) = self.last_opened_window {
+                        if let Some(new_page) = self.pages.get_mut(&new_id) {
+                            new_page.crash_recovery = old_page.crash_recovery;
+                        }
+                        for waiter_window in self.wait_windows.values_mut() {
+                            if *waiter_window == id {
+                                *waiter_window = new_id;
+                            }
+                        }
+                        if saved_active {
+                            self.active_window = Some(new_id);
+                        }
                     }
                     self.save_session();
                 } else {
                     crate::host_log!(
                         "ERROR",
-                        "failed to recreate WebView2 window for {}",
+                        "failed to recreate WebView2 window for {}; falling back to reload",
                         native_vscode_host::host_log::loggable_url(&url)
                     );
+                    if let Err(error) = old_page.webview.reload() {
+                        crate::host_log!("ERROR", "fallback reload WebView2 after crash: {error}");
+                    }
+                    self.pages.insert(id, old_page);
                 }
             }
         }
