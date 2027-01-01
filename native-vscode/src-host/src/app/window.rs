@@ -862,7 +862,9 @@ impl App {
         {
             let events = self.events.clone();
             if let Err(error) =
-                native_vscode_host::native_io::watch_process_failed(&webview, move |kind| {
+                native_vscode_host::native_io::watch_process_failed(&webview, move |label| {
+                    let kind =
+                        native_vscode_host::crash_recovery::ProcessFailureKind::from_label(label);
                     let _ = events.send_event(AppEvent::ProcessFailed(id, kind));
                 })
             {

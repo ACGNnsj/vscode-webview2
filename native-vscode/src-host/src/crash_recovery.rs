@@ -29,6 +29,17 @@ pub enum ProcessFailureKind {
 }
 
 impl ProcessFailureKind {
+    /// Parses a process failure label produced by the WebView2 event handler.
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "browser-process-exited" => Self::BrowserProcessExited,
+            "render-process-exited" => Self::RenderProcessExited,
+            "render-process-unresponsive" => Self::RenderProcessUnresponsive,
+            "gpu-or-utility-process-exited" => Self::GpuOrUtilityProcessExited,
+            _ => Self::Other,
+        }
+    }
+
     /// Human-readable label suitable for host logs.
     pub fn label(self) -> &'static str {
         match self {
