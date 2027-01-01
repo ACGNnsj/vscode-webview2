@@ -1,6 +1,8 @@
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 /// Read-only trees the Rust host serves without the Node helper server.
@@ -16,24 +18,104 @@ impl Assets<'_> {
     pub const BASE: &'static str = "/static/build";
 }
 
-/// Resolve `/static/build/...` to a file inside the Workbench build.
-/// Rejects traversal, encoded separators and symlinks leaving the tree.
-pub fn web_file(web_root: &Path, path: &str) -> Option<PathBuf> {
+#[derive(Clone)]
+struct CachedPageTemplates {
+    template: String,
+    main: String,
+}
+
+static CANONICAL_ROOTS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+static PAGE_TEMPLATES: OnceLock<Mutex<HashMap<PathBuf, CachedPageTemplates>>> = OnceLock::new();
+
+fn canonical_roots() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    CANONICAL_ROOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn page_templates_cache() -> &'static Mutex<HashMap<PathBuf, CachedPageTemplates>> {
+    PAGE_TEMPLATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dev_no_cache() -> bool {
+    std::env::var("VSCODE_DEV_NO_CACHE").is_ok_and(|value| value == "1")
+}
+
+/// Canonicalize a static root once per process and cache the result.
+pub fn cached_canonical_root(root: &Path) -> Option<PathBuf> {
+    if let Some(cached) = canonical_roots()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .cloned()
+    {
+        return Some(cached);
+    }
+    let canonical = root.canonicalize().ok()?;
+    let mut cache = canonical_roots()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(root) && cache.len() >= 16 {
+        cache.clear();
+    }
+    cache.insert(root.to_path_buf(), canonical.clone());
+    Some(canonical)
+}
+
+/// Return the cached canonical root without touching the filesystem.
+pub fn lookup_cached_root(root: &Path) -> Option<PathBuf> {
+    canonical_roots()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .cloned()
+}
+
+/// Pure lexical normalization for `/static/build/...`.
+/// Rejects traversal (`..`, `.`), empty segments, NUL bytes, backslashes,
+/// drive prefixes and encoded separators without touching the filesystem.
+fn lexical_relative_path(path: &str) -> Option<PathBuf> {
     let rest = path.strip_prefix(Assets::BASE)?.strip_prefix('/')?;
     if rest.is_empty() {
         return None;
     }
     let decoded = crate::workbench_http::percent_decode(rest)?;
-    let relative = Path::new(&decoded);
-    if !relative
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for segment in decoded.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        let bytes = segment.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
+        relative.push(segment);
+    }
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
     {
         return None;
     }
-    let root = web_root.canonicalize().ok()?;
-    let target = web_root.join(relative).canonicalize().ok()?;
-    (target.starts_with(&root) && target.is_file()).then_some(target)
+    Some(relative)
+}
+
+/// Resolve `/static/build/...` against an already-canonicalized `web_root`
+/// using pure lexical normalization (zero `fs::canonicalize()` syscalls).
+pub fn web_file_under(canonical_root: &Path, path: &str) -> Option<PathBuf> {
+    let relative = lexical_relative_path(path)?;
+    let target = canonical_root.join(relative);
+    target.starts_with(canonical_root).then_some(target)
+}
+
+/// Resolve `/static/build/...` to a file inside the Workbench build.
+/// Rejects traversal, encoded separators and paths leaving the tree.
+pub fn web_file(web_root: &Path, path: &str) -> Option<PathBuf> {
+    let root = cached_canonical_root(web_root)?;
+    let target = web_file_under(&root, path)?;
+    target.is_file().then_some(target)
 }
 
 /// Substitute `{{NAME}}` placeholders in one pass: inserted values are never
@@ -77,6 +159,33 @@ fn invalid(error: serde_json::Error) -> io::Error {
     io::Error::other(error)
 }
 
+fn load_page_templates(reference: &Path) -> io::Result<CachedPageTemplates> {
+    if !dev_no_cache() {
+        if let Some(cached) = page_templates_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(reference)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+    }
+    let templates = CachedPageTemplates {
+        template: fs::read_to_string(reference.join("views/workbench-esm.html"))?,
+        main: fs::read_to_string(reference.join("out/browser/esm/main.js"))?,
+    };
+    if !dev_no_cache() {
+        let mut cache = page_templates_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !cache.contains_key(reference) && cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(reference.to_path_buf(), templates.clone());
+    }
+    Ok(templates)
+}
+
 /// Render the Workbench page the same way vscode-test-web's static build does,
 /// with this host's authority and product overrides.
 pub fn workbench_page(
@@ -88,8 +197,9 @@ pub fn workbench_page(
     remote: Option<&crate::workbench_html::RemoteOverride>,
     remote_payload: Option<&str>,
 ) -> io::Result<String> {
-    let template = fs::read_to_string(reference.join("views/workbench-esm.html"))?;
-    let main = fs::read_to_string(reference.join("out/browser/esm/main.js"))?;
+    let templates = load_page_templates(reference)?;
+    let template = templates.template;
+    let main = templates.main;
     let base_url = format!("http://{authority}{}", Assets::BASE);
     // The Workbench reads both endpoint templates from the product
     // configuration; they point subresource origins (webviews, extension host
@@ -210,6 +320,11 @@ mod tests {
             "/static/build/../secret",
             "/static/build/%2e%2e/secret",
             "/static/build/out/..%5csecret",
+            "/static/build/out//data.json",
+            "/static/build/./package.json",
+            "/static/build/C:/secret",
+            "/static/build/out/a%00b.js",
+            "/static/build/out/",
             "/static/build/",
             "/static/other/file.js",
         ] {
