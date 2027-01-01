@@ -27,6 +27,7 @@ struct CachedBundle {
     body: Bytes,
     gzip_body: Bytes,
     etag: String,
+    gzip_etag: String,
 }
 
 /// The vendor tree is read-only for the process lifetime, so the rewritten
@@ -849,11 +850,14 @@ async fn serve_built_asset(
                         flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
                     std::io::Write::write_all(&mut encoder, &body)?;
                     let gzip_body = Bytes::from(encoder.finish()?);
-                    let etag = format!("\"{:x}\"", Sha256::digest(&body));
+                    let digest = format!("{:x}", Sha256::digest(&body));
+                    let etag = format!("\"{digest}\"");
+                    let gzip_etag = format!("\"{digest}-gzip\"");
                     Ok(CachedBundle {
                         body,
                         gzip_body,
                         etag,
+                        gzip_etag,
                     })
                 })
                 .await;
@@ -911,8 +915,13 @@ fn bundle_response(
     public_host: &str,
     head: bool,
 ) -> Response<Body> {
-    let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
     let gzip = accepts_gzip(req.headers());
+    let etag = if gzip {
+        &cached.gzip_etag
+    } else {
+        &cached.etag
+    };
+    let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), etag);
     let payload = if gzip {
         &cached.gzip_body
     } else {
@@ -927,7 +936,7 @@ fn bundle_response(
         *response.status_mut() = StatusCode::NOT_MODIFIED;
     }
     let headers = response.headers_mut();
-    if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
+    if let Ok(value) = header::HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, value);
     }
     headers.insert(

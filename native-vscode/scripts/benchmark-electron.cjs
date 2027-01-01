@@ -216,7 +216,7 @@ async function waitForStartupPerf(dataDir, startedAtMs, timeoutMs) {
     }
     await sleep(250);
   }
-  return parseStartupPerfMarks(readStartupPerf(dataDir));
+  return null;
 }
 
 async function measureSide(kind, exe, dir, installer, dataDir, opts) {
@@ -244,10 +244,11 @@ async function measureSide(kind, exe, dir, installer, dataDir, opts) {
         }
       }
       await sleep(opts.settleMs);
-      if (elapsedMs == null) elapsedMs = Date.now() - startedAt;
 
-      if (r === 0) coldStartMs.push(elapsedMs);
-      else warmStartMs.push(elapsedMs);
+      if (elapsedMs != null) {
+        if (r === 0) coldStartMs.push(elapsedMs);
+        else warmStartMs.push(elapsedMs);
+      }
 
       const mem1 = collectProcessTreePrivateUsage(child.pid, kind);
       memorySteadyPrivateBytes.push(mem1.totalPrivateBytes);

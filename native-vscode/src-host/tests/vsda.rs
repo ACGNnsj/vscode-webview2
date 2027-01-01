@@ -164,9 +164,11 @@ rl.on('line', (line) => {
             );
             let ra = ra.unwrap();
             let rb = rb.unwrap();
+            let sig_b = format!("sig-{}", rb.challenge);
+            let sig_a = format!("sig-{}", ra.challenge);
             let (vb, va) = tokio::join!(
-                validator.validate(&rb.challenge, &format!("sig-{}", rb.challenge), budget),
-                validator.validate(&ra.challenge, &format!("sig-{}", ra.challenge), budget),
+                validator.validate(&rb.challenge, &sig_b, budget),
+                validator.validate(&ra.challenge, &sig_a, budget),
             );
             assert!(vb.unwrap());
             assert!(va.unwrap());
