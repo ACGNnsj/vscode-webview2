@@ -593,7 +593,7 @@ fn parse_file_uri_flag(
 }
 
 fn parse_vscode_url(text: &str, req: &mut OpenRequest) -> Result<(), String> {
-    if let Some(rest) = strip_vscode_scheme(text) {
+    if let Some(rest) = strip_protocol_scheme(text) {
         if let Some(action) = rest
             .strip_prefix("action/")
             .or_else(|| rest.strip_prefix("ACTION/"))
