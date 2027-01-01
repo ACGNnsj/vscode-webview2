@@ -149,6 +149,7 @@ impl App {
     }
     pub(crate) fn on_update(&mut self, update: Update) {
         self.update_busy = false;
+        self.sync_all_taskbar_progress();
         if update.version.is_empty() {
             // Defensive: an empty update never clears a downloaded
             // pending hint; it only reports up-to-date.
@@ -176,6 +177,7 @@ impl App {
         if action == "check" {
             if !self.update_busy {
                 self.update_busy = true;
+                self.sync_all_taskbar_progress();
                 for id in self.pages.keys().copied() {
                     self.hint_update_progress(id, "checking", "", "", "", false);
                 }
@@ -223,13 +225,18 @@ impl App {
             }
         } else if let Some(message) = action.strip_prefix("check-failed:") {
             self.update_busy = false;
+            self.sync_all_taskbar_progress();
             for id in self.pages.keys().copied() {
                 self.hint_update_progress(id, "failed", "", "", message, false);
             }
         } else if let Some(message) = action.strip_prefix("failed:") {
             self.update_busy = false;
-            self.sync_all_taskbar_progress();
             for id in self.pages.keys().copied() {
+                self.set_taskbar_progress(
+                    id,
+                    native_vscode_host::taskbar::TaskbarProgress::from_update_state("failed"),
+                );
+                self.set_taskbar_overlay(id, native_vscode_host::taskbar::TaskbarOverlay::Error);
                 self.hint_update_progress(id, "failed", "", "", message, false);
             }
         }
@@ -239,6 +246,7 @@ impl App {
         self.update_apply_busy = false;
         match result {
             Ok(plan) => {
+                self.sync_all_taskbar_progress();
                 // Freeze the full multi-window snapshot before closing any
                 // window; on_closed_page must not erode it one window at a time.
                 self.restoring_session = false;
@@ -252,6 +260,14 @@ impl App {
             }
             Err(error) => {
                 for id in self.pages.keys().copied() {
+                    self.set_taskbar_progress(
+                        id,
+                        native_vscode_host::taskbar::TaskbarProgress::from_update_state("failed"),
+                    );
+                    self.set_taskbar_overlay(
+                        id,
+                        native_vscode_host::taskbar::TaskbarOverlay::Error,
+                    );
                     self.hint_update_progress(id, "failed", "", "", &error, false);
                 }
             }
@@ -268,6 +284,7 @@ impl App {
             return;
         }
         self.update_apply_busy = true;
+        self.sync_all_taskbar_progress();
         let version = self
             .update
             .as_ref()
