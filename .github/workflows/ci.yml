@@ -61,6 +61,8 @@ jobs:
         run: node native-vscode/scripts/test-native-io.cjs
       - name: Test the release update helper
         run: node native-vscode/scripts/test-update.cjs
+      - name: Test the benchmark suite helpers
+        run: node native-vscode/scripts/test-benchmark.cjs
       - name: Ensure Rust target is installed
         run: rustup target add ${{ matrix.target }}
       - name: Check formatting
