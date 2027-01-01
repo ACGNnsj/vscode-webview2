@@ -205,7 +205,10 @@ mod tests {
             RecoveryAction::CircuitOpen
         );
         assert!(policy.is_circuit_open());
-        assert_eq!(policy.recent_recovery_count(start + Duration::from_secs(30)), 3);
+        assert_eq!(
+            policy.recent_recovery_count(start + Duration::from_secs(30)),
+            3
+        );
     }
 
     #[test]
@@ -254,7 +257,10 @@ mod tests {
             policy.record_failure(ProcessFailureKind::Other, start + Duration::from_secs(1)),
             RecoveryAction::LogSilently
         );
-        assert_eq!(policy.recent_recovery_count(start + Duration::from_secs(1)), 0);
+        assert_eq!(
+            policy.recent_recovery_count(start + Duration::from_secs(1)),
+            0
+        );
         assert!(!policy.is_circuit_open());
         assert_eq!(
             policy.record_failure(

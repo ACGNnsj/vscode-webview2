@@ -200,8 +200,7 @@ fn sync(exe: &Path, data_root: &Path, vendor: &Path) -> windows::core::Result<()
 
     let local_limit = (min_slots as usize).min(RECENT_LIMIT);
     let remote_limit = (min_slots as usize).min(REMOTE_LIMIT);
-    let (local_items, remote_items) =
-        partition_recent(&kept, data_root, local_limit, remote_limit);
+    let (local_items, remote_items) = partition_recent(&kept, data_root, local_limit, remote_limit);
 
     append_category(&list, exe, "Recent", &local_items)?;
     append_category(&list, exe, "Recent Remote", &remote_items)?;

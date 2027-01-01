@@ -120,7 +120,10 @@ impl App {
     pub(crate) fn sync_taskbar_progress(&self, id: WindowId) {
         let busy =
             self.update_busy || self.update_apply_busy || self.devcontainer_busy.contains(&id);
-        let is_remote = self.pages.get(&id).is_some_and(|page| page.remote.is_some());
+        let is_remote = self
+            .pages
+            .get(&id)
+            .is_some_and(|page| page.remote.is_some());
         let progress = if busy {
             native_vscode_host::taskbar::TaskbarProgress::Indeterminate
         } else {
