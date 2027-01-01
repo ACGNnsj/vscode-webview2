@@ -7,35 +7,15 @@ use super::{
 impl NativeIo {
     pub fn register<'a>(&self, builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         let state = self.clone();
-        // ponytail: fixed pool of 8 protocol workers instead of a thread per
-        // request; raise the count if startup queueing shows up in timing.
-        let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let queue = Arc::new(std::sync::Mutex::new(queue));
-        for _ in 0..8 {
-            let queue = queue.clone();
-            thread::spawn(move || loop {
-                let job = {
-                    let lock = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    lock.recv()
-                };
-                match job {
-                    Ok(job) => job(),
-                    Err(_) => break,
-                }
-            });
-        }
         builder
             .with_asynchronous_custom_protocol("nativeio".into(), move |_, request, responder| {
                 let state = state.clone();
                 // The Workbench opens dozens of transfers at once on startup;
                 // queue past the limit instead of failing the request.
-                let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                protocol_pool().spawn(move || {
                     let _permit = state.transfers.acquire();
                     responder.respond(state.protocol(request));
                 });
-                if let Err(error) = jobs.send(job) {
-                    thread::spawn(move || error.0());
-                }
             })
             .with_initialization_script_for_main_only(self.script.clone(), false)
     }
@@ -502,7 +482,7 @@ impl NativeIo {
         let sessions = session_events.clone();
         let state = state.clone();
         let deliver = deliver.clone();
-        thread::spawn(move || {
+        large_read_pool().spawn(move || {
             let permit = Arc::new(state.transfers.acquire());
             if !control.is_cancelled() {
                 match state.read_session_at(root_index, &path) {
