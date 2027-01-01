@@ -131,6 +131,7 @@ pub(crate) struct Page {
     pub(crate) first_frame_reveal: window_state::FirstFrameReveal,
     pub(crate) theme_background: Option<[u8; 3]>,
     pub(crate) theme_is_dark: Option<bool>,
+    pub(crate) dpi_sync: native_vscode_host::dwm_appearance::DpiSyncState,
 }
 pub(crate) enum Chrome {
     Ready,

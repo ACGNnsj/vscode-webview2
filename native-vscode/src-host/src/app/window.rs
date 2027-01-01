@@ -113,6 +113,56 @@ impl App {
             self.sync_taskbar_progress(id);
         }
     }
+    pub(crate) fn apply_window_appearance(
+        window: &Window,
+        spec: native_vscode_host::dwm_appearance::DwmAppearanceSpec,
+    ) {
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    native_vscode_host::dwm_appearance::apply_window_appearance(
+                        win32.hwnd.get(),
+                        spec,
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (window, spec);
+    }
+    pub(crate) fn on_scale_factor_changed(&mut self, id: WindowId, scale_factor: f64) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        let inner = page.window.inner_size();
+        let Some(update) = page
+            .dpi_sync
+            .on_scale_factor_changed(scale_factor, (inner.width, inner.height))
+        else {
+            return;
+        };
+        let bounds = wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                update.physical_size.0,
+                update.physical_size.1,
+            )),
+        };
+        if let Err(error) = page.webview.set_bounds(bounds) {
+            crate::host_log!("WARN", "sync WebView2 bounds on DPI change: {error}");
+        }
+        crate::host_log!(
+            "INFO",
+            "DPI changed: scale={} physical={}x{} logical={}x{}",
+            update.scale_factor,
+            update.physical_size.0,
+            update.physical_size.1,
+            update.logical_size.0,
+            update.logical_size.1
+        );
+    }
     pub(crate) fn apply_memory_level(
         &self,
         id: WindowId,
@@ -422,6 +472,14 @@ impl App {
             size: window.inner_size(),
             position: window.outer_position().unwrap_or(position),
         };
+        let dpi_sync = native_vscode_host::dwm_appearance::DpiSyncState::new(
+            window.scale_factor(),
+            (geometry.size.width, geometry.size.height),
+        );
+        Self::apply_window_appearance(
+            &window,
+            native_vscode_host::dwm_appearance::DwmAppearanceSpec::for_theme(true),
+        );
         window.set_maximized(maximized);
         let events = self.events.clone();
         let ipc_events = self.events.clone();
@@ -749,6 +807,7 @@ impl App {
                 ),
                 theme_background: state.theme_background,
                 theme_is_dark: state.theme_is_dark,
+                dpi_sync,
             },
         );
         // A release check that finished before this window opened still counts.

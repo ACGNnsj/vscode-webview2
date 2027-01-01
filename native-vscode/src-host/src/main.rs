@@ -569,6 +569,9 @@ impl ApplicationHandler<AppEvent> for App {
                     }
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.on_scale_factor_changed(id, scale_factor);
+            }
             WindowEvent::Focused(_) if self.restoring_session => (),
             WindowEvent::Focused(true) => {
                 let transition = self.pages.get_mut(&id).and_then(|page| {

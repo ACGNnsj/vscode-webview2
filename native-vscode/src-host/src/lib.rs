@@ -11,6 +11,7 @@ pub mod data_root;
 pub mod desktop;
 pub mod devcontainer;
 pub mod docker;
+pub mod dwm_appearance;
 pub mod eh_frame;
 #[cfg(windows)]
 pub mod eh_pipe;
