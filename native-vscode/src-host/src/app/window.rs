@@ -113,6 +113,40 @@ impl App {
             self.sync_taskbar_progress(id);
         }
     }
+    pub(crate) fn apply_memory_level(
+        &self,
+        id: WindowId,
+        level: native_vscode_host::memory_policy::MemoryUsageLevel,
+    ) {
+        #[cfg(windows)]
+        if let Some(page) = self.pages.get(&id) {
+            let low = level == native_vscode_host::memory_policy::MemoryUsageLevel::Low;
+            if let Err(error) =
+                native_vscode_host::native_io::set_memory_usage_target_level(&page.webview, low)
+            {
+                crate::host_log!("WARN", "set WebView2 memory target level: {error}");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, level);
+    }
+    pub(crate) fn poll_memory_policies(&mut self) {
+        let now = std::time::Instant::now();
+        let transitions: Vec<(WindowId, native_vscode_host::memory_policy::MemoryUsageLevel)> =
+            self.pages
+                .iter_mut()
+                .filter_map(|(&id, page)| page.memory_policy.poll(now).map(|level| (id, level)))
+                .collect();
+        for (id, level) in transitions {
+            self.apply_memory_level(id, level);
+        }
+    }
+    pub(crate) fn next_memory_poll_deadline(&self) -> Option<std::time::Instant> {
+        self.pages
+            .values()
+            .filter_map(|page| page.memory_policy.next_transition_at())
+            .min()
+    }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // A veto clears this flag through CloseCancelled, so a later
         // confirmed close sets it again.
@@ -666,6 +700,7 @@ impl App {
                 closing: false,
                 maximized: false,
                 geometry,
+                memory_policy: native_vscode_host::memory_policy::WindowMemoryPolicy::default(),
             },
         );
         // A release check that finished before this window opened still counts.

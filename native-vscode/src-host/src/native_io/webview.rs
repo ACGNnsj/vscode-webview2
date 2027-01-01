@@ -589,6 +589,27 @@ pub fn enable_non_client_region(webview: &WebView) -> windows::core::Result<()> 
     Ok(())
 }
 
+/// Switches WebView2 between normal and low memory usage target levels.
+/// Older WebView2 runtimes lack `ICoreWebView2_19`, so a failed cast degrades
+/// silently without disturbing the window.
+pub fn set_memory_usage_target_level(
+    webview: &WebView,
+    low_memory: bool,
+) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+        let level = if low_memory {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        // SAFETY: the core webview is live on the UI apartment.
+        unsafe { core19.SetMemoryUsageTargetLevel(level) }?;
+    }
+    Ok(())
+}
+
 /// Reports a cancelled navigation (for example a beforeunload veto), so the
 /// caller can undo the closing state it set before navigating to about:blank.
 pub fn watch_navigation_completed(
