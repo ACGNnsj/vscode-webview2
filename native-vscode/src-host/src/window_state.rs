@@ -1,7 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// The last normal (non-maximized) geometry of a Workbench window, in physical pixels.
+/// Default dark Workbench background used before a persisted theme color exists.
+pub const DEFAULT_THEME_BACKGROUND: [u8; 3] = [0x1e, 0x1e, 0x1e];
+/// Default theme polarity paired with [`DEFAULT_THEME_BACKGROUND`].
+pub const DEFAULT_THEME_IS_DARK: bool = true;
+/// Maximum time a newly created window stays hidden while waiting for `PageReady`.
+pub const DEFAULT_REVEAL_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The last normal (non-maximized) geometry of a Workbench window, in physical pixels,
+/// along with the optional last known theme background for zero-flash startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowState {
     pub width: u32,
@@ -9,6 +18,93 @@ pub struct WindowState {
     pub x: i32,
     pub y: i32,
     pub maximized: bool,
+    #[serde(default)]
+    pub theme_background: Option<[u8; 3]>,
+    #[serde(default)]
+    pub theme_is_dark: Option<bool>,
+}
+
+/// Parses a JSON value as an `[r, g, b]` array where each channel fits in `u8`.
+pub fn parse_theme_background(value: &serde_json::Value) -> Option<[u8; 3]> {
+    let items = value.as_array()?;
+    if items.len() != 3 {
+        return None;
+    }
+    let channel = |idx: usize| items[idx].as_u64().and_then(|n| u8::try_from(n).ok());
+    Some([channel(0)?, channel(1)?, channel(2)?])
+}
+
+/// Resolves the startup background RGB and dark-mode flag from saved state,
+/// falling back to [`DEFAULT_THEME_BACKGROUND`] and [`DEFAULT_THEME_IS_DARK`].
+pub fn resolve_theme(saved: Option<&WindowState>) -> ([u8; 3], bool) {
+    let rgb = saved
+        .and_then(|state| state.theme_background)
+        .unwrap_or(DEFAULT_THEME_BACKGROUND);
+    let is_dark = saved
+        .and_then(|state| state.theme_is_dark)
+        .unwrap_or(DEFAULT_THEME_IS_DARK);
+    (rgb, is_dark)
+}
+
+/// Tracks whether a newly created native window may be revealed yet.
+///
+/// The window starts hidden so the first painted frame already uses the
+/// persisted theme background. It reveals either as soon as `PageReady`
+/// arrives or after `timeout` elapses, preventing a stalled page from
+/// leaving a window permanently invisible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstFrameReveal {
+    started_at: Instant,
+    timeout: Duration,
+    revealed: bool,
+}
+
+impl FirstFrameReveal {
+    pub fn new(started_at: Instant, timeout: Duration) -> Self {
+        Self {
+            started_at,
+            timeout,
+            revealed: false,
+        }
+    }
+
+    pub fn is_revealed(&self) -> bool {
+        self.revealed
+    }
+
+    /// Deadline at which the safety fallback forces the window visible, or
+    /// `None` once the window has already been revealed.
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.revealed {
+            None
+        } else {
+            self.started_at.checked_add(self.timeout)
+        }
+    }
+
+    /// Marks the page ready. Returns `true` only on the transition from
+    /// hidden to revealed so callers invoke `set_visible(true)` once.
+    pub fn mark_ready(&mut self) -> bool {
+        if self.revealed {
+            return false;
+        }
+        self.revealed = true;
+        true
+    }
+
+    /// Checks whether the fallback timeout has elapsed at `now`. Returns
+    /// `true` only on the transition from hidden to revealed.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        if self.revealed {
+            return false;
+        }
+        if now.saturating_duration_since(self.started_at) >= self.timeout {
+            self.revealed = true;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// A monitor rectangle used to reject stale off-screen geometry.
@@ -54,23 +150,35 @@ pub fn load(vendor: &Path) -> Option<WindowState> {
             .and_then(|v| v.as_i64())
             .and_then(|n| i32::try_from(n).ok())
     };
+    let theme_background = value
+        .get("theme_background")
+        .and_then(parse_theme_background);
+    let theme_is_dark = value.get("theme_is_dark").and_then(|v| v.as_bool());
     Some(WindowState {
         width: u("width")?,
         height: u("height")?,
         x: i("x")?,
         y: i("y")?,
         maximized: value.get("maximized")?.as_bool()?,
+        theme_background,
+        theme_is_dark,
     })
 }
 
 pub fn save(vendor: &Path, state: &WindowState) {
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "width": state.width,
         "height": state.height,
         "x": state.x,
         "y": state.y,
         "maximized": state.maximized,
     });
+    if let Some(background) = state.theme_background {
+        json["theme_background"] = serde_json::json!(background);
+    }
+    if let Some(is_dark) = state.theme_is_dark {
+        json["theme_is_dark"] = serde_json::json!(is_dark);
+    }
     if let Err(error) = crate::data_root::write_atomic(&path(vendor), &json.to_string()) {
         crate::host_log!("WARN", "save window state: {error}");
     }
@@ -266,11 +374,135 @@ mod tests {
             x: -320,
             y: 180,
             maximized: true,
+            theme_background: None,
+            theme_is_dark: None,
         };
         save(&vendor, &original);
         assert_eq!(load(&vendor), Some(original));
         std::env::remove_var("VSCODE_DATA");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn round_trips_theme_background_and_polarity() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let original = WindowState {
+            width: 1280,
+            height: 800,
+            x: 100,
+            y: 100,
+            maximized: false,
+            theme_background: Some([0xf3, 0xf3, 0xf3]),
+            theme_is_dark: Some(false),
+        };
+        save(&vendor, &original);
+        let loaded = load(&vendor).expect("saved state");
+        assert_eq!(loaded, original);
+        assert_eq!(resolve_theme(Some(&loaded)), ([0xf3, 0xf3, 0xf3], false));
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn loads_legacy_json_without_theme_fields_and_falls_back_to_dark() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let dir = crate::data_root::state(&vendor);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{"width":1024,"height":768,"x":10,"y":20,"maximized":false}"#;
+        std::fs::write(dir.join("window-state.json"), legacy).unwrap();
+        let loaded = load(&vendor).expect("legacy state");
+        assert_eq!(loaded.theme_background, None);
+        assert_eq!(loaded.theme_is_dark, None);
+        assert_eq!(
+            resolve_theme(Some(&loaded)),
+            (DEFAULT_THEME_BACKGROUND, DEFAULT_THEME_IS_DARK)
+        );
+        let via_serde: WindowState = serde_json::from_str(legacy).expect("serde legacy");
+        assert_eq!(via_serde, loaded);
+        assert_eq!(resolve_theme(None), ([0x1e, 0x1e, 0x1e], true));
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn invalid_theme_background_falls_back_without_dropping_geometry() {
+        let invalid_values = [
+            serde_json::json!([256, 0, 0]),
+            serde_json::json!([-1, 0, 0]),
+            serde_json::json!([30, 30]),
+            serde_json::json!([30, 30, 30, 255]),
+            serde_json::json!("#1e1e1e"),
+            serde_json::json!(null),
+            serde_json::json!({}),
+        ];
+        for invalid in &invalid_values {
+            assert_eq!(parse_theme_background(invalid), None, "value: {invalid}");
+        }
+        assert_eq!(
+            parse_theme_background(&serde_json::json!([0, 128, 255])),
+            Some([0, 128, 255])
+        );
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = scratch();
+        std::env::set_var("VSCODE_DATA", &base);
+        let vendor = base.join("vendor");
+        let dir = crate::data_root::state(&vendor);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "width": 1200,
+            "height": 800,
+            "x": 50,
+            "y": 60,
+            "maximized": true,
+            "theme_background": [300, 10, 20],
+            "theme_is_dark": "yes",
+        })
+        .to_string();
+        std::fs::write(dir.join("window-state.json"), json).unwrap();
+        let loaded = load(&vendor).expect("state with invalid theme");
+        assert_eq!((loaded.width, loaded.height), (1200, 800));
+        assert_eq!((loaded.x, loaded.y), (50, 60));
+        assert!(loaded.maximized);
+        assert_eq!(loaded.theme_background, None);
+        assert_eq!(loaded.theme_is_dark, None);
+        assert_eq!(resolve_theme(Some(&loaded)), ([0x1e, 0x1e, 0x1e], true));
+        std::env::remove_var("VSCODE_DATA");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn first_frame_reveal_reveals_once_on_ready() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(1500);
+        let mut reveal = FirstFrameReveal::new(start, timeout);
+        assert!(!reveal.is_revealed());
+        assert_eq!(reveal.deadline(), Some(start + timeout));
+        assert!(reveal.mark_ready());
+        assert!(reveal.is_revealed());
+        assert_eq!(reveal.deadline(), None);
+        assert!(!reveal.mark_ready());
+        assert!(!reveal.poll(start + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn first_frame_reveal_forces_visible_after_timeout() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(1500);
+        let mut reveal = FirstFrameReveal::new(start, timeout);
+        assert!(!reveal.poll(start + Duration::from_millis(1499)));
+        assert!(!reveal.is_revealed());
+        assert!(reveal.poll(start + Duration::from_millis(1500)));
+        assert!(reveal.is_revealed());
+        assert_eq!(reveal.deadline(), None);
+        assert!(!reveal.poll(start + Duration::from_millis(3000)));
+        assert!(!reveal.mark_ready());
     }
 
     #[test]
@@ -318,6 +550,8 @@ mod tests {
             x: 192,
             y: 81,
             maximized: false,
+            theme_background: None,
+            theme_is_dark: None,
         };
         let monitors = [
             Rect {
@@ -341,6 +575,8 @@ mod tests {
                 x: 3840,
                 y: 0,
                 maximized: false,
+                theme_background: None,
+                theme_is_dark: None,
             }),
             &monitors,
             fallback,
@@ -361,6 +597,8 @@ mod tests {
                 x: 5000,
                 y: 5000,
                 maximized: true,
+                theme_background: None,
+                theme_is_dark: None,
             }),
             &one,
             fallback,
@@ -386,6 +624,8 @@ mod tests {
             x,
             y,
             maximized: false,
+            theme_background: None,
+            theme_is_dark: None,
         }
     }
 
@@ -471,6 +711,8 @@ mod tests {
             x: 192,
             y: 81,
             maximized: false,
+            theme_background: None,
+            theme_is_dark: None,
         };
         let mut existing: Vec<(i32, i32)> = Vec::new();
         for index in 0..16 {

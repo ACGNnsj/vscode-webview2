@@ -403,6 +403,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
             AppEvent::UpdateStaged(result) => self.on_update_staged(result),
             AppEvent::PageReady(id) => {
+                self.reveal_window_ready(id);
                 self.on_page_ready(id);
                 self.on_restore_ready();
             }
@@ -599,8 +600,9 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_first_frame_reveals();
         self.poll_memory_policies();
-        match self.next_memory_poll_deadline() {
+        match self.next_poll_deadline() {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -1463,6 +1465,8 @@ mod tests {
                 x,
                 y: 40,
                 maximized: false,
+                theme_background: None,
+                theme_is_dark: None,
             },
             active,
         }

@@ -150,6 +150,34 @@ impl App {
             .filter_map(|page| page.memory_policy.next_transition_at())
             .min()
     }
+    pub(crate) fn reveal_window_ready(&mut self, id: WindowId) {
+        if let Some(page) = self.pages.get_mut(&id) {
+            if page.first_frame_reveal.mark_ready() {
+                page.window.set_visible(true);
+            }
+        }
+    }
+    pub(crate) fn poll_first_frame_reveals(&mut self) {
+        let now = std::time::Instant::now();
+        for page in self.pages.values_mut() {
+            if page.first_frame_reveal.poll(now) {
+                page.window.set_visible(true);
+            }
+        }
+    }
+    pub(crate) fn next_poll_deadline(&self) -> Option<std::time::Instant> {
+        let reveal_deadline = self
+            .pages
+            .values()
+            .filter_map(|page| page.first_frame_reveal.deadline())
+            .min();
+        match (self.next_memory_poll_deadline(), reveal_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // A veto clears this flag through CloseCancelled, so a later
         // confirmed close sets it again.
@@ -165,6 +193,8 @@ impl App {
                     x: page.geometry.position.x,
                     y: page.geometry.position.y,
                     maximized: page.window.is_maximized(),
+                    theme_background: page.theme_background,
+                    theme_is_dark: page.theme_is_dark,
                 },
             );
         }
@@ -349,7 +379,7 @@ impl App {
             crate::host_log!("WARN", "ignore new window request: window limit reached");
             return false;
         }
-        let state = match saved_geometry {
+        let mut state = match saved_geometry {
             Some(geometry) => resolve_window_state(event_loop, Some(geometry)),
             None => {
                 // No geometry of its own: start from the shared last-normal
@@ -359,6 +389,13 @@ impl App {
                 self.cascade_new_window(event_loop, state)
             }
         };
+        if state.theme_background.is_none() || state.theme_is_dark.is_none() {
+            if let Some(saved) = window_state::load(&self.backend.data_root) {
+                state.theme_background = state.theme_background.or(saved.theme_background);
+                state.theme_is_dark = state.theme_is_dark.or(saved.theme_is_dark);
+            }
+        }
+        let (theme_bg, _) = window_state::resolve_theme(Some(&state));
         let (size, position, maximized) = (
             PhysicalSize::new(state.width, state.height),
             PhysicalPosition::new(state.x, state.y),
@@ -369,7 +406,8 @@ impl App {
                 .with_title("native-vscode")
                 .with_decorations(false)
                 .with_inner_size(size)
-                .with_position(position),
+                .with_position(position)
+                .with_visible(false),
         ) {
             Ok(window) => window,
             Err(error) => {
@@ -444,6 +482,7 @@ impl App {
             };
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
+            .with_background_color((theme_bg[0], theme_bg[1], theme_bg[2], 255))
             .with_devtools(true)
             .with_initialization_script(format!(
                 "if(location.origin==={origin:?})globalThis.__nativeConnectionToken='{native_token}';"
@@ -704,6 +743,12 @@ impl App {
                 maximized: false,
                 geometry,
                 memory_policy: native_vscode_host::memory_policy::WindowMemoryPolicy::default(),
+                first_frame_reveal: window_state::FirstFrameReveal::new(
+                    std::time::Instant::now(),
+                    window_state::DEFAULT_REVEAL_TIMEOUT,
+                ),
+                theme_background: state.theme_background,
+                theme_is_dark: state.theme_is_dark,
             },
         );
         // A release check that finished before this window opened still counts.
@@ -741,6 +786,8 @@ impl App {
                     x: page.geometry.position.x,
                     y: page.geometry.position.y,
                     maximized: page.window.is_maximized(),
+                    theme_background: page.theme_background,
+                    theme_is_dark: page.theme_is_dark,
                 },
                 active: self.active_window == Some(*id),
             })
