@@ -407,6 +407,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.on_page_ready(id);
                 self.on_restore_ready();
             }
+            AppEvent::ProcessFailed(id, kind) => self.on_process_failed(event_loop, id, kind),
             AppEvent::RestoreSettled => self.on_restore_settled(),
             AppEvent::Chrome(id, Chrome::Close) => self.close(id),
             AppEvent::Chrome(id, command) => self.on_chrome(id, command),

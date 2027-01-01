@@ -51,11 +51,11 @@ use std::{
 #[allow(unused_imports)]
 pub use webview::{
     disable_browser_accelerators, enable_non_client_region, set_memory_usage_target_level,
-    watch_navigation_completed,
+    watch_navigation_completed, watch_process_failed,
 };
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, WebMessageReceivedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::{
     core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR},

@@ -228,6 +228,95 @@ impl App {
             (None, None) => None,
         }
     }
+    pub(crate) fn on_process_failed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        kind: native_vscode_host::crash_recovery::ProcessFailureKind,
+    ) {
+        use native_vscode_host::crash_recovery::RecoveryAction;
+        let Some((action, closing, url, geometry)) = self.pages.get_mut(&id).map(|page| {
+            let action = page
+                .crash_recovery
+                .record_failure(kind, std::time::Instant::now());
+            let url = page
+                .current_url
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let geometry = window_state::WindowState {
+                width: page.geometry.size.width,
+                height: page.geometry.size.height,
+                x: page.geometry.position.x,
+                y: page.geometry.position.y,
+                maximized: page.window.is_maximized(),
+                theme_background: page.theme_background,
+                theme_is_dark: page.theme_is_dark,
+            };
+            (action, page.closing, url, geometry)
+        }) else {
+            return;
+        };
+        if closing {
+            return;
+        }
+        match action {
+            RecoveryAction::LogSilently => {
+                crate::host_log!(
+                    "INFO",
+                    "WebView2 process event ({}): logged silently",
+                    kind.label()
+                );
+            }
+            RecoveryAction::WarnUnresponsive => {
+                crate::host_log!(
+                    "WARN",
+                    "WebView2 process ({}) exceeded unresponsive threshold; degrading safely",
+                    kind.label()
+                );
+            }
+            RecoveryAction::CircuitOpen => {
+                crate::host_log!(
+                    "ERROR",
+                    "WebView2 recovery circuit open ({}): skipping auto-recovery",
+                    kind.label()
+                );
+            }
+            RecoveryAction::ReloadWebView => {
+                crate::host_log!(
+                    "WARN",
+                    "WebView2 process ({}): reloading webview",
+                    kind.label()
+                );
+                if let Some(page) = self.pages.get(&id) {
+                    if let Err(error) = page.webview.reload() {
+                        crate::host_log!("ERROR", "reload WebView2 after crash: {error}");
+                    }
+                }
+            }
+            RecoveryAction::RecreateWebView => {
+                crate::host_log!(
+                    "ERROR",
+                    "WebView2 process ({}): recreating window session",
+                    kind.label()
+                );
+                let saved_active = self.active_window == Some(id);
+                if self.open_new_with_geometry(event_loop, &url, Some(geometry)) {
+                    self.pages.remove(&id);
+                    if saved_active {
+                        self.active_window = self.last_opened_window;
+                    }
+                    self.save_session();
+                } else {
+                    crate::host_log!(
+                        "ERROR",
+                        "failed to recreate WebView2 window for {}",
+                        native_vscode_host::host_log::loggable_url(&url)
+                    );
+                }
+            }
+        }
+    }
     pub(crate) fn on_closed_page(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         // A veto clears this flag through CloseCancelled, so a later
         // confirmed close sets it again.
@@ -708,6 +797,16 @@ impl App {
                 crate::host_log!("ERROR", "watch Workbench navigation: {error}");
             }
         }
+        {
+            let events = self.events.clone();
+            if let Err(error) =
+                native_vscode_host::native_io::watch_process_failed(&webview, move |kind| {
+                    let _ = events.send_event(AppEvent::ProcessFailed(id, kind));
+                })
+            {
+                crate::host_log!("ERROR", "watch WebView2 process failures: {error}");
+            }
+        }
         let native_io = match service.attach(
             &webview,
             {
@@ -808,6 +907,7 @@ impl App {
                 theme_background: state.theme_background,
                 theme_is_dark: state.theme_is_dark,
                 dpi_sync,
+                crash_recovery: native_vscode_host::crash_recovery::CrashRecoveryPolicy::default(),
             },
         );
         // A release check that finished before this window opened still counts.

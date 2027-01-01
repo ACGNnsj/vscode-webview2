@@ -6,6 +6,7 @@
 pub mod bridge;
 pub mod bridge_ws;
 pub mod conpty;
+pub mod crash_recovery;
 pub mod data_root;
 #[cfg(windows)]
 pub mod desktop;
