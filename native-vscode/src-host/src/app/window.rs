@@ -132,11 +132,14 @@ impl App {
     }
     pub(crate) fn poll_memory_policies(&mut self) {
         let now = std::time::Instant::now();
-        let transitions: Vec<(WindowId, native_vscode_host::memory_policy::MemoryUsageLevel)> =
-            self.pages
-                .iter_mut()
-                .filter_map(|(&id, page)| page.memory_policy.poll(now).map(|level| (id, level)))
-                .collect();
+        let transitions: Vec<(
+            WindowId,
+            native_vscode_host::memory_policy::MemoryUsageLevel,
+        )> = self
+            .pages
+            .iter_mut()
+            .filter_map(|(&id, page)| page.memory_policy.poll(now).map(|level| (id, level)))
+            .collect();
         for (id, level) in transitions {
             self.apply_memory_level(id, level);
         }

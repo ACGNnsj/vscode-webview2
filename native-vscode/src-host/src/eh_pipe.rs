@@ -56,7 +56,11 @@ pub fn extension_host_args(
     let mut args = Vec::new();
     if should_preload_jupyter_zeromq(extensions_dir, env_value) {
         args.push(OsString::from("--require"));
-        args.push(vendor.join("../scripts/jupyter-zeromq.cjs").into_os_string());
+        args.push(
+            vendor
+                .join("../scripts/jupyter-zeromq.cjs")
+                .into_os_string(),
+        );
     }
     args.push(out.join("bootstrap-fork.js").into_os_string());
     args.push(OsString::from("--type=extensionHost"));

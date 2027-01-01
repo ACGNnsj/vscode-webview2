@@ -57,7 +57,10 @@ pub async fn run(
     let vsda_validator = addon.is_dir().then(|| {
         Arc::new(crate::vsda::Validator::new(
             vendor.join("vscode-server/node.exe"),
-            vec![signer_script.clone().into_os_string(), addon.into_os_string()],
+            vec![
+                signer_script.clone().into_os_string(),
+                addon.into_os_string(),
+            ],
         ))
     });
     loop {

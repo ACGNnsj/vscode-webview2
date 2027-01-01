@@ -76,7 +76,10 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         let (issued_challenge, signed_data) = match helper {
             Some(helper) => {
                 let reply = helper
-                    .sign(challenge, deadline.saturating_duration_since(Instant::now()))
+                    .sign(
+                        challenge,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
                     .await
                     .map_err(|error| io::Error::other(format!("VSDA helper failed: {error}")))?;
                 (reply.challenge, reply.signature)

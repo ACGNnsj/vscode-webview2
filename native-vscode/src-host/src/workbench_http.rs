@@ -739,7 +739,10 @@ fn apply_cors(headers: &mut header::HeaderMap, req: &Request<Incoming>, public_h
 }
 
 fn append_vary(headers: &mut header::HeaderMap, token: &'static str) {
-    match headers.get(header::VARY).and_then(|value| value.to_str().ok()) {
+    match headers
+        .get(header::VARY)
+        .and_then(|value| value.to_str().ok())
+    {
         Some(existing)
             if existing
                 .split(',')
