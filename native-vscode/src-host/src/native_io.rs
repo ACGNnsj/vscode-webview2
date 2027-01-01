@@ -106,6 +106,69 @@ const MAX_METADATA: usize = 16 * 1024;
 pub const MAX_PROTOCOL_BODY: usize = MAX_TRANSFER as usize + MAX_METADATA + 4;
 const SCRIPT: &str = include_str!("../../scripts/native-io.js");
 
+pub(super) const PROTOCOL_POOL_WORKERS: usize = 8;
+pub(super) const LARGE_READ_POOL_WORKERS: usize = 4;
+
+type IoJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Fixed-size host-global worker pool shared by all windows.
+pub(super) struct WorkerPool {
+    jobs: std::sync::Mutex<std::sync::mpsc::Sender<IoJob>>,
+}
+
+impl WorkerPool {
+    fn new(name: &'static str, workers: usize) -> Self {
+        let (jobs, queue) = std::sync::mpsc::channel::<IoJob>();
+        let queue = Arc::new(std::sync::Mutex::new(queue));
+        for index in 0..workers {
+            let queue = queue.clone();
+            if let Err(error) = thread::Builder::new()
+                .name(format!("{name}-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let lock = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        lock.recv()
+                    };
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => break,
+                    }
+                })
+            {
+                crate::host_log!("WARN", "spawn {name}-{index} worker: {error}");
+            }
+        }
+        Self {
+            jobs: std::sync::Mutex::new(jobs),
+        }
+    }
+
+    pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let result = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(Box::new(job));
+        if let Err(error) = result {
+            thread::spawn(move || error.0());
+        }
+    }
+}
+
+/// Host-global bounded pool for `nativeio://` custom protocol requests.
+pub(super) fn protocol_pool() -> &'static WorkerPool {
+    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new("native-io-proto", PROTOCOL_POOL_WORKERS))
+}
+
+/// Host-global bounded pool for streaming large-file reads. Separate from the
+/// protocol pool so reads blocked on renderer ACK waits cannot starve normal
+/// `nativeio://` requests.
+pub(super) fn large_read_pool() -> &'static WorkerPool {
+    static POOL: std::sync::OnceLock<WorkerPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new("native-io-read", LARGE_READ_POOL_WORKERS))
+}
+
 type ChangesCallback =
     dyn Fn(Vec<(u32, String, u8)>, std::sync::mpsc::Sender<()>) -> bool + Send + Sync;
 type WatchCallbacks = Arc<std::sync::Mutex<Vec<(u64, Arc<ChangesCallback>)>>>;
