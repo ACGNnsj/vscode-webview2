@@ -46,6 +46,7 @@ pub mod static_assets;
 pub mod taskbar;
 #[cfg(windows)]
 pub mod terminal;
+pub mod toast;
 pub mod uninstall_metadata;
 pub mod update;
 pub mod vsda;
