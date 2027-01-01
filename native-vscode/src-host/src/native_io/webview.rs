@@ -654,25 +654,18 @@ pub fn watch_navigation_completed(
     unsafe { core.add_NavigationCompleted(&handler, &mut token) }
 }
 
-pub(super) fn map_process_failed_kind(
-    kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
-) -> crate::crash_recovery::ProcessFailureKind {
-    use crate::crash_recovery::ProcessFailureKind;
+fn classify_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> &'static str {
     match kind {
-        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
-            ProcessFailureKind::BrowserProcessExited
-        }
-        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
-            ProcessFailureKind::RenderProcessExited
-        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => "browser-process-exited",
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => "render-process-exited",
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
-            ProcessFailureKind::RenderProcessUnresponsive
+            "render-process-unresponsive"
         }
         COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
         | COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => {
-            ProcessFailureKind::GpuOrUtilityProcessExited
+            "gpu-or-utility-process-exited"
         }
-        _ => ProcessFailureKind::Other,
+        _ => "other",
     }
 }
 
@@ -680,20 +673,20 @@ pub(super) fn map_process_failed_kind(
 /// utility exit) back to the host event loop for graded recovery.
 pub fn watch_process_failed(
     webview: &WebView,
-    on_failed: impl Fn(crate::crash_recovery::ProcessFailureKind) + 'static,
+    on_failed: impl Fn(&'static str) + 'static,
 ) -> windows::core::Result<()> {
     // SAFETY: Wry created the controller on this UI apartment; the handler runs
     // on the same apartment and only owns the callback.
     let core = unsafe { webview.controller().CoreWebView2()? };
     let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else {
-            on_failed(crate::crash_recovery::ProcessFailureKind::Other);
+            on_failed("other");
             return Ok(());
         };
         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
         // SAFETY: WebView2 hands a live arguments object to its callback.
         unsafe { args.ProcessFailedKind(&mut kind)? };
-        on_failed(map_process_failed_kind(kind));
+        on_failed(classify_process_failed_kind(kind));
         Ok(())
     }));
     let mut token = 0;
