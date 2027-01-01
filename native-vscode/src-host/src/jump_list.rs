@@ -63,12 +63,14 @@ pub fn is_remote_entry(item: &RecentEntry) -> bool {
 
 /// Partitions and deduplicates recent entries into `(local, remote)` lists,
 /// respecting `local_limit` and `remote_limit`.
+pub type FormattedRecentItem = (String, String, String);
+
 pub fn partition_recent(
     entries: &[RecentEntry],
     data_root: &Path,
     local_limit: usize,
     remote_limit: usize,
-) -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
+) -> (Vec<FormattedRecentItem>, Vec<FormattedRecentItem>) {
     let mut local = Vec::new();
     let mut remote = Vec::new();
     let mut seen_local = std::collections::HashSet::new();
@@ -233,7 +235,7 @@ fn append_category(
     list: &ICustomDestinationList,
     exe: &Path,
     name: &str,
-    items: &[(String, String, String)],
+    items: &[FormattedRecentItem],
 ) -> windows::core::Result<()> {
     if items.is_empty() {
         return Ok(());
