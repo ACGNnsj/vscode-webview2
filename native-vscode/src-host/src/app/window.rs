@@ -326,10 +326,7 @@ impl App {
                     id,
                     native_vscode_host::taskbar::TaskbarProgress::Error(1, 1),
                 );
-                self.set_taskbar_overlay(
-                    id,
-                    native_vscode_host::taskbar::TaskbarOverlay::Error,
-                );
+                self.set_taskbar_overlay(id, native_vscode_host::taskbar::TaskbarOverlay::Error);
             }
             RecoveryAction::ReloadWebView => {
                 crate::host_log!(
