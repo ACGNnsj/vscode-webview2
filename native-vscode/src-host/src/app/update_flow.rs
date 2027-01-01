@@ -223,6 +223,12 @@ impl App {
                     self.can_apply_update(),
                 );
             }
+            if !version.is_empty() {
+                native_vscode_host::toast::send_toast(
+                    native_vscode_host::toast::DEFAULT_AUMID,
+                    &native_vscode_host::toast::ToastKind::UpdateReady { version },
+                );
+            }
         } else if let Some(message) = action.strip_prefix("check-failed:") {
             self.update_busy = false;
             self.sync_all_taskbar_progress();
