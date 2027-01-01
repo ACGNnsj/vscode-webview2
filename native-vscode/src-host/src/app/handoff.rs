@@ -106,7 +106,7 @@ impl App {
                 page.window.focus_window();
             }
             if action == "apply-update" {
-                self.request_update_apply(event_loop);
+                self.request_update_apply();
             }
             let _ = reply.send(cli::ControlReply::Accept);
             return;
