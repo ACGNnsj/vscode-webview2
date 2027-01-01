@@ -100,13 +100,36 @@ impl App {
         #[cfg(not(windows))]
         let _ = (id, progress);
     }
+    pub(crate) fn set_taskbar_overlay(
+        &self,
+        id: WindowId,
+        overlay: native_vscode_host::taskbar::TaskbarOverlay,
+    ) {
+        #[cfg(windows)]
+        if let Some(page) = self.pages.get(&id) {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = page.window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    native_vscode_host::taskbar::set_overlay_icon(win32.hwnd.get(), overlay);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, overlay);
+    }
     pub(crate) fn sync_taskbar_progress(&self, id: WindowId) {
-        let progress = if self.update_busy || self.devcontainer_busy.contains(&id) {
+        let busy =
+            self.update_busy || self.update_apply_busy || self.devcontainer_busy.contains(&id);
+        let is_remote = self.pages.get(&id).is_some_and(|page| page.remote.is_some());
+        let progress = if busy {
             native_vscode_host::taskbar::TaskbarProgress::Indeterminate
         } else {
             native_vscode_host::taskbar::TaskbarProgress::None
         };
         self.set_taskbar_progress(id, progress);
+        let overlay =
+            native_vscode_host::taskbar::TaskbarOverlay::from_state(false, busy, is_remote);
+        self.set_taskbar_overlay(id, overlay);
     }
     pub(crate) fn sync_all_taskbar_progress(&self) {
         for id in self.pages.keys().copied() {
@@ -710,6 +733,7 @@ impl App {
         if let Some(update) = &self.update {
             self.hint_update(id, update);
         }
+        self.sync_taskbar_progress(id);
         if !self.restoring_session {
             self.save_session();
         }
