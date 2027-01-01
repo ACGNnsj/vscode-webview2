@@ -191,6 +191,10 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
         return;
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/vsda-stdio.cjs");
+    let validator = std::sync::Arc::new(vsda::Validator::new(
+        &node,
+        vec![script.into_os_string(), addon.clone().into_os_string()],
+    ));
     Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let mut previous_signature = Vec::new();
         for (role, mode) in [
@@ -206,12 +210,11 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
             (2, "unsigned"),
         ] {
             let (client, server) = duplex(8192);
-            let mut helper = Command::new(&node);
-            helper.arg(&script).arg(&addon);
+            let validator_ref = validator.clone();
             let server_vendor = vendor.clone();
             let server = tokio::spawn(async move {
                 let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
-                let role = bridge_ws::authenticate(&mut socket, Some(helper), TOKEN, Duration::from_secs(3)).await?;
+                let role = bridge_ws::authenticate(&mut socket, Some(validator_ref.as_ref()), TOKEN, Duration::from_secs(3)).await?;
                 if role == bridge_ws::Role::ExtensionHost {
                     bridge_ws::serve_extension_host(socket, &server_vendor).await?;
                 }
@@ -262,7 +265,104 @@ fn official_handshake_admits_both_roles_and_rejects_wrong_signature() {
             if accepted { assert_eq!(result.unwrap(), if role == 1 { bridge_ws::Role::Management } else { bridge_ws::Role::ExtensionHost }); }
             else { assert!(result.is_err(), "role={role} mode={mode} must be rejected"); }
         }
+        validator.shutdown().await;
     });
+}
+
+#[test]
+#[ignore = "requires VSCODE_VENDOR"]
+fn reuses_shared_validator_across_multiple_ws_handshakes() {
+    let vendor = PathBuf::from(std::env::var_os("VSCODE_VENDOR").unwrap());
+    let node = vendor.join("vscode-server/node.exe");
+    let temp = std::env::temp_dir().join(format!("bridge-ws-vsda-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let pid_log = temp.join("pids.log");
+    let mock = temp.join("mock-worker.cjs");
+    std::fs::write(
+        &mock,
+        r#"'use strict';
+const fs = require('node:fs');
+const { createInterface } = require('node:readline');
+fs.appendFileSync(process.argv[2], String(process.pid) + '\n');
+let seq = 0;
+const pending = new Map();
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'sign') {
+    const challenge = 'chal-' + (++seq);
+    pending.set(challenge, 'sig-' + challenge);
+    process.stdout.write(JSON.stringify({ challenge, signature: 'sig-' + req.arg }) + '\n');
+  } else if (req.op === 'validate') {
+    const expected = pending.get(req.challenge);
+    pending.delete(req.challenge);
+    process.stdout.write(JSON.stringify({ ok: expected === req.response }) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+    let validator = std::sync::Arc::new(vsda::Validator::new(
+        node,
+        vec![mock.into_os_string(), pid_log.clone().into_os_string()],
+    ));
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for role in [1u64, 2, 1] {
+                let (client, server) = duplex(8192);
+                let validator_ref = validator.clone();
+                let server = tokio::spawn(async move {
+                    let mut socket = bridge_ws::accept(server, ORIGIN).await.unwrap();
+                    bridge_ws::authenticate(
+                        &mut socket,
+                        Some(validator_ref.as_ref()),
+                        TOKEN,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                });
+                let mut req = "ws://localhost:8015/".into_client_request().unwrap();
+                req.headers_mut().insert("origin", ORIGIN.parse().unwrap());
+                let (mut socket, _) = client_async(req, client).await.unwrap();
+                socket
+                    .send(control(json!({"type":"auth", "data":"test-peer"})))
+                    .await
+                    .unwrap();
+                let reply = socket.next().await.unwrap().unwrap().into_data();
+                let decoded = eh_frame::decode(&reply).unwrap().unwrap().0;
+                let reply: Value = serde_json::from_slice(decoded.payload).unwrap();
+                let challenge = reply["data"].as_str().unwrap();
+                socket
+                    .send(control(json!({
+                        "type": "connectionType",
+                        "desiredConnectionType": role,
+                        "signedData": format!("sig-{challenge}"),
+                    })))
+                    .await
+                    .unwrap();
+                let expected = if role == 1 {
+                    bridge_ws::Role::Management
+                } else {
+                    bridge_ws::Role::ExtensionHost
+                };
+                assert_eq!(server.await.unwrap().unwrap(), expected);
+            }
+            let pids: Vec<String> = std::fs::read_to_string(&pid_log)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                pids.len(),
+                1,
+                "expected single shared validator PID across WS handshakes, got {pids:?}"
+            );
+            validator.shutdown().await;
+        });
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 fn control(value: Value) -> Message {
