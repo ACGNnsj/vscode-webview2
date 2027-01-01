@@ -25,6 +25,7 @@ pub mod host_log;
 pub mod jump_list;
 pub mod launch;
 pub mod management;
+pub mod memory_policy;
 #[cfg(windows)]
 pub mod native_io;
 #[cfg(windows)]

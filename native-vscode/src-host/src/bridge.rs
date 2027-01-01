@@ -2,7 +2,6 @@ use crate::{bridge_ws, management, service_data::Data, workbench_http};
 use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
-    process::Command,
     sync::{oneshot, watch, Semaphore},
     task::JoinSet,
 };
@@ -54,6 +53,16 @@ pub async fn run(
     // Each window keeps two long-lived WebSockets (management and the
     // extension host) plus its HTTP connections, so the two limits differ.
     let sessions = Arc::new(Semaphore::new(MAX_SESSIONS));
+    let addon = vendor.join("vscode-server/node_modules/vsda");
+    let vsda_validator = addon.is_dir().then(|| {
+        Arc::new(crate::vsda::Validator::new(
+            vendor.join("vscode-server/node.exe"),
+            vec![
+                signer_script.clone().into_os_string(),
+                addon.into_os_string(),
+            ],
+        ))
+    });
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -69,6 +78,7 @@ pub async fn run(
                 let gallery = gallery.clone();
                 let resource_root = resource_root.clone();
                 let connection_token = connection_token.clone();
+                let vsda_validator = vsda_validator.clone();
                 let wsl = wsl.clone();
                 let ssh = ssh.clone();
                 let docker = docker.clone();
@@ -80,18 +90,13 @@ pub async fn run(
                     let result=workbench_http::serve_with_upgrade(io,&authority,Some(&product),Some(&resource_root),Some(&gallery),Some(&assets),extension.as_deref(),Some(&wsl),Some(&ssh),Some(&docker),move |mut socket| {
                         let vendor=vendor.clone();let script=script.clone();let data=data.clone();
                         let connection_token = connection_token.clone();
+                        let vsda_validator = vsda_validator.clone();
                         let mut stopped = stopped.clone(); let sessions = sessions.clone();
                         async move {
                             if *stopped.borrow() { return; }
                             let Ok(_permit) = sessions.try_acquire_owned() else { crate::host_log!("WARN", "bridge: WebSocket session limit reached"); return; };
-                            let addon=vendor.join("vscode-server/node_modules/vsda");
-                            let helper=addon.is_dir().then(|| {
-                                let mut helper=Command::new(vendor.join("vscode-server/node.exe"));
-                                helper.env_remove("NODE_OPTIONS").arg(&script).arg(addon);
-                                helper
-                            });
                             let connection = async {
-                                match bridge_ws::authenticate(&mut socket,helper,&connection_token,bridge_ws::BRIDGE_BUDGET).await? {
+                                match bridge_ws::authenticate(&mut socket,vsda_validator.as_deref(),&connection_token,bridge_ws::BRIDGE_BUDGET).await? {
                                     bridge_ws::Role::Management => {
                                         let events = data.events();
                                         let terminal = crate::terminal::connect(&vendor, script.with_file_name("terminal-host.cjs"));
@@ -131,6 +136,9 @@ pub async fn run(
         sessions.acquire_many_owned(MAX_SESSIONS as u32),
     )
     .await??;
+    if let Some(validator) = vsda_validator {
+        validator.shutdown().await;
+    }
     Ok(())
 }
 

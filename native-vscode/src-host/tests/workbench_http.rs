@@ -594,7 +594,11 @@ async fn serves_pages_and_workbench_files_from_the_build_tree() {
                 // The bundle is served as built: every adaptation is a source patch.
                 assert!(body.contains("__nativeConnectionToken"), "{response}");
                 let headers = headers.to_ascii_lowercase();
-                assert!(headers.contains("cache-control: no-cache"), "{response}");
+                assert!(
+                    headers.contains("cache-control: public, max-age=31536000, immutable"),
+                    "{response}"
+                );
+                assert!(headers.contains("vary: accept-encoding"), "{response}");
                 bundle_etag = headers
                     .split("\r\n")
                     .find(|line| line.starts_with("etag:"))
@@ -815,4 +819,216 @@ async fn ssh_page_requires_a_valid_ssh_key() {
             other => panic!("expected a refusal for {query}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn caches_templates_gzip_bundle_and_rejects_traversals() {
+    use std::io::Read as _;
+    const BUNDLE: &str = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
+    const BUNDLE_BODY: &str = concat!(
+        "function vI(s,o={}){};e.registerProvider(se.vscodeRemote,n.add(new s(a,i)));",
+        "globalThis.__nativeWorkspaceProvider(new s(a,i),vI);",
+        "return globalThis.__nativeConnectionToken??o"
+    );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp")
+        .join(format!("static-cache-311-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("web/out/vs/workbench")).unwrap();
+    std::fs::write(root.join("web/asset.js"), "console.log('ok');").unwrap();
+    std::fs::write(
+        root.join("web/out/vs/workbench/workbench.web.main.internal.js"),
+        BUNDLE_BODY,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("reference/views")).unwrap();
+    std::fs::create_dir_all(root.join("reference/out/browser/esm")).unwrap();
+    let html_path = root.join("reference/views/workbench-esm.html");
+    let main_path = root.join("reference/out/browser/esm/main.js");
+    std::fs::write(
+        &html_path,
+        "<div id=\"v1\">{{WORKBENCH_WEB_CONFIGURATION}}</div>{{WORKBENCH_MAIN}}",
+    )
+    .unwrap();
+    std::fs::write(&main_path, "const m='v1';create(window.document.body,{});").unwrap();
+
+    let web_root = root.join("web");
+    let reference = root.join("reference");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authority = format!("localhost:{}", addr.port());
+    let server_authority = authority.clone();
+    let server = tokio::spawn(async move {
+        let assets = static_assets::Assets {
+            web_root: &web_root,
+            reference: &reference,
+        };
+        for _ in 0..10 {
+            let (io, _) = listener.accept().await.unwrap();
+            workbench_http::serve_with_upgrade(
+                io,
+                &server_authority,
+                None,
+                None,
+                None,
+                Some(&assets),
+                None,
+                None,
+                None,
+                None,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        }
+    });
+
+    async fn send_raw(addr: std::net::SocketAddr, request: String) -> Vec<u8> {
+        let mut io = TcpStream::connect(addr).await.unwrap();
+        io.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        io.read_to_end(&mut response).await.unwrap();
+        response
+    }
+
+    fn split_response(bytes: &[u8]) -> (String, &[u8]) {
+        let pos = bytes
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("header terminator");
+        (
+            String::from_utf8_lossy(&bytes[..pos]).into_owned(),
+            &bytes[pos + 4..],
+        )
+    }
+
+    // 1. First GET / caches workbench-esm.html and main.js in memory.
+    let raw = send_raw(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    let (headers, body) = split_response(&raw);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    let body_text = String::from_utf8_lossy(body);
+    assert!(body_text.contains("id=\"v1\""), "{body_text}");
+    assert!(body_text.contains("const m='v1';"), "{body_text}");
+
+    // Overwrite both files on disk; cached render must still serve v1.
+    std::fs::write(
+        &html_path,
+        "<div id=\"v2\">{{WORKBENCH_WEB_CONFIGURATION}}</div>{{WORKBENCH_MAIN}}",
+    )
+    .unwrap();
+    std::fs::write(&main_path, "const m='v2';create(window.document.body,{});").unwrap();
+    let raw = send_raw(
+        addr,
+        format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    let (headers, body) = split_response(&raw);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    let body_text = String::from_utf8_lossy(body);
+    assert!(body_text.contains("id=\"v1\""), "{body_text}");
+    assert!(body_text.contains("const m='v1';"), "{body_text}");
+
+    // 2. Bundle with Accept-Encoding: gzip returns pre-compressed payload.
+    let raw = send_raw(
+        addr,
+        format!(
+            "GET {BUNDLE} HTTP/1.1\r\nHost: {authority}\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (headers, body) = split_response(&raw);
+    let lower = headers.to_ascii_lowercase();
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(lower.contains("content-encoding: gzip"), "{headers}");
+    assert!(lower.contains("vary: accept-encoding"), "{headers}");
+    assert!(
+        lower.contains("cache-control: public, max-age=31536000, immutable"),
+        "{headers}"
+    );
+    let mut decoder = flate2::read::GzDecoder::new(body);
+    let mut decoded = String::new();
+    decoder.read_to_string(&mut decoded).unwrap();
+    assert_eq!(decoded, BUNDLE_BODY);
+
+    let bundle_etag = headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .to_owned();
+
+    // 3. Revalidation with ETag returns 304 and preserves immutable cache header.
+    let raw = send_raw(
+        addr,
+        format!(
+            "GET {BUNDLE} HTTP/1.1\r\nHost: {authority}\r\nAccept-Encoding: gzip\r\nIf-None-Match: {bundle_etag}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (headers, body) = split_response(&raw);
+    let lower = headers.to_ascii_lowercase();
+    assert!(headers.starts_with("HTTP/1.1 304"), "{headers}");
+    assert!(
+        lower.contains("cache-control: public, max-age=31536000, immutable"),
+        "{headers}"
+    );
+    assert!(lower.contains("vary: accept-encoding"), "{headers}");
+    assert!(body.is_empty());
+
+    // 4. gzip;q=0 disables gzip negotiation and serves raw bundle bytes.
+    let raw = send_raw(
+        addr,
+        format!(
+            "GET {BUNDLE} HTTP/1.1\r\nHost: {authority}\r\nAccept-Encoding: gzip;q=0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (headers, body) = split_response(&raw);
+    let lower = headers.to_ascii_lowercase();
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(!lower.contains("content-encoding: gzip"), "{headers}");
+    assert_eq!(body, BUNDLE_BODY.as_bytes());
+
+    // 5. Plain static assets under /static/build/ carry immutable Cache-Control.
+    let raw = send_raw(
+        addr,
+        format!(
+            "GET /static/build/asset.js HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let (headers, body) = split_response(&raw);
+    let lower = headers.to_ascii_lowercase();
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(
+        lower.contains("cache-control: public, max-age=31536000, immutable"),
+        "{headers}"
+    );
+    assert_eq!(body, b"console.log('ok');");
+
+    // 6. Lexical traversal checks reject malformed paths with 404.
+    for path in [
+        "/static/build/%2e%2e/secret",
+        "/static/build/out/..%5csecret",
+        "/static/build/out//asset.js",
+        "/static/build/C:/secret",
+    ] {
+        let raw = send_raw(
+            addr,
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        let (headers, _) = split_response(&raw);
+        assert!(headers.starts_with("HTTP/1.1 404"), "{path}: {headers}");
+    }
+
+    server.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

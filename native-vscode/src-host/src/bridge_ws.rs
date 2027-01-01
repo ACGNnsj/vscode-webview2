@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use std::{error::Error, io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    process::Command,
     time::{timeout, timeout_at, Instant},
 };
 use tokio_tungstenite::{
@@ -66,7 +65,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-    helper: Option<Command>,
+    helper: Option<&vsda::Validator>,
     connection_token: &str,
     budget: Duration,
 ) -> Result<Role> {
@@ -74,21 +73,21 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     timeout_at(deadline, async {
         let auth = control(socket, "auth").await?;
         let challenge = auth["data"].as_str().ok_or_else(invalid)?;
-        let (session, challenge, signed_data) = match helper {
+        let (issued_challenge, signed_data) = match helper {
             Some(helper) => {
-                let (session, reply) = vsda::Session::begin(
-                    helper,
-                    challenge,
-                    deadline.saturating_duration_since(Instant::now()),
-                )
-                .await
-                .map_err(|error| io::Error::other(format!("VSDA helper failed: {error}")))?;
-                (Some(session), reply.challenge, reply.signature)
+                let reply = helper
+                    .sign(
+                        challenge,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await
+                    .map_err(|error| io::Error::other(format!("VSDA helper failed: {error}")))?;
+                (reply.challenge, reply.signature)
             }
-            None => (None, challenge.to_owned(), connection_token.to_owned()),
+            None => (challenge.to_owned(), connection_token.to_owned()),
         };
         let payload = serde_json::to_vec(
-            &json!({"type":"sign", "data":challenge, "signedData":signed_data}),
+            &json!({"type":"sign", "data":issued_challenge, "signedData":signed_data}),
         )?;
         socket
             .send(Message::Binary(
@@ -111,8 +110,16 @@ pub async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         // Match upstream: a connection token is an alternative to VSDA proof.
         // A plain challenge echo is never a credential.
         let verified = signature == connection_token
-            || match session {
-                Some(session) => session.verify(signature).await?,
+            || match helper {
+                Some(helper) => {
+                    helper
+                        .validate(
+                            &issued_challenge,
+                            signature,
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .await?
+                }
                 None => false,
             };
         if !verified {

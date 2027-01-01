@@ -125,6 +125,7 @@ pub(crate) struct Page {
     pub(crate) closing: bool,
     pub(crate) maximized: bool,
     pub(crate) geometry: WindowGeometry,
+    pub(crate) memory_policy: native_vscode_host::memory_policy::WindowMemoryPolicy,
 }
 pub(crate) enum Chrome {
     Ready,

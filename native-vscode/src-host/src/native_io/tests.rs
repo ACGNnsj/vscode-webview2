@@ -691,3 +691,159 @@ fn open_wsl_and_ssh_messages_allow_empty_folder_for_connect_only() {
     assert_eq!(calls[1].1["sshHost"], "devbox");
     assert_eq!(calls[1].1["sshFolder"], "");
 }
+
+#[test]
+fn shared_protocol_pool_caps_worker_threads_across_windows() -> io::Result<()> {
+    let base = scratch_root(&format!("native-pool-{}", rand::random::<u64>()));
+    let result = (|| {
+        let backend = NativeIo::with_roots([], "http://localhost:12345/")?;
+        let window_count = 4usize;
+        let tasks_per_window = 16usize;
+        let mut windows = Vec::with_capacity(window_count);
+        for index in 0..window_count {
+            let root = base.join(format!("win-{index}"));
+            fs::create_dir_all(&root)?;
+            fs::write(root.join("own.txt"), format!("window-{index}"))?;
+            windows.push(backend.window([root])?);
+        }
+
+        let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let total = window_count * tasks_per_window;
+        for (win_index, io) in windows.iter().enumerate() {
+            let other_index = (win_index + 1) % window_count;
+            for _ in 0..tasks_per_window {
+                let io = io.clone();
+                let threads = threads.clone();
+                let done_tx = done_tx.clone();
+                protocol_pool().spawn(move || {
+                    threads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(thread::current().id());
+                    let call = |metadata: Value| {
+                        let body = serde_json::to_vec(&metadata).unwrap();
+                        io.protocol(
+                            Request::post(format!("/io/{}", io.channel))
+                                .header("origin", &io.origin)
+                                .header("content-type", "application/json")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    };
+                    let ok = call(json!({"op":"read","path":"own.txt"}));
+                    let denied = call(json!({
+                        "op": "read",
+                        "path": format!("../win-{other_index}/own.txt")
+                    }));
+                    done_tx
+                        .send((
+                            ok.status(),
+                            ok.body().as_ref().to_vec(),
+                            win_index,
+                            denied.status(),
+                        ))
+                        .unwrap();
+                });
+            }
+        }
+        drop(done_tx);
+
+        for _ in 0..total {
+            let (ok_status, body, win_index, denied_status) = done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("protocol pool task timed out");
+            assert_eq!(ok_status, StatusCode::OK);
+            assert_eq!(body, format!("window-{win_index}").into_bytes());
+            assert_eq!(denied_status, StatusCode::FORBIDDEN);
+        }
+
+        let unique = threads.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(unique >= 1);
+        assert!(
+            unique <= PROTOCOL_POOL_WORKERS,
+            "expected at most {PROTOCOL_POOL_WORKERS} worker threads, got {unique}"
+        );
+        Ok(())
+    })();
+    drop(fs::remove_dir_all(&base));
+    result
+}
+
+#[test]
+fn large_read_pool_is_bounded_and_does_not_starve_protocol_pool() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let read_threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let (read_done_tx, read_done_rx) = std::sync::mpsc::channel();
+
+    for _ in 0..LARGE_READ_POOL_WORKERS {
+        let entered_tx = entered_tx.clone();
+        let release_rx = release_rx.clone();
+        let read_threads = read_threads.clone();
+        let read_done_tx = read_done_tx.clone();
+        large_read_pool().spawn(move || {
+            read_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(thread::current().id());
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            read_done_tx.send(()).unwrap();
+        });
+    }
+    drop(entered_tx);
+
+    for _ in 0..LARGE_READ_POOL_WORKERS {
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("large read workers did not start");
+    }
+
+    // With every large-read slot occupied, protocol tasks must still complete.
+    let (proto_done_tx, proto_done_rx) = std::sync::mpsc::channel();
+    for _ in 0..PROTOCOL_POOL_WORKERS {
+        let proto_done_tx = proto_done_tx.clone();
+        protocol_pool().spawn(move || {
+            proto_done_tx.send(()).unwrap();
+        });
+    }
+    drop(proto_done_tx);
+    for _ in 0..PROTOCOL_POOL_WORKERS {
+        proto_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("protocol pool was starved by blocked large reads");
+    }
+
+    // Release the blockers and queue extra large reads to verify thread reuse.
+    for _ in 0..LARGE_READ_POOL_WORKERS {
+        release_tx.send(()).unwrap();
+    }
+    drop(release_tx);
+    let extra = LARGE_READ_POOL_WORKERS * 4;
+    for _ in 0..extra {
+        let read_threads = read_threads.clone();
+        let read_done_tx = read_done_tx.clone();
+        large_read_pool().spawn(move || {
+            read_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(thread::current().id());
+            read_done_tx.send(()).unwrap();
+        });
+    }
+    drop(read_done_tx);
+    for _ in 0..(LARGE_READ_POOL_WORKERS + extra) {
+        read_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("large read pool task timed out");
+    }
+
+    let unique = read_threads.lock().unwrap_or_else(|e| e.into_inner()).len();
+    assert!(unique >= 1);
+    assert!(
+        unique <= LARGE_READ_POOL_WORKERS,
+        "expected at most {LARGE_READ_POOL_WORKERS} large-read threads, got {unique}"
+    );
+}

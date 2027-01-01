@@ -89,3 +89,23 @@
 - [ ] Release notes 含 SHA-256、上游 pin 与 `docs/vscode-payload-license.md` 的许可说明
 - [ ] 把 zip 解压到干净目录,双击 `native-vscode.exe` 再启动一次
 - [ ] 自更新(需要一个更旧的安装):等新版提示下载完成后点 **Restart to Update** → 所有窗口关闭、安装目录被替换、自动重启到新版本;在未保存文件的关闭对话框里点取消 → 更新中止且目录不变;`.srv-data` 里的设置与扩展保留
+
+## 8. 性能与资源效率四维基准（对照官方 Electron VS Code）
+
+在同台 Windows 机器、同一工作区与相同扩展集下运行一键对比基准套件：
+
+```powershell
+node native-vscode/scripts/benchmark-electron.cjs `
+  --native-exe <path-to-native-vscode.exe> `
+  --electron-exe <path-to-Code.exe> `
+  --workspace <path-to-workspace> `
+  --native-installer <path-to-setup-or-zip> `
+  --electron-installer <path-to-VSCodeUserSetup.exe> `
+  --runs 5
+```
+
+- [ ] **冷/热启动可交互时间**（`code/didStartWorkbench`，5 次中位数）≤ 官方 Electron VS Code 的 80%
+- [ ] **二次开窗延迟**（`-n <workspace>` → `code/didStartWorkbench`）≤ 官方 Electron VS Code 的 75%
+- [ ] **稳态常驻内存**（启动静置 40s，整棵进程树 `PrivateUsage` 合计，禁止 raw RSS 求和）≤ 官方 Electron VS Code 的 70%；多窗口内存增量 Δ ≤ 75%
+- [ ] **安装包与解压磁盘占用**（Setup / ZIP 与解压目录）≤ 官方 Electron VS Code 的 60%（不含系统共享 WebView2 Runtime）
+- [ ] CI `gate`（`x64` & `arm64`）全绿，静态 CRT 与 PE 导入表检查（零 `VCRUNTIME140*`）持续通过

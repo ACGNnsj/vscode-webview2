@@ -20,10 +20,14 @@ use tokio::{net::TcpStream, time::timeout};
 type ErrorBox = Box<dyn Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, ErrorBox>;
 
+const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
 #[derive(Clone)]
 struct CachedBundle {
     body: Bytes,
+    gzip_body: Bytes,
     etag: String,
+    gzip_etag: String,
 }
 
 /// The vendor tree is read-only for the process lifetime, so the rewritten
@@ -732,7 +736,50 @@ fn apply_cors(headers: &mut header::HeaderMap, req: &Request<Incoming>, public_h
         header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
         header::HeaderValue::from_static("true"),
     );
-    headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    append_vary(headers, "Origin");
+}
+
+fn append_vary(headers: &mut header::HeaderMap, token: &'static str) {
+    match headers
+        .get(header::VARY)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(existing)
+            if existing
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token)) => {}
+        Some(existing) => {
+            let combined = format!("{existing}, {token}");
+            if let Ok(value) = header::HeaderValue::from_str(&combined) {
+                headers.insert(header::VARY, value);
+            }
+        }
+        None => {
+            headers.insert(header::VARY, header::HeaderValue::from_static(token));
+        }
+    }
+}
+
+fn accepts_gzip(headers: &header::HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            let encoding = parts.next().unwrap_or("").trim();
+            if !encoding.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            !parts.any(|param| {
+                let param = param.trim();
+                param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                    .is_some_and(|q| q.trim().parse::<f32>().is_ok_and(|value| value == 0.0))
+            })
+        })
 }
 
 fn origin_allowed(origin: &str, public_host: &str) -> bool {
@@ -762,18 +809,25 @@ async fn serve_built_asset(
     head: bool,
 ) -> Response<Body> {
     const BUNDLE: &str = "/static/build/out/vs/workbench/workbench.web.main.internal.js";
-    let key_root = web_root.to_path_buf();
-    // Canonicalizing and statting the target is blocking filesystem work.
-    let root = web_root.to_path_buf();
-    let requested = path.to_owned();
-    let resolved =
-        tokio::task::spawn_blocking(move || crate::static_assets::web_file(&root, &requested))
-            .await;
-    let Some(file) = resolved.ok().flatten() else {
+    let canonical_root = match crate::static_assets::lookup_cached_root(web_root) {
+        Some(root) => root,
+        None => {
+            let root = web_root.to_path_buf();
+            match tokio::task::spawn_blocking(move || {
+                crate::static_assets::cached_canonical_root(&root)
+            })
+            .await
+            {
+                Ok(Some(root)) => root,
+                _ => return reply(StatusCode::NOT_FOUND, "Asset not found"),
+            }
+        }
+    };
+    let Some(file) = crate::static_assets::web_file_under(&canonical_root, path) else {
         return reply(StatusCode::NOT_FOUND, "Asset not found");
     };
     if path == BUNDLE {
-        let key = key_root;
+        let key = canonical_root;
         let cached = bundle_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -782,9 +836,9 @@ async fn serve_built_asset(
         let cached = match cached {
             Some(cached) => cached,
             None => {
-                // The bundle is 25 MB; read and check it off the async runtime
-                // and keep it cached for the rest of the process.
-                let read = tokio::task::spawn_blocking(move || -> Result<Bytes, ErrorBox> {
+                // The bundle is 25 MB; read, verify, hash, and gzip-compress it
+                // once off the async runtime and keep it cached for the process.
+                let read = tokio::task::spawn_blocking(move || -> Result<CachedBundle, ErrorBox> {
                     let body = Bytes::from(fs::read(&file)?);
                     // Every native adaptation is a build-time source patch now;
                     // a vendor bundle without them would silently lose the
@@ -792,12 +846,30 @@ async fn serve_built_asset(
                     if !patched_bundle(&body) {
                         return Err("vendor Workbench is not patched; run native-vscode/scripts/build-native.cjs".into());
                     }
-                    Ok(body)
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    std::io::Write::write_all(&mut encoder, &body)?;
+                    let gzip_body = Bytes::from(encoder.finish()?);
+                    let digest = format!("{:x}", Sha256::digest(&body));
+                    let etag = format!("\"{digest}\"");
+                    let gzip_etag = format!("\"{digest}-gzip\"");
+                    Ok(CachedBundle {
+                        body,
+                        gzip_body,
+                        etag,
+                        gzip_etag,
+                    })
                 })
                 .await;
-                let body = match read {
-                    Ok(Ok(body)) => body,
+                let entry = match read {
+                    Ok(Ok(entry)) => entry,
                     Ok(Err(error)) => {
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            return reply(StatusCode::NOT_FOUND, "Asset not found");
+                        }
                         crate::host_log!("ERROR", "Workbench bundle rejected: {error}");
                         return reply(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -812,21 +884,14 @@ async fn serve_built_asset(
                         );
                     }
                 };
-                let etag = format!("\"{:x}\"", Sha256::digest(&body));
                 let mut cache = bundle_cache()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 if !cache.contains_key(&key) && cache.len() >= 4 {
                     cache.clear();
                 }
-                cache.insert(
-                    key,
-                    CachedBundle {
-                        body: body.clone(),
-                        etag: etag.clone(),
-                    },
-                );
-                CachedBundle { body, etag }
+                cache.insert(key, entry.clone());
+                entry
             }
         };
         return bundle_response(&cached, req, public_host, head);
@@ -850,35 +915,51 @@ fn bundle_response(
     public_host: &str,
     head: bool,
 ) -> Response<Body> {
-    let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), &cached.etag);
+    let gzip = accepts_gzip(req.headers());
+    let etag = if gzip {
+        &cached.gzip_etag
+    } else {
+        &cached.etag
+    };
+    let not_modified = etag_matches(req.headers().get(header::IF_NONE_MATCH), etag);
+    let payload = if gzip {
+        &cached.gzip_body
+    } else {
+        &cached.body
+    };
     let mut response = Response::new(if not_modified || head {
         full(Bytes::new())
     } else {
-        full(cached.body.clone())
+        full(payload.clone())
     });
     if not_modified {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
     }
     let headers = response.headers_mut();
-    if let Ok(value) = header::HeaderValue::from_str(&cached.etag) {
+    if let Ok(value) = header::HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, value);
     }
     headers.insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-cache"),
+        header::HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
     );
     if !not_modified {
         headers.insert(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("text/javascript; charset=utf-8"),
         );
-        if head {
-            if let Ok(value) = header::HeaderValue::from_str(&cached.body.len().to_string()) {
-                headers.insert(header::CONTENT_LENGTH, value);
-            }
+        if gzip {
+            headers.insert(
+                header::CONTENT_ENCODING,
+                header::HeaderValue::from_static("gzip"),
+            );
+        }
+        if let Ok(value) = header::HeaderValue::from_str(&payload.len().to_string()) {
+            headers.insert(header::CONTENT_LENGTH, value);
         }
     }
     apply_cors(headers, req, public_host);
+    append_vary(headers, "Accept-Encoding");
     response
 }
 
@@ -930,7 +1011,7 @@ async fn serve_plain_asset(
     }
     headers.insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("max-age=0"),
+        header::HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
     );
     response
 }
@@ -956,7 +1037,7 @@ fn not_modified_response(etag: &str, req: &Request<Incoming>, public_host: &str)
     }
     headers.insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("max-age=0"),
+        header::HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
     );
     apply_cors(headers, req, public_host);
     response

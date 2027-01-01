@@ -7,35 +7,15 @@ use super::{
 impl NativeIo {
     pub fn register<'a>(&self, builder: WebViewBuilder<'a>) -> WebViewBuilder<'a> {
         let state = self.clone();
-        // ponytail: fixed pool of 8 protocol workers instead of a thread per
-        // request; raise the count if startup queueing shows up in timing.
-        let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let queue = Arc::new(std::sync::Mutex::new(queue));
-        for _ in 0..8 {
-            let queue = queue.clone();
-            thread::spawn(move || loop {
-                let job = {
-                    let lock = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    lock.recv()
-                };
-                match job {
-                    Ok(job) => job(),
-                    Err(_) => break,
-                }
-            });
-        }
         builder
             .with_asynchronous_custom_protocol("nativeio".into(), move |_, request, responder| {
                 let state = state.clone();
                 // The Workbench opens dozens of transfers at once on startup;
                 // queue past the limit instead of failing the request.
-                let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                protocol_pool().spawn(move || {
                     let _permit = state.transfers.acquire();
                     responder.respond(state.protocol(request));
                 });
-                if let Err(error) = jobs.send(job) {
-                    thread::spawn(move || error.0());
-                }
             })
             .with_initialization_script_for_main_only(self.script.clone(), false)
     }
@@ -502,7 +482,7 @@ impl NativeIo {
         let sessions = session_events.clone();
         let state = state.clone();
         let deliver = deliver.clone();
-        thread::spawn(move || {
+        large_read_pool().spawn(move || {
             let permit = Arc::new(state.transfers.acquire());
             if !control.is_cancelled() {
                 match state.read_session_at(root_index, &path) {
@@ -605,6 +585,27 @@ pub fn enable_non_client_region(webview: &WebView) -> windows::core::Result<()> 
     if let Ok(settings) = settings.cast::<ICoreWebView2Settings9>() {
         // SAFETY: the settings object is owned by the live core webview.
         unsafe { settings.SetIsNonClientRegionSupportEnabled(true) }?;
+    }
+    Ok(())
+}
+
+/// Switches WebView2 between normal and low memory usage target levels.
+/// Older WebView2 runtimes lack `ICoreWebView2_19`, so a failed cast degrades
+/// silently without disturbing the window.
+pub fn set_memory_usage_target_level(
+    webview: &WebView,
+    low_memory: bool,
+) -> windows::core::Result<()> {
+    // SAFETY: Wry created the controller on this UI apartment.
+    let core = unsafe { webview.controller().CoreWebView2()? };
+    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+        let level = if low_memory {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        // SAFETY: the core webview is live on the UI apartment.
+        unsafe { core19.SetMemoryUsageTargetLevel(level) }?;
     }
     Ok(())
 }
