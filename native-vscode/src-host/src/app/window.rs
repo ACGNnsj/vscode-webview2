@@ -225,6 +225,7 @@ impl App {
     }
     pub(crate) fn reveal_window_ready(&mut self, id: WindowId) {
         if let Some(page) = self.pages.get_mut(&id) {
+            page.crash_recovery.mark_stable(std::time::Instant::now());
             if page.first_frame_reveal.mark_ready() {
                 page.window.set_visible(true);
             }
@@ -557,7 +558,7 @@ impl App {
                 state.theme_is_dark = state.theme_is_dark.or(saved.theme_is_dark);
             }
         }
-        let (theme_bg, _) = window_state::resolve_theme(Some(&state));
+        let (theme_bg, theme_is_dark) = window_state::resolve_theme(Some(&state));
         let (size, position, maximized) = (
             PhysicalSize::new(state.width, state.height),
             PhysicalPosition::new(state.x, state.y),
@@ -590,7 +591,7 @@ impl App {
         );
         Self::apply_window_appearance(
             &window,
-            native_vscode_host::dwm_appearance::DwmAppearanceSpec::for_theme(true),
+            native_vscode_host::dwm_appearance::DwmAppearanceSpec::for_theme(theme_is_dark),
         );
         window.set_maximized(maximized);
         let events = self.events.clone();
