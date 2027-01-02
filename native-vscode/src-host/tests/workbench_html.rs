@@ -1,5 +1,5 @@
 #![allow(dead_code)] // host modules are included by path; this target exercises only part of them
-use native_vscode_host::devcontainer;
+use native_vscode_host::{data_root, devcontainer};
 #[path = "../src/host_log.rs"]
 mod host_log;
 #[path = "../src/workbench_html.rs"]
