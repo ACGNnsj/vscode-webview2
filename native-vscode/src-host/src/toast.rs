@@ -52,7 +52,8 @@ pub fn build_toast_xml(kind: &ToastKind) -> String {
         ToastKind::UpdateReady { version } => (
             "Native VS Code update ready".to_owned(),
             format!(
-                "Version {} has been downloaded and is ready to install.",
+                "Version {} has been downloaded and is ready to install. \
+                 It will apply on exit, or restart now to update.",
                 escape_xml(version)
             ),
             "Restart to Update",
@@ -264,7 +265,8 @@ mod tests {
                 "<visual><binding template=\"ToastGeneric\">",
                 "<text>Native VS Code update ready</text>",
                 "<text>Version 0.13.0-&lt;beta&gt;&amp;&quot;test&quot;&apos;1&apos; ",
-                "has been downloaded and is ready to install.</text>",
+                "has been downloaded and is ready to install. ",
+                "It will apply on exit, or restart now to update.</text>",
                 "</binding></visual>",
                 "<actions><action content=\"Restart to Update\" activationType=\"protocol\" ",
                 "arguments=\"native-vscode://action/apply-update\"/></actions>",

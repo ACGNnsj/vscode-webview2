@@ -186,10 +186,13 @@ pub(crate) enum AppEvent {
     MissingFolder(PathBuf),
     Chrome(WindowId, Chrome),
     Update(Update),
-    /// The page asked for an update action: "download", "check" or "apply".
+    /// The page asked for an update action: "download", "check", "apply",
+    /// "restart" or "apply-on-exit".
     UpdateRequest(String),
     /// The downloaded update finished staging, or failed with a reason.
     UpdateStaged(Result<PathBuf, String>),
+    /// The downloaded update finished staging for silent apply on exit.
+    UpdateStagedOnExit(Result<PathBuf, String>),
     PageReady(WindowId),
     /// A WebView2 child or browser process failed for this window.
     ProcessFailed(
@@ -230,6 +233,8 @@ pub(crate) struct App {
     pub(crate) update_apply_busy: bool,
     /// A staged update whose windows are closing; the updater starts on exit.
     pub(crate) pending_apply: Option<PathBuf>,
+    /// A staged update scheduled to run silently when the last window exits.
+    pub(crate) apply_on_exit_plan: Option<PathBuf>,
     pub(crate) update_state: PathBuf,
     pub(crate) update_vendor: PathBuf,
     pub(crate) update_scripts: PathBuf,
