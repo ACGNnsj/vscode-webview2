@@ -672,6 +672,80 @@ fn parse_comparator_token(token: &str) -> Option<Vec<Comparator>> {
     }])
 }
 
+fn is_standalone_operator(token: &str) -> bool {
+    matches!(token, ">=" | "<=" | ">" | "<" | "=" | "^" | "~")
+}
+
+fn parse_hyphen_range(low: &str, high: &str) -> Option<Vec<Comparator>> {
+    let (low_major, low_minor, low_patch, low_pre) = SemVer::parse_partial(low)?;
+    let (high_major, high_minor, high_patch, high_pre) = SemVer::parse_partial(high)?;
+    let lower = Comparator {
+        op: CompOp::Gte,
+        version: SemVer {
+            major: low_major,
+            minor: low_minor.unwrap_or(0),
+            patch: low_patch.unwrap_or(0),
+            prerelease: low_pre,
+        },
+    };
+    let upper = match (high_minor, high_patch) {
+        (Some(min), Some(pat)) => Comparator {
+            op: CompOp::Lte,
+            version: SemVer {
+                major: high_major,
+                minor: min,
+                patch: pat,
+                prerelease: high_pre,
+            },
+        },
+        (Some(min), None) => Comparator {
+            op: CompOp::Lt,
+            version: SemVer {
+                major: high_major,
+                minor: min + 1,
+                patch: 0,
+                prerelease: None,
+            },
+        },
+        (None, _) => Comparator {
+            op: CompOp::Lt,
+            version: SemVer {
+                major: high_major + 1,
+                minor: 0,
+                patch: 0,
+                prerelease: None,
+            },
+        },
+    };
+    Some(vec![lower, upper])
+}
+
+fn parse_group_comparators(group: &str) -> Option<Vec<Comparator>> {
+    let tokens: Vec<&str> = group.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut comparators = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if i + 2 < tokens.len() && tokens[i + 1] == "-" {
+            comparators.extend(parse_hyphen_range(tokens[i], tokens[i + 2])?);
+            i += 3;
+            continue;
+        }
+        if is_standalone_operator(tokens[i]) {
+            let next = tokens.get(i + 1)?;
+            let combined = format!("{}{}", tokens[i], next);
+            comparators.extend(parse_comparator_token(&combined)?);
+            i += 2;
+            continue;
+        }
+        comparators.extend(parse_comparator_token(tokens[i])?);
+        i += 1;
+    }
+    Some(comparators)
+}
+
 /// Checks whether a host VS Code version satisfies an `engines.vscode` SemVer range.
 pub fn matches_engine_range(range: &str, host_version: &str) -> bool {
     let range = range.trim();
@@ -684,24 +758,9 @@ pub fn matches_engine_range(range: &str, host_version: &str) -> bool {
 
     let mut any_parsed = false;
     for group in range.split("||") {
-        let tokens: Vec<&str> = group.split_whitespace().collect();
-        if tokens.is_empty() {
+        let Some(group_comparators) = parse_group_comparators(group) else {
             continue;
-        }
-        let mut group_comparators = Vec::new();
-        let mut valid_group = true;
-        for token in tokens {
-            match parse_comparator_token(token) {
-                Some(parsed) => group_comparators.extend(parsed),
-                None => {
-                    valid_group = false;
-                    break;
-                }
-            }
-        }
-        if !valid_group {
-            continue;
-        }
+        };
         any_parsed = true;
         if group_comparators.iter().all(|cmp| cmp.matches(&host)) {
             return true;
@@ -1005,5 +1064,19 @@ pub(crate) mod tests {
         ]);
         assert!(check_compatibility_bytes(&fallback_vsix, Some("1.99.0"), "win32-x64").is_err());
         assert!(check_compatibility_bytes(&fallback_vsix, Some("1.100.0"), "win32-arm64").is_ok());
+    }
+    #[test]
+    fn matches_engine_range_handles_spaced_comparators_and_hyphen_ranges() {
+        assert!(matches_engine_range(">= 1.90.0 < 2.0.0", "1.95.0"));
+        assert!(!matches_engine_range(">= 1.90.0 < 2.0.0", "1.89.9"));
+        assert!(!matches_engine_range(">= 1.90.0 < 2.0.0", "2.0.0"));
+        assert!(matches_engine_range("^ 1.85.0", "1.99.0"));
+        assert!(!matches_engine_range("^ 1.85.0", "1.84.9"));
+        assert!(matches_engine_range("1.80.0 - 1.95.0", "1.80.0"));
+        assert!(matches_engine_range("1.80.0 - 1.95.0", "1.95.0"));
+        assert!(!matches_engine_range("1.80.0 - 1.95.0", "1.79.9"));
+        assert!(!matches_engine_range("1.80.0 - 1.95.0", "1.95.1"));
+        assert!(matches_engine_range("1.80 - 1.95", "1.95.9"));
+        assert!(!matches_engine_range("1.80 - 1.95", "1.96.0"));
     }
 }

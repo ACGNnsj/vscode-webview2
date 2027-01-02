@@ -106,16 +106,95 @@ pub(crate) fn apply_open_vsx_env(
         );
 }
 
+const OPEN_VSX_PRELOAD_FILE: &str = "open-vsx-mirror-preload.cjs";
+
+/// CommonJS preload injected via `node -r` only when a custom Open VSX mirror
+/// is configured. Overrides `extensionsGallery` when the bundled server CLI
+/// reads `product.json` via `require()` or `fs.readFileSync()` without mutating
+/// the packaged `vendor/vscode-server/product.json` on disk.
+pub(crate) const OPEN_VSX_PRELOAD_SCRIPT: &str = r#"'use strict';
+const fs = require('node:fs');
+const Module = require('node:module');
+
+const galleryOverrides = {
+  serviceUrl: process.env.VSCODE_GALLERY_SERVICE_URL,
+  itemUrl: process.env.VSCODE_GALLERY_ITEM_URL,
+  resourceUrlTemplate: process.env.VSCODE_GALLERY_RESOURCE_URL_TEMPLATE,
+  extensionUrlTemplate: process.env.VSCODE_GALLERY_EXTENSION_URL_TEMPLATE,
+};
+
+function isProductJsonPath(target) {
+  if (typeof target !== 'string') return false;
+  const normalized = target.replace(/\\/g, '/').toLowerCase();
+  return normalized === 'product.json' || normalized.endsWith('/product.json');
+}
+
+function patchProductObject(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const existing = obj.extensionsGallery && typeof obj.extensionsGallery === 'object'
+    ? obj.extensionsGallery
+    : {};
+  const next = { ...existing };
+  for (const [key, value] of Object.entries(galleryOverrides)) {
+    if (value) next[key] = value;
+  }
+  obj.extensionsGallery = next;
+  return obj;
+}
+
+const origLoad = Module._load;
+Module._load = function patchedLoad(request, parent, isMain) {
+  const loaded = origLoad.apply(this, arguments);
+  if (isProductJsonPath(request)) {
+    return patchProductObject(loaded);
+  }
+  return loaded;
+};
+
+const origReadFileSync = fs.readFileSync;
+fs.readFileSync = function patchedReadFileSync(filePath, options) {
+  const content = origReadFileSync.apply(this, arguments);
+  if (!isProductJsonPath(String(filePath))) {
+    return content;
+  }
+  try {
+    const asText = Buffer.isBuffer(content) ? content.toString('utf8') : String(content);
+    const patched = JSON.stringify(patchProductObject(JSON.parse(asText)));
+    return Buffer.isBuffer(content) ? Buffer.from(patched, 'utf8') : patched;
+  } catch {
+    return content;
+  }
+};
+"#;
+
+pub(crate) fn ensure_open_vsx_preload(state: &Path) -> Option<std::path::PathBuf> {
+    let dir = state.join("extension-server");
+    std::fs::create_dir_all(&dir).ok()?;
+    let script_path = dir.join(OPEN_VSX_PRELOAD_FILE);
+    let needs_write = std::fs::read_to_string(&script_path)
+        .ok()
+        .is_none_or(|existing| existing != OPEN_VSX_PRELOAD_SCRIPT);
+    if needs_write {
+        std::fs::write(&script_path, OPEN_VSX_PRELOAD_SCRIPT).ok()?;
+    }
+    Some(script_path)
+}
+
 pub(crate) fn command(vendor: &Path, state: &Path, extensions: &Path) -> Command {
     let server = vendor.join("vscode-server");
+    let open_vsx = crate::workbench_html::OpenVsxConfig::resolve(state.parent());
     let mut command = Command::new(server.join("node.exe"));
+    if open_vsx.is_custom {
+        if let Some(preload) = ensure_open_vsx_preload(state) {
+            command.arg("-r").arg(preload);
+        }
+    }
     command
         .arg(server.join("out/server-main.js"))
         .arg("--server-data-dir")
         .arg(state.join("extension-server"))
         .arg("--extensions-dir")
         .arg(extensions);
-    let open_vsx = crate::workbench_html::OpenVsxConfig::resolve(state.parent());
     apply_open_vsx_env(&mut command, &open_vsx);
     command
 }

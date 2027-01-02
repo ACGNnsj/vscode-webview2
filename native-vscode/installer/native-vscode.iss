@@ -137,6 +137,19 @@ begin
     Result := ExpandConstant('{app}\.srv-data');
 end;
 
+function HasCommandLineSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then begin
+      Result := True;
+      exit;
+    end;
+  end;
+end;
+
 procedure InitializeWizard;
 var
   ErrorCode: Integer;
@@ -164,6 +177,10 @@ begin
   if CurStep <> ssPostInstall then
     exit;
   Log('CurStepChanged(ssPostInstall): starting post-install hooks');
+  if HasCommandLineSwitch('/WINGET') then begin
+    Log('CurStepChanged(ssPostInstall): writing .winget channel marker');
+    SaveStringToFile(ExpandConstant('{app}\.winget'), 'winget' + #13#10, False);
+  end;
   if WizardIsTaskSelected('addtopath') then begin
     // The marker records ownership, so it is written only when this run
     // actually added the entry: exit code 0 means added, 3 means it was
@@ -247,6 +264,7 @@ begin
     UnregisterOwned('--unregister-shell', '.shell-registered', 'DescriptionShellContext');
     UnregisterOwned('--unregister-path', '.path-registered', 'DescriptionPath');
     UnregisterOwned('--unregister-protocol', '.protocol-registered', 'DescriptionProtocol');
+    DeleteFile(ExpandConstant('{app}\.winget'));
   end else if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then begin
     if DirExists(ExpandConstant('{app}\.srv-data')) and
        (MsgBox(CustomMessage('UninstallDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then begin
