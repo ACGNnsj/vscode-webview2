@@ -357,7 +357,10 @@ impl SemVer {
         if parts.next().is_some() {
             return None;
         }
-        let prerelease = pre.map(parse_prerelease)?;
+        let prerelease = match pre {
+            Some(p) => Some(parse_prerelease(p)?),
+            None => None,
+        };
         Some(Self {
             major,
             minor,
