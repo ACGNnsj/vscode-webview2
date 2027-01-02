@@ -113,9 +113,7 @@ pub fn validate_open_vsx_url(raw: &str) -> std::result::Result<(String, String),
         return Err("Open VSX URL is empty".to_owned());
     }
     if trimmed.chars().any(|ch| {
-        ch.is_control()
-            || ch.is_whitespace()
-            || ['"', '\'', '<', '>', '\\', '?', '#'].contains(&ch)
+        ch.is_control() || ch.is_whitespace() || ['"', '\'', '<', '>', '\\', '?', '#'].contains(&ch)
     }) {
         return Err("Open VSX URL contains disallowed characters".to_owned());
     }
@@ -229,7 +227,10 @@ pub fn resolve_open_vsx_config(
     env_override: Option<&str>,
     data_root: Option<&Path>,
 ) -> OpenVsxConfig {
-    if let Some(raw) = env_override.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(raw) = env_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         return match OpenVsxConfig::from_base_url(raw) {
             Ok(config) => config,
             Err(reason) => {

@@ -599,7 +599,11 @@ mod tests {
         let parsed = parse_offline_vsix_dirs("  /a ; /b ; /a ; ; /c ");
         assert_eq!(
             parsed,
-            vec![PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")]
+            vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c")
+            ]
         );
 
         let temp = Temp::new();
@@ -644,15 +648,8 @@ mod tests {
             r#"{"publisher":"acme","name":"demo","version":"2.1.0","displayName":"Demo"}"#,
         );
 
-        let gallery = Gallery::load_with_offline_dirs(
-            &temp.0,
-            &temp.0,
-            &[offline_a, offline_b],
-        );
-        assert_eq!(
-            gallery.local_vsix("ACME.DEMO", None),
-            Some(vsix_v2.clone())
-        );
+        let gallery = Gallery::load_with_offline_dirs(&temp.0, &temp.0, &[offline_a, offline_b]);
+        assert_eq!(gallery.local_vsix("ACME.DEMO", None), Some(vsix_v2.clone()));
         assert_eq!(
             gallery.local_vsix("acme.demo", Some("1.0.0")),
             Some(vsix_v1)

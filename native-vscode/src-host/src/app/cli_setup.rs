@@ -1357,9 +1357,8 @@ fn run_extension_action(
                     Some((id, version)) => (id, Some(version)),
                     None => (target.as_str(), None),
                 };
-                if let Some(vsix) =
-                    native_vscode_host::gallery::Gallery::load(&vendor, &state)
-                        .local_vsix(id, version)
+                if let Some(vsix) = native_vscode_host::gallery::Gallery::load(&vendor, &state)
+                    .local_vsix(id, version)
                 {
                     native_vscode_host::extension_cli::install_vsix(
                         &vendor,

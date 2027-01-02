@@ -506,7 +506,10 @@ pub fn format_concise_install_error(raw: &str) -> String {
 /// Formats a human-readable summary of extension installation outcomes.
 pub fn format_extension_install_report(report: &ExtensionInstallReport) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("Installed extensions ({}):", report.installed.len()));
+    lines.push(format!(
+        "Installed extensions ({}):",
+        report.installed.len()
+    ));
     for entry in &report.installed {
         lines.push(format!("  + {}", format_extension_spec(entry)));
     }

@@ -413,10 +413,9 @@ impl SemVer {
 
     fn cmp_semver(&self, other: &Self) -> Ordering {
         match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
-            Ordering::Equal => compare_prerelease(
-                self.prerelease.as_deref(),
-                other.prerelease.as_deref(),
-            ),
+            Ordering::Equal => {
+                compare_prerelease(self.prerelease.as_deref(), other.prerelease.as_deref())
+            }
             ord => ord,
         }
     }

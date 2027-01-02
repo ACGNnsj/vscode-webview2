@@ -277,7 +277,10 @@ pub fn render_doctor_report(report: &DoctorReport) -> String {
     if report.host_log_tail.is_empty() {
         lines.push("Recent host.log: (empty or not created yet)".to_owned());
     } else {
-        lines.push(format!("Recent host.log ({} lines):", report.host_log_tail.len()));
+        lines.push(format!(
+            "Recent host.log ({} lines):",
+            report.host_log_tail.len()
+        ));
         for entry in &report.host_log_tail {
             lines.push(format!("  {entry}"));
         }
