@@ -1414,6 +1414,55 @@ fn run_extension_action(
     }
 }
 
+fn install_extension_entry(
+    vendor: &Path,
+    state: &Path,
+    extensions: &Path,
+    entry: &native_vscode_host::profile_snapshot::ExtensionEntry,
+) -> Result<(), String> {
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let version = (!entry.version.is_empty()).then_some(entry.version.as_str());
+    let outcome = if let Some(vsix) =
+        native_vscode_host::gallery::Gallery::load(vendor, state).local_vsix(&entry.id, version)
+    {
+        native_vscode_host::extension_cli::install_vsix(vendor, state, extensions, &vsix, stop)
+    } else {
+        native_vscode_host::extension_cli::run(
+            vendor, state, extensions, "install", &entry.id, version, false, stop,
+        )
+    };
+    outcome.map_err(|error| {
+        native_vscode_host::profile_snapshot::format_concise_install_error(&error.to_string())
+    })
+}
+
+fn install_profile_extensions(
+    data_root: &Path,
+    already_present: &[native_vscode_host::profile_snapshot::ExtensionEntry],
+    missing: &[native_vscode_host::profile_snapshot::ExtensionEntry],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if missing.is_empty() && already_present.is_empty() {
+        return Ok(());
+    }
+    let runtime = runtime_root()?;
+    let vendor = std::env::var_os("VSCODE_VENDOR")
+        .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+        .canonicalize()?;
+    let state = native_vscode_host::data_root::state_of(data_root);
+    let extensions = native_vscode_host::data_root::extensions_dir(&state);
+    std::fs::create_dir_all(&extensions)?;
+    let report = native_vscode_host::profile_snapshot::install_missing_extensions(
+        already_present,
+        missing,
+        |entry| install_extension_entry(&vendor, &state, &extensions, entry),
+    );
+    println!(
+        "{}",
+        native_vscode_host::profile_snapshot::format_extension_install_report(&report)
+    );
+    Ok(())
+}
+
 fn run_profile_action(
     action: ProfileAction,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1440,7 +1489,10 @@ fn run_profile_action(
                 summary.extensions_count
             );
         }
-        ProfileAction::Import(path) => {
+        ProfileAction::Import {
+            path,
+            install_extensions,
+        } => {
             let summary =
                 match native_vscode_host::profile_snapshot::import_from_file(&data_root, &path) {
                     Ok(summary) => summary,
@@ -1464,7 +1516,13 @@ fn run_profile_action(
                 },
                 summary.restored_snippets
             );
-            if !summary.missing_extensions.is_empty() {
+            if install_extensions {
+                install_profile_extensions(
+                    &data_root,
+                    &summary.already_present_extensions,
+                    &summary.missing_extensions,
+                )?;
+            } else if !summary.missing_extensions.is_empty() {
                 println!("Missing extensions ({}):", summary.missing_extensions.len());
                 for ext in &summary.missing_extensions {
                     if ext.version.is_empty() {
@@ -1476,6 +1534,43 @@ fn run_profile_action(
                         );
                     }
                 }
+            }
+        }
+        ProfileAction::MigrateVscode {
+            dry_run,
+            install_extensions,
+            vscode_user_dir,
+            vscode_extensions_dir,
+        } => {
+            let source = match native_vscode_host::profile_snapshot::default_vscode_dirs(
+                vscode_user_dir,
+                vscode_extensions_dir,
+            ) {
+                Ok(dirs) => dirs,
+                Err(error) => {
+                    eprintln!("migrate vscode: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let summary = match native_vscode_host::profile_snapshot::migrate_vscode_profile(
+                &source, &data_root, dry_run,
+            ) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("migrate vscode: {error}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "{}",
+                native_vscode_host::profile_snapshot::format_migration_summary(&summary)
+            );
+            if !dry_run && install_extensions {
+                install_profile_extensions(
+                    &data_root,
+                    &summary.already_present_extensions,
+                    &summary.missing_extensions,
+                )?;
             }
         }
     }
