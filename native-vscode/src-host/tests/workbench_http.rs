@@ -18,6 +18,8 @@ mod launch;
 #[path = "../src/native_io.rs"]
 mod native_io;
 use native_vscode_host::{jump_list, workspace_state};
+#[path = "../src/remote_diagnostics.rs"]
+mod remote_diagnostics;
 #[path = "../src/remote_proxy.rs"]
 mod remote_proxy;
 #[path = "../src/remote_server.rs"]

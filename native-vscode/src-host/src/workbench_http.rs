@@ -609,10 +609,14 @@ pub(crate) async fn remote_override(
             return Err(WslPageError::Refused);
         }
         validate_remote_paths(folder.as_deref(), workspace.as_deref())?;
-        let endpoint = manager
-            .ensure_session(&container)
-            .await
-            .map_err(WslPageError::Server)?;
+        let endpoint = manager.ensure_session(&container).await.map_err(|error| {
+            let formatted = crate::remote_diagnostics::classify_remote_error(
+                crate::remote_diagnostics::RemoteBackend::Docker,
+                &error,
+            )
+            .format_user_message();
+            WslPageError::Server(formatted)
+        })?;
         return Ok(Some(crate::workbench_html::RemoteOverride {
             authority: endpoint.proxy_authority(),
             signing_key: endpoint.signing_key,
@@ -633,10 +637,14 @@ pub(crate) async fn remote_override(
             return Err(WslPageError::Refused);
         }
         validate_remote_paths(folder.as_deref(), workspace.as_deref())?;
-        let endpoint = manager
-            .ensure_session(&host)
-            .await
-            .map_err(WslPageError::Server)?;
+        let endpoint = manager.ensure_session(&host).await.map_err(|error| {
+            let formatted = crate::remote_diagnostics::classify_remote_error(
+                crate::remote_diagnostics::RemoteBackend::Ssh,
+                &error,
+            )
+            .format_user_message();
+            WslPageError::Server(formatted)
+        })?;
         return Ok(Some(crate::workbench_html::RemoteOverride {
             authority: endpoint.proxy_authority(),
             signing_key: endpoint.signing_key,
@@ -660,10 +668,14 @@ pub(crate) async fn remote_override(
             return Err(WslPageError::Refused);
         }
         validate_remote_paths(folder.as_deref(), workspace.as_deref())?;
-        let endpoint = manager
-            .ensure_session(&distro)
-            .await
-            .map_err(WslPageError::Server)?;
+        let endpoint = manager.ensure_session(&distro).await.map_err(|error| {
+            let formatted = crate::remote_diagnostics::classify_remote_error(
+                crate::remote_diagnostics::RemoteBackend::Wsl,
+                &error,
+            )
+            .format_user_message();
+            WslPageError::Server(formatted)
+        })?;
         return Ok(Some(crate::workbench_html::RemoteOverride {
             authority: endpoint.proxy_authority(),
             signing_key: endpoint.signing_key,
