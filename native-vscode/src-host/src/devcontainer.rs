@@ -3437,6 +3437,40 @@ where
     reopen_in_container_with_callbacks(workspace, rebuild, on_progress, |_| {}).await
 }
 
+/// Returns a non-blocking performance advisory when a Windows local drive path
+/// (such as `C:\...`, `D:\...`, or `\\?\C:\...`) is bind-mounted into a Linux
+/// Dev Container. WSL UNC paths (`\\wsl$`, `\\wsl.localhost`) and Linux `/`
+/// paths return `None`.
+pub fn ntfs_bind_mount_advisory(workspace: &Path) -> Option<String> {
+    let raw = workspace.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with(r"\\wsl$\")
+        || lower.starts_with(r"\\wsl.localhost\")
+        || lower.starts_with(r"\\?\unc\wsl$\")
+        || lower.starts_with(r"\\?\unc\wsl.localhost\")
+        || lower.starts_with('/')
+    {
+        return None;
+    }
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+    {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        return Some(format!(
+            "Performance tip: workspace {stripped} is on a Windows local drive ({drive}:) \
+             and bind-mounted into a Linux container, which can slow file I/O, Git, and \
+             watchers. For faster performance, consider moving the repository into a WSL \
+             filesystem (\\\\wsl.localhost\\<distro>\\home\\...) or a named Docker volume."
+        ));
+    }
+    None
+}
+
 /// Same as [`reopen_in_container_with_progress`], also streaming container
 /// build, compose, startup, and lifecycle hook output lines to `on_log`.
 pub async fn reopen_in_container_with_callbacks<P, L>(
@@ -3459,6 +3493,9 @@ where
     let loaded = tokio::task::spawn_blocking(move || load_workspace_config(ws_owned))
         .await
         .map_err(|e| format!("load devcontainer config: {e}"))??;
+    if let Some(advisory) = ntfs_bind_mount_advisory(&loaded.canonical_ws) {
+        report(&advisory);
+    }
     let mut config = loaded.config;
     let id = loaded.id;
     let container_name = loaded.container_name;
@@ -5578,5 +5615,44 @@ mod tests {
             Some("host-repo")
         );
         assert_eq!(cfg.run_args, vec!["--hostname", "my-node"]);
+    }
+
+    #[test]
+    fn ntfs_bind_mount_advisory_detects_windows_local_drives_only() {
+        let advised = [
+            (r"C:\Users\dev\repo", "C:"),
+            (r"D:\work\app", "D:"),
+            ("c:/projects/demo", "C:"),
+            (r"\\?\C:\Users\dev\repo", "C:"),
+            (r"\\?\d:\work\app", "D:"),
+            ("C:", "C:"),
+        ];
+        for (raw, drive) in advised {
+            let msg = ntfs_bind_mount_advisory(Path::new(raw))
+                .unwrap_or_else(|| panic!("expected advisory for {raw}"));
+            assert!(msg.contains(drive), "missing drive {drive} in {msg}");
+            assert!(msg.contains("WSL"), "missing WSL guidance in {msg}");
+        }
+
+        let excluded = [
+            "",
+            r"\\wsl$\Ubuntu\home\user\repo",
+            r"\\wsl.localhost\Ubuntu-24.04\home\user\repo",
+            r"\\?\UNC\wsl$\Ubuntu\home\user\repo",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\user\repo",
+            "//wsl$/Ubuntu/home/user/repo",
+            "/home/user/repo",
+            "/mnt/c/Users/dev/repo",
+            r"\\server\share\repo",
+            r"relative\path",
+            "foo:bar",
+        ];
+        for raw in excluded {
+            assert_eq!(
+                ntfs_bind_mount_advisory(Path::new(raw)),
+                None,
+                "unexpected advisory for {raw}"
+            );
+        }
     }
 }
