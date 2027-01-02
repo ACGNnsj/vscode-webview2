@@ -2024,6 +2024,7 @@ mod tests {
             LaunchArgs::Status => Err("unexpected status".into()),
             LaunchArgs::Extension(_) => Err("unexpected extension action".into()),
             LaunchArgs::Profile(_) => Err("unexpected profile action".into()),
+            LaunchArgs::Doctor { .. } => Err("unexpected doctor action".into()),
         }
     }
 
