@@ -923,11 +923,218 @@ pub(crate) fn format_status(info: &StatusInfo) -> String {
     lines.join("\n")
 }
 
+fn find_tool_path(binary: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_env)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+}
+
 fn tool_on_path(binary: &str) -> bool {
-    let Some(path_env) = std::env::var_os("PATH") else {
-        return false;
+    find_tool_path(binary).is_some()
+}
+
+struct ProbeOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn decode_probe_output(bytes: &[u8]) -> String {
+    // wsl.exe emits UTF-16LE on Windows; detect embedded NUL bytes to avoid
+    // garbled output when probing WSL status/version.
+    let text = if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.iter().any(|&b| b == 0) {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
     };
-    std::env::split_paths(&path_env).any(|dir| dir.join(binary).is_file())
+    text.trim_start_matches('\u{feff}').replace('\0', "")
+}
+
+fn run_probe(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<ProbeOutput, String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out_buf = Vec::new();
+        if let Some(ref mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut out_buf);
+        }
+        let mut err_buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut err_buf);
+        }
+        let _ = tx.send((out_buf, err_buf));
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let (out_buf, err_buf) = rx
+        .recv_timeout(remaining.max(std::time::Duration::from_millis(100)))
+        .unwrap_or_default();
+    Ok(ProbeOutput {
+        success: status.success(),
+        stdout: decode_probe_output(&out_buf),
+        stderr: decode_probe_output(&err_buf),
+    })
+}
+
+fn compact_lines(text: &str, max_lines: usize) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(max_lines)
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(", "))
+    }
+}
+
+fn probe_wsl(timeout: std::time::Duration) -> (bool, Option<String>) {
+    let Some(path) = find_tool_path("wsl.exe") else {
+        return (false, None);
+    };
+    let program = path.to_string_lossy();
+    match run_probe(&program, &["--status"], timeout) {
+        Ok(out) if out.success => {
+            let summary = compact_lines(&out.stdout, 2).or_else(|| {
+                run_probe(&program, &["--version"], timeout)
+                    .ok()
+                    .filter(|v| v.success)
+                    .and_then(|v| compact_lines(&v.stdout, 1))
+            });
+            (true, summary)
+        }
+        Ok(out) => {
+            let detail = compact_lines(&out.stderr, 1).or_else(|| compact_lines(&out.stdout, 1));
+            (true, detail)
+        }
+        Err(err) => (true, Some(err)),
+    }
+}
+
+fn probe_openssh(timeout: std::time::Duration) -> (Option<String>, Option<String>) {
+    let Some(path) = find_tool_path("ssh.exe") else {
+        return (None, None);
+    };
+    let path_str = path.to_string_lossy().into_owned();
+    let version = run_probe(&path_str, &["-V"], timeout)
+        .ok()
+        .and_then(|out| compact_lines(&out.stderr, 1).or_else(|| compact_lines(&out.stdout, 1)));
+    (Some(path_str), version)
+}
+
+fn probe_ssh_agent(timeout: std::time::Duration) -> String {
+    let Some(path) = find_tool_path("ssh-add.exe") else {
+        return "not found".to_owned();
+    };
+    let program = path.to_string_lossy();
+    match run_probe(&program, &["-l"], timeout) {
+        Ok(out) if out.success => {
+            let count = out
+                .stdout
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            if count == 1 {
+                "running (1 key)".to_owned()
+            } else {
+                format!("running ({count} keys)")
+            }
+        }
+        Ok(out) => {
+            let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+            if combined.contains("no identities") {
+                "running (no keys)".to_owned()
+            } else {
+                "unavailable".to_owned()
+            }
+        }
+        Err(err) => format!("unavailable ({err})"),
+    }
+}
+
+fn probe_docker(timeout: std::time::Duration) -> (Option<String>, String) {
+    let Some(path) = find_tool_path("docker.exe") else {
+        return (None, "not installed".to_owned());
+    };
+    let program = path.to_string_lossy();
+    let context = run_probe(&program, &["context", "show"], timeout)
+        .ok()
+        .filter(|out| out.success)
+        .and_then(|out| compact_lines(&out.stdout, 1));
+    let version_args = ["version", "--format", "{{.Server.Version}}"];
+    let daemon = match run_probe(&program, &version_args, timeout) {
+        Ok(out) if out.success => match compact_lines(&out.stdout, 1) {
+            Some(ver) => format!("reachable (Server {ver})"),
+            None => "reachable".to_owned(),
+        },
+        Ok(out) => {
+            let reason = compact_lines(&out.stderr, 1)
+                .or_else(|| compact_lines(&out.stdout, 1))
+                .unwrap_or_else(|| "unreachable".to_owned());
+            format!("unreachable ({reason})")
+        }
+        Err(err) => format!("unreachable ({err})"),
+    };
+    (context, daemon)
+}
+
+fn probe_remote_status() -> native_vscode_host::remote_diagnostics::RemoteStatusReport {
+    let timeout = std::time::Duration::from_millis(1800);
+    let (wsl_available, wsl_summary) = probe_wsl(timeout);
+    let (ssh_path, ssh_version) = probe_openssh(timeout);
+    let ssh_agent_status = probe_ssh_agent(timeout);
+    let (docker_context, docker_daemon) = probe_docker(timeout);
+    native_vscode_host::remote_diagnostics::RemoteStatusReport {
+        wsl_available,
+        wsl_summary,
+        ssh_path,
+        ssh_version,
+        ssh_agent_status,
+        docker_context,
+        docker_daemon,
+    }
 }
 
 fn count_recent_workspaces(data_root: &Path) -> Option<usize> {
@@ -1025,7 +1232,10 @@ fn status_report() -> String {
         remote_tools,
         last_startup_perf,
     };
-    format_status(&info)
+    let base = format_status(&info);
+    let remote =
+        native_vscode_host::remote_diagnostics::render_status_section(&probe_remote_status());
+    format!("{base}\n{remote}")
 }
 
 pub(crate) fn format_extension_list(raw: &str, show_versions: bool) -> Result<Vec<String>, String> {
