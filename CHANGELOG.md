@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2027-01-02
+
+### Added
+
+- **Performance & Resource Efficiency**: Added a 4-dimension Windows benchmark suite against official Electron VS Code, persistent `vsda-stdio.cjs` worker, global `nativeio` thread pool, static/bundle caching, inactive window `MemoryUsageTargetLevel=Low` throttling, release thin LTO/strip profile tuning, and lazy `jupyter-zeromq.cjs` loading (#314).
+- **Native Windows Integration**: Added zero-flash first frame (`with_background_color` + deferred window reveal), Windows 11 DWM rounded corners/dark border with `ScaleFactorChanged` handling, WebView2 `ProcessFailed` graded self-healing with circuit breaker, `ITaskbarList3` progress/overlay/Jump List integration, and protocol-activated Windows Toast notifications (`native-vscode://action/apply-update` & `focus-window`) (#321).
+- **Remote Development (WSL / Docker / SSH)**: Added unified structured remote error diagnostics with secret redaction and `--status` live probes, WSL `start_dynamic` with reconnect supervisor and `/mnt/<drive>` cross-FS warning, Docker multiplexed TCP bridge (half-close + IPv4-to-IPv6 fallback) with container reconnect, SSH `PATH` fallback with Win32 password dialog and port-forward recovery, unified remote server directory, DevContainer NTFS warning, and WinGet manifest schema `1.28.0` (#328).
+- **Open VSX & Zero-Friction Operations**: Added custom Open VSX mirror URL (`NATIVE_VSCODE_OPEN_VSX_URL` / `nativeVscode.openVsxUrl`) with server CLI preload override, local offline `.vsix` directory catalog, preflight `.vsix` compatibility checks (`engines.vscode` including spaced/hyphen ranges & `targetPlatform`), `--import-profile --install-extensions` and one-shot `--migrate-vscode`, WinGet/Inno/Scoop/Portable install channel awareness with automatic apply-on-exit updates, and `--doctor` / `--doctor --bundle <zip>` sanitized diagnostics (#335, #336).
+
 ## [0.12.1] - 2026-12-30
 
 ### Fixed
