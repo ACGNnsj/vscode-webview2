@@ -943,10 +943,12 @@ struct ProbeOutput {
 fn decode_probe_output(bytes: &[u8]) -> String {
     // wsl.exe emits UTF-16LE on Windows; detect embedded NUL bytes to avoid
     // garbled output when probing WSL status/version.
-    let text = if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.iter().any(|&b| b == 0) {
+    let text = if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.contains(&0) {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     } else {
