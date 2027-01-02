@@ -1253,6 +1253,9 @@ impl Data {
             .cloned()
             .unwrap_or(Value::Null);
         let manifest = crate::vsix::manifest(&vsix)?;
+        let host_version = crate::vsix::read_host_vscode_version(&self.vendor);
+        crate::vsix::check_compatibility(&vsix, host_version.as_deref(), host_target_platform())
+            .map_err(|error| Error::new(ErrorKind::InvalidData, error.to_string()))?;
         let manifest_error = |message: &str| Error::new(ErrorKind::InvalidData, message.to_owned());
         let id = format!(
             "{}.{}",
