@@ -872,17 +872,49 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Resolves `ssh.exe` preferring `%SystemRoot%\System32\OpenSSH\ssh.exe` and
+/// falling back to `PATH` entries in order, skipping empty segments so a
+/// CWD-relative `ssh.exe` is never selected.
+fn resolve_ssh_executable(
+    system_root: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(root) = system_root {
+        let candidate = root.join("System32/OpenSSH/ssh.exe");
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("ssh.exe");
+            if exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Resolves the absolute Windows OpenSSH client, never a CWD-relative `ssh.exe`.
 fn ssh_exe() -> Result<PathBuf, String> {
-    let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
-    let exe = Path::new(&root).join("System32/OpenSSH/ssh.exe");
-    if exe.is_file() {
-        return Ok(exe);
-    }
-    Err(format!(
-        "Windows OpenSSH client not found at {}",
-        exe.display()
-    ))
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    resolve_ssh_executable(root.as_deref(), path_var.as_deref(), |p| p.is_file()).ok_or_else(|| {
+        if let Some(root) = root {
+            let default_exe = root.join("System32/OpenSSH/ssh.exe");
+            format!(
+                "Windows OpenSSH client not found at {} or in PATH",
+                default_exe.display()
+            )
+        } else {
+            "SystemRoot is not set and ssh.exe was not found in PATH".to_owned()
+        }
+    })
 }
 
 /// Splits a validated `host`, `user@host`, `host:port`, `[ipv6]` or
@@ -1066,72 +1098,214 @@ fn confirm_host_key(_prompt: &str) -> bool {
     false
 }
 
+const IDC_PROMPT_LABEL: u16 = 1001;
+const IDC_PASSWORD_EDIT: u16 = 1002;
+const DLG_IDOK: u16 = 1;
+const DLG_IDCANCEL: u16 = 2;
+
+/// Builds a 4-byte-aligned in-memory Win32 `DLGTEMPLATE` + `DLGITEMTEMPLATE`
+/// buffer for a modal password prompt dialog containing:
+/// 1. Static prompt label (`IDC_PROMPT_LABEL`)
+/// 2. Masked password edit box (`IDC_PASSWORD_EDIT`, first `WS_TABSTOP`)
+/// 3. Default OK button (`IDOK`)
+/// 4. Cancel button (`IDCANCEL`)
+fn build_password_dialog_template(title: &str, prompt: &str) -> Vec<u8> {
+    const DS_SETFONT: u32 = 0x0040;
+    const DS_MODALFRAME: u32 = 0x0080;
+    const DS_CENTER: u32 = 0x0800;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_BORDER: u32 = 0x0080_0000;
+    const WS_TABSTOP: u32 = 0x0001_0000;
+    const SS_LEFT: u32 = 0x0000;
+    const ES_PASSWORD: u32 = 0x0020;
+    const ES_AUTOHSCROLL: u32 = 0x0080;
+    const BS_PUSHBUTTON: u32 = 0x0000;
+    const BS_DEFPUSHBUTTON: u32 = 0x0001;
+    const CLASS_BUTTON: u16 = 0x0080;
+    const CLASS_EDIT: u16 = 0x0081;
+    const CLASS_STATIC: u16 = 0x0082;
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_i16(buf: &mut Vec<u8>, v: i16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) {
+        for unit in s.encode_utf16() {
+            push_u16(buf, unit);
+        }
+        push_u16(buf, 0);
+    }
+    fn align4(buf: &mut Vec<u8>) {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn push_item(
+        buf: &mut Vec<u8>,
+        style: u32,
+        x: i16,
+        y: i16,
+        cx: i16,
+        cy: i16,
+        id: u16,
+        class_atom: u16,
+        text: &str,
+    ) {
+        align4(buf);
+        push_u32(buf, style);
+        push_u32(buf, 0); // dwExtendedStyle
+        push_i16(buf, x);
+        push_i16(buf, y);
+        push_i16(buf, cx);
+        push_i16(buf, cy);
+        push_u16(buf, id);
+        push_u16(buf, 0xFFFF); // predefined atom marker
+        push_u16(buf, class_atom);
+        push_utf16_nul(buf, text);
+        push_u16(buf, 0); // extra creation data byte count
+    }
+
+    let mut buf = Vec::with_capacity(256);
+    let dlg_style = DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    push_u32(&mut buf, dlg_style);
+    push_u32(&mut buf, WS_EX_TOPMOST);
+    push_u16(&mut buf, 4); // cdit: 4 controls
+    push_i16(&mut buf, 0); // x
+    push_i16(&mut buf, 0); // y
+    push_i16(&mut buf, 240); // cx
+    push_i16(&mut buf, 90); // cy
+    push_u16(&mut buf, 0); // menu
+    push_u16(&mut buf, 0); // windowClass (default dialog)
+    push_utf16_nul(&mut buf, title);
+    push_u16(&mut buf, 9); // font point size (DS_SETFONT)
+    push_utf16_nul(&mut buf, "Segoe UI");
+
+    push_item(
+        &mut buf,
+        WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10,
+        10,
+        220,
+        28,
+        IDC_PROMPT_LABEL,
+        CLASS_STATIC,
+        prompt,
+    );
+    push_item(
+        &mut buf,
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        10,
+        42,
+        220,
+        14,
+        IDC_PASSWORD_EDIT,
+        CLASS_EDIT,
+        "",
+    );
+    push_item(
+        &mut buf,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        124,
+        64,
+        50,
+        14,
+        DLG_IDOK,
+        CLASS_BUTTON,
+        "OK",
+    );
+    push_item(
+        &mut buf,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        180,
+        64,
+        50,
+        14,
+        DLG_IDCANCEL,
+        CLASS_BUTTON,
+        "Cancel",
+    );
+    buf
+}
+
 #[cfg(windows)]
 fn prompt_secret_input(prompt: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DialogBoxIndirectParamW, EndDialog, GetDlgItemTextW, GetWindowLongPtrW, SetWindowLongPtrW,
+        DLGTEMPLATE, GWLP_USERDATA, IDCANCEL, IDOK, WM_COMMAND, WM_INITDIALOG,
+    };
 
-    const SCRIPT: &str = r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$form = New-Object System.Windows.Forms.Form
-$form.Text = 'native-vscode — SSH Authentication'
-$form.Width = 460
-$form.Height = 190
-$form.FormBorderStyle = 'FixedDialog'
-$form.StartPosition = 'CenterScreen'
-$form.MaximizeBox = $false
-$form.MinimizeBox = $false
-$form.TopMost = $true
-$label = New-Object System.Windows.Forms.Label
-$label.Left = 14
-$label.Top = 14
-$label.Width = 416
-$label.Height = 52
-$label.Text = $env:NATIVE_VSCODE_ASKPASS_PROMPT
-$form.Controls.Add($label)
-$box = New-Object System.Windows.Forms.TextBox
-$box.Left = 14
-$box.Top = 74
-$box.Width = 416
-$box.UseSystemPasswordChar = $true
-$form.Controls.Add($box)
-$ok = New-Object System.Windows.Forms.Button
-$ok.Text = 'OK'
-$ok.Left = 264
-$ok.Top = 112
-$ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
-$form.AcceptButton = $ok
-$form.Controls.Add($ok)
-$cancel = New-Object System.Windows.Forms.Button
-$cancel.Text = 'Cancel'
-$cancel.Left = 350
-$cancel.Top = 112
-$cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-$form.CancelButton = $cancel
-$form.Controls.Add($cancel)
-$form.Add_Shown({ $form.Activate(); $box.Focus() })
-if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    [Console]::Out.Write($box.Text)
-    exit 0
-}
-exit 1
-"#;
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT])
-        .env("NATIVE_VSCODE_ASKPASS_PROMPT", prompt)
-        .env_remove(ASKPASS_MODE_ENV)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    struct DialogState {
+        result: Option<String>,
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(text.trim_end_matches(['\r', '\n']).to_owned())
+
+    unsafe extern "system" fn dialog_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
+        match msg {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
+                // Return TRUE so Win32 focuses the first WS_TABSTOP control (IDC_PASSWORD_EDIT).
+                1
+            }
+            WM_COMMAND => {
+                let cmd_id = (wparam.0 & 0xffff) as i32;
+                if cmd_id == IDOK.0 {
+                    let mut buf = [0u16; 1024];
+                    let len = GetDlgItemTextW(hwnd, IDC_PASSWORD_EDIT as i32, &mut buf) as usize;
+                    let secret = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+                    for unit in &mut buf {
+                        std::ptr::write_volatile(unit, 0);
+                    }
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
+                    if !ptr.is_null() {
+                        (*ptr).result = Some(secret);
+                    }
+                    let _ = EndDialog(hwnd, IDOK.0 as isize);
+                    return 1;
+                }
+                if cmd_id == IDCANCEL.0 {
+                    let _ = EndDialog(hwnd, IDCANCEL.0 as isize);
+                    return 1;
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    let tpl = build_password_dialog_template("native-vscode — SSH Authentication", prompt);
+    let mut state = DialogState { result: None };
+    // SAFETY: `tpl` is a valid in-memory DLGTEMPLATE and both `tpl` and `state`
+    // outlive the synchronous `DialogBoxIndirectParamW` modal loop.
+    let rc = unsafe {
+        DialogBoxIndirectParamW(
+            None,
+            tpl.as_ptr().cast::<DLGTEMPLATE>(),
+            None,
+            Some(dialog_proc),
+            LPARAM((&mut state as *mut DialogState) as isize),
+        )
+    };
+    if rc == IDOK.0 as isize {
+        state.result
+    } else {
+        None
+    }
 }
 
 #[cfg(not(windows))]
@@ -1232,7 +1406,7 @@ pub struct SshManager {
     ensure: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     sessions: Mutex<HashMap<String, Arc<SshSession>>>,
     tokens: Mutex<HashMap<String, String>>,
-    forwards: Mutex<HashMap<(String, u16), UserForward>>,
+    forwards: Arc<Mutex<HashMap<(String, u16), UserForward>>>,
     commit: String,
     allowed_origin: String,
     server_cache: Arc<LinuxServerCache>,
@@ -1266,7 +1440,7 @@ impl SshManager {
             ensure: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
-            forwards: Mutex::new(HashMap::new()),
+            forwards: Arc::new(Mutex::new(HashMap::new())),
             commit,
             allowed_origin,
             server_cache,
@@ -1541,6 +1715,7 @@ impl SshManager {
             reconnect_now.clone(),
             unreachable,
             self.server_cache.clone(),
+            self.forwards.clone(),
         );
         let endpoint = SshEndpoint {
             host: host.to_owned(),
@@ -2281,17 +2456,24 @@ async fn spawn_ssh_forward(
     }
 }
 
-async fn start_user_forward(
+async fn start_user_forward_with_mode(
     exe: &Path,
     host: &str,
     remote_port: u16,
     preferred_local: Option<u16>,
+    interactive: bool,
 ) -> Result<(TunnelChild, u16), String> {
     let local_port = reserve_local_port(preferred_local, remote_port).await?;
     let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
     let mut client_args = vec!["-N", "-L", forward.as_str()];
     client_args.extend_from_slice(TUNNEL_SSH_ARGS);
-    let cmd = Command::from(ssh_interactive_command(exe, host, &client_args, &[]));
+    let cmd = Command::from(ssh_command_for_mode(
+        exe,
+        host,
+        &client_args,
+        &[],
+        interactive,
+    ));
     spawn_ssh_forward(
         cmd,
         local_port,
@@ -2299,6 +2481,15 @@ async fn start_user_forward(
         &format!("{host}:{remote_port}"),
     )
     .await
+}
+
+async fn start_user_forward(
+    exe: &Path,
+    host: &str,
+    remote_port: u16,
+    preferred_local: Option<u16>,
+) -> Result<(TunnelChild, u16), String> {
+    start_user_forward_with_mode(exe, host, remote_port, preferred_local, true).await
 }
 
 /// Opens an explicit local-loopback forward to the remote code-server port and
@@ -2392,14 +2583,124 @@ enum TunnelReconnect {
     RemoteServerDead,
 }
 
+/// Controls whether a tunnel reconnect or user-forward recovery attempt may
+/// invoke the interactive `SSH_ASKPASS` helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReconnectAuthMode {
+    BatchOnly,
+    AllowInteractive,
+}
+
+impl ReconnectAuthMode {
+    pub(crate) fn allows_interactive(self) -> bool {
+        matches!(self, Self::AllowInteractive)
+    }
+
+    pub(crate) fn for_reconnect(attempt: usize, force_batch: bool) -> Self {
+        if force_batch || attempt > 0 {
+            Self::BatchOnly
+        } else {
+            Self::AllowInteractive
+        }
+    }
+}
+
+/// Returns `(remote_port, preferred_local_port)` pairs registered for
+/// `target_host` whose forward process is no longer alive, sorted by
+/// `remote_port` for deterministic recovery order.
+fn plan_user_forward_recoveries(
+    entries: &[(&str, u16, u16, bool)],
+    target_host: &str,
+) -> Vec<(u16, u16)> {
+    let mut plan: Vec<(u16, u16)> = entries
+        .iter()
+        .filter(|(host, _, _, alive)| *host == target_host && !*alive)
+        .map(|(_, remote_port, local_port, _)| (*remote_port, *local_port))
+        .collect();
+    plan.sort_by_key(|(remote_port, _)| *remote_port);
+    plan
+}
+
+/// Restarts dead user-requested port forwards registered for `host` after the
+/// main session tunnel has recovered, updating live handles in `forwards`.
+async fn recover_user_forwards(
+    exe: &Path,
+    host: &str,
+    forwards: &Arc<Mutex<HashMap<(String, u16), UserForward>>>,
+    auth_mode: ReconnectAuthMode,
+) {
+    let to_recover = {
+        let mut guard = forwards.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot: Vec<(String, u16, u16, bool)> = guard
+            .iter_mut()
+            .map(|((entry_host, remote_port), fwd)| {
+                let alive = fwd.child.try_wait().ok().flatten().is_none();
+                (entry_host.clone(), *remote_port, fwd.local_port, alive)
+            })
+            .collect();
+        let refs: Vec<(&str, u16, u16, bool)> = snapshot
+            .iter()
+            .map(|(h, r, l, a)| (h.as_str(), *r, *l, *a))
+            .collect();
+        plan_user_forward_recoveries(&refs, host)
+    };
+    for (remote_port, preferred_local) in to_recover {
+        match start_user_forward_with_mode(
+            exe,
+            host,
+            remote_port,
+            Some(preferred_local),
+            auth_mode.allows_interactive(),
+        )
+        .await
+        {
+            Ok((child, bound_local)) => {
+                let mut guard = forwards.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (host.to_owned(), remote_port);
+                let should_replace = guard
+                    .get_mut(&key)
+                    .is_some_and(|existing| existing.child.try_wait().ok().flatten().is_some());
+                if should_replace {
+                    guard.insert(
+                        key,
+                        UserForward {
+                            local_port: bound_local,
+                            child,
+                        },
+                    );
+                    crate::host_log!(
+                        "INFO",
+                        "recovered SSH port forward {host}: 127.0.0.1:{bound_local} -> 127.0.0.1:{remote_port}"
+                    );
+                } else {
+                    let mut unused = child;
+                    let _ = unused.start_kill();
+                }
+            }
+            Err(error) => {
+                crate::host_log!(
+                    "WARN",
+                    "failed to recover SSH port forward {host}:{remote_port}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// Opens a forward to `remote_port` and proves with an HTTP probe that the
 /// far end is alive, returning the local tunnel port for the caller to publish
 /// once all startup checks (including starter confirmation) succeed.
-async fn try_reconnect_tunnel(exe: &Path, host: &str, remote_port: u16) -> TunnelReconnect {
-    let (mut child, tunnel_port) = match start_tunnel(exe, host, remote_port, false).await {
-        Ok(pair) => pair,
-        Err(_) => return TunnelReconnect::SshUnreachable,
-    };
+async fn try_reconnect_tunnel(
+    exe: &Path,
+    host: &str,
+    remote_port: u16,
+    auth_mode: ReconnectAuthMode,
+) -> TunnelReconnect {
+    let (mut child, tunnel_port) =
+        match start_tunnel(exe, host, remote_port, auth_mode.allows_interactive()).await {
+            Ok(pair) => pair,
+            Err(_) => return TunnelReconnect::SshUnreachable,
+        };
     if tunnel_reports_http(tunnel_port).await {
         TunnelReconnect::Live(Box::new(child), tunnel_port)
     } else {
@@ -2426,6 +2727,7 @@ fn spawn_tunnel_supervisor(
     reconnect_now: Arc<Notify>,
     unreachable: Arc<AtomicBool>,
     server_cache: Arc<LinuxServerCache>,
+    forwards: Arc<Mutex<HashMap<(String, u16), UserForward>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut attempt = 0usize;
@@ -2485,14 +2787,19 @@ fn spawn_tunnel_supervisor(
                         }
                     }
                 }
+                let force_batch = std::env::var(BATCH_MODE_ENV)
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let auth_mode = ReconnectAuthMode::for_reconnect(attempt, force_batch);
                 // Level 1: reopen the forward to the existing detached server.
-                match try_reconnect_tunnel(&exe, &host, remote_port).await {
+                match try_reconnect_tunnel(&exe, &host, remote_port, auth_mode).await {
                     TunnelReconnect::Live(child, tunnel_port) => {
                         tunnel_child = *child;
                         attempt = 0;
                         last_remote_dead = false;
                         unreachable.store(false, Ordering::Release);
                         upstream_port.store(tunnel_port, Ordering::Release);
+                        recover_user_forwards(&exe, &host, &forwards, auth_mode).await;
                         break;
                     }
                     // The local network is down: back off and retry without
@@ -2515,43 +2822,55 @@ fn spawn_tunnel_supervisor(
                 };
                 let _ = stop_remote_server(&exe, &host, &previous).await;
                 let next_token_name = random_token();
+                let interactive = auth_mode.allows_interactive();
                 let recovered = async {
-                    ensure_remote_installed(&exe, &host, &commit, arch, &server_cache, false)
+                    ensure_remote_installed(&exe, &host, &commit, arch, &server_cache, interactive)
                         .await?;
-                    start_remote_server(&exe, &host, &commit, arch, &token, &next_token_name, false)
-                        .await
+                    start_remote_server(
+                        &exe,
+                        &host,
+                        &commit,
+                        arch,
+                        &token,
+                        &next_token_name,
+                        interactive,
+                    )
+                    .await
                 }
                 .await;
                 match recovered {
-                    Ok((port, starter)) => match try_reconnect_tunnel(&exe, &host, port).await {
-                        TunnelReconnect::Live(mut child, tunnel_port) => {
-                            // Publish ownership of the replacement token before sending
-                            // `ok` so `SshSession::drop` stops it if this task is
-                            // cancelled during confirmation.
-                            *token_name.lock().unwrap_or_else(|e| e.into_inner()) =
-                                next_token_name.clone();
-                            if let Err(error) = starter.confirm(STARTER_CONFIRM_TIMEOUT).await {
-                                child.shutdown().await;
+                    Ok((port, starter)) => {
+                        match try_reconnect_tunnel(&exe, &host, port, auth_mode).await {
+                            TunnelReconnect::Live(mut child, tunnel_port) => {
+                                // Publish ownership of the replacement token before sending
+                                // `ok` so `SshSession::drop` stops it if this task is
+                                // cancelled during confirmation.
+                                *token_name.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    next_token_name.clone();
+                                if let Err(error) = starter.confirm(STARTER_CONFIRM_TIMEOUT).await {
+                                    child.shutdown().await;
+                                    let _ = stop_remote_server(&exe, &host, &next_token_name).await;
+                                    crate::host_log!(
+                                        "ERROR",
+                                        "SSH server recovery confirmation for {host}: {error}"
+                                    );
+                                } else {
+                                    remote_port = port;
+                                    tunnel_child = *child;
+                                    attempt = 0;
+                                    last_remote_dead = false;
+                                    unreachable.store(false, Ordering::Release);
+                                    upstream_port.store(tunnel_port, Ordering::Release);
+                                    recover_user_forwards(&exe, &host, &forwards, auth_mode).await;
+                                    break;
+                                }
+                            }
+                            TunnelReconnect::SshUnreachable | TunnelReconnect::RemoteServerDead => {
+                                starter.abort().await;
                                 let _ = stop_remote_server(&exe, &host, &next_token_name).await;
-                                crate::host_log!(
-                                    "ERROR",
-                                    "SSH server recovery confirmation for {host}: {error}"
-                                );
-                            } else {
-                                remote_port = port;
-                                tunnel_child = *child;
-                                attempt = 0;
-                                last_remote_dead = false;
-                                unreachable.store(false, Ordering::Release);
-                                upstream_port.store(tunnel_port, Ordering::Release);
-                                break;
                             }
                         }
-                        TunnelReconnect::SshUnreachable | TunnelReconnect::RemoteServerDead => {
-                            starter.abort().await;
-                            let _ = stop_remote_server(&exe, &host, &next_token_name).await;
-                        }
-                    },
+                    }
                     Err(error) => {
                         let _ = stop_remote_server(&exe, &host, &next_token_name).await;
                         crate::host_log!("ERROR", "SSH server recovery for {host}: {error}");
@@ -3101,5 +3420,154 @@ mod tests {
         assert_eq!(name2, "id_ed25519.pub");
         assert!(key2.starts_with("ssh-ed25519 "));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolves_ssh_executable_with_system_root_priority_and_path_fallback() {
+        let sys_root = Path::new("/win-root");
+        let sys_ssh = sys_root.join("System32/OpenSSH/ssh.exe");
+        let first_dir = Path::new("/tools/git/bin");
+        let second_dir = Path::new("/tools/openssh");
+        let first_ssh = first_dir.join("ssh.exe");
+        let second_ssh = second_dir.join("ssh.exe");
+        let path_val = std::env::join_paths([Path::new(""), first_dir, second_dir]).unwrap();
+
+        // Prefers System32\OpenSSH\ssh.exe over PATH entries.
+        let got = resolve_ssh_executable(Some(sys_root), Some(path_val.as_os_str()), |p| {
+            p == sys_ssh || p == first_ssh || p == second_ssh
+        });
+        assert_eq!(got.as_deref(), Some(sys_ssh.as_path()));
+
+        // Falls back to first matching PATH entry, skipping empty segments (no CWD ssh.exe).
+        let got = resolve_ssh_executable(Some(sys_root), Some(path_val.as_os_str()), |p| {
+            p == Path::new("ssh.exe") || p == first_ssh || p == second_ssh
+        });
+        assert_eq!(got.as_deref(), Some(first_ssh.as_path()));
+
+        // Skips non-existent earlier PATH dirs and finds later entry even without SystemRoot.
+        let got = resolve_ssh_executable(None, Some(path_val.as_os_str()), |p| p == second_ssh);
+        assert_eq!(got.as_deref(), Some(second_ssh.as_path()));
+
+        // Never returns a CWD-relative ssh.exe from an empty PATH segment.
+        let got = resolve_ssh_executable(None, Some(path_val.as_os_str()), |p| {
+            p == Path::new("ssh.exe")
+        });
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn builds_aligned_win32_password_dialog_template() {
+        fn read_u16(buf: &[u8], off: &mut usize) -> u16 {
+            let v = u16::from_le_bytes([buf[*off], buf[*off + 1]]);
+            *off += 2;
+            v
+        }
+        fn read_u32(buf: &[u8], off: &mut usize) -> u32 {
+            let v = u32::from_le_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]);
+            *off += 4;
+            v
+        }
+        fn read_utf16_nul(buf: &[u8], off: &mut usize) -> String {
+            let mut units = Vec::new();
+            loop {
+                let u = read_u16(buf, off);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            String::from_utf16(&units).unwrap()
+        }
+
+        let title = "SSH Auth";
+        let prompt = "Enter passphrase for id_ed25519:";
+        let tpl = build_password_dialog_template(title, prompt);
+        let mut off = 0usize;
+
+        let dlg_style = read_u32(&tpl, &mut off);
+        let dlg_ex_style = read_u32(&tpl, &mut off);
+        let cdit = read_u16(&tpl, &mut off);
+        off += 8; // x, y, cx, cy
+        assert_ne!(dlg_style & 0x0040, 0, "DS_SETFONT must be set");
+        assert_ne!(dlg_ex_style & 0x0008, 0, "WS_EX_TOPMOST must be set");
+        assert_eq!(cdit, 4);
+        assert_eq!(read_u16(&tpl, &mut off), 0); // menu
+        assert_eq!(read_u16(&tpl, &mut off), 0); // window class
+        assert_eq!(read_utf16_nul(&tpl, &mut off), title);
+        assert_eq!(read_u16(&tpl, &mut off), 9); // font size
+        assert_eq!(read_utf16_nul(&tpl, &mut off), "Segoe UI");
+
+        let mut items = Vec::new();
+        for _ in 0..cdit {
+            while !off.is_multiple_of(4) {
+                assert_eq!(tpl[off], 0, "alignment padding must be zero");
+                off += 1;
+            }
+            assert_eq!(off % 4, 0, "DLGITEMTEMPLATE must be 4-byte aligned");
+            let style = read_u32(&tpl, &mut off);
+            let _ex_style = read_u32(&tpl, &mut off);
+            off += 8; // x, y, cx, cy
+            let id = read_u16(&tpl, &mut off);
+            assert_eq!(read_u16(&tpl, &mut off), 0xFFFF);
+            let class_atom = read_u16(&tpl, &mut off);
+            let text = read_utf16_nul(&tpl, &mut off);
+            assert_eq!(read_u16(&tpl, &mut off), 0); // extraCount
+            items.push((id, class_atom, style, text));
+        }
+        assert_eq!(off, tpl.len());
+        assert_eq!(items[0].0, IDC_PROMPT_LABEL);
+        assert_eq!(items[0].1, 0x0082);
+        assert_eq!(items[0].3, prompt);
+        assert_eq!(items[0].2 & 0x0001_0000, 0, "static must not be WS_TABSTOP");
+
+        // Edit box is first WS_TABSTOP and has password + autohscroll + border styles.
+        assert_eq!(items[1].0, IDC_PASSWORD_EDIT);
+        assert_eq!(items[1].1, 0x0081);
+        assert_ne!(items[1].2 & 0x0020, 0, "ES_PASSWORD");
+        assert_ne!(items[1].2 & 0x0080, 0, "ES_AUTOHSCROLL");
+        assert_ne!(items[1].2 & 0x0080_0000, 0, "WS_BORDER");
+        assert_ne!(items[1].2 & 0x0001_0000, 0, "WS_TABSTOP");
+
+        assert_eq!(items[2].0, DLG_IDOK);
+        assert_eq!(items[2].1, 0x0080);
+        assert_eq!(items[2].3, "OK");
+
+        assert_eq!(items[3].0, DLG_IDCANCEL);
+        assert_eq!(items[3].1, 0x0080);
+        assert_eq!(items[3].3, "Cancel");
+    }
+
+    #[test]
+    fn plans_user_forward_recoveries_and_reconnect_auth_mode() {
+        let entries = [
+            ("alpha", 8080, 18080, false),
+            ("alpha", 3000, 13000, true),
+            ("alpha", 5432, 15432, false),
+            ("beta", 9000, 19000, false),
+        ];
+        assert_eq!(
+            plan_user_forward_recoveries(&entries, "alpha"),
+            vec![(5432, 15432), (8080, 18080)]
+        );
+        assert_eq!(
+            plan_user_forward_recoveries(&entries, "beta"),
+            vec![(9000, 19000)]
+        );
+        assert!(plan_user_forward_recoveries(&entries, "missing").is_empty());
+
+        assert_eq!(
+            ReconnectAuthMode::for_reconnect(0, false),
+            ReconnectAuthMode::AllowInteractive
+        );
+        assert!(ReconnectAuthMode::AllowInteractive.allows_interactive());
+        assert_eq!(
+            ReconnectAuthMode::for_reconnect(1, false),
+            ReconnectAuthMode::BatchOnly
+        );
+        assert_eq!(
+            ReconnectAuthMode::for_reconnect(0, true),
+            ReconnectAuthMode::BatchOnly
+        );
+        assert!(!ReconnectAuthMode::BatchOnly.allows_interactive());
     }
 }

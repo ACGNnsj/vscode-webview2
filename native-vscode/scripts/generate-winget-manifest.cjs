@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // generate-winget-manifest.cjs
-// Generates the 4-file WinGet 1.10.0 manifest set for ACGNnsj.NativeVSCode.
+// Generates the 4-file WinGet 1.28.0 manifest set for ACGNnsj.NativeVSCode.
 // Usage:
 //   node native-vscode/scripts/generate-winget-manifest.cjs \
 //     --version 0.4.3 \
@@ -19,7 +19,7 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const REPO_URL = 'https://github.com/ACGNnsj/vscode-webview2';
 const PACKAGE_ID = 'ACGNnsj.NativeVSCode';
 const PRODUCT_CODE = '{7B0E4A52-6C9D-4E1B-9A3F-2D8C5F1E0B64}_is1';
-const MANIFEST_VERSION = '1.10.0';
+const MANIFEST_VERSION = '1.28.0';
 
 const ALLOWED_FLAGS = new Set(['version', 'setup-exe', 'setup-sha256', 'arm64-setup-exe', 'arm64-setup-sha256', 'release-date', 'out-dir']);
 

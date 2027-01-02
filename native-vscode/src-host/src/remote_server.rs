@@ -6,6 +6,57 @@
 
 use std::path::{Path, PathBuf};
 
+/// Canonical remote Linux root directory shared by WSL, SSH, and Dev Container
+/// backends when installing commit-pinned `code-server` payloads.
+pub const REMOTE_SERVER_ROOT: &str = "$HOME/.native-vscode-server";
+
+/// Legacy Docker / Dev Container root directory kept for backward-compatible
+/// lookup when migrating existing containers.
+pub const LEGACY_DOCKER_SERVER_ROOT: &str = "$HOME/.vscode-server-native";
+
+fn validate_server_commit(commit: &str) -> Result<&str, String> {
+    if commit.is_empty()
+        || commit.len() > 64
+        || commit.starts_with('.')
+        || commit.starts_with('-')
+        || commit.contains("..")
+        || !commit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid server commit: {commit:?}"));
+    }
+    Ok(commit)
+}
+
+/// Returns the canonical architecture-qualified `code-server` install
+/// directory: `$HOME/.native-vscode-server/bin/{commit}-{arch}`.
+pub fn remote_server_bin_dir(commit: &str, arch: LinuxArch) -> Result<String, String> {
+    let commit = validate_server_commit(commit)?;
+    Ok(format!("{REMOTE_SERVER_ROOT}/bin/{commit}-{}", arch.tag()))
+}
+
+/// Returns the shared runtime subdirectories (`tokens`, `logs`, `pids`) under
+/// [`REMOTE_SERVER_ROOT`].
+pub fn remote_server_runtime_dirs() -> [&'static str; 3] {
+    [
+        "$HOME/.native-vscode-server/tokens",
+        "$HOME/.native-vscode-server/logs",
+        "$HOME/.native-vscode-server/pids",
+    ]
+}
+
+/// Returns legacy `code-server` install directories to probe for backward
+/// compatibility: the un-suffixed WSL path and the legacy
+/// `.vscode-server-native` Docker path.
+pub fn legacy_server_bin_dirs(commit: &str, arch: LinuxArch) -> Result<Vec<String>, String> {
+    let commit = validate_server_commit(commit)?;
+    Ok(vec![
+        format!("{REMOTE_SERVER_ROOT}/bin/{commit}"),
+        format!("{LEGACY_DOCKER_SERVER_ROOT}/{commit}-{}", arch.tag()),
+    ])
+}
+
 /// The Linux CPU architectures the release ships server payloads for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinuxArch {
@@ -228,5 +279,71 @@ mod tests {
             LinuxArch::Arm64.env_override_from(lookup),
             Some(PathBuf::from("arm64.tar.gz"))
         );
+    }
+
+    #[test]
+    fn remote_server_layout_and_bin_dir_construction() {
+        assert_eq!(REMOTE_SERVER_ROOT, "$HOME/.native-vscode-server");
+        assert_eq!(LEGACY_DOCKER_SERVER_ROOT, "$HOME/.vscode-server-native");
+        assert_eq!(
+            remote_server_runtime_dirs(),
+            [
+                "$HOME/.native-vscode-server/tokens",
+                "$HOME/.native-vscode-server/logs",
+                "$HOME/.native-vscode-server/pids",
+            ]
+        );
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            remote_server_bin_dir(commit, LinuxArch::X64).unwrap(),
+            format!("$HOME/.native-vscode-server/bin/{commit}-linux-x64")
+        );
+        assert_eq!(
+            remote_server_bin_dir(commit, LinuxArch::Arm64).unwrap(),
+            format!("$HOME/.native-vscode-server/bin/{commit}-linux-arm64")
+        );
+        assert_eq!(
+            legacy_server_bin_dirs("abc1234", LinuxArch::X64).unwrap(),
+            vec![
+                "$HOME/.native-vscode-server/bin/abc1234",
+                "$HOME/.vscode-server-native/abc1234-linux-x64",
+            ]
+        );
+        assert_eq!(
+            legacy_server_bin_dirs("v1.2_rc-1", LinuxArch::Arm64).unwrap(),
+            vec![
+                "$HOME/.native-vscode-server/bin/v1.2_rc-1",
+                "$HOME/.vscode-server-native/v1.2_rc-1-linux-arm64",
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_server_commit_validation_rejects_unsafe_values() {
+        let too_long = "a".repeat(65);
+        let invalid = [
+            "",
+            ".hidden",
+            "-flag",
+            "../escape",
+            "a..b",
+            "a/b",
+            r"a\b",
+            "abc 123",
+            "abc;rm",
+            "$(id)",
+            "`id`",
+            too_long.as_str(),
+        ];
+        for commit in invalid {
+            assert!(
+                remote_server_bin_dir(commit, LinuxArch::X64).is_err(),
+                "expected error for commit {commit:?}"
+            );
+            assert!(
+                legacy_server_bin_dirs(commit, LinuxArch::Arm64).is_err(),
+                "expected legacy error for commit {commit:?}"
+            );
+        }
     }
 }

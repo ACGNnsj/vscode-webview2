@@ -14,16 +14,76 @@ use std::{
     collections::HashMap,
     path::Path,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
+    sync::Notify,
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTEN_PREFIX: &str = "Extension host agent listening on ";
+const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15];
+/// After this many consecutive failed recovery attempts the supervisor stops
+/// so the next request surfaces the failure instead of serving 503 forever.
+const MAX_RECOVERY_ATTEMPTS: usize = 12;
+
+/// Pure exponential-backoff reconnect policy for WSL `code-server` recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WslReconnectPolicy {
+    attempt: usize,
+    max_attempts: usize,
+}
+
+impl Default for WslReconnectPolicy {
+    fn default() -> Self {
+        Self::new(MAX_RECOVERY_ATTEMPTS)
+    }
+}
+
+impl WslReconnectPolicy {
+    pub fn new(max_attempts: usize) -> Self {
+        Self {
+            attempt: 0,
+            max_attempts,
+        }
+    }
+
+    /// Number of consecutive recovery attempts consumed since the last reset.
+    pub fn attempts(&self) -> usize {
+        self.attempt
+    }
+
+    /// Whether the retry budget has been exhausted.
+    pub fn is_exhausted(&self) -> bool {
+        self.attempt >= self.max_attempts
+    }
+
+    /// Returns the backoff delay for the next retry and advances the counter,
+    /// or `None` once `max_attempts` has been reached.
+    pub fn next_delay(&mut self) -> Option<Duration> {
+        if self.is_exhausted() {
+            return None;
+        }
+        let secs = BACKOFF_SECS
+            .get(self.attempt)
+            .or(BACKOFF_SECS.last())
+            .copied()
+            .unwrap_or(15);
+        self.attempt += 1;
+        Some(Duration::from_secs(secs))
+    }
+
+    /// Resets the failure count after a successful recovery.
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
 
 /// Where the Workbench should send its remote traffic for one distro.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,17 +102,23 @@ impl WslEndpoint {
 
 struct WslSession {
     endpoint: WslEndpoint,
-    server_port: u16,
-    child: Mutex<Child>,
+    /// Live WSL `code-server` loopback port, or `0` while restarting.
+    /// Read on every request by `remote_proxy::start_dynamic`.
+    server_port: Arc<AtomicU16>,
     proxy_task: tokio::task::JoinHandle<()>,
+    /// Owns the active `wsl.exe` `code-server` child and restarts it on exit
+    /// or proxy-reported upstream failure.
+    supervisor_task: tokio::task::JoinHandle<()>,
+    /// Woken by the proxy when upstream becomes unreachable.
+    #[allow(dead_code)] // held to keep the Notify shared with proxy and supervisor
+    reconnect_now: Arc<Notify>,
 }
 
 impl Drop for WslSession {
     fn drop(&mut self) {
         self.proxy_task.abort();
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.start_kill();
-        }
+        // The supervisor owns the active `code-server` child with kill_on_drop(true).
+        self.supervisor_task.abort();
     }
 }
 
@@ -155,6 +221,12 @@ pub fn wsl_query_full(query: &str) -> Result<Option<WslQuery>, MalformedWslQuery
     }
     if !has_wsl_param {
         return Ok(None);
+    }
+    if let Some(hint) = folder.as_deref().and_then(cross_fs_performance_hint) {
+        crate::host_log!("INFO", "{hint}");
+    }
+    if let Some(hint) = workspace.as_deref().and_then(cross_fs_performance_hint) {
+        crate::host_log!("INFO", "{hint}");
     }
     Ok(Some(WslQuery {
         distro: distro.ok_or(MalformedWslQuery)?,
@@ -291,6 +363,107 @@ pub fn wsl_workspace_target(url: &str) -> Option<(String, Option<String>)> {
         .map(|target| (target.distro, target.workspace))
 }
 
+/// Returns `true` when `linux_path` resides on a Windows drive mounted via
+/// DrvFs/9P under `/mnt/<drive>` (e.g. `/mnt/c/Users/me/repo` or `/mnt/d`).
+/// Non-drive mounts such as `/mnt/wsl/docker` or native Linux paths like
+/// `/home/me/repo` return `false`.
+pub fn is_windows_mounted_path(linux_path: &str) -> bool {
+    let Some(rest) = linux_path.trim().strip_prefix("/mnt/") else {
+        return false;
+    };
+    let drive_part = rest.split('/').next().unwrap_or("");
+    let mut chars = drive_part.chars();
+    let Some(drive) = chars.next() else {
+        return false;
+    };
+    drive.is_ascii_alphabetic() && chars.next().is_none()
+}
+
+/// Returns a performance recommendation when opening a workspace on a Windows
+/// mounted drive (`/mnt/<drive>/...`) inside WSL.
+pub fn cross_fs_performance_hint(linux_path: &str) -> Option<String> {
+    if !is_windows_mounted_path(linux_path) {
+        return None;
+    }
+    Some(format!(
+        "WSL path {linux_path:?} is on a Windows-mounted drive (/mnt/<drive>); \
+         file I/O crosses the 9P bridge and can be significantly slower. \
+         Consider moving the repository into the WSL native filesystem (e.g. ~/projects)."
+    ))
+}
+
+/// Detailed metadata for one installed WSL distribution from `wsl.exe --list --verbose`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WslDistroInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub state: String,
+    pub version: u8,
+}
+
+/// Parses the raw output of `wsl.exe --list --verbose` (UTF-16LE by default,
+/// or UTF-8 when `WSL_UTF8=1` is set).
+pub fn parse_wsl_list_verbose(raw: &[u8]) -> Vec<WslDistroInfo> {
+    let text = decode_wsl_output(raw);
+    let mut distros = Vec::new();
+    let mut skipped_header = false;
+    for raw_line in text.lines() {
+        let line =
+            raw_line.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        let (is_default, rest) = match line.strip_prefix('*') {
+            Some(after_star) => (true, after_star.trim_start()),
+            None => (false, line),
+        };
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let version_str = cols[cols.len() - 1];
+        let state = cols[cols.len() - 2];
+        let name = cols[..cols.len() - 2].join(" ");
+        if !skipped_header
+            && !is_default
+            && name.eq_ignore_ascii_case("NAME")
+            && state.eq_ignore_ascii_case("STATE")
+            && version_str.eq_ignore_ascii_case("VERSION")
+        {
+            skipped_header = true;
+            continue;
+        }
+        let Ok(version) = version_str.parse::<u8>() else {
+            continue;
+        };
+        distros.push(WslDistroInfo {
+            name,
+            is_default,
+            state: state.to_owned(),
+            version,
+        });
+    }
+    distros
+}
+
+fn stderr_tail_summary(stderr: &[u8]) -> String {
+    const MAX_LEN: usize = 300;
+    let decoded = decode_wsl_output(stderr);
+    let trimmed = decoded.trim_matches(|c: char| c.is_whitespace() || c == '\0' || c == '\u{feff}');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() <= MAX_LEN {
+        trimmed.to_owned()
+    } else {
+        let mut start = trimmed.len() - MAX_LEN;
+        while !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        trimmed[start..].to_owned()
+    }
+}
+
 /// Lists the installed WSL distributions (UTF-16LE by default, UTF-8 when
 /// `WSL_UTF8=1` is set).
 pub fn list_distros() -> Result<Vec<String>, String> {
@@ -301,7 +474,11 @@ pub fn list_distros() -> Result<Vec<String>, String> {
         .output()
         .map_err(|e| format!("run wsl.exe --list: {e}"))?;
     if !output.status.success() {
-        return Err("wsl.exe --list failed (is WSL installed?)".to_owned());
+        let tail = stderr_tail_summary(&output.stderr);
+        if tail.is_empty() {
+            return Err("wsl.exe --list failed (is WSL installed?)".to_owned());
+        }
+        return Err(format!("wsl.exe --list failed: {tail}"));
     }
     let text = decode_wsl_output(&output.stdout);
     Ok(text
@@ -312,10 +489,22 @@ pub fn list_distros() -> Result<Vec<String>, String> {
         .collect())
 }
 
+fn looks_like_utf16le(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return true;
+    }
+    let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let even_zeros = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+    odd_zeros > 0 && odd_zeros >= even_zeros
+}
+
 fn decode_wsl_output(bytes: &[u8]) -> String {
     // WSL writes UTF-16LE (every ASCII byte followed by NUL) unless the user
     // opted into UTF-8 with WSL_UTF8=1.
-    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.contains(&0) {
+    if looks_like_utf16le(bytes) {
         let units: Vec<u16> = bytes
             .as_chunks::<2>()
             .0
@@ -400,17 +589,36 @@ impl WslManager {
         if let Some(existing) = self.live_session(distro) {
             return Ok(existing.endpoint.clone());
         }
-        self.ensure_server(distro).await?;
+        ensure_server_installed(distro, &self.commit, &self.server_cache).await?;
         let token = self.token_for(distro);
         let (mut child, wsl_port) = start_wsl_server(distro, &self.commit, &token).await?;
-        let (proxy_port, proxy_task) =
-            match remote_proxy::start(wsl_port, self.allowed_origin.clone()).await {
-                Ok(pair) => pair,
-                Err(error) => {
-                    let _ = child.start_kill();
-                    return Err(error);
-                }
-            };
+        let server_port = Arc::new(AtomicU16::new(wsl_port));
+        let reconnect_now = Arc::new(Notify::new());
+        let unreachable = Arc::new(AtomicBool::new(false));
+        let (proxy_port, proxy_task) = match remote_proxy::start_dynamic(
+            server_port.clone(),
+            self.allowed_origin.clone(),
+            Some(reconnect_now.clone()),
+            Some(unreachable.clone()),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = child.start_kill();
+                return Err(error);
+            }
+        };
+        let supervisor_task = spawn_wsl_supervisor(
+            distro.to_owned(),
+            self.commit.clone(),
+            token.clone(),
+            child,
+            server_port.clone(),
+            reconnect_now.clone(),
+            unreachable,
+            self.server_cache.clone(),
+        );
         let endpoint = WslEndpoint {
             distro: distro.to_owned(),
             proxy_port,
@@ -418,9 +626,10 @@ impl WslManager {
         };
         let session = Arc::new(WslSession {
             endpoint: endpoint.clone(),
-            server_port: wsl_port,
-            child: Mutex::new(child),
+            server_port,
             proxy_task,
+            supervisor_task,
+            reconnect_now,
         });
         let previous = self
             .sessions
@@ -429,23 +638,6 @@ impl WslManager {
             .insert(distro.to_owned(), session);
         drop(previous);
         Ok(endpoint)
-    }
-
-    /// Makes sure the distro has the server for the pinned commit: installs
-    /// from the matching `VSCODE_LINUX_SERVER_TAR_*` override when set,
-    /// otherwise from the release's verified Linux server payload matching
-    /// this host architecture (`linux-arm64` on ARM64, `linux-x64` on x64).
-    async fn ensure_server(&self, distro: &str) -> Result<(), String> {
-        if server_installed(distro, &self.commit).await {
-            return Ok(());
-        }
-        let arch = if cfg!(target_arch = "aarch64") {
-            LinuxArch::Arm64
-        } else {
-            LinuxArch::X64
-        };
-        let tarball = self.server_cache.ensure(&self.commit, arch).await?;
-        install_server(distro, &self.commit, &tarball).await
     }
 
     /// Kill every distro server and proxy. Called before the process exits so
@@ -459,8 +651,8 @@ impl WslManager {
     }
 
     /// Resolves an active proxy authority (`localhost:<port>`) back to its
-    /// distro. The sessions lock only traverses the in-memory map and calls
-    /// non-blocking `try_wait`, so the UI thread can use it safely.
+    /// distro. The sessions lock only traverses the in-memory map and checks
+    /// task liveness flags, so the UI thread can use it safely.
     pub fn distro_for_authority(&self, authority: &str) -> Option<String> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut dead = Vec::new();
@@ -495,15 +687,16 @@ impl WslManager {
         let label = format!("detecting listening ports in WSL distro {distro}");
         let text = remote_proxy::run_probe_stdout(cmd, &label, Duration::from_secs(6)).await?;
         let mut ports = crate::ssh::parse_proc_net_tcp_listening(&text);
-        ports.retain(|port| *port != session.server_port);
+        let server_port = session.server_port.load(Ordering::Acquire);
+        ports.retain(|port| *port != server_port);
         Ok(ports)
     }
 
     fn live_session(&self, distro: &str) -> Option<Arc<WslSession>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions.get(distro)?.clone();
-        // A finished proxy task means the port is gone even if wsl.exe lives:
-        // treat the session as dead so the next request restarts both.
+        // A finished proxy or supervisor task means recovery stopped or the
+        // port is gone: treat the session as dead so the next request restarts.
         if Self::session_alive(&session) {
             Some(session)
         } else {
@@ -513,14 +706,135 @@ impl WslManager {
     }
 
     fn session_alive(session: &WslSession) -> bool {
-        !session.proxy_task.is_finished()
-            && session
-                .child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.try_wait().ok())
-                .is_some_and(|status| status.is_none())
+        !session.proxy_task.is_finished() && !session.supervisor_task.is_finished()
     }
+}
+
+/// Makes sure the distro has the server for the pinned commit: installs
+/// from the matching `VSCODE_LINUX_SERVER_TAR_*` override when set,
+/// otherwise from the release's verified Linux server payload matching
+/// this host architecture (`linux-arm64` on ARM64, `linux-x64` on x64).
+async fn ensure_server_installed(
+    distro: &str,
+    commit: &str,
+    server_cache: &LinuxServerCache,
+) -> Result<(), String> {
+    if server_installed(distro, commit).await {
+        return Ok(());
+    }
+    let arch = if cfg!(target_arch = "aarch64") {
+        LinuxArch::Arm64
+    } else {
+        LinuxArch::X64
+    };
+    let tarball = server_cache.ensure(commit, arch).await?;
+    install_server(distro, commit, &tarball).await
+}
+
+/// Owns the active WSL `code-server` child and restarts it with exponential
+/// backoff when it exits or the proxy reports an unreachable upstream.
+/// The shared `server_port` is set to `0` while restarting so the proxy
+/// returns `503` instead of cascading upstream errors.
+#[allow(clippy::too_many_arguments)]
+fn spawn_wsl_supervisor(
+    distro: String,
+    commit: String,
+    token: String,
+    mut child: Child,
+    server_port: Arc<AtomicU16>,
+    reconnect_now: Arc<Notify>,
+    unreachable: Arc<AtomicBool>,
+    server_cache: Arc<LinuxServerCache>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut policy = WslReconnectPolicy::default();
+        loop {
+            let notified = reconnect_now.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !unreachable.swap(false, Ordering::AcqRel) {
+                tokio::select! {
+                    status = child.wait() => {
+                        crate::host_log!(
+                            "WARN",
+                            "WSL code-server for {distro} exited ({status:?}); scheduling restart"
+                        );
+                    }
+                    _ = notified => {
+                        crate::host_log!(
+                            "WARN",
+                            "WSL proxy reported upstream unreachable for {distro}; \
+                             scheduling restart"
+                        );
+                    }
+                }
+            }
+            // Mark upstream offline immediately so the proxy answers 503 and
+            // browser retries do not collapse the exponential backoff.
+            server_port.store(0, Ordering::Release);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            unreachable.store(false, Ordering::Release);
+
+            loop {
+                let notified = reconnect_now.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let woken = unreachable.swap(false, Ordering::AcqRel);
+                let Some(delay) = policy.next_delay() else {
+                    crate::host_log!(
+                        "ERROR",
+                        "WSL code-server recovery gave up for {distro} after {} attempts",
+                        policy.attempts()
+                    );
+                    return;
+                };
+                // Even if woken early, keep a short cooldown after the first
+                // attempt so a burst of failures cannot spin.
+                let sleep = if woken && policy.attempts() == 1 {
+                    Duration::ZERO
+                } else if woken {
+                    Duration::from_secs(1)
+                } else {
+                    delay
+                };
+                if !sleep.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep) => {}
+                        _ = notified => {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+                let recovered = async {
+                    ensure_server_installed(&distro, &commit, &server_cache).await?;
+                    start_wsl_server(&distro, &commit, &token).await
+                }
+                .await;
+                match recovered {
+                    Ok((new_child, new_port)) => {
+                        child = new_child;
+                        policy.reset();
+                        unreachable.store(false, Ordering::Release);
+                        server_port.store(new_port, Ordering::Release);
+                        crate::host_log!(
+                            "INFO",
+                            "WSL code-server for {distro} recovered on port {new_port}"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        crate::host_log!(
+                            "WARN",
+                            "WSL code-server recovery attempt {}/{} failed for {distro}: {error}",
+                            policy.attempts(),
+                            MAX_RECOVERY_ATTEMPTS
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Drains a child's stderr into a bounded shared log: the tail is what
@@ -702,12 +1016,18 @@ fn hide_window_std(_cmd: &mut std::process::Command) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_wsl_output, validate_distro, validate_linux_path, windows_path_to_wsl,
-        wsl_mnt_path_to_windows, wsl_query, wsl_query_full, wsl_target, wsl_workspace_target,
-        MalformedWslQuery, WslEndpoint, WslManager, WslQuery, WslSession,
+        cross_fs_performance_hint, decode_wsl_output, is_windows_mounted_path,
+        parse_wsl_list_verbose, stderr_tail_summary, validate_distro, validate_linux_path,
+        windows_path_to_wsl, wsl_mnt_path_to_windows, wsl_query, wsl_query_full, wsl_target,
+        wsl_workspace_target, MalformedWslQuery, WslDistroInfo, WslEndpoint, WslManager, WslQuery,
+        WslReconnectPolicy, WslSession,
     };
     use crate::remote_proxy;
-    use std::sync::Arc;
+    use std::{
+        sync::{atomic::AtomicU16, Arc},
+        time::Duration,
+    };
+    use tokio::sync::Notify;
 
     #[test]
     fn decodes_utf16le_and_utf8_distro_lists() {
@@ -898,23 +1218,16 @@ mod tests {
                     std::path::PathBuf::new(),
                     std::path::PathBuf::new(),
                 );
-                // A harmless supervised child keeps the synthetic session
-                // alive long enough to verify the authority lookup.
-                let mut cmd = tokio::process::Command::new("cmd.exe");
-                cmd.args(["/c", "ping", "-n", "30", "127.0.0.1"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                remote_proxy::hide_window_tokio(&mut cmd);
-                let child = cmd.spawn().unwrap();
                 let session = Arc::new(WslSession {
                     endpoint: WslEndpoint {
                         distro: "Ubuntu-26.04".into(),
                         proxy_port: 5290,
                         signing_key: "token".into(),
                     },
-                    server_port: 5290,
-                    child: std::sync::Mutex::new(child),
+                    server_port: Arc::new(AtomicU16::new(5290)),
                     proxy_task: tokio::spawn(async { std::future::pending::<()>().await }),
+                    supervisor_task: tokio::spawn(async { std::future::pending::<()>().await }),
+                    reconnect_now: Arc::new(Notify::new()),
                 });
                 manager
                     .sessions
@@ -957,5 +1270,117 @@ mod tests {
         assert_eq!(wsl_mnt_path_to_windows("/home/me/proj"), None);
         assert_eq!(wsl_mnt_path_to_windows("/mnt/wsl/docker"), None);
         assert_eq!(wsl_mnt_path_to_windows("/mnt/c/../etc"), None);
+    }
+
+    #[test]
+    fn reconnect_policy_backs_off_exhausts_and_resets() {
+        let mut policy = WslReconnectPolicy::default();
+        assert_eq!(policy.attempts(), 0);
+        assert!(!policy.is_exhausted());
+        let expected_secs = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15, 15];
+        for (idx, secs) in expected_secs.iter().enumerate() {
+            assert_eq!(policy.next_delay(), Some(Duration::from_secs(*secs)));
+            assert_eq!(policy.attempts(), idx + 1);
+        }
+        assert!(policy.is_exhausted());
+        assert_eq!(policy.next_delay(), None);
+
+        policy.reset();
+        assert_eq!(policy.attempts(), 0);
+        assert!(!policy.is_exhausted());
+        assert_eq!(policy.next_delay(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn parses_wsl_list_verbose_utf16le_and_utf8() {
+        let sample = "\u{feff}  NAME                   STATE           VERSION\r\n\
+                      * Ubuntu-26.04           Running         2\r\n\
+                        Debian                 Stopped         2\r\n\
+                        Ubuntu-Legacy          Stopped         1\r\n\r\n";
+        let utf16: Vec<u8> = sample.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let expected = vec![
+            WslDistroInfo {
+                name: "Ubuntu-26.04".to_owned(),
+                is_default: true,
+                state: "Running".to_owned(),
+                version: 2,
+            },
+            WslDistroInfo {
+                name: "Debian".to_owned(),
+                is_default: false,
+                state: "Stopped".to_owned(),
+                version: 2,
+            },
+            WslDistroInfo {
+                name: "Ubuntu-Legacy".to_owned(),
+                is_default: false,
+                state: "Stopped".to_owned(),
+                version: 1,
+            },
+        ];
+        assert_eq!(parse_wsl_list_verbose(&utf16), expected);
+
+        let utf8 = b"  NAME STATE VERSION\n* Ubuntu Running 2\n  Alpine Stopped 1\n";
+        assert_eq!(
+            parse_wsl_list_verbose(utf8),
+            vec![
+                WslDistroInfo {
+                    name: "Ubuntu".to_owned(),
+                    is_default: true,
+                    state: "Running".to_owned(),
+                    version: 2,
+                },
+                WslDistroInfo {
+                    name: "Alpine".to_owned(),
+                    is_default: false,
+                    state: "Stopped".to_owned(),
+                    version: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn summarizes_wsl_stderr_tail_safely() {
+        assert_eq!(stderr_tail_summary(b""), "");
+        assert_eq!(stderr_tail_summary(b"  \r\n\0 "), "");
+        let utf16_err: Vec<u8> = "WSL2 requires an update\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(stderr_tail_summary(&utf16_err), "WSL2 requires an update");
+
+        let long = format!("{}尾部错误信息", "a".repeat(350));
+        let tail = stderr_tail_summary(long.as_bytes());
+        assert!(tail.len() <= 300);
+        assert!(tail.ends_with("尾部错误信息"));
+    }
+
+    #[test]
+    fn detects_windows_mounted_paths_and_emits_hints() {
+        for path in [
+            "/mnt/c/Users/me/repo",
+            "/mnt/C/work",
+            "/mnt/d",
+            "/mnt/d/",
+            "/mnt/e/project/sub",
+        ] {
+            assert!(is_windows_mounted_path(path), "{path} should match");
+            let hint = cross_fs_performance_hint(path).expect("expected hint");
+            assert!(hint.contains("WSL native filesystem"), "{hint}");
+        }
+        for path in [
+            "/home/me/repo",
+            "/tmp/work",
+            "/mnt/wsl/docker",
+            "/mnt/wslg",
+            "/mnt/",
+            "/mnt",
+            "/mnt/12/foo",
+            "",
+        ] {
+            assert!(!is_windows_mounted_path(path), "{path} should not match");
+            assert_eq!(cross_fs_performance_hint(path), None, "{path}");
+        }
     }
 }

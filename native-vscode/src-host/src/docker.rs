@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -24,7 +24,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::Command,
-    sync::Notify,
+    sync::{mpsc, Notify},
 };
 
 use crate::{
@@ -614,12 +614,12 @@ fn spawn_container_cleanup(container: String, user: Option<String>, token_name: 
 struct ContainerServerGuard {
     container: String,
     user: Option<String>,
-    token_name: String,
+    token_name: Arc<Mutex<String>>,
     armed: bool,
 }
 
 impl ContainerServerGuard {
-    fn new(container: String, user: Option<String>, token_name: String) -> Self {
+    fn new(container: String, user: Option<String>, token_name: Arc<Mutex<String>>) -> Self {
         Self {
             container,
             user,
@@ -628,19 +628,18 @@ impl ContainerServerGuard {
         }
     }
 
-    fn token_name(&self) -> &str {
-        &self.token_name
+    fn token_name(&self) -> String {
+        self.token_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
 impl Drop for ContainerServerGuard {
     fn drop(&mut self) {
         if self.armed {
-            spawn_container_cleanup(
-                self.container.clone(),
-                self.user.clone(),
-                self.token_name.clone(),
-            );
+            spawn_container_cleanup(self.container.clone(), self.user.clone(), self.token_name());
         }
     }
 }
@@ -666,13 +665,17 @@ impl Drop for ContainerForward {
 
 struct ContainerSession {
     endpoint: DockerEndpoint,
-    remote_server_port: u16,
-    node_path: String,
+    remote_server_port: Arc<AtomicU16>,
+    node_path: Arc<Mutex<String>>,
     #[allow(dead_code)]
     upstream_port: Arc<AtomicU16>,
+    #[allow(dead_code)]
+    reconnect_now: Arc<Notify>,
+    #[allow(dead_code)]
+    unreachable: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     proxy_task: tokio::task::JoinHandle<()>,
-    bridge_task: tokio::task::JoinHandle<()>,
+    supervisor_task: tokio::task::JoinHandle<()>,
     guard: ContainerServerGuard,
 }
 
@@ -680,7 +683,7 @@ impl ContainerSession {
     fn is_locally_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
             && !self.proxy_task.is_finished()
-            && !self.bridge_task.is_finished()
+            && !self.supervisor_task.is_finished()
     }
 }
 
@@ -688,7 +691,7 @@ impl Drop for ContainerSession {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         self.proxy_task.abort();
-        self.bridge_task.abort();
+        self.supervisor_task.abort();
     }
 }
 
@@ -953,18 +956,18 @@ impl DockerManager {
             sessions
                 .get(container)
                 .filter(|s| s.is_locally_alive())
-                .map(|s| s.node_path.clone())
+                .map(|s| {
+                    s.node_path
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                })
         }
         .ok_or_else(|| format!("no active Docker session for container {container}"))?;
 
         let listener = bind_forward_listener(preferred_local, remote_port).await?;
-        let (local_port, task) = spawn_container_tcp_bridge(
-            listener,
-            container.to_owned(),
-            node_path,
-            remote_port,
-            None,
-        )?;
+        let (local_port, task) =
+            spawn_container_mux_bridge(listener, container.to_owned(), node_path, remote_port)?;
         let new_forward = ContainerForward { local_port, task };
         {
             let mut forwards = self.forwards.lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,7 +1005,7 @@ impl DockerManager {
             sessions
                 .get(container)
                 .filter(|s| s.is_locally_alive())
-                .map(|s| s.remote_server_port)
+                .map(|s| s.remote_server_port.load(Ordering::Acquire))
         };
         let Some(server_port) = server_port else {
             return Ok(Vec::new());
@@ -1059,7 +1062,8 @@ impl DockerManager {
                 .await?;
         }
         let token = self.token_for(container);
-        let token_name = random_token();
+        let token_name = Arc::new(Mutex::new(random_token()));
+        let initial_token_name = token_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cleanup_guard =
             ContainerServerGuard::new(container.to_owned(), user.clone(), token_name.clone());
         let remote_env = self.container_env(container);
@@ -1070,24 +1074,21 @@ impl DockerManager {
             &self.commit,
             arch,
             &token,
-            &token_name,
+            &initial_token_name,
         )
         .await?;
         let alive = Arc::new(AtomicBool::new(true));
-        let (bridge_port, bridge_task) = start_container_tcp_bridge(
-            container.to_owned(),
-            node_path.clone(),
-            remote_port,
-            alive.clone(),
-        )
-        .await?;
+        let (bridge_port, bridge_task) =
+            start_container_mux_bridge(container.to_owned(), node_path.clone(), remote_port)
+                .await?;
         let upstream_port = Arc::new(AtomicU16::new(bridge_port));
         let reconnect_now = Arc::new(Notify::new());
+        let unreachable = Arc::new(AtomicBool::new(false));
         let (proxy_port, proxy_task) = match remote_proxy::start_dynamic(
             upstream_port.clone(),
             self.public_origin.clone(),
-            Some(reconnect_now),
-            None,
+            Some(reconnect_now.clone()),
+            Some(unreachable.clone()),
         )
         .await
         {
@@ -1097,6 +1098,24 @@ impl DockerManager {
                 return Err(error);
             }
         };
+        let remote_server_port = Arc::new(AtomicU16::new(remote_port));
+        let shared_node_path = Arc::new(Mutex::new(node_path));
+        let supervisor_task = spawn_docker_supervisor(
+            container.to_owned(),
+            user,
+            remote_env,
+            self.commit.clone(),
+            token.clone(),
+            token_name,
+            remote_server_port.clone(),
+            shared_node_path.clone(),
+            bridge_task,
+            upstream_port.clone(),
+            reconnect_now.clone(),
+            unreachable.clone(),
+            alive.clone(),
+            self.server_cache.clone(),
+        );
         let endpoint = DockerEndpoint {
             container: container.to_owned(),
             proxy_port,
@@ -1104,12 +1123,14 @@ impl DockerManager {
         };
         let session = Arc::new(ContainerSession {
             endpoint: endpoint.clone(),
-            remote_server_port: remote_port,
-            node_path,
+            remote_server_port,
+            node_path: shared_node_path,
             upstream_port,
+            reconnect_now,
+            unreachable,
             alive,
             proxy_task,
-            bridge_task,
+            supervisor_task,
             guard: cleanup_guard,
         });
         let previous = self
@@ -1132,10 +1153,7 @@ impl DockerManager {
             sessions.remove(container);
             None
         } else {
-            Some((
-                session.endpoint.clone(),
-                session.guard.token_name().to_owned(),
-            ))
+            Some((session.endpoint.clone(), session.guard.token_name()))
         }
     }
 }
@@ -1461,109 +1479,363 @@ async fn bind_forward_listener(
         .map_err(|e| format!("bind Docker forward port: {e}"))
 }
 
-fn spawn_container_tcp_bridge(
+const MUX_HEADER_LEN: usize = 9;
+const MAX_MUX_FRAME_PAYLOAD: usize = 4 * 1024 * 1024;
+const MUX_READ_CHUNK: usize = 64 * 1024;
+const MUX_OPEN: u8 = 1;
+const MUX_DATA: u8 = 2;
+const MUX_CLOSE: u8 = 3;
+const MUX_ERR: u8 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MuxFrame {
+    Open { stream_id: u32 },
+    Data { stream_id: u32, payload: Vec<u8> },
+    Close { stream_id: u32 },
+    Err { stream_id: u32, message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MuxDecodeError {
+    UnknownFrameType(u8),
+    PayloadTooLarge(usize),
+}
+
+fn encode_mux_frame(frame: &MuxFrame) -> Result<Vec<u8>, MuxDecodeError> {
+    let (kind, stream_id, payload): (u8, u32, &[u8]) = match frame {
+        MuxFrame::Open { stream_id } => (MUX_OPEN, *stream_id, &[]),
+        MuxFrame::Data { stream_id, payload } => (MUX_DATA, *stream_id, payload.as_slice()),
+        MuxFrame::Close { stream_id } => (MUX_CLOSE, *stream_id, &[]),
+        MuxFrame::Err { stream_id, message } => (MUX_ERR, *stream_id, message.as_bytes()),
+    };
+    if payload.len() > MAX_MUX_FRAME_PAYLOAD {
+        return Err(MuxDecodeError::PayloadTooLarge(payload.len()));
+    }
+    let len =
+        u32::try_from(payload.len()).map_err(|_| MuxDecodeError::PayloadTooLarge(payload.len()))?;
+    let mut buf = Vec::with_capacity(MUX_HEADER_LEN + payload.len());
+    buf.push(kind);
+    buf.extend_from_slice(&stream_id.to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(payload);
+    Ok(buf)
+}
+
+fn decode_mux_frame(buf: &[u8]) -> Result<Option<(MuxFrame, usize)>, MuxDecodeError> {
+    if buf.len() < MUX_HEADER_LEN {
+        return Ok(None);
+    }
+    let kind = buf[0];
+    if !matches!(kind, MUX_OPEN | MUX_DATA | MUX_CLOSE | MUX_ERR) {
+        return Err(MuxDecodeError::UnknownFrameType(kind));
+    }
+    let stream_id = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let payload_len = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize;
+    if payload_len > MAX_MUX_FRAME_PAYLOAD {
+        return Err(MuxDecodeError::PayloadTooLarge(payload_len));
+    }
+    let total_len = MUX_HEADER_LEN + payload_len;
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+    let payload = &buf[MUX_HEADER_LEN..total_len];
+    let frame = match kind {
+        MUX_OPEN => MuxFrame::Open { stream_id },
+        MUX_DATA => MuxFrame::Data {
+            stream_id,
+            payload: payload.to_vec(),
+        },
+        MUX_CLOSE => MuxFrame::Close { stream_id },
+        MUX_ERR => MuxFrame::Err {
+            stream_id,
+            message: String::from_utf8_lossy(payload).into_owned(),
+        },
+        _ => unreachable!(),
+    };
+    Ok(Some((frame, total_len)))
+}
+
+fn build_mux_bridge_script(remote_port: u16) -> String {
+    format!(
+        "const net=require('net');\
+         const MAX={MAX_MUX_FRAME_PAYLOAD},CHUNK={MUX_READ_CHUNK};\
+         const streams=new Map();\
+         function wf(t,id,p){{\
+           const b=p?(Buffer.isBuffer(p)?p:Buffer.from(p)):Buffer.alloc(0);\
+           if(b.length>CHUNK){{for(let i=0;i<b.length;i+=CHUNK)wf(t,id,b.subarray(i,i+CHUNK));return;}}\
+           const h=Buffer.allocUnsafe(9);\
+           h[0]=t;h.writeUInt32BE(id,1);h.writeUInt32BE(b.length,5);\
+           process.stdout.write(b.length?Buffer.concat([h,b]):h);\
+         }}\
+         function drop(id,t,m){{\
+           const e=streams.get(id);if(!e||e.closed)return;\
+           e.closed=true;streams.delete(id);\
+           if(t===4)wf(4,id,m||'error');else if(t===3)wf(3,id);\
+           try{{e.s.destroy();}}catch(_){{}}\
+         }}\
+         function openStream(id,h,fb,q){{\
+           if(fb&&streams.has(id))drop(id,0);\
+           const e={{s:null,closed:false,ok:false,q:q||[],eof:false}};\
+           const s=net.connect({remote_port},h,()=>{{e.ok=true;for(const c of e.q)s.write(c);e.q=[];if(e.eof)s.end();}});\
+           e.s=s;streams.set(id,e);\
+           s.on('data',c=>{{if(!e.closed)wf(2,id,c);}});\
+           s.on('error',err=>{{if(e.closed)return;if(fb&&!e.ok){{e.closed=true;streams.delete(id);openStream(id,'::1',false,e.q);}}else drop(id,4,err.message);}});\
+           s.on('close',()=>{{if(!e.closed){{e.closed=true;streams.delete(id);wf(3,id);}}}});\
+         }}\
+         let acc=Buffer.alloc(0);\
+         process.stdout.on('error',()=>process.exit(0));\
+         process.stdin.on('data',d=>{{\
+           acc=acc.length?Buffer.concat([acc,d]):d;\
+           while(acc.length>=9){{\
+             const t=acc[0],id=acc.readUInt32BE(1),n=acc.readUInt32BE(5);\
+             if(t<1||t>4||n>MAX){{process.stderr.write('bad mux frame\\n');process.exit(1);}}\
+             if(acc.length<9+n)break;\
+             const p=acc.subarray(9,9+n);acc=acc.subarray(9+n);\
+             if(t===1)openStream(id,'127.0.0.1',true);\
+             else if(t===2){{const e=streams.get(id);if(e&&!e.closed&&!e.s.destroyed){{if(e.ok)e.s.write(p);else e.q.push(p);}}}}\
+             else if(t===3){{const e=streams.get(id);if(e&&!e.closed){{if(e.ok)e.s.end();else e.eof=true;}}}}\
+           }}\
+         }});\
+         process.stdin.on('end',()=>{{for(const e of streams.values()){{e.closed=true;e.s.end();}}streams.clear();process.exit(0);}});"
+    )
+}
+
+fn spawn_container_mux_bridge(
     listener: TcpListener,
     container: String,
     node_path: String,
     remote_port: u16,
-    alive: Option<Arc<AtomicBool>>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let port = listener
         .local_addr()
         .map_err(|e| format!("Docker TCP bridge local_addr: {e}"))?
         .port();
-    let bridge_script = format!(
-        "const net=require('net');\
-         function open(h,fb){{\
-           const s=net.connect({remote_port},h,()=>{{process.stdin.pipe(s);s.pipe(process.stdout);}});\
-           s.on('error',()=>{{if(fb)open('::1',false);else process.exit(1);}});\
-           s.on('end',()=>process.exit(0));\
-           process.stdin.on('end',()=>s.end());\
-         }}\
-         open('127.0.0.1',true);"
-    );
+    let bridge_script = build_mux_bridge_script(remote_port);
+    let mut cmd = Command::new("docker");
+    cmd.args(["exec", "-i", &container, &node_path, "-e", &bridge_script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    remote_proxy::hide_window_tokio(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn docker exec mux bridge for {container}: {e}"))?;
+    let mut child_in = child.stdin.take().unwrap();
+    let mut child_out = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stderr_log = Arc::new(Mutex::new(String::new()));
+    let mut stderr_task = remote_proxy::drain_stderr(stderr, stderr_log.clone(), 8192);
+
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(256);
+    let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<MuxFrame>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU32::new(1));
+
+    let mut writer_task = tokio::spawn(async move {
+        while let Some(bytes) = writer_rx.recv().await {
+            if child_in.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        let _ = child_in.shutdown().await;
+    });
+
+    let reader_streams = streams.clone();
+    let reader_container = container.clone();
+    let mut reader_task = tokio::spawn(async move {
+        let mut pending = Vec::<u8>::new();
+        let mut chunk = vec![0u8; MUX_READ_CHUNK];
+        loop {
+            match child_out.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    loop {
+                        match decode_mux_frame(&pending) {
+                            Ok(Some((frame, consumed))) => {
+                                pending.drain(..consumed);
+                                match &frame {
+                                    MuxFrame::Data { stream_id, .. } => {
+                                        let id = *stream_id;
+                                        let target = reader_streams
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get(&id)
+                                            .cloned();
+                                        if let Some(tx) = target {
+                                            if tx.try_send(frame).is_err() {
+                                                reader_streams
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .remove(&id);
+                                            }
+                                        }
+                                    }
+                                    MuxFrame::Close { stream_id } => {
+                                        reader_streams
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(stream_id);
+                                    }
+                                    MuxFrame::Err { stream_id, message } => {
+                                        reader_streams
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(stream_id);
+                                        crate::host_log!(
+                                            "WARN",
+                                            "Docker mux stream {stream_id} error on {reader_container}: {message}"
+                                        );
+                                    }
+                                    MuxFrame::Open { .. } => {}
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                crate::host_log!(
+                                    "ERROR",
+                                    "Docker mux protocol error on {reader_container}: {err:?}"
+                                );
+                                reader_streams
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clear();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        reader_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    });
+
     let task = tokio::spawn(async move {
         let mut relays = tokio::task::JoinSet::new();
         loop {
             while relays.try_join_next().is_some() {}
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let container = container.clone();
-            let node_path = node_path.clone();
-            let bridge_script = bridge_script.clone();
-            let alive = alive.clone();
-            relays.spawn(async move {
-                if relay_connection(stream, &container, &node_path, &bridge_script)
-                    .await
-                    .is_err()
-                {
-                    if let Some(flag) = alive {
-                        flag.store(false, Ordering::Relaxed);
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let mut stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+                    if stream_id == 0 {
+                        stream_id = next_id.fetch_add(1, Ordering::Relaxed);
                     }
+                    let (stream_tx, stream_rx) = mpsc::channel::<MuxFrame>(128);
+                    streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(stream_id, stream_tx);
+                    let writer_tx = writer_tx.clone();
+                    let streams = streams.clone();
+                    relays.spawn(async move {
+                        relay_mux_stream(stream, stream_id, writer_tx, stream_rx, streams).await;
+                    });
                 }
-            });
+                _ = &mut reader_task => {
+                    break;
+                }
+                _ = &mut writer_task => {
+                    break;
+                }
+            }
+        }
+        streams.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        reader_task.abort();
+        writer_task.abort();
+        relays.abort_all();
+        let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            _ => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                None
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(1), &mut stderr_task)
+            .await
+            .is_err()
+        {
+            stderr_task.abort();
+        }
+        let tail = remote_proxy::log_tail(&stderr_log);
+        if matches!(status, Some(s) if !s.success()) || !tail.is_empty() {
+            crate::host_log!(
+                "WARN",
+                "Docker mux bridge exited for {container} (status={status:?}); stderr: {tail}"
+            );
         }
     });
     Ok((port, task))
 }
 
-async fn start_container_tcp_bridge(
+async fn start_container_mux_bridge(
     container: String,
     node_path: String,
     remote_port: u16,
-    alive: Arc<AtomicBool>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("bind Docker TCP bridge: {e}"))?;
-    spawn_container_tcp_bridge(listener, container, node_path, remote_port, Some(alive))
+    spawn_container_mux_bridge(listener, container, node_path, remote_port)
 }
 
-async fn relay_connection(
+async fn relay_mux_stream(
     mut stream: TcpStream,
-    container: &str,
-    node_path: &str,
-    bridge_script: &str,
-) -> Result<(), String> {
-    let mut cmd = Command::new("docker");
-    cmd.args(["exec", "-i", container, node_path, "-e", bridge_script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    remote_proxy::hide_window_tokio(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn docker exec relay: {e}"))?;
-    let mut child_in = child.stdin.take().unwrap();
-    let mut child_out = child.stdout.take().unwrap();
+    stream_id: u32,
+    writer_tx: mpsc::Sender<Vec<u8>>,
+    mut stream_rx: mpsc::Receiver<MuxFrame>,
+    streams: Arc<Mutex<HashMap<u32, mpsc::Sender<MuxFrame>>>>,
+) {
+    if let Ok(open_bytes) = encode_mux_frame(&MuxFrame::Open { stream_id }) {
+        if writer_tx.send(open_bytes).await.is_err() {
+            streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&stream_id);
+            return;
+        }
+    }
     let (mut tcp_read, mut tcp_write) = stream.split();
     let to_container = async {
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; MUX_READ_CHUNK];
         loop {
             match tcp_read.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if child_in.write_all(&buf[..n]).await.is_err() {
+                    let frame = MuxFrame::Data {
+                        stream_id,
+                        payload: buf[..n].to_vec(),
+                    };
+                    let Ok(encoded) = encode_mux_frame(&frame) else {
+                        break;
+                    };
+                    if writer_tx.send(encoded).await.is_err() {
                         break;
                     }
                 }
             }
         }
-        // Always close node's stdin so the relay child exits even on read/write error.
-        let _ = child_in.shutdown().await;
+        if let Ok(close_bytes) = encode_mux_frame(&MuxFrame::Close { stream_id }) {
+            let _ = writer_tx.send(close_bytes).await;
+        }
     };
     let from_container = async {
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            match child_out.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tcp_write.write_all(&buf[..n]).await.is_err() {
+        while let Some(frame) = stream_rx.recv().await {
+            match frame {
+                MuxFrame::Data { payload, .. } => {
+                    if tcp_write.write_all(&payload).await.is_err() {
                         break;
                     }
                 }
+                MuxFrame::Close { .. } | MuxFrame::Err { .. } => break,
+                MuxFrame::Open { .. } => {}
             }
         }
         let _ = tcp_write.shutdown().await;
@@ -1572,26 +1844,229 @@ async fn relay_connection(
     tokio::pin!(from_container);
     tokio::select! {
         _ = &mut to_container => {
-            let _ = tokio::time::timeout(Duration::from_secs(2), from_container).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), from_container).await;
         }
         _ = &mut from_container => {
-            let _ = tokio::time::timeout(Duration::from_secs(2), to_container).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), to_container).await;
         }
     }
-    let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(status)) => Some(status),
-        _ => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            None
+    streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&stream_id);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DockerReconnectPolicy {
+    attempt: usize,
+    max_attempts: usize,
+}
+
+impl DockerReconnectPolicy {
+    const MAX_ATTEMPTS: usize = 12;
+    const BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 15];
+
+    fn new() -> Self {
+        Self {
+            attempt: 0,
+            max_attempts: Self::MAX_ATTEMPTS,
         }
-    };
-    if matches!(status, Some(s) if !s.success()) {
-        return Err(format!(
-            "docker exec relay exited abnormally for {container}"
-        ));
     }
-    Ok(())
+
+    fn next_delay(&mut self) -> Option<Duration> {
+        if self.attempt >= self.max_attempts {
+            return None;
+        }
+        let idx = self.attempt.min(Self::BACKOFF_SECS.len() - 1);
+        self.attempt += 1;
+        Some(Duration::from_secs(Self::BACKOFF_SECS[idx]))
+    }
+
+    fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempt
+    }
+}
+
+/// Owns the active container mux bridge and rebuilds it (plus the container
+/// and `code-server` when needed) with exponential backoff whenever the mux
+/// process exits or `remote_proxy` reports the upstream unreachable.
+#[allow(clippy::too_many_arguments)]
+fn spawn_docker_supervisor(
+    container: String,
+    user: Option<String>,
+    remote_env: BTreeMap<String, String>,
+    commit: String,
+    token: String,
+    token_name: Arc<Mutex<String>>,
+    remote_server_port: Arc<AtomicU16>,
+    node_path: Arc<Mutex<String>>,
+    mut bridge_task: tokio::task::JoinHandle<()>,
+    upstream_port: Arc<AtomicU16>,
+    reconnect_now: Arc<Notify>,
+    unreachable: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    server_cache: Arc<LinuxServerCache>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut policy = DockerReconnectPolicy::new();
+        loop {
+            let notified = reconnect_now.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !unreachable.swap(false, Ordering::AcqRel) {
+                tokio::select! {
+                    _ = &mut bridge_task => {}
+                    _ = notified => {}
+                }
+            }
+            upstream_port.store(0, Ordering::Release);
+            bridge_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut bridge_task).await;
+            unreachable.store(false, Ordering::Release);
+
+            loop {
+                let Some(delay) = policy.next_delay() else {
+                    crate::host_log!(
+                        "ERROR",
+                        "Docker recovery gave up for {container} after {} attempts",
+                        policy.attempts()
+                    );
+                    alive.store(false, Ordering::Release);
+                    return;
+                };
+                let attempt = policy.attempts();
+                let notified = reconnect_now.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let woken = unreachable.swap(false, Ordering::AcqRel);
+                let sleep = if attempt == 1 && woken {
+                    Duration::ZERO
+                } else if woken {
+                    Duration::from_secs(1)
+                } else {
+                    delay
+                };
+                if !sleep.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep) => {}
+                        _ = notified => {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+                if let Err(err) = ensure_container_running(&container).await {
+                    crate::host_log!(
+                        "WARN",
+                        "Docker recovery attempt {attempt} failed to start {container}: {err}"
+                    );
+                    continue;
+                }
+                let current_token = token_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut current_port = remote_server_port.load(Ordering::Acquire);
+                let mut current_node = node_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let server_alive =
+                    probe_container_server_alive(&container, user.as_deref(), &current_token).await;
+                if !server_alive {
+                    let (arch, installed) = match probe_container(
+                        &container,
+                        user.as_deref(),
+                        &commit,
+                    )
+                    .await
+                    {
+                        Ok(info) => info,
+                        Err(err) => {
+                            crate::host_log!(
+                                "WARN",
+                                "Docker recovery attempt {attempt} probe failed for {container}: {err}"
+                            );
+                            continue;
+                        }
+                    };
+                    if !installed {
+                        let tarball = match server_cache.ensure(&commit, arch).await {
+                            Ok(path) => path,
+                            Err(err) => {
+                                crate::host_log!(
+                                    "WARN",
+                                    "Docker recovery attempt {attempt} cache failed for {container}: {err}"
+                                );
+                                continue;
+                            }
+                        };
+                        if let Err(err) = install_container_server(
+                            &container,
+                            user.as_deref(),
+                            &commit,
+                            arch,
+                            &tarball,
+                        )
+                        .await
+                        {
+                            crate::host_log!(
+                                "WARN",
+                                "Docker recovery attempt {attempt} install failed for {container}: {err}"
+                            );
+                            continue;
+                        }
+                    }
+                    spawn_container_cleanup(container.clone(), user.clone(), current_token);
+                    let new_token = random_token();
+                    match start_container_server(
+                        &container,
+                        user.as_deref(),
+                        &remote_env,
+                        &commit,
+                        arch,
+                        &token,
+                        &new_token,
+                    )
+                    .await
+                    {
+                        Ok((new_port, new_node)) => {
+                            *token_name.lock().unwrap_or_else(|e| e.into_inner()) = new_token;
+                            remote_server_port.store(new_port, Ordering::Release);
+                            *node_path.lock().unwrap_or_else(|e| e.into_inner()) = new_node.clone();
+                            current_port = new_port;
+                            current_node = new_node;
+                        }
+                        Err(err) => {
+                            crate::host_log!(
+                                "WARN",
+                                "Docker recovery attempt {attempt} server restart failed for {container}: {err}"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                match start_container_mux_bridge(container.clone(), current_node, current_port)
+                    .await
+                {
+                    Ok((new_bridge_port, new_bridge_task)) => {
+                        bridge_task = new_bridge_task;
+                        policy.reset();
+                        unreachable.store(false, Ordering::Release);
+                        upstream_port.store(new_bridge_port, Ordering::Release);
+                        crate::host_log!(
+                            "INFO",
+                            "Docker container session recovered: {container} (bridge=127.0.0.1:{new_bridge_port})"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        crate::host_log!(
+                            "WARN",
+                            "Docker recovery attempt {attempt} bridge failed for {container}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1802,5 +2277,107 @@ mod tests {
         let mut head_buf = Vec::new();
         append_bounded(&mut head_buf, b"abcdef", 5, false);
         assert_eq!(head_buf, b"abcde");
+    }
+
+    #[test]
+    fn mux_frame_round_trips_all_types_and_concatenated_stream() {
+        let frames = vec![
+            MuxFrame::Open { stream_id: 1 },
+            MuxFrame::Data {
+                stream_id: 42,
+                payload: b"hello mux".to_vec(),
+            },
+            MuxFrame::Data {
+                stream_id: 7,
+                payload: Vec::new(),
+            },
+            MuxFrame::Close { stream_id: 42 },
+            MuxFrame::Err {
+                stream_id: 99,
+                message: "connection refused: 端口未监听".to_owned(),
+            },
+        ];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            wire.extend_from_slice(&encode_mux_frame(frame).unwrap());
+        }
+        let mut offset = 0;
+        let mut decoded = Vec::new();
+        while offset < wire.len() {
+            let (frame, consumed) = decode_mux_frame(&wire[offset..]).unwrap().unwrap();
+            decoded.push(frame);
+            offset += consumed;
+        }
+        assert_eq!(offset, wire.len());
+        assert_eq!(decoded, frames);
+        assert!(decode_mux_frame(&wire[offset..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn mux_frame_handles_partial_oversized_and_unknown_type() {
+        let data = encode_mux_frame(&MuxFrame::Data {
+            stream_id: 5,
+            payload: b"abcdef".to_vec(),
+        })
+        .unwrap();
+        // Truncated header and truncated payload return Ok(None).
+        for cut in 0..data.len() {
+            assert_eq!(decode_mux_frame(&data[..cut]), Ok(None));
+        }
+
+        // Unknown frame types are rejected.
+        for bad_type in [0u8, 5u8, 255u8] {
+            let mut raw = vec![bad_type];
+            raw.extend_from_slice(&1u32.to_be_bytes());
+            raw.extend_from_slice(&0u32.to_be_bytes());
+            assert_eq!(
+                decode_mux_frame(&raw),
+                Err(MuxDecodeError::UnknownFrameType(bad_type))
+            );
+        }
+
+        // Oversized payload is rejected on both decode and encode.
+        let over = MAX_MUX_FRAME_PAYLOAD + 1;
+        let mut oversized_header = vec![MUX_DATA];
+        oversized_header.extend_from_slice(&1u32.to_be_bytes());
+        oversized_header.extend_from_slice(&(over as u32).to_be_bytes());
+        assert_eq!(
+            decode_mux_frame(&oversized_header),
+            Err(MuxDecodeError::PayloadTooLarge(over))
+        );
+        let oversized_frame = MuxFrame::Data {
+            stream_id: 1,
+            payload: vec![0u8; over],
+        };
+        assert_eq!(
+            encode_mux_frame(&oversized_frame),
+            Err(MuxDecodeError::PayloadTooLarge(over))
+        );
+    }
+
+    #[test]
+    fn docker_reconnect_policy_backs_off_resets_and_trips_breaker() {
+        let mut policy = DockerReconnectPolicy::new();
+        let expected_secs = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15, 15];
+        for (i, secs) in expected_secs.iter().enumerate() {
+            assert_eq!(policy.next_delay(), Some(Duration::from_secs(*secs)));
+            assert_eq!(policy.attempts(), i + 1);
+        }
+        assert_eq!(policy.next_delay(), None);
+        assert_eq!(policy.attempts(), 12);
+
+        policy.reset();
+        assert_eq!(policy.attempts(), 0);
+        assert_eq!(policy.next_delay(), Some(Duration::from_secs(1)));
+        assert_eq!(policy.attempts(), 1);
+    }
+
+    #[test]
+    fn build_mux_bridge_script_contains_port_and_frame_limits() {
+        let script = build_mux_bridge_script(43210);
+        assert!(script.contains("43210"));
+        assert!(script.contains(&MAX_MUX_FRAME_PAYLOAD.to_string()));
+        assert!(script.contains(&MUX_READ_CHUNK.to_string()));
+        assert!(script.contains("openStream(id,'127.0.0.1',true)"));
     }
 }

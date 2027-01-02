@@ -35,6 +35,7 @@ pub mod permissions;
 pub mod process_tree;
 pub mod profile_snapshot;
 pub mod relay;
+pub mod remote_diagnostics;
 pub mod remote_proxy;
 pub mod remote_server;
 pub mod secrets;
