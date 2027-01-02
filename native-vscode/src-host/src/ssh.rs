@@ -904,19 +904,17 @@ fn resolve_ssh_executable(
 fn ssh_exe() -> Result<PathBuf, String> {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
-    resolve_ssh_executable(root.as_deref(), path_var.as_deref(), |p| p.is_file()).ok_or_else(
-        || {
-            if let Some(root) = root {
-                let default_exe = root.join("System32/OpenSSH/ssh.exe");
-                format!(
-                    "Windows OpenSSH client not found at {} or in PATH",
-                    default_exe.display()
-                )
-            } else {
-                "SystemRoot is not set and ssh.exe was not found in PATH".to_owned()
-            }
-        },
-    )
+    resolve_ssh_executable(root.as_deref(), path_var.as_deref(), |p| p.is_file()).ok_or_else(|| {
+        if let Some(root) = root {
+            let default_exe = root.join("System32/OpenSSH/ssh.exe");
+            format!(
+                "Windows OpenSSH client not found at {} or in PATH",
+                default_exe.display()
+            )
+        } else {
+            "SystemRoot is not set and ssh.exe was not found in PATH".to_owned()
+        }
+    })
 }
 
 /// Splits a validated `host`, `user@host`, `host:port`, `[ipv6]` or

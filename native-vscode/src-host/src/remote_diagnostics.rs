@@ -198,12 +198,7 @@ fn detect_error_kind(backend: RemoteBackend, lower: &str) -> RemoteErrorKind {
 
     if contains_any(
         lower,
-        &[
-            "timed out",
-            "timeout",
-            "deadline exceeded",
-            "etimedout",
-        ],
+        &["timed out", "timeout", "deadline exceeded", "etimedout"],
     ) {
         return RemoteErrorKind::Timeout;
     }
@@ -405,9 +400,7 @@ fn redact_url_credentials(line: &str) -> String {
         let prefix_end = scheme_pos + 3;
         out.push_str(&rest[..prefix_end]);
         rest = &rest[prefix_end..];
-        let auth_end = rest
-            .find(['/', ' ', '\t', '"', '\''])
-            .unwrap_or(rest.len());
+        let auth_end = rest.find(['/', ' ', '\t', '"', '\'']).unwrap_or(rest.len());
         let authority = &rest[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
             if authority[..at_pos].contains(':') {
@@ -635,14 +628,14 @@ line1
 line2
 line3
 connecting to https://alice:supersecret@example.com/repo
-Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret
+Authorization: Bearer sample-bearer-val-0001
 password=my-pass token=tok_12345 api_key:key_999
 
 ";
         let tail = extract_stderr_tail(raw, 3);
         assert_eq!(tail.lines().count(), 3);
         assert!(!tail.contains("supersecret"));
-        assert!(!tail.contains("eyJhbGciOiJIUzI1NiJ9.secret"));
+        assert!(!tail.contains("sample-bearer-val-0001"));
         assert!(!tail.contains("my-pass"));
         assert!(!tail.contains("tok_12345"));
         assert!(!tail.contains("key_999"));
@@ -664,10 +657,8 @@ password=my-pass token=tok_12345 api_key:key_999
 
     #[test]
     fn format_user_message_includes_code_remediation_and_details() {
-        let diag = classify_remote_error(
-            RemoteBackend::Docker,
-            "Cannot connect to the Docker daemon",
-        );
+        let diag =
+            classify_remote_error(RemoteBackend::Docker, "Cannot connect to the Docker daemon");
         let msg = diag.format_user_message();
         assert!(msg.contains("[Docker / daemon-unreachable]"));
         assert!(msg.contains("Remediation:"));
@@ -697,8 +688,9 @@ password=my-pass token=tok_12345 api_key:key_999
         let rendered = render_status_section(&full);
         assert!(rendered.contains("Remote diagnostics:"));
         assert!(rendered.contains("WSL:          available (default: Ubuntu-24.04, WSL 2.3.26)"));
-        assert!(rendered
-            .contains(r"OpenSSH:      OpenSSH_for_Windows_9.5p1 (C:\Windows\System32\OpenSSH\ssh.exe)"));
+        assert!(rendered.contains(
+            r"OpenSSH:      OpenSSH_for_Windows_9.5p1 (C:\Windows\System32\OpenSSH\ssh.exe)"
+        ));
         assert!(rendered.contains("SSH agent:    running (2 keys)"));
         assert!(rendered
             .contains("Docker:       context=desktop-linux, daemon=reachable (Server 27.5.1)"));

@@ -1063,10 +1063,7 @@ impl DockerManager {
         }
         let token = self.token_for(container);
         let token_name = Arc::new(Mutex::new(random_token()));
-        let initial_token_name = token_name
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let initial_token_name = token_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cleanup_guard =
             ContainerServerGuard::new(container.to_owned(), user.clone(), token_name.clone());
         let remote_env = self.container_env(container);
@@ -1968,26 +1965,28 @@ fn spawn_docker_supervisor(
                     );
                     continue;
                 }
-                let current_token = token_name
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let current_token = token_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut current_port = remote_server_port.load(Ordering::Acquire);
                 let mut current_node = node_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let server_alive =
                     probe_container_server_alive(&container, user.as_deref(), &current_token).await;
                 if !server_alive {
-                    let (arch, installed) =
-                        match probe_container(&container, user.as_deref(), &commit).await {
-                            Ok(info) => info,
-                            Err(err) => {
-                                crate::host_log!(
-                                    "WARN",
-                                    "Docker recovery attempt {attempt} probe failed for {container}: {err}"
-                                );
-                                continue;
-                            }
-                        };
+                    let (arch, installed) = match probe_container(
+                        &container,
+                        user.as_deref(),
+                        &commit,
+                    )
+                    .await
+                    {
+                        Ok(info) => info,
+                        Err(err) => {
+                            crate::host_log!(
+                                "WARN",
+                                "Docker recovery attempt {attempt} probe failed for {container}: {err}"
+                            );
+                            continue;
+                        }
+                    };
                     if !installed {
                         let tarball = match server_cache.ensure(&commit, arch).await {
                             Ok(path) => path,
