@@ -1146,7 +1146,7 @@ fn build_password_dialog_template(title: &str, prompt: &str) -> Vec<u8> {
         push_u16(buf, 0);
     }
     fn align4(buf: &mut Vec<u8>) {
-        while buf.len() % 4 != 0 {
+        while !buf.len().is_multiple_of(4) {
             buf.push(0);
         }
     }
@@ -3499,7 +3499,7 @@ mod tests {
 
         let mut items = Vec::new();
         for _ in 0..cdit {
-            while off % 4 != 0 {
+            while !off.is_multiple_of(4) {
                 assert_eq!(tpl[off], 0, "alignment padding must be zero");
                 off += 1;
             }

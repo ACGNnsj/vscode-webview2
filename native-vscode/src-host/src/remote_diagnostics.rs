@@ -487,7 +487,7 @@ fn redact_key_value_secrets(line: &str) -> String {
                 }
                 let token_end = if key == "authorization" {
                     out[token_start..]
-                        .find(|c: char| matches!(c, ',' | ';' | '&' | '\r' | '\n'))
+                        .find([',', ';', '&', '\r', '\n'])
                         .map_or(out.len(), |offset| token_start + offset)
                 } else {
                     first_token_end
