@@ -286,9 +286,7 @@ fn iter_xml_tags<'a>(xml: &'a str, tag_name: &'a str) -> impl Iterator<Item = &'
                 }
                 return None;
             }
-            let Some(close) = find_xml_tag_end(after_open) else {
-                return None;
-            };
+            let close = find_xml_tag_end(after_open)?;
             let tag = &after_open[..=close];
             rest = &after_open[close + 1..];
 
@@ -351,6 +349,8 @@ fn matches_target_platform(required: &str, host_platform: &str) -> bool {
     required.eq_ignore_ascii_case(host_platform.trim())
 }
 
+type PartialSemVer = (u64, Option<u64>, Option<u64>, Option<Vec<String>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SemVer {
     major: u64,
@@ -389,7 +389,7 @@ impl SemVer {
         })
     }
 
-    fn parse_partial(input: &str) -> Option<(u64, Option<u64>, Option<u64>, Option<Vec<String>>)> {
+    fn parse_partial(input: &str) -> Option<PartialSemVer> {
         let stripped = input
             .trim()
             .strip_prefix(['v', 'V'])
