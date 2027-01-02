@@ -244,11 +244,31 @@ fn extract_vsix_engine(xml: &str) -> Option<String> {
         };
         if id.trim().eq_ignore_ascii_case(ENGINE_PROPERTY_ID) {
             if let Some(value) = xml_attr(tag, "Value") {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
+                let decoded = value
+                    .trim()
+                    .replace("&gt;", ">")
+                    .replace("&lt;", "<")
+                    .replace("&amp;", "&");
+                if !decoded.is_empty() {
+                    return Some(decoded);
                 }
             }
+        }
+    }
+    None
+}
+
+fn find_xml_tag_end(input: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, &byte) in input.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(idx);
         }
     }
     None
@@ -266,7 +286,7 @@ fn iter_xml_tags<'a>(xml: &'a str, tag_name: &'a str) -> impl Iterator<Item = &'
                 }
                 return None;
             }
-            let Some(close) = after_open.find('>') else {
+            let Some(close) = find_xml_tag_end(after_open) else {
                 return None;
             };
             let tag = &after_open[..=close];
