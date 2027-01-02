@@ -1162,12 +1162,11 @@ fn detect_install_kind(install: Option<&Path>) -> &'static str {
     let Some(install) = install else {
         return "Portable";
     };
-    if native_vscode_host::update::is_scoop_managed(install) {
-        "Scoop"
-    } else if install.join("unins000.exe").is_file() {
-        "Installer"
-    } else {
-        "Portable"
+    match native_vscode_host::update::detect_install_channel(install) {
+        native_vscode_host::update::InstallChannel::WinGet => "WinGet",
+        native_vscode_host::update::InstallChannel::Scoop => "Scoop",
+        native_vscode_host::update::InstallChannel::InnoSetup => "Installer",
+        native_vscode_host::update::InstallChannel::Portable => "Portable",
     }
 }
 
@@ -1336,6 +1335,16 @@ fn run_extension_action(
                         vsix = cwd.join(vsix);
                     }
                 }
+                let host_version = native_vscode_host::vsix::read_host_vscode_version(&vendor);
+                let host_platform = native_vscode_host::vsix::current_host_platform();
+                if let Err(error) = native_vscode_host::vsix::check_compatibility(
+                    &vsix,
+                    host_version.as_deref(),
+                    host_platform,
+                ) {
+                    eprintln!("install extension: {error}");
+                    std::process::exit(1);
+                }
                 native_vscode_host::extension_cli::install_vsix(
                     &vendor,
                     &state,
@@ -1348,16 +1357,38 @@ fn run_extension_action(
                     Some((id, version)) => (id, Some(version)),
                     None => (target.as_str(), None),
                 };
-                native_vscode_host::extension_cli::run(
-                    &vendor,
-                    &state,
-                    &extensions,
-                    "install",
-                    id,
-                    version,
-                    pre_release,
-                    stop,
-                )
+                if let Some(vsix) = native_vscode_host::gallery::Gallery::load(&vendor, &state)
+                    .local_vsix(id, version)
+                {
+                    let host_version = native_vscode_host::vsix::read_host_vscode_version(&vendor);
+                    let host_platform = native_vscode_host::vsix::current_host_platform();
+                    if let Err(error) = native_vscode_host::vsix::check_compatibility(
+                        &vsix,
+                        host_version.as_deref(),
+                        host_platform,
+                    ) {
+                        eprintln!("install extension: {error}");
+                        std::process::exit(1);
+                    }
+                    native_vscode_host::extension_cli::install_vsix(
+                        &vendor,
+                        &state,
+                        &extensions,
+                        &vsix,
+                        stop,
+                    )
+                } else {
+                    native_vscode_host::extension_cli::run(
+                        &vendor,
+                        &state,
+                        &extensions,
+                        "install",
+                        id,
+                        version,
+                        pre_release,
+                        stop,
+                    )
+                }
             };
             if let Err(error) = outcome {
                 eprintln!("install extension: {error}");
@@ -1391,6 +1422,69 @@ fn run_extension_action(
     }
 }
 
+fn install_extension_entry(
+    vendor: &Path,
+    state: &Path,
+    extensions: &Path,
+    gallery: &native_vscode_host::gallery::Gallery,
+    host_version: Option<&str>,
+    entry: &native_vscode_host::profile_snapshot::ExtensionEntry,
+) -> Result<(), String> {
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let version = (!entry.version.is_empty()).then_some(entry.version.as_str());
+    let outcome = if let Some(vsix) = gallery.local_vsix(&entry.id, version) {
+        let host_platform = native_vscode_host::vsix::current_host_platform();
+        native_vscode_host::vsix::check_compatibility(&vsix, host_version, host_platform)
+            .map_err(|error| error.to_string())?;
+        native_vscode_host::extension_cli::install_vsix(vendor, state, extensions, &vsix, stop)
+    } else {
+        native_vscode_host::extension_cli::run(
+            vendor, state, extensions, "install", &entry.id, version, false, stop,
+        )
+    };
+    outcome.map_err(|error| {
+        native_vscode_host::profile_snapshot::format_concise_install_error(&error.to_string())
+    })
+}
+
+fn install_profile_extensions(
+    data_root: &Path,
+    already_present: &[native_vscode_host::profile_snapshot::ExtensionEntry],
+    missing: &[native_vscode_host::profile_snapshot::ExtensionEntry],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if missing.is_empty() && already_present.is_empty() {
+        return Ok(());
+    }
+    let runtime = runtime_root()?;
+    let vendor = std::env::var_os("VSCODE_VENDOR")
+        .map_or_else(|| runtime.join("vendor"), PathBuf::from)
+        .canonicalize()?;
+    let state = native_vscode_host::data_root::state_of(data_root);
+    let extensions = native_vscode_host::data_root::extensions_dir(&state);
+    std::fs::create_dir_all(&extensions)?;
+    let gallery = native_vscode_host::gallery::Gallery::load(&vendor, &state);
+    let host_version = native_vscode_host::vsix::read_host_vscode_version(&vendor);
+    let report = native_vscode_host::profile_snapshot::install_missing_extensions(
+        already_present,
+        missing,
+        |entry| {
+            install_extension_entry(
+                &vendor,
+                &state,
+                &extensions,
+                &gallery,
+                host_version.as_deref(),
+                entry,
+            )
+        },
+    );
+    println!(
+        "{}",
+        native_vscode_host::profile_snapshot::format_extension_install_report(&report)
+    );
+    Ok(())
+}
+
 fn run_profile_action(
     action: ProfileAction,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1417,7 +1511,10 @@ fn run_profile_action(
                 summary.extensions_count
             );
         }
-        ProfileAction::Import(path) => {
+        ProfileAction::Import {
+            path,
+            install_extensions,
+        } => {
             let summary =
                 match native_vscode_host::profile_snapshot::import_from_file(&data_root, &path) {
                     Ok(summary) => summary,
@@ -1441,7 +1538,13 @@ fn run_profile_action(
                 },
                 summary.restored_snippets
             );
-            if !summary.missing_extensions.is_empty() {
+            if install_extensions {
+                install_profile_extensions(
+                    &data_root,
+                    &summary.already_present_extensions,
+                    &summary.missing_extensions,
+                )?;
+            } else if !summary.missing_extensions.is_empty() {
                 println!("Missing extensions ({}):", summary.missing_extensions.len());
                 for ext in &summary.missing_extensions {
                     if ext.version.is_empty() {
@@ -1455,6 +1558,157 @@ fn run_profile_action(
                 }
             }
         }
+        ProfileAction::MigrateVscode {
+            dry_run,
+            install_extensions,
+            vscode_user_dir,
+            vscode_extensions_dir,
+        } => {
+            let source = match native_vscode_host::profile_snapshot::default_vscode_dirs(
+                vscode_user_dir,
+                vscode_extensions_dir,
+            ) {
+                Ok(dirs) => dirs,
+                Err(error) => {
+                    eprintln!("migrate vscode: {error}");
+                    std::process::exit(1);
+                }
+            };
+            let summary = match native_vscode_host::profile_snapshot::migrate_vscode_profile(
+                &source, &data_root, dry_run,
+            ) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("migrate vscode: {error}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "{}",
+                native_vscode_host::profile_snapshot::format_migration_summary(&summary)
+            );
+            if !dry_run && install_extensions {
+                install_profile_extensions(
+                    &data_root,
+                    &summary.already_present_extensions,
+                    &summary.missing_extensions,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_doctor(bundle: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use native_vscode_host::{doctor, gallery, update, workbench_html};
+
+    let install = install_root().ok();
+    let runtime = runtime_root().ok();
+    let vendor = runtime.as_ref().map(|root| {
+        std::env::var_os("VSCODE_VENDOR").map_or_else(|| root.join("vendor"), PathBuf::from)
+    });
+    let product = vendor
+        .as_ref()
+        .and_then(|v| std::fs::read_to_string(v.join("vscode-server/product.json")).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let vscode_version = product
+        .as_ref()
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let vscode_commit = product
+        .as_ref()
+        .and_then(|p| p.get("commit"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+
+    let data_root = std::env::var_os(DATA_ROOT_ENV)
+        .map(PathBuf::from)
+        .or_else(|| install.as_ref().map(|root| root.join(".srv-data")));
+
+    let channel = install.as_deref().map_or(
+        update::InstallChannel::Portable,
+        update::detect_install_channel,
+    );
+    let open_vsx = workbench_html::OpenVsxConfig::resolve(data_root.as_deref());
+    let offline_env = std::env::var(gallery::OFFLINE_VSIX_DIR_ENV).ok();
+    let offline_vsix_dirs =
+        gallery::resolve_offline_vsix_dirs(offline_env.as_deref(), data_root.as_deref())
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+
+    let last_startup_perf = data_root
+        .as_deref()
+        .and_then(native_vscode_host::desktop::read_last_startup_perf)
+        .map(|marks| native_vscode_host::desktop::format_startup_perf(&marks));
+    let startup_perf_json = data_root.as_deref().and_then(|root| {
+        let path = native_vscode_host::data_root::state_of(root).join("last-startup-perf.json");
+        std::fs::read_to_string(path).ok()
+    });
+
+    let username = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok();
+    let user_home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+
+    let mut log_files: Vec<(&str, String)> = Vec::new();
+    let mut host_log_tail = Vec::new();
+    if let Some(root) = data_root.as_deref() {
+        let log_dir = native_vscode_host::data_root::host_logs(root);
+        let active_log = log_dir.join("host.log");
+        host_log_tail = doctor::read_sanitized_log_tail(
+            &active_log,
+            doctor::DEFAULT_LOG_TAIL_LINES,
+            username.as_deref(),
+            user_home.as_deref(),
+        );
+        if let Ok(content) = std::fs::read_to_string(&active_log) {
+            log_files.push(("host.log", content));
+        }
+        if let Ok(content) = std::fs::read_to_string(log_dir.join("host.log.1")) {
+            log_files.push(("host.log.1", content));
+        }
+    }
+
+    let remote = doctor::DoctorRemoteStatus::from(&probe_remote_status());
+    let report = doctor::DoctorReport {
+        host_version: env!("CARGO_PKG_VERSION").to_owned(),
+        vscode_version,
+        vscode_commit,
+        target_arch: doctor::target_arch().to_owned(),
+        webview2_version: doctor::detect_webview2_version(),
+        install_channel: channel.as_str().to_owned(),
+        upgrade_hint: channel.upgrade_hint().map(str::to_owned),
+        install_root: install.map(|p| p.display().to_string()),
+        runtime_root: runtime.map(|p| p.display().to_string()),
+        data_root: data_root.map(|p| p.display().to_string()),
+        open_vsx_url: open_vsx.base_url,
+        open_vsx_is_custom: open_vsx.is_custom,
+        offline_vsix_dirs,
+        last_startup_perf,
+        remote,
+        host_log_tail,
+    };
+
+    println!("{}", doctor::render_doctor_report(&report));
+
+    if let Some(path) = bundle {
+        doctor::write_doctor_bundle(
+            &path,
+            &report,
+            &log_files,
+            startup_perf_json.as_deref(),
+            username.as_deref(),
+            user_home.as_deref(),
+        )?;
+        println!("\nDiagnostic bundle written to {}", path.display());
     }
     Ok(())
 }
@@ -1481,6 +1735,10 @@ pub(crate) fn launch_request(
         }
         LaunchArgs::Status => {
             println!("{}", status_report());
+            Ok(None)
+        }
+        LaunchArgs::Doctor { bundle } => {
+            run_doctor(bundle)?;
             Ok(None)
         }
         LaunchArgs::Extension(action) => {

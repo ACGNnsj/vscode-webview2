@@ -20,7 +20,7 @@ mod host_log;
 mod management;
 #[path = "../src/native_io.rs"]
 mod native_io;
-use native_vscode_host::{jump_list, workspace_state};
+use native_vscode_host::{devcontainer, jump_list, workspace_state};
 #[path = "../src/process_tree.rs"]
 mod process_tree;
 #[path = "../src/remote_proxy.rs"]
@@ -37,6 +37,8 @@ mod uninstall_metadata;
 mod update;
 #[path = "../src/vsix.rs"]
 mod vsix;
+#[path = "../src/workbench_html.rs"]
+mod workbench_html;
 #[path = "../src/wsl.rs"]
 mod wsl;
 

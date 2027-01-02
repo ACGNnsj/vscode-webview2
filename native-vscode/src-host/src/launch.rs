@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --export-profile <file>   export default profile settings, keybindings, snippets & extensions\n  --import-profile <file>   import a profile snapshot exported by --export-profile\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --export-profile <file>   export default profile settings, keybindings, snippets & extensions\n  --import-profile <file>   import a profile snapshot exported by --export-profile\n  --install-extensions      install missing extensions with --import-profile\n  --migrate-vscode          migrate settings, keybindings, snippets & extensions from official VS Code\n  --dry-run                 preview --migrate-vscode without writing files or installing extensions\n  --vscode-user-dir <dir>   override the official VS Code User directory for --migrate-vscode\n  --vscode-extensions-dir <dir> override the official VS Code extensions directory for --migrate-vscode\n  --no-install-extensions   skip installing extensions during --migrate-vscode\n  --status                  print host and environment diagnostics\n  --doctor                  run one-shot diagnostics report\n  --bundle <path>           with --doctor, write a sanitized .zip diagnostic bundle\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -96,7 +96,16 @@ pub enum ExtensionAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileAction {
     Export(PathBuf),
-    Import(PathBuf),
+    Import {
+        path: PathBuf,
+        install_extensions: bool,
+    },
+    MigrateVscode {
+        dry_run: bool,
+        install_extensions: bool,
+        vscode_user_dir: Option<PathBuf>,
+        vscode_extensions_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +113,7 @@ pub enum LaunchArgs {
     Help,
     Version,
     Status,
+    Doctor { bundle: Option<PathBuf> },
     Extension(ExtensionAction),
     Profile(ProfileAction),
     // Boxed: OpenRequest carries every launch option, and the enum is
@@ -192,13 +202,104 @@ fn finish_extension_action(
     }
 }
 
+enum PendingProfile {
+    Export(PathBuf),
+    Import(PathBuf),
+    MigrateVscode,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_profile_action(
+    action: Option<PendingProfile>,
+    install_extensions: bool,
+    no_install_extensions: bool,
+    dry_run: bool,
+    vscode_user_dir: Option<PathBuf>,
+    vscode_extensions_dir: Option<PathBuf>,
+    has_other_args: bool,
+) -> Result<Option<LaunchArgs>, String> {
+    let has_migrate_opt = dry_run || vscode_user_dir.is_some() || vscode_extensions_dir.is_some();
+    if action.is_none() {
+        if install_extensions {
+            return Err(format!(
+                "--install-extensions requires --import-profile\n{USAGE}"
+            ));
+        }
+        if no_install_extensions {
+            return Err(format!(
+                "--no-install-extensions requires --migrate-vscode\n{USAGE}"
+            ));
+        }
+        if dry_run {
+            return Err(format!("--dry-run requires --migrate-vscode\n{USAGE}"));
+        }
+        if vscode_user_dir.is_some() {
+            return Err(format!(
+                "--vscode-user-dir requires --migrate-vscode\n{USAGE}"
+            ));
+        }
+        if vscode_extensions_dir.is_some() {
+            return Err(format!(
+                "--vscode-extensions-dir requires --migrate-vscode\n{USAGE}"
+            ));
+        }
+        return Ok(None);
+    }
+    if has_other_args {
+        return Err(format!(
+            "profile snapshot flags cannot be combined with other options\n{USAGE}"
+        ));
+    }
+    match action.unwrap() {
+        PendingProfile::Export(path) => {
+            if install_extensions || no_install_extensions || has_migrate_opt {
+                return Err(format!(
+                    "--export-profile cannot be combined with import or migration flags\n{USAGE}"
+                ));
+            }
+            Ok(Some(LaunchArgs::Profile(ProfileAction::Export(path))))
+        }
+        PendingProfile::Import(path) => {
+            if no_install_extensions || has_migrate_opt {
+                return Err(format!(
+                    "--import-profile cannot be combined with --migrate-vscode flags\n{USAGE}"
+                ));
+            }
+            Ok(Some(LaunchArgs::Profile(ProfileAction::Import {
+                path,
+                install_extensions,
+            })))
+        }
+        PendingProfile::MigrateVscode => {
+            if install_extensions && no_install_extensions {
+                return Err(format!(
+                    "--install-extensions and --no-install-extensions are exclusive\n{USAGE}"
+                ));
+            }
+            Ok(Some(LaunchArgs::Profile(ProfileAction::MigrateVscode {
+                dry_run,
+                install_extensions: !no_install_extensions,
+                vscode_user_dir,
+                vscode_extensions_dir,
+            })))
+        }
+    }
+}
+
 pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     let mut req = OpenRequest::default();
     // Positionals wait until the loop ends: `--remote` decides whether they
     // are Linux folders or Windows paths, wherever it appears on the line.
     let mut positionals: Vec<std::ffi::OsString> = Vec::new();
     let mut ext_action: Option<PendingExtension> = None;
-    let mut profile_action: Option<ProfileAction> = None;
+    let mut profile_action: Option<PendingProfile> = None;
+    let mut install_extensions = false;
+    let mut no_install_extensions = false;
+    let mut dry_run = false;
+    let mut vscode_user_dir: Option<PathBuf> = None;
+    let mut vscode_extensions_dir: Option<PathBuf> = None;
+    let mut doctor = false;
+    let mut bundle_path: Option<PathBuf> = None;
     let mut show_versions = false;
     let mut pre_release = false;
     let mut has_launch_flag = false;
@@ -210,6 +311,17 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--help" | "-h" => return Ok(LaunchArgs::Help),
             "--version" | "-v" => return Ok(LaunchArgs::Version),
             "--status" => return Ok(LaunchArgs::Status),
+            "--doctor" => doctor = true,
+            "--bundle" => {
+                if bundle_path.is_some() {
+                    return Err(format!("--bundle specified more than once\n{USAGE}"));
+                }
+                let Some(path) = operand(args, i + 1) else {
+                    return Err(format!("--bundle needs a value\n{USAGE}"));
+                };
+                bundle_path = Some(PathBuf::from(path));
+                i += 1;
+            }
             "--list-extensions" => {
                 if ext_action.is_some() {
                     return Err(format!(
@@ -251,7 +363,7 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 let Some(path) = operand(args, i + 1) else {
                     return Err(format!("--export-profile needs a value\n{USAGE}"));
                 };
-                profile_action = Some(ProfileAction::Export(PathBuf::from(path)));
+                profile_action = Some(PendingProfile::Export(PathBuf::from(path)));
                 i += 1;
             }
             "--import-profile" => {
@@ -261,7 +373,40 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
                 let Some(path) = operand(args, i + 1) else {
                     return Err(format!("--import-profile needs a value\n{USAGE}"));
                 };
-                profile_action = Some(ProfileAction::Import(PathBuf::from(path)));
+                profile_action = Some(PendingProfile::Import(PathBuf::from(path)));
+                i += 1;
+            }
+            "--install-extensions" => install_extensions = true,
+            "--no-install-extensions" => no_install_extensions = true,
+            "--migrate-vscode" => {
+                if profile_action.is_some() {
+                    return Err(format!("specify only one profile snapshot action\n{USAGE}"));
+                }
+                profile_action = Some(PendingProfile::MigrateVscode);
+            }
+            "--dry-run" => dry_run = true,
+            "--vscode-user-dir" => {
+                let Some(dir) = operand(args, i + 1) else {
+                    return Err(format!("--vscode-user-dir needs a value\n{USAGE}"));
+                };
+                if vscode_user_dir.is_some() {
+                    return Err(format!(
+                        "--vscode-user-dir specified more than once\n{USAGE}"
+                    ));
+                }
+                vscode_user_dir = Some(PathBuf::from(dir));
+                i += 1;
+            }
+            "--vscode-extensions-dir" => {
+                let Some(dir) = operand(args, i + 1) else {
+                    return Err(format!("--vscode-extensions-dir needs a value\n{USAGE}"));
+                };
+                if vscode_extensions_dir.is_some() {
+                    return Err(format!(
+                        "--vscode-extensions-dir specified more than once\n{USAGE}"
+                    ));
+                }
+                vscode_extensions_dir = Some(PathBuf::from(dir));
                 i += 1;
             }
             "-g" | "--goto" => {
@@ -333,18 +478,44 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
         }
         i += 1;
     }
-    if let Some(action) = profile_action {
-        if ext_action.is_some()
+    if bundle_path.is_some() && !doctor {
+        return Err(format!("--bundle requires --doctor\n{USAGE}"));
+    }
+    if doctor {
+        if profile_action.is_some()
+            || install_extensions
+            || no_install_extensions
+            || dry_run
+            || vscode_user_dir.is_some()
+            || vscode_extensions_dir.is_some()
+            || ext_action.is_some()
             || show_versions
             || pre_release
             || has_launch_flag
             || !positionals.is_empty()
         {
             return Err(format!(
-                "profile snapshot flags cannot be combined with other options\n{USAGE}"
+                "--doctor cannot be combined with other options\n{USAGE}"
             ));
         }
-        return Ok(LaunchArgs::Profile(action));
+        return Ok(LaunchArgs::Doctor {
+            bundle: bundle_path,
+        });
+    }
+    if let Some(profile) = finish_profile_action(
+        profile_action,
+        install_extensions,
+        no_install_extensions,
+        dry_run,
+        vscode_user_dir,
+        vscode_extensions_dir,
+        ext_action.is_some()
+            || show_versions
+            || pre_release
+            || has_launch_flag
+            || !positionals.is_empty(),
+    )? {
+        return Ok(profile);
     }
     if let Some(ext) = finish_extension_action(
         ext_action,
@@ -1853,6 +2024,7 @@ mod tests {
             LaunchArgs::Status => Err("unexpected status".into()),
             LaunchArgs::Extension(_) => Err("unexpected extension action".into()),
             LaunchArgs::Profile(_) => Err("unexpected profile action".into()),
+            LaunchArgs::Doctor { .. } => Err("unexpected doctor action".into()),
         }
     }
 
@@ -2750,7 +2922,10 @@ mod tests {
                 std::ffi::OsString::from("backup.json"),
             ])
             .unwrap(),
-            LaunchArgs::Profile(ProfileAction::Import(PathBuf::from("backup.json")))
+            LaunchArgs::Profile(ProfileAction::Import {
+                path: PathBuf::from("backup.json"),
+                install_extensions: false,
+            })
         );
         assert!(parse_args(&[
             std::ffi::OsString::from("--export-profile"),
@@ -2762,6 +2937,148 @@ mod tests {
         assert!(parse_args(&[
             std::ffi::OsString::from("--export-profile"),
             std::ffi::OsString::from("a.json"),
+            std::ffi::OsString::from("--new-window"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_import_profile_with_install_extensions_in_either_order() {
+        let expected = LaunchArgs::Profile(ProfileAction::Import {
+            path: PathBuf::from("backup.json"),
+            install_extensions: true,
+        });
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--import-profile"),
+                std::ffi::OsString::from("backup.json"),
+                std::ffi::OsString::from("--install-extensions"),
+            ])
+            .unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--install-extensions"),
+                std::ffi::OsString::from("--import-profile"),
+                std::ffi::OsString::from("backup.json"),
+            ])
+            .unwrap(),
+            expected
+        );
+        assert!(parse_args(&[std::ffi::OsString::from("--install-extensions")]).is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--export-profile"),
+            std::ffi::OsString::from("backup.json"),
+            std::ffi::OsString::from("--install-extensions"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_migrate_vscode_flags_and_rejects_conflicts() {
+        assert_eq!(
+            parse_args(&[std::ffi::OsString::from("--migrate-vscode")]).unwrap(),
+            LaunchArgs::Profile(ProfileAction::MigrateVscode {
+                dry_run: false,
+                install_extensions: true,
+                vscode_user_dir: None,
+                vscode_extensions_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--dry-run"),
+                std::ffi::OsString::from("--vscode-user-dir"),
+                std::ffi::OsString::from("C:/Code/User"),
+                std::ffi::OsString::from("--vscode-extensions-dir"),
+                std::ffi::OsString::from("C:/vscode/extensions"),
+                std::ffi::OsString::from("--migrate-vscode"),
+            ])
+            .unwrap(),
+            LaunchArgs::Profile(ProfileAction::MigrateVscode {
+                dry_run: true,
+                install_extensions: true,
+                vscode_user_dir: Some(PathBuf::from("C:/Code/User")),
+                vscode_extensions_dir: Some(PathBuf::from("C:/vscode/extensions")),
+            })
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--migrate-vscode"),
+                std::ffi::OsString::from("--no-install-extensions"),
+            ])
+            .unwrap(),
+            LaunchArgs::Profile(ProfileAction::MigrateVscode {
+                dry_run: false,
+                install_extensions: false,
+                vscode_user_dir: None,
+                vscode_extensions_dir: None,
+            })
+        );
+        assert!(parse_args(&[std::ffi::OsString::from("--dry-run")]).is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--import-profile"),
+            std::ffi::OsString::from("a.json"),
+            std::ffi::OsString::from("--dry-run"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--migrate-vscode"),
+            std::ffi::OsString::from("--install-extensions"),
+            std::ffi::OsString::from("--no-install-extensions"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_doctor_and_bundle_flags() {
+        assert_eq!(
+            parse_args(&[std::ffi::OsString::from("--doctor")]).unwrap(),
+            LaunchArgs::Doctor { bundle: None }
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--doctor"),
+                std::ffi::OsString::from("--bundle"),
+                std::ffi::OsString::from("diag.zip"),
+            ])
+            .unwrap(),
+            LaunchArgs::Doctor {
+                bundle: Some(PathBuf::from("diag.zip"))
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--bundle"),
+                std::ffi::OsString::from("diag.zip"),
+                std::ffi::OsString::from("--doctor"),
+            ])
+            .unwrap(),
+            LaunchArgs::Doctor {
+                bundle: Some(PathBuf::from("diag.zip"))
+            }
+        );
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--bundle"),
+            std::ffi::OsString::from("diag.zip"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--doctor"),
+            std::ffi::OsString::from("--bundle"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--doctor"),
+            std::ffi::OsString::from("--bundle"),
+            std::ffi::OsString::from("a.zip"),
+            std::ffi::OsString::from("--bundle"),
+            std::ffi::OsString::from("b.zip"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--doctor"),
             std::ffi::OsString::from("--new-window"),
         ])
         .is_err());

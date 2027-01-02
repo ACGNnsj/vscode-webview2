@@ -4,6 +4,7 @@
 mod extension_cli;
 #[path = "../src/process_tree.rs"]
 mod process_tree;
+use native_vscode_host::workbench_html;
 
 use std::{io::ErrorKind, path::Path};
 

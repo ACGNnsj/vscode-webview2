@@ -415,14 +415,52 @@ pub struct ApplyPlan {
     pub state_dir: PathBuf,
     #[serde(default)]
     pub target_version: String,
+    #[serde(default)]
+    pub apply_on_exit: bool,
     pub managed_entries: Vec<String>,
     pub relaunch_args: Vec<String>,
 }
 
 const UPDATE_TMP_DIR: &str = ".update-tmp";
 const UPDATER_DIR: &str = "updater";
+const APPLY_ON_EXIT_FILE: &str = "apply-on-exit.json";
 /// Entries the updater never replaces and never accepts inside an archive.
 const PRESERVED_ENTRIES: &[&str] = &[".srv-data", "native-vscode.exe.webview2", ".update-tmp"];
+
+/// Installation channel governing self-update capability and upgrade hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallChannel {
+    WinGet,
+    Scoop,
+    InnoSetup,
+    Portable,
+}
+
+impl InstallChannel {
+    /// Canonical lowercase identifier for this installation channel.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WinGet => "winget",
+            Self::Scoop => "scoop",
+            Self::InnoSetup => "inno",
+            Self::Portable => "portable",
+        }
+    }
+
+    /// Whether in-place self-update is permitted for this channel.
+    pub fn allows_self_update(&self) -> bool {
+        matches!(self, Self::InnoSetup | Self::Portable)
+    }
+
+    /// Package-manager upgrade command when self-update is disabled.
+    pub fn upgrade_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::WinGet => Some("winget upgrade ACGNnsj.NativeVSCode"),
+            Self::Scoop => Some("scoop update native-vscode"),
+            Self::InnoSetup | Self::Portable => None,
+        }
+    }
+}
 
 /// Detects a Scoop-managed install (`<scoop>/apps/<app>/<version|current>`
 /// containing Scoop's `manifest.json` and `install.json`) so in-place self-update
@@ -440,13 +478,96 @@ pub fn is_scoop_managed(install_root: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("apps"))
 }
 
-/// In-place updates need the standard portable layout: a development override,
-/// a Scoop-managed directory or a read-only install directory falls back to the
-/// manual hint.
+fn has_winget_path_layout(install_root: &Path) -> bool {
+    let normalized = install_root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    normalized.contains("/microsoft/winget/packages/acgnnsj.nativevscode")
+}
+
+fn has_winget_marker_file(install_root: &Path) -> bool {
+    has_winget_path_layout(install_root)
+        || install_root.join(".winget").is_file()
+        || install_root.join("winget").is_file()
+}
+
+fn has_inno_uninstaller_file(install_root: &Path) -> bool {
+    install_root.join("unins000.exe").is_file() || install_root.join("unins000.dat").is_file()
+}
+
+/// Pure channel classifier used by [`detect_install_channel`] and unit tests.
+pub fn detect_install_channel_with(
+    install_root: &Path,
+    is_winget_marker: bool,
+    has_inno_uninstaller: bool,
+) -> InstallChannel {
+    if is_scoop_managed(install_root) {
+        InstallChannel::Scoop
+    } else if is_winget_marker || has_winget_path_layout(install_root) {
+        InstallChannel::WinGet
+    } else if has_inno_uninstaller {
+        InstallChannel::InnoSetup
+    } else {
+        InstallChannel::Portable
+    }
+}
+
+/// Detects the installation channel for `install_root`.
+///
+/// Honors `NATIVE_VSCODE_INSTALL_CHANNEL=winget` as an explicit override.
+pub fn detect_install_channel(install_root: &Path) -> InstallChannel {
+    let env_winget = std::env::var("NATIVE_VSCODE_INSTALL_CHANNEL")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("winget"));
+    let is_winget_marker = env_winget || has_winget_marker_file(install_root);
+    let has_inno_uninstaller = has_inno_uninstaller_file(install_root);
+    detect_install_channel_with(install_root, is_winget_marker, has_inno_uninstaller)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ApplyOnExitMarker {
+    plan_path: PathBuf,
+}
+
+fn apply_on_exit_path(state: &Path) -> PathBuf {
+    state.join(APPLY_ON_EXIT_FILE)
+}
+
+/// Persists a staged plan path to be spawned automatically when the last
+/// window closes.
+pub fn save_apply_on_exit_plan(state: &Path, plan_path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(state)?;
+    let stage = state.join(format!(".{APPLY_ON_EXIT_FILE}.tmp"));
+    let marker = ApplyOnExitMarker {
+        plan_path: plan_path.to_owned(),
+    };
+    let body = serde_json::to_string(&marker).map_err(std::io::Error::other)?;
+    fs::write(&stage, body)?;
+    fs::rename(&stage, apply_on_exit_path(state))?;
+    Ok(())
+}
+
+/// Reads and removes the persisted apply-on-exit plan path (one-shot).
+pub fn take_apply_on_exit_plan(state: &Path) -> Option<PathBuf> {
+    let path = apply_on_exit_path(state);
+    let body = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let marker: ApplyOnExitMarker = serde_json::from_str(&body).ok()?;
+    Some(marker.plan_path)
+}
+
+/// Clears any persisted apply-on-exit marker without deleting the plan file.
+pub fn clear_apply_on_exit_plan(state: &Path) {
+    let _ = fs::remove_file(apply_on_exit_path(state));
+}
+
+/// In-place updates need the standard portable or Inno Setup layout: a
+/// development override, a package-manager-managed directory (WinGet / Scoop)
+/// or a read-only install directory falls back to the manual hint.
 pub fn can_self_update(install_root: &Path) -> bool {
     if std::env::var_os("VSCODE_VENDOR").is_some()
         || std::env::var_os("VSCODE_RUNTIME").is_some()
-        || is_scoop_managed(install_root)
+        || !detect_install_channel(install_root).allows_self_update()
     {
         return false;
     }
@@ -516,6 +637,24 @@ pub fn stage_update(
     install_root: &Path,
     relaunch_args: Vec<String>,
 ) -> Result<PathBuf, String> {
+    stage_update_inner(state, install_root, relaunch_args, false)
+}
+
+/// Stages a verified download to be applied silently when the last window exits.
+pub fn stage_update_on_exit(
+    state: &Path,
+    install_root: &Path,
+    relaunch_args: Vec<String>,
+) -> Result<PathBuf, String> {
+    stage_update_inner(state, install_root, relaunch_args, true)
+}
+
+fn stage_update_inner(
+    state: &Path,
+    install_root: &Path,
+    relaunch_args: Vec<String>,
+    apply_on_exit: bool,
+) -> Result<PathBuf, String> {
     if !can_self_update(install_root) {
         return Err("the install directory is not writable for an in-place update".to_owned());
     }
@@ -554,6 +693,7 @@ pub fn stage_update(
         backup_dir,
         state_dir: state.to_owned(),
         target_version: pending.version,
+        apply_on_exit,
         managed_entries,
         relaunch_args,
     };
@@ -619,9 +759,13 @@ pub fn apply_update(plan_path: &Path) -> Result<(), String> {
             crate::host_log!("WARN", "sync uninstall metadata failed: {error}");
         }
         let _ = fs::remove_file(pending_path(&plan.state_dir));
+        clear_apply_on_exit_plan(&plan.state_dir);
         let _ = fs::remove_dir_all(&plan.staging_dir);
         let _ = fs::remove_dir_all(&plan.backup_dir);
         let _ = fs::remove_file(plan_path);
+    }
+    if plan.apply_on_exit {
+        return result;
     }
     let exe = plan.install_root.join("native-vscode.exe");
     if let Err(error) = Command::new(&exe)
@@ -1005,6 +1149,7 @@ mod tests {
             backup_dir: root.join("backup"),
             state_dir: root.join("state"),
             target_version: "9.9.9".to_owned(),
+            apply_on_exit: false,
             managed_entries: entries.iter().map(|entry| (*entry).to_owned()).collect(),
             relaunch_args: Vec::new(),
         }
@@ -1187,5 +1332,133 @@ mod tests {
         fs::write(plain.join("install.json"), b"{}").expect("install");
         assert!(!is_scoop_managed(&plain));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_channel_detects_all_four_channels() {
+        let root = scratch("install-channel-detect");
+
+        // Scoop: <root>/apps/<app>/<ver> with manifest.json + install.json
+        let scoop_app = root.join("apps").join("native-vscode").join("0.4.2");
+        fs::create_dir_all(&scoop_app).expect("scoop dir");
+        fs::write(scoop_app.join("manifest.json"), b"{}").expect("manifest");
+        fs::write(scoop_app.join("install.json"), b"{}").expect("install");
+        assert_eq!(detect_install_channel(&scoop_app), InstallChannel::Scoop);
+        assert_eq!(
+            detect_install_channel_with(&scoop_app, true, true),
+            InstallChannel::Scoop
+        );
+
+        // WinGet: marker helper and path layout heuristic
+        let winget_dir = root.join("winget-marker");
+        fs::create_dir_all(&winget_dir).expect("winget dir");
+        assert_eq!(
+            detect_install_channel_with(&winget_dir, true, false),
+            InstallChannel::WinGet
+        );
+        fs::write(winget_dir.join(".winget"), b"").expect("winget marker");
+        assert_eq!(detect_install_channel(&winget_dir), InstallChannel::WinGet);
+        let winget_path = Path::new(
+            r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\ACGNnsj.NativeVSCode_abc",
+        );
+        assert_eq!(
+            detect_install_channel_with(winget_path, false, false),
+            InstallChannel::WinGet
+        );
+
+        // Inno Setup: unins000.exe or unins000.dat
+        let inno_dir = root.join("inno");
+        fs::create_dir_all(&inno_dir).expect("inno dir");
+        assert_eq!(
+            detect_install_channel_with(&inno_dir, false, true),
+            InstallChannel::InnoSetup
+        );
+        fs::write(inno_dir.join("unins000.exe"), b"").expect("unins exe");
+        assert_eq!(detect_install_channel(&inno_dir), InstallChannel::InnoSetup);
+
+        // Portable: fallback when no markers exist
+        let portable_dir = root.join("portable");
+        fs::create_dir_all(&portable_dir).expect("portable dir");
+        assert_eq!(
+            detect_install_channel(&portable_dir),
+            InstallChannel::Portable
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_channel_policy_and_upgrade_hints() {
+        assert_eq!(InstallChannel::WinGet.as_str(), "winget");
+        assert_eq!(InstallChannel::Scoop.as_str(), "scoop");
+        assert_eq!(InstallChannel::InnoSetup.as_str(), "inno");
+        assert_eq!(InstallChannel::Portable.as_str(), "portable");
+
+        assert!(!InstallChannel::WinGet.allows_self_update());
+        assert!(!InstallChannel::Scoop.allows_self_update());
+        assert!(InstallChannel::InnoSetup.allows_self_update());
+        assert!(InstallChannel::Portable.allows_self_update());
+
+        assert_eq!(
+            InstallChannel::WinGet.upgrade_hint(),
+            Some("winget upgrade ACGNnsj.NativeVSCode")
+        );
+        assert_eq!(
+            InstallChannel::Scoop.upgrade_hint(),
+            Some("scoop update native-vscode")
+        );
+        assert_eq!(InstallChannel::InnoSetup.upgrade_hint(), None);
+        assert_eq!(InstallChannel::Portable.upgrade_hint(), None);
+
+        let root = scratch("channel-self-update");
+        let winget_dir = root.join("winget");
+        fs::create_dir_all(&winget_dir).expect("winget dir");
+        fs::write(winget_dir.join(".winget"), b"").expect("winget marker");
+        assert!(!can_self_update(&winget_dir));
+
+        let inno_dir = root.join("inno");
+        fs::create_dir_all(&inno_dir).expect("inno dir");
+        fs::write(inno_dir.join("unins000.dat"), b"").expect("unins dat");
+        assert!(can_self_update(&inno_dir));
+
+        let portable_dir = root.join("portable");
+        fs::create_dir_all(&portable_dir).expect("portable dir");
+        assert!(can_self_update(&portable_dir));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_on_exit_plan_round_trips_once_and_can_be_cleared() {
+        let state = scratch("apply-on-exit-state");
+        let plan = state.join(".update-tmp").join("plan-123.json");
+        assert_eq!(take_apply_on_exit_plan(&state), None);
+
+        save_apply_on_exit_plan(&state, &plan).expect("save marker");
+        assert_eq!(take_apply_on_exit_plan(&state), Some(plan.clone()));
+        assert_eq!(take_apply_on_exit_plan(&state), None);
+
+        save_apply_on_exit_plan(&state, &plan).expect("save again");
+        clear_apply_on_exit_plan(&state);
+        assert_eq!(take_apply_on_exit_plan(&state), None);
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn apply_plan_defaults_apply_on_exit_to_false_for_old_json() {
+        let old_json = serde_json::json!({
+            "install_root": r"C:\Apps\native-vscode",
+            "staging_dir": r"C:\Apps\native-vscode\.update-tmp\staging",
+            "backup_dir": r"C:\Apps\native-vscode\.update-tmp\backup",
+            "state_dir": r"C:\Apps\native-vscode\.srv-data",
+            "managed_entries": ["native-vscode.exe"],
+            "relaunch_args": [],
+        });
+        let old: ApplyPlan = serde_json::from_value(old_json.clone()).expect("old plan");
+        assert!(!old.apply_on_exit);
+
+        let mut new_json = old_json;
+        new_json["apply_on_exit"] = serde_json::json!(true);
+        let new: ApplyPlan = serde_json::from_value(new_json).expect("new plan");
+        assert!(new.apply_on_exit);
     }
 }

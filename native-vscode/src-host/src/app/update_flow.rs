@@ -201,8 +201,10 @@ impl App {
                 }
                 self.spawn_update_download();
             }
-        } else if action == "apply" {
+        } else if action == "apply" || action == "restart" {
             self.request_update_apply();
+        } else if action == "apply-on-exit" {
+            self.request_update_apply_on_exit();
         } else if let Some(file) = action.strip_prefix("downloaded:") {
             self.update_busy = false;
             self.sync_all_taskbar_progress();
@@ -213,21 +215,24 @@ impl App {
                 .as_ref()
                 .map(|u| u.version.clone())
                 .unwrap_or_default();
+            let channel = native_vscode_host::update::detect_install_channel(&self.install);
+            let can_apply = self.can_apply_update();
+            let message = if can_apply {
+                "Staged update can apply on exit or restart now."
+            } else {
+                channel.upgrade_hint().unwrap_or("")
+            };
             for id in self.pages.keys().copied() {
-                self.hint_update_progress(
-                    id,
-                    "downloaded",
-                    &version,
-                    file,
-                    "",
-                    self.can_apply_update(),
-                );
+                self.hint_update_progress(id, "downloaded", &version, file, message, can_apply);
             }
-            if !version.is_empty() {
-                native_vscode_host::toast::send_toast(
-                    native_vscode_host::toast::DEFAULT_AUMID,
-                    &native_vscode_host::toast::ToastKind::UpdateReady { version },
-                );
+            if can_apply {
+                self.request_update_apply_on_exit();
+                if !version.is_empty() {
+                    native_vscode_host::toast::send_toast(
+                        native_vscode_host::toast::DEFAULT_AUMID,
+                        &native_vscode_host::toast::ToastKind::UpdateReady { version },
+                    );
+                }
             }
         } else if let Some(message) = action.strip_prefix("check-failed:") {
             self.update_busy = false;
@@ -252,6 +257,8 @@ impl App {
         self.update_apply_busy = false;
         match result {
             Ok(plan) => {
+                self.apply_on_exit_plan = None;
+                native_vscode_host::update::clear_apply_on_exit_plan(&self.update_state);
                 self.sync_all_taskbar_progress();
                 // Freeze the full multi-window snapshot before closing any
                 // window; on_closed_page must not erode it one window at a time.
@@ -279,6 +286,50 @@ impl App {
             }
         }
     }
+    /// Stores a staged update plan to run automatically when the last window closes.
+    pub(crate) fn on_update_staged_on_exit(&mut self, result: Result<PathBuf, String>) {
+        self.update_apply_busy = false;
+        match result {
+            Ok(plan) => {
+                if let Err(error) =
+                    native_vscode_host::update::save_apply_on_exit_plan(&self.update_state, &plan)
+                {
+                    crate::host_log!("WARN", "persist apply-on-exit marker failed: {error}");
+                }
+                self.apply_on_exit_plan = Some(plan);
+                self.sync_all_taskbar_progress();
+                let version = self
+                    .update
+                    .as_ref()
+                    .map(|update| update.version.clone())
+                    .unwrap_or_default();
+                let can_apply = self.can_apply_update();
+                for id in self.pages.keys().copied() {
+                    self.hint_update_progress(
+                        id,
+                        "staged-on-exit",
+                        &version,
+                        &self.update_file,
+                        "Update staged; it will apply automatically on exit, or restart now.",
+                        can_apply,
+                    );
+                }
+            }
+            Err(error) => {
+                for id in self.pages.keys().copied() {
+                    self.set_taskbar_progress(
+                        id,
+                        native_vscode_host::taskbar::TaskbarProgress::from_update_state("failed"),
+                    );
+                    self.set_taskbar_overlay(
+                        id,
+                        native_vscode_host::taskbar::TaskbarOverlay::Error,
+                    );
+                    self.hint_update_progress(id, "failed", "", "", &error, false);
+                }
+            }
+        }
+    }
     /// Whether this install can update itself in place.
     pub(crate) fn can_apply_update(&self) -> bool {
         native_vscode_host::update::can_self_update(&self.install)
@@ -289,6 +340,9 @@ impl App {
         if self.update_apply_busy || !self.update_pending {
             return;
         }
+        // Cancel any previously armed apply-on-exit plan so spawn_updater runs once.
+        self.apply_on_exit_plan = None;
+        native_vscode_host::update::clear_apply_on_exit_plan(&self.update_state);
         self.update_apply_busy = true;
         self.sync_all_taskbar_progress();
         let version = self
@@ -309,6 +363,31 @@ impl App {
             let _ = events.send_event(AppEvent::UpdateStaged(result));
         }));
     }
+    /// Stages the downloaded update without closing active windows; the updater
+    /// runs automatically once the last window closes.
+    pub(crate) fn request_update_apply_on_exit(&mut self) {
+        if self.update_apply_busy || !self.update_pending || !self.can_apply_update() {
+            return;
+        }
+        self.update_apply_busy = true;
+        self.sync_all_taskbar_progress();
+        let version = self
+            .update
+            .as_ref()
+            .map(|update| update.version.clone())
+            .unwrap_or_default();
+        for id in self.pages.keys().copied() {
+            self.hint_update_progress(id, "staging", &version, "", "", false);
+        }
+        let state = self.update_state.clone();
+        let install = self.install.clone();
+        let events = self.events.clone();
+        drop(self.backend.runtime.spawn_blocking(move || {
+            let result =
+                native_vscode_host::update::stage_update_on_exit(&state, &install, Vec::new());
+            let _ = events.send_event(AppEvent::UpdateStagedOnExit(result));
+        }));
+    }
     pub(crate) fn on_page_ready(&mut self, id: WindowId) {
         // The check can finish before the Workbench exists, so the hint
         // is posted again once the page is ready.
@@ -316,12 +395,26 @@ impl App {
             self.hint_update(id, update);
             if self.update_pending {
                 let can_apply = self.can_apply_update();
+                let channel = native_vscode_host::update::detect_install_channel(&self.install);
+                let (state_name, message) = if self.apply_on_exit_plan.is_some() {
+                    (
+                        "staged-on-exit",
+                        "Update staged; it will apply automatically on exit, or restart now.",
+                    )
+                } else if can_apply {
+                    (
+                        "downloaded",
+                        "Staged update can apply on exit or restart now.",
+                    )
+                } else {
+                    ("downloaded", channel.upgrade_hint().unwrap_or(""))
+                };
                 self.hint_update_progress(
                     id,
-                    "downloaded",
+                    state_name,
                     &update.version,
                     &self.update_file,
-                    "",
+                    message,
                     can_apply,
                 );
             }

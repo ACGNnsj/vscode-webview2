@@ -306,6 +306,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         update_busy: false,
         update_apply_busy: false,
         pending_apply: None,
+        apply_on_exit_plan: None,
         update_state,
         update_vendor,
         update_scripts,
@@ -318,8 +319,19 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     app.backend.wsl.shutdown_all();
     app.backend.ssh.shutdown_all();
     // Every window is closed: start the detached updater now, so it waits on
-    // this process exit instead of racing it.
-    if let Some(plan) = app.pending_apply.take() {
+    // this process exit instead of racing it. Immediate apply takes priority
+    // and clears any apply-on-exit marker so spawn_updater is never run twice.
+    let apply_plan = if let Some(plan) = app.pending_apply.take() {
+        app.apply_on_exit_plan = None;
+        native_vscode_host::update::clear_apply_on_exit_plan(&app.update_state);
+        Some(plan)
+    } else {
+        app.apply_on_exit_plan
+            .take()
+            .or_else(|| native_vscode_host::update::take_apply_on_exit_plan(&app.update_state))
+    };
+    if let Some(plan) = apply_plan {
+        native_vscode_host::update::clear_apply_on_exit_plan(&app.update_state);
         if let Err(error) =
             native_vscode_host::update::spawn_updater(&plan, &app.update_state, &app.install)
         {
@@ -402,6 +414,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Update(update) => self.on_update(update),
             AppEvent::UpdateRequest(action) => self.on_update_request(action),
             AppEvent::UpdateStaged(result) => self.on_update_staged(result),
+            AppEvent::UpdateStagedOnExit(result) => self.on_update_staged_on_exit(result),
             AppEvent::PageReady(id) => {
                 self.reveal_window_ready(id);
                 self.on_page_ready(id);

@@ -127,3 +127,11 @@ node native-vscode/scripts/benchmark-electron.cjs `
 - [ ] **WSL 自动重连与 `/mnt/c` 提示**：在 WSL 远程窗口已打开时执行 `wsl --terminate <发行版>`（或触发 WSL 后端异常退出），验证宿主检测到断线后自动重连并恢复 Explorer、终端与扩展宿主，无需手工关窗重启；分别打开 `/home/<user>/repo` 与 `/mnt/c/...` 工作区，确认 `/mnt/c` 场景出现清晰、非阻塞的性能提示（建议迁移至 Linux 原生文件系统），且不阻断正常打开与编辑
 - [ ] **Docker 多路复用并发与重启自愈**：打开 Dev Container 工作区并在容器内并发触发多路操作（文件浏览、终端输出、日志流与端口访问），验证 Docker 通道多路复用无互锁、无超时堆积且延迟不劣于官方 `Code.exe`；在窗口打开期间重启目标容器（`docker restart <容器名>`），确认宿主能够自动恢复连接并重新挂载工作区，无须重新执行 `Rebuild Container`；直接以 Windows 本地盘路径（如 `C:\...` / `D:\...`）作为 bind mount 打开时，进度日志非阻塞输出 NTFS 性能护栏提示
 - [ ] **SSH 原生 Win32 口令弹窗、`PATH` 回退与端口转发恢复**：连接未配置免密的 SSH 主机，确认弹出原生 Win32 口令/密钥短语输入弹窗（不依赖隐式终端或悬挂等待），取消后立即给出可理解提示；在远端非登录 Shell 缺少常规工具目录时验证 `PATH` 回退仍能定位并启动 `code-server`；建立本地端口转发后模拟短暂网络中断再恢复，验证转发隧道自动重建且浏览器/客户端可继续访问目标端口，整体体验与官方 `Code.exe` 持平或更稳健
+
+## 11. Open VSX 与零摩擦运维（对照官方 Electron VS Code）
+
+在已安装官方 Electron VS Code（保留现有配置与扩展）的 Windows 11 机器上，逐项实测对照：
+
+- [ ] **一键官方 VS Code 迁移实测（`--migrate-vscode` 与 `--migrate-vscode --dry-run`）**：先运行 `native-vscode.exe --migrate-vscode --dry-run`，确认仅输出待迁移的设置、快捷键、代码片段与扩展清单而不写入目标数据根；再执行 `native-vscode.exe --migrate-vscode`，验证默认 Profile 的 `settings.json`、`keybindings.json`、`snippets/` 与扩展索引正确导入且对比迁移前官方 `%APPDATA%\Code\User` 与 `%USERPROFILE%\.vscode\extensions` 目录哈希/修改时间确认原版目录零改动
+- [ ] **自定义 Open VSX 镜像源、本地离线 VSIX 目录与不兼容 `.vsix` 安装前拦截校验**：通过 `NATIVE_VSCODE_OPENVSX_URL`（或 `nativeVscode.openVsxUrl`）配置自定义 Open VSX 镜像源，确认工作台扩展市场请求与可信源均切换至镜像地址；配置 `NATIVE_VSCODE_OFFLINE_VSIX_DIR`（或 `nativeVscode.offlineVsixDir`）指向本地离线 `.vsix` 目录，验证离线搜索与 `--install-extension <id>` 可命中本地包；对 `engines.vscode` 过高或目标平台不匹配的 `.vsix` 运行 `--install-extension <bad.vsix>`，确认安装前被拦截并输出明确的不兼容原因，而非静默装入损坏扩展
+- [ ] **`--doctor` / `--doctor --bundle` 零敏感信息泄露与「退出时应用更新」及安装渠道感知**：运行 `native-vscode.exe --doctor` 确认输出宿主版本、上游 VS Code commit/版本、目标架构（`win32-x64` / `win32-arm64`）、WebView2 Runtime 版本、安装渠道（`WinGet` / `Scoop` / `InnoSetup` / `Portable` 及包管理器升级命令提示）、Open VSX 源与离线目录、最近启动耗时、远程工具健康度与 `host.log` 尾部摘要；运行 `native-vscode.exe --doctor --bundle <out.zip>` 生成标准 `.zip` 诊断包并逐项解压检查 `doctor-report.txt`、`doctor-report.json`、`host.log`（及 `host.log.1`）与 `last-startup-perf.json`，确认 token/password/`Authorization` 请求头、URL Basic Auth 与本机用户目录路径已全部脱敏零泄露；在存在待应用更新时选择「退出时应用更新」，确认关闭最后窗口后后台静默完成替换且在 WinGet / Scoop 托管安装下禁用就地自更新并给出对应升级提示
