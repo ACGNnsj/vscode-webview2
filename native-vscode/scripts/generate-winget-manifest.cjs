@@ -98,6 +98,7 @@ function renderManifests({ version, setupSha256, arm64SetupSha256, releaseDate }
       `InstallerSwitches:`,
       `  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`,
       `  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART`,
+      `  Custom: /WINGET`,
       `UpgradeBehavior: install`,
       `Commands:`,
       `- native-vscode`,
