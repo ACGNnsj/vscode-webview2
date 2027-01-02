@@ -976,14 +976,18 @@ fn run_probe(
     let mut stderr = child.stderr.take();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let err_handle = std::thread::spawn(move || {
+            let mut err_buf = Vec::new();
+            if let Some(ref mut pipe) = stderr {
+                let _ = pipe.read_to_end(&mut err_buf);
+            }
+            err_buf
+        });
         let mut out_buf = Vec::new();
         if let Some(ref mut pipe) = stdout {
             let _ = pipe.read_to_end(&mut out_buf);
         }
-        let mut err_buf = Vec::new();
-        if let Some(ref mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut err_buf);
-        }
+        let err_buf = err_handle.join().unwrap_or_default();
         let _ = tx.send((out_buf, err_buf));
     });
     let deadline = std::time::Instant::now() + timeout;

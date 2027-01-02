@@ -1573,13 +1573,13 @@ fn build_mux_bridge_script(remote_port: u16) -> String {
            if(t===4)wf(4,id,m||'error');else if(t===3)wf(3,id);\
            try{{e.s.destroy();}}catch(_){{}}\
          }}\
-         function openStream(id,h,fb){{\
+         function openStream(id,h,fb,q){{\
            if(fb&&streams.has(id))drop(id,0);\
-           const e={{s:null,closed:false,ok:false}};\
-           const s=net.connect({remote_port},h,()=>{{e.ok=true;}});\
+           const e={{s:null,closed:false,ok:false,q:q||[],eof:false}};\
+           const s=net.connect({remote_port},h,()=>{{e.ok=true;for(const c of e.q)s.write(c);e.q=[];if(e.eof)s.end();}});\
            e.s=s;streams.set(id,e);\
            s.on('data',c=>{{if(!e.closed)wf(2,id,c);}});\
-           s.on('error',err=>{{if(e.closed)return;if(fb&&!e.ok){{e.closed=true;streams.delete(id);openStream(id,'::1',false);}}else drop(id,4,err.message);}});\
+           s.on('error',err=>{{if(e.closed)return;if(fb&&!e.ok){{e.closed=true;streams.delete(id);openStream(id,'::1',false,e.q);}}else drop(id,4,err.message);}});\
            s.on('close',()=>{{if(!e.closed){{e.closed=true;streams.delete(id);wf(3,id);}}}});\
          }}\
          let acc=Buffer.alloc(0);\
@@ -1592,8 +1592,8 @@ fn build_mux_bridge_script(remote_port: u16) -> String {
              if(acc.length<9+n)break;\
              const p=acc.subarray(9,9+n);acc=acc.subarray(9+n);\
              if(t===1)openStream(id,'127.0.0.1',true);\
-             else if(t===2){{const e=streams.get(id);if(e&&!e.closed&&!e.s.destroyed)e.s.write(p);}}\
-             else if(t===3){{const e=streams.get(id);if(e&&!e.closed){{e.closed=true;streams.delete(id);e.s.end();}}}}\
+             else if(t===2){{const e=streams.get(id);if(e&&!e.closed&&!e.s.destroyed){{if(e.ok)e.s.write(p);else e.q.push(p);}}}}\
+             else if(t===3){{const e=streams.get(id);if(e&&!e.closed){{if(e.ok)e.s.end();else e.eof=true;}}}}\
            }}\
          }});\
          process.stdin.on('end',()=>{{for(const e of streams.values()){{e.closed=true;e.s.end();}}streams.clear();process.exit(0);}});"
@@ -1664,7 +1664,7 @@ fn spawn_container_mux_bridge(
                                             .get(&id)
                                             .cloned();
                                         if let Some(tx) = target {
-                                            if tx.send(frame).await.is_err() {
+                                            if tx.try_send(frame).is_err() {
                                                 reader_streams
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner())

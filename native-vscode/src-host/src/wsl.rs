@@ -489,10 +489,22 @@ pub fn list_distros() -> Result<Vec<String>, String> {
         .collect())
 }
 
+fn looks_like_utf16le(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return true;
+    }
+    let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let even_zeros = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+    odd_zeros > 0 && odd_zeros >= even_zeros
+}
+
 fn decode_wsl_output(bytes: &[u8]) -> String {
     // WSL writes UTF-16LE (every ASCII byte followed by NUL) unless the user
     // opted into UTF-8 with WSL_UTF8=1.
-    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.contains(&0) {
+    if looks_like_utf16le(bytes) {
         let units: Vec<u16> = bytes
             .as_chunks::<2>()
             .0

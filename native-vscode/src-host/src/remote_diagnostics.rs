@@ -463,7 +463,7 @@ fn redact_key_value_secrets(line: &str) -> String {
                 || !out[..key_start]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
             let sep_bytes = out[key_end..]
                 .chars()
                 .next()
@@ -476,15 +476,22 @@ fn redact_key_value_secrets(line: &str) -> String {
                     .map(char::len_utf8)
                     .sum::<usize>();
                 let token_start = value_start + ws_len;
-                let token_end = out[token_start..]
+                let first_token_end = out[token_start..]
                     .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&'))
                     .map_or(out.len(), |offset| token_start + offset);
                 if key == "authorization"
-                    && out[token_start..token_end].eq_ignore_ascii_case("bearer")
+                    && out[token_start..first_token_end].eq_ignore_ascii_case("bearer")
                 {
-                    search_from = token_end;
+                    search_from = first_token_end;
                     continue;
                 }
+                let token_end = if key == "authorization" {
+                    out[token_start..]
+                        .find(|c: char| matches!(c, ',' | ';' | '&' | '\r' | '\n'))
+                        .map_or(out.len(), |offset| token_start + offset)
+                } else {
+                    first_token_end
+                };
                 if token_end > token_start && &out[token_start..token_end] != "[REDACTED]" {
                     out.replace_range(token_start..token_end, "[REDACTED]");
                     search_from = token_start + "[REDACTED]".len();
