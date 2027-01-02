@@ -475,6 +475,63 @@ fn write_zip_entries(out: &mut Vec<u8>, entries: &[(&str, Vec<u8>)]) -> io::Resu
     Ok(())
 }
 
+fn sanitize_opt(
+    value: Option<&str>,
+    username: Option<&str>,
+    user_home: Option<&str>,
+) -> Option<String> {
+    value.map(|s| sanitize_for_bundle(s, username, user_home))
+}
+
+fn sanitize_report_for_bundle(
+    report: &DoctorReport,
+    username: Option<&str>,
+    user_home: Option<&str>,
+) -> DoctorReport {
+    DoctorReport {
+        host_version: sanitize_for_bundle(&report.host_version, username, user_home),
+        vscode_version: sanitize_opt(report.vscode_version.as_deref(), username, user_home),
+        vscode_commit: sanitize_opt(report.vscode_commit.as_deref(), username, user_home),
+        target_arch: sanitize_for_bundle(&report.target_arch, username, user_home),
+        webview2_version: sanitize_for_bundle(&report.webview2_version, username, user_home),
+        install_channel: sanitize_for_bundle(&report.install_channel, username, user_home),
+        upgrade_hint: sanitize_opt(report.upgrade_hint.as_deref(), username, user_home),
+        install_root: sanitize_opt(report.install_root.as_deref(), username, user_home),
+        runtime_root: sanitize_opt(report.runtime_root.as_deref(), username, user_home),
+        data_root: sanitize_opt(report.data_root.as_deref(), username, user_home),
+        open_vsx_url: sanitize_for_bundle(&report.open_vsx_url, username, user_home),
+        open_vsx_is_custom: report.open_vsx_is_custom,
+        offline_vsix_dirs: report
+            .offline_vsix_dirs
+            .iter()
+            .map(|d| sanitize_for_bundle(d, username, user_home))
+            .collect(),
+        last_startup_perf: sanitize_opt(report.last_startup_perf.as_deref(), username, user_home),
+        remote: DoctorRemoteStatus {
+            wsl_available: report.remote.wsl_available,
+            wsl_summary: sanitize_opt(report.remote.wsl_summary.as_deref(), username, user_home),
+            ssh_path: sanitize_opt(report.remote.ssh_path.as_deref(), username, user_home),
+            ssh_version: sanitize_opt(report.remote.ssh_version.as_deref(), username, user_home),
+            ssh_agent_status: sanitize_for_bundle(
+                &report.remote.ssh_agent_status,
+                username,
+                user_home,
+            ),
+            docker_context: sanitize_opt(
+                report.remote.docker_context.as_deref(),
+                username,
+                user_home,
+            ),
+            docker_daemon: sanitize_for_bundle(&report.remote.docker_daemon, username, user_home),
+        },
+        host_log_tail: report
+            .host_log_tail
+            .iter()
+            .map(|line| sanitize_for_bundle(line, username, user_home))
+            .collect(),
+    }
+}
+
 /// Writes a sanitized `.zip` diagnostic bundle containing `doctor-report.txt`,
 /// `doctor-report.json`, any provided `log_files` (e.g. `host.log`, `host.log.1`),
 /// and `last-startup-perf.json` (when present).
@@ -488,9 +545,13 @@ pub fn write_doctor_bundle(
     username: Option<&str>,
     user_home: Option<&str>,
 ) -> io::Result<()> {
-    let report_txt = sanitize_for_bundle(&render_doctor_report(report), username, user_home);
-    let report_json_raw = serde_json::to_string_pretty(report).map_err(io::Error::other)?;
-    let report_json = sanitize_for_bundle(&report_json_raw, username, user_home);
+    let sanitized_report = sanitize_report_for_bundle(report, username, user_home);
+    let report_txt = sanitize_for_bundle(
+        &render_doctor_report(&sanitized_report),
+        username,
+        user_home,
+    );
+    let report_json = serde_json::to_string_pretty(&sanitized_report).map_err(io::Error::other)?;
 
     let mut entries: Vec<(&str, Vec<u8>)> = vec![
         ("doctor-report.txt", report_txt.into_bytes()),

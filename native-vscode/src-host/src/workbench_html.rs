@@ -204,15 +204,32 @@ fn parse_port(raw: &str) -> std::result::Result<u16, String> {
     Ok(port)
 }
 
-/// Read `<data_root>/User/settings.json` with JSONC comment/trailing-comma
+/// Read the default profile `settings.json` (preferring
+/// `<data_root>/rust-host/profiles/default/settings.json`, falling back to
+/// `<data_root>/User/settings.json`) with JSONC comment/trailing-comma
 /// stripping, returning `None` if missing or unparseable.
 pub(crate) fn read_user_settings_json(data_root: &Path) -> Option<serde_json::Value> {
-    let path = data_root.join("User").join("settings.json");
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let stripped = crate::devcontainer::strip_jsonc(&raw);
-    serde_json::from_str::<serde_json::Value>(&stripped)
-        .ok()
-        .or_else(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    let candidates = [
+        data_root
+            .join("rust-host")
+            .join("profiles")
+            .join("default")
+            .join("settings.json"),
+        data_root.join("User").join("settings.json"),
+    ];
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let stripped = crate::devcontainer::strip_jsonc(&raw);
+        if let Some(parsed) = serde_json::from_str::<serde_json::Value>(&stripped)
+            .ok()
+            .or_else(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn data_root_from_env() -> Option<PathBuf> {
@@ -236,7 +253,7 @@ pub fn resolve_open_vsx_config(
             Err(reason) => {
                 crate::host_log!(
                     "WARN",
-                    "ignoring invalid {OPEN_VSX_URL_ENV} ({raw}): {reason}; \
+                    "ignoring invalid {OPEN_VSX_URL_ENV}: {reason}; \
                      falling back to {OPEN_VSX_BASE_URL}"
                 );
                 OpenVsxConfig::default()
@@ -258,7 +275,7 @@ pub fn resolve_open_vsx_config(
             Err(reason) => {
                 crate::host_log!(
                     "WARN",
-                    "ignoring invalid {OPEN_VSX_SETTINGS_KEY} ({raw}): {reason}; \
+                    "ignoring invalid {OPEN_VSX_SETTINGS_KEY}: {reason}; \
                      falling back to {OPEN_VSX_BASE_URL}"
                 );
                 OpenVsxConfig::default()

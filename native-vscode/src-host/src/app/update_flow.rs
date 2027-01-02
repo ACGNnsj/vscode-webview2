@@ -225,11 +225,14 @@ impl App {
             for id in self.pages.keys().copied() {
                 self.hint_update_progress(id, "downloaded", &version, file, message, can_apply);
             }
-            if !version.is_empty() && can_apply {
-                native_vscode_host::toast::send_toast(
-                    native_vscode_host::toast::DEFAULT_AUMID,
-                    &native_vscode_host::toast::ToastKind::UpdateReady { version },
-                );
+            if can_apply {
+                self.request_update_apply_on_exit();
+                if !version.is_empty() {
+                    native_vscode_host::toast::send_toast(
+                        native_vscode_host::toast::DEFAULT_AUMID,
+                        &native_vscode_host::toast::ToastKind::UpdateReady { version },
+                    );
+                }
             }
         } else if let Some(message) = action.strip_prefix("check-failed:") {
             self.update_busy = false;

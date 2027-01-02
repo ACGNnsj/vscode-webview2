@@ -1360,6 +1360,16 @@ fn run_extension_action(
                 if let Some(vsix) = native_vscode_host::gallery::Gallery::load(&vendor, &state)
                     .local_vsix(id, version)
                 {
+                    let host_version = native_vscode_host::vsix::read_host_vscode_version(&vendor);
+                    let host_platform = native_vscode_host::vsix::current_host_platform();
+                    if let Err(error) = native_vscode_host::vsix::check_compatibility(
+                        &vsix,
+                        host_version.as_deref(),
+                        host_platform,
+                    ) {
+                        eprintln!("install extension: {error}");
+                        std::process::exit(1);
+                    }
                     native_vscode_host::extension_cli::install_vsix(
                         &vendor,
                         &state,
@@ -1416,13 +1426,16 @@ fn install_extension_entry(
     vendor: &Path,
     state: &Path,
     extensions: &Path,
+    gallery: &native_vscode_host::gallery::Gallery,
+    host_version: Option<&str>,
     entry: &native_vscode_host::profile_snapshot::ExtensionEntry,
 ) -> Result<(), String> {
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let version = (!entry.version.is_empty()).then_some(entry.version.as_str());
-    let outcome = if let Some(vsix) =
-        native_vscode_host::gallery::Gallery::load(vendor, state).local_vsix(&entry.id, version)
-    {
+    let outcome = if let Some(vsix) = gallery.local_vsix(&entry.id, version) {
+        let host_platform = native_vscode_host::vsix::current_host_platform();
+        native_vscode_host::vsix::check_compatibility(&vsix, host_version, host_platform)
+            .map_err(|error| error.to_string())?;
         native_vscode_host::extension_cli::install_vsix(vendor, state, extensions, &vsix, stop)
     } else {
         native_vscode_host::extension_cli::run(
@@ -1449,10 +1462,21 @@ fn install_profile_extensions(
     let state = native_vscode_host::data_root::state_of(data_root);
     let extensions = native_vscode_host::data_root::extensions_dir(&state);
     std::fs::create_dir_all(&extensions)?;
+    let gallery = native_vscode_host::gallery::Gallery::load(&vendor, &state);
+    let host_version = native_vscode_host::vsix::read_host_vscode_version(&vendor);
     let report = native_vscode_host::profile_snapshot::install_missing_extensions(
         already_present,
         missing,
-        |entry| install_extension_entry(&vendor, &state, &extensions, entry),
+        |entry| {
+            install_extension_entry(
+                &vendor,
+                &state,
+                &extensions,
+                &gallery,
+                host_version.as_deref(),
+                entry,
+            )
+        },
     );
     println!(
         "{}",
