@@ -1336,6 +1336,16 @@ fn run_extension_action(
                         vsix = cwd.join(vsix);
                     }
                 }
+                let host_version = native_vscode_host::vsix::read_host_vscode_version(&vendor);
+                let host_platform = native_vscode_host::vsix::current_host_platform();
+                if let Err(error) = native_vscode_host::vsix::check_compatibility(
+                    &vsix,
+                    host_version.as_deref(),
+                    host_platform,
+                ) {
+                    eprintln!("install extension: {error}");
+                    std::process::exit(1);
+                }
                 native_vscode_host::extension_cli::install_vsix(
                     &vendor,
                     &state,
