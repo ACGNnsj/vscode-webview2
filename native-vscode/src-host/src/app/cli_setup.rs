@@ -1162,12 +1162,11 @@ fn detect_install_kind(install: Option<&Path>) -> &'static str {
     let Some(install) = install else {
         return "Portable";
     };
-    if native_vscode_host::update::is_scoop_managed(install) {
-        "Scoop"
-    } else if install.join("unins000.exe").is_file() {
-        "Installer"
-    } else {
-        "Portable"
+    match native_vscode_host::update::detect_install_channel(install) {
+        native_vscode_host::update::InstallChannel::WinGet => "WinGet",
+        native_vscode_host::update::InstallChannel::Scoop => "Scoop",
+        native_vscode_host::update::InstallChannel::InnoSetup => "Installer",
+        native_vscode_host::update::InstallChannel::Portable => "Portable",
     }
 }
 
@@ -1482,6 +1481,120 @@ fn run_profile_action(
     Ok(())
 }
 
+fn run_doctor(bundle: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use native_vscode_host::{doctor, gallery, update, workbench_html};
+
+    let install = install_root().ok();
+    let runtime = runtime_root().ok();
+    let vendor = runtime.as_ref().map(|root| {
+        std::env::var_os("VSCODE_VENDOR").map_or_else(|| root.join("vendor"), PathBuf::from)
+    });
+    let product = vendor
+        .as_ref()
+        .and_then(|v| std::fs::read_to_string(v.join("vscode-server/product.json")).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let vscode_version = product
+        .as_ref()
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let vscode_commit = product
+        .as_ref()
+        .and_then(|p| p.get("commit"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+
+    let data_root = std::env::var_os(DATA_ROOT_ENV)
+        .map(PathBuf::from)
+        .or_else(|| install.as_ref().map(|root| root.join(".srv-data")));
+
+    let channel = install.as_deref().map_or(
+        update::InstallChannel::Portable,
+        update::detect_install_channel,
+    );
+    let open_vsx = workbench_html::OpenVsxConfig::resolve(data_root.as_deref());
+    let offline_env = std::env::var(gallery::OFFLINE_VSIX_DIR_ENV).ok();
+    let offline_vsix_dirs =
+        gallery::resolve_offline_vsix_dirs(offline_env.as_deref(), data_root.as_deref())
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+
+    let last_startup_perf = data_root
+        .as_deref()
+        .and_then(native_vscode_host::desktop::read_last_startup_perf)
+        .map(|marks| native_vscode_host::desktop::format_startup_perf(&marks));
+    let startup_perf_json = data_root.as_deref().and_then(|root| {
+        let path = native_vscode_host::data_root::state_of(root).join("last-startup-perf.json");
+        std::fs::read_to_string(path).ok()
+    });
+
+    let username = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .ok();
+    let user_home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+
+    let mut log_files: Vec<(&str, String)> = Vec::new();
+    let mut host_log_tail = Vec::new();
+    if let Some(root) = data_root.as_deref() {
+        let log_dir = native_vscode_host::data_root::host_logs(root);
+        let active_log = log_dir.join("host.log");
+        host_log_tail = doctor::read_sanitized_log_tail(
+            &active_log,
+            doctor::DEFAULT_LOG_TAIL_LINES,
+            username.as_deref(),
+            user_home.as_deref(),
+        );
+        if let Ok(content) = std::fs::read_to_string(&active_log) {
+            log_files.push(("host.log", content));
+        }
+        if let Ok(content) = std::fs::read_to_string(log_dir.join("host.log.1")) {
+            log_files.push(("host.log.1", content));
+        }
+    }
+
+    let remote = doctor::DoctorRemoteStatus::from(&probe_remote_status());
+    let report = doctor::DoctorReport {
+        host_version: env!("CARGO_PKG_VERSION").to_owned(),
+        vscode_version,
+        vscode_commit,
+        target_arch: doctor::target_arch().to_owned(),
+        webview2_version: doctor::detect_webview2_version(),
+        install_channel: channel.as_str().to_owned(),
+        upgrade_hint: channel.upgrade_hint().map(str::to_owned),
+        install_root: install.map(|p| p.display().to_string()),
+        runtime_root: runtime.map(|p| p.display().to_string()),
+        data_root: data_root.map(|p| p.display().to_string()),
+        open_vsx_url: open_vsx.base_url,
+        open_vsx_is_custom: open_vsx.is_custom,
+        offline_vsix_dirs,
+        last_startup_perf,
+        remote,
+        host_log_tail,
+    };
+
+    println!("{}", doctor::render_doctor_report(&report));
+
+    if let Some(path) = bundle {
+        doctor::write_doctor_bundle(
+            &path,
+            &report,
+            &log_files,
+            startup_perf_json.as_deref(),
+            username.as_deref(),
+            user_home.as_deref(),
+        )?;
+        println!("\nDiagnostic bundle written to {}", path.display());
+    }
+    Ok(())
+}
+
 /// Parses the command line; None means a one-shot CLI action completed.
 pub(crate) fn launch_request(
     args: &[OsString],
@@ -1504,6 +1617,10 @@ pub(crate) fn launch_request(
         }
         LaunchArgs::Status => {
             println!("{}", status_report());
+            Ok(None)
+        }
+        LaunchArgs::Doctor { bundle } => {
+            run_doctor(bundle)?;
             Ok(None)
         }
         LaunchArgs::Extension(action) => {

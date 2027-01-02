@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --export-profile <file>   export default profile settings, keybindings, snippets & extensions\n  --import-profile <file>   import a profile snapshot exported by --export-profile\n  --status                  print host and environment diagnostics\n  -v, --version             print version information\n  -h, --help                print this help";
+pub const USAGE: &str = "usage: native-vscode [options] [folder|file ...]\n\nOptions:\n  --goto <file:line[:col]>  open a file at a position\n  --diff <left> <right>, -d compare two files\n  --profile <name>          open with a named profile\n  --remote wsl+<distro>     open a Linux folder, workspace or position in WSL\n  --remote ssh-remote+<host> open a Linux folder, workspace or position over SSH\n  --remote attached-container+<name|hex> open a Linux folder or workspace in a running Docker container\n  --new-window, -n          open in a new window\n  --reuse-window, -r        reuse the current window\n  --add <folder>, -a        add folder(s) to the last active window\n  --wait, -w                wait until the opened editor is closed\n  --folder-uri <uri>        open a local (file://) or remote (vscode-remote://) folder URI\n  --file-uri <uri>          open a local (file://) or remote (vscode-remote://) file URI\n  --open-url <url>          open a native-vscode:// or vscode:// URL\n  --disable-extensions      disable all installed user extensions\n  --disable-extension <id>  disable a specific extension by id (repeatable)\n  --user-data-dir <dir>     override the user data directory\n  --extensions-dir <dir>    override the extensions directory\n  -                         read input from stdin into a new editor\n  --register-shell          add Explorer context menu and Open with entries\n  --unregister-shell        remove them\n  --register-path           add the native-vscode CLI to the user PATH (exit 3: already there)\n  --unregister-path         remove it\n  --register-protocol       register the native-vscode:// URL protocol handler\n  --unregister-protocol     remove it\n  --list-extensions         list installed extensions\n  --show-versions           show versions with --list-extensions\n  --install-extension <id|vsix> install an extension by id[@version] or .vsix path\n  --pre-release             install pre-release version with --install-extension\n  --uninstall-extension <id> uninstall an extension\n  --export-profile <file>   export default profile settings, keybindings, snippets & extensions\n  --import-profile <file>   import a profile snapshot exported by --export-profile\n  --status                  print host and environment diagnostics\n  --doctor                  run one-shot diagnostics report\n  --bundle <path>           with --doctor, write a sanitized .zip diagnostic bundle\n  -v, --version             print version information\n  -h, --help                print this help";
 
 /// Largest control frame the host accepts.
 const CONTROL_FRAME_LIMIT: usize = 64 * 1024;
@@ -104,6 +104,7 @@ pub enum LaunchArgs {
     Help,
     Version,
     Status,
+    Doctor { bundle: Option<PathBuf> },
     Extension(ExtensionAction),
     Profile(ProfileAction),
     // Boxed: OpenRequest carries every launch option, and the enum is
@@ -199,6 +200,8 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
     let mut positionals: Vec<std::ffi::OsString> = Vec::new();
     let mut ext_action: Option<PendingExtension> = None;
     let mut profile_action: Option<ProfileAction> = None;
+    let mut doctor = false;
+    let mut bundle_path: Option<PathBuf> = None;
     let mut show_versions = false;
     let mut pre_release = false;
     let mut has_launch_flag = false;
@@ -210,6 +213,17 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             "--help" | "-h" => return Ok(LaunchArgs::Help),
             "--version" | "-v" => return Ok(LaunchArgs::Version),
             "--status" => return Ok(LaunchArgs::Status),
+            "--doctor" => doctor = true,
+            "--bundle" => {
+                if bundle_path.is_some() {
+                    return Err(format!("--bundle specified more than once\n{USAGE}"));
+                }
+                let Some(path) = operand(args, i + 1) else {
+                    return Err(format!("--bundle needs a value\n{USAGE}"));
+                };
+                bundle_path = Some(PathBuf::from(path));
+                i += 1;
+            }
             "--list-extensions" => {
                 if ext_action.is_some() {
                     return Err(format!(
@@ -332,6 +346,25 @@ pub fn parse_args(args: &[std::ffi::OsString]) -> Result<LaunchArgs, String> {
             _ => positionals.push(args[i].clone()),
         }
         i += 1;
+    }
+    if bundle_path.is_some() && !doctor {
+        return Err(format!("--bundle requires --doctor\n{USAGE}"));
+    }
+    if doctor {
+        if profile_action.is_some()
+            || ext_action.is_some()
+            || show_versions
+            || pre_release
+            || has_launch_flag
+            || !positionals.is_empty()
+        {
+            return Err(format!(
+                "--doctor cannot be combined with other options\n{USAGE}"
+            ));
+        }
+        return Ok(LaunchArgs::Doctor {
+            bundle: bundle_path,
+        });
     }
     if let Some(action) = profile_action {
         if ext_action.is_some()
@@ -2762,6 +2795,59 @@ mod tests {
         assert!(parse_args(&[
             std::ffi::OsString::from("--export-profile"),
             std::ffi::OsString::from("a.json"),
+            std::ffi::OsString::from("--new-window"),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_doctor_and_bundle_flags() {
+        assert_eq!(
+            parse_args(&[std::ffi::OsString::from("--doctor")]).unwrap(),
+            LaunchArgs::Doctor { bundle: None }
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--doctor"),
+                std::ffi::OsString::from("--bundle"),
+                std::ffi::OsString::from("diag.zip"),
+            ])
+            .unwrap(),
+            LaunchArgs::Doctor {
+                bundle: Some(PathBuf::from("diag.zip"))
+            }
+        );
+        assert_eq!(
+            parse_args(&[
+                std::ffi::OsString::from("--bundle"),
+                std::ffi::OsString::from("diag.zip"),
+                std::ffi::OsString::from("--doctor"),
+            ])
+            .unwrap(),
+            LaunchArgs::Doctor {
+                bundle: Some(PathBuf::from("diag.zip"))
+            }
+        );
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--bundle"),
+            std::ffi::OsString::from("diag.zip"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--doctor"),
+            std::ffi::OsString::from("--bundle"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--doctor"),
+            std::ffi::OsString::from("--bundle"),
+            std::ffi::OsString::from("a.zip"),
+            std::ffi::OsString::from("--bundle"),
+            std::ffi::OsString::from("b.zip"),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            std::ffi::OsString::from("--doctor"),
             std::ffi::OsString::from("--new-window"),
         ])
         .is_err());
