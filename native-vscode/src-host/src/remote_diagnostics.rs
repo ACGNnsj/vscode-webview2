@@ -393,6 +393,26 @@ fn redact_secrets(line: &str) -> String {
     redact_key_value_secrets(&step2)
 }
 
+/// Redacts URL credentials, bearer tokens, and common key-value secrets across
+/// multi-line text while preserving line endings.
+pub fn redact_sensitive_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        if let Some(body) = segment.strip_suffix('\n') {
+            let (line, cr) = match body.strip_suffix('\r') {
+                Some(stripped) => (stripped, "\r"),
+                None => (body, ""),
+            };
+            out.push_str(&redact_secrets(line));
+            out.push_str(cr);
+            out.push('\n');
+        } else {
+            out.push_str(&redact_secrets(segment));
+        }
+    }
+    out
+}
+
 fn redact_url_credentials(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
