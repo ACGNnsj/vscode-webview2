@@ -118,3 +118,12 @@ node native-vscode/scripts/benchmark-electron.cjs `
 - [ ] **Win11 圆角/暗色边框与混合 DPI 拖拽**：在 Win11 深色模式下核对未最大化窗口具备原生圆角与暗色标题栏/边框（`DWM` 属性生效），最大化后圆角正确收起；将窗口在 100% 与 150% DPI 显示器间来回拖拽及 `Win+Left`/`Win+Right` 贴边分屏，确认标题栏按钮、菜单命中区与正文缩放无模糊、裁剪或跳变，体验与官方 `Code.exe` 一致或更跟手
 - [ ] **进程退出自愈与熔断**：在编辑器已打开状态下通过任务管理器强制结束 WebView2 子进程（或 `msedgewebview2.exe` 渲染进程），验证宿主能自动检测退出并触发恢复/重建而无需手工重启整个应用；连续触发异常退出至熔断阈值后停止无限重启循环，记录清晰诊断到 `host.log` 并给出可操作提示，对比官方 `Code.exe` 崩溃恢复不出现白屏卡死
 - [ ] **任务栏进度/角标/Jump List 与 Toast 协议唤起**：触发 Dev Container 构建或更新下载时确认任务栏图标同步显示进度态（结束后清除）；固定到任务栏后右键 Jump List 可见最近本地/WSL/SSH/Dev Container 工作区与 `New Window`；在更新下载就绪后弹出原生 Toast 通知，点击通知或 `Restart to Update` 按钮经 `native-vscode://action/apply-update` 协议成功唤起/聚焦已运行宿主窗口（AUMID 均为 `NativeVSCode.Desktop`，不分裂出双任务栏图标）
+
+## 10. 远程开发体验（对照官方 Electron VS Code）
+
+在同台 Windows 11 机器、同一套 WSL 发行版、Docker 引擎与 SSH 测试主机上，分别使用 `native-vscode.exe` 与官方 `Code.exe` 逐项复现对照：
+
+- [ ] **`--status` 与结构化错误定位**：运行 `native-vscode.exe --status`（并对照 `code --status`），确认输出宿主版本、上游 commit、安装方式、数据根与 `host.log` 状态；在故意构造无效远端参数、断网或不可达主机时，验证错误提示包含结构化原因、故障阶段与可操作的下一步建议（而非裸退出码或静默白屏），并可在 `host.log` 中定位对应条目
+- [ ] **WSL 自动重连与 `/mnt/c` 提示**：在 WSL 远程窗口已打开时执行 `wsl --terminate <发行版>`（或触发 WSL 后端异常退出），验证宿主检测到断线后自动重连并恢复 Explorer、终端与扩展宿主，无需手工关窗重启；分别打开 `/home/<user>/repo` 与 `/mnt/c/...` 工作区，确认 `/mnt/c` 场景出现清晰、非阻塞的性能提示（建议迁移至 Linux 原生文件系统），且不阻断正常打开与编辑
+- [ ] **Docker 多路复用并发与重启自愈**：打开 Dev Container 工作区并在容器内并发触发多路操作（文件浏览、终端输出、日志流与端口访问），验证 Docker 通道多路复用无互锁、无超时堆积且延迟不劣于官方 `Code.exe`；在窗口打开期间重启目标容器（`docker restart <容器名>`），确认宿主能够自动恢复连接并重新挂载工作区，无须重新执行 `Rebuild Container`；直接以 Windows 本地盘路径（如 `C:\...` / `D:\...`）作为 bind mount 打开时，进度日志非阻塞输出 NTFS 性能护栏提示
+- [ ] **SSH 原生 Win32 口令弹窗、`PATH` 回退与端口转发恢复**：连接未配置免密的 SSH 主机，确认弹出原生 Win32 口令/密钥短语输入弹窗（不依赖隐式终端或悬挂等待），取消后立即给出可理解提示；在远端非登录 Shell 缺少常规工具目录时验证 `PATH` 回退仍能定位并启动 `code-server`；建立本地端口转发后模拟短暂网络中断再恢复，验证转发隧道自动重建且浏览器/客户端可继续访问目标端口，整体体验与官方 `Code.exe` 持平或更稳健
