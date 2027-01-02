@@ -1348,16 +1348,29 @@ fn run_extension_action(
                     Some((id, version)) => (id, Some(version)),
                     None => (target.as_str(), None),
                 };
-                native_vscode_host::extension_cli::run(
-                    &vendor,
-                    &state,
-                    &extensions,
-                    "install",
-                    id,
-                    version,
-                    pre_release,
-                    stop,
-                )
+                if let Some(vsix) =
+                    native_vscode_host::gallery::Gallery::load(&vendor, &state)
+                        .local_vsix(id, version)
+                {
+                    native_vscode_host::extension_cli::install_vsix(
+                        &vendor,
+                        &state,
+                        &extensions,
+                        &vsix,
+                        stop,
+                    )
+                } else {
+                    native_vscode_host::extension_cli::run(
+                        &vendor,
+                        &state,
+                        &extensions,
+                        "install",
+                        id,
+                        version,
+                        pre_release,
+                        stop,
+                    )
+                }
             };
             if let Err(error) = outcome {
                 eprintln!("install extension: {error}");

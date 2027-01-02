@@ -88,6 +88,24 @@ pub fn install_vsix(
     run_command(command, stop, Duration::from_secs(180))
 }
 
+pub(crate) fn apply_open_vsx_env(
+    command: &mut Command,
+    config: &crate::workbench_html::OpenVsxConfig,
+) {
+    command
+        .env(crate::workbench_html::OPEN_VSX_URL_ENV, &config.base_url)
+        .env("VSCODE_GALLERY_SERVICE_URL", &config.service_url)
+        .env("VSCODE_GALLERY_ITEM_URL", &config.item_url)
+        .env(
+            "VSCODE_GALLERY_RESOURCE_URL_TEMPLATE",
+            &config.resource_url_template,
+        )
+        .env(
+            "VSCODE_GALLERY_EXTENSION_URL_TEMPLATE",
+            &config.extension_url_template,
+        );
+}
+
 pub(crate) fn command(vendor: &Path, state: &Path, extensions: &Path) -> Command {
     let server = vendor.join("vscode-server");
     let mut command = Command::new(server.join("node.exe"));
@@ -97,6 +115,8 @@ pub(crate) fn command(vendor: &Path, state: &Path, extensions: &Path) -> Command
         .arg(state.join("extension-server"))
         .arg("--extensions-dir")
         .arg(extensions);
+    let open_vsx = crate::workbench_html::OpenVsxConfig::resolve(state.parent());
+    apply_open_vsx_env(&mut command, &open_vsx);
     command
 }
 

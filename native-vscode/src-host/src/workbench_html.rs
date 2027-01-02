@@ -1,4 +1,7 @@
-use std::io::{Error, ErrorKind, Result};
+use std::{
+    io::{Error, ErrorKind, Result},
+    path::{Path, PathBuf},
+};
 
 // Only the pinned Workbench template is supported; do not rewrite arbitrary HTML.
 pub fn rewrite(html: &str, upstream: &str, authority: &str) -> Result<String> {
@@ -14,6 +17,13 @@ pub fn rewrite_with_product(
     rewrite_native(html, upstream, authority, product, None)
 }
 
+/// Environment variable overriding the Open VSX registry base URL.
+pub const OPEN_VSX_URL_ENV: &str = "NATIVE_VSCODE_OPENVSX_URL";
+/// User `settings.json` key overriding the Open VSX registry base URL.
+pub const OPEN_VSX_SETTINGS_KEY: &str = "nativeVscode.openVsxUrl";
+/// Default Open VSX Registry base URL.
+pub const OPEN_VSX_BASE_URL: &str = "https://open-vsx.org";
+
 /// Default Open VSX Registry gallery endpoints used when the vendor product
 /// configuration does not specify an extension gallery.
 pub const OPEN_VSX_SERVICE_URL: &str = "https://open-vsx.org/vscode/gallery";
@@ -24,6 +34,239 @@ pub const OPEN_VSX_EXTENSION_URL_TEMPLATE: &str =
     "https://open-vsx.org/vscode/gallery/{publisher}/{name}/latest";
 pub const OPEN_VSX_TRUSTED_DOMAIN: &str = "https://open-vsx.org";
 
+/// Resolved Open VSX registry endpoints and trusted origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenVsxConfig {
+    pub base_url: String,
+    pub trusted_origin: String,
+    pub service_url: String,
+    pub item_url: String,
+    pub resource_url_template: String,
+    pub extension_url_template: String,
+    pub is_custom: bool,
+}
+
+impl Default for OpenVsxConfig {
+    fn default() -> Self {
+        Self {
+            base_url: OPEN_VSX_BASE_URL.to_owned(),
+            trusted_origin: OPEN_VSX_TRUSTED_DOMAIN.to_owned(),
+            service_url: OPEN_VSX_SERVICE_URL.to_owned(),
+            item_url: OPEN_VSX_ITEM_URL.to_owned(),
+            resource_url_template: OPEN_VSX_RESOURCE_URL_TEMPLATE.to_owned(),
+            extension_url_template: OPEN_VSX_EXTENSION_URL_TEMPLATE.to_owned(),
+            is_custom: false,
+        }
+    }
+}
+
+impl OpenVsxConfig {
+    /// Parse and strictly validate a custom Open VSX registry base URL.
+    pub fn from_base_url(raw: &str) -> std::result::Result<Self, String> {
+        let (base_url, trusted_origin) = validate_open_vsx_url(raw)?;
+        Ok(Self {
+            service_url: format!("{base_url}/vscode/gallery"),
+            item_url: format!("{base_url}/vscode/item"),
+            resource_url_template: format!(
+                "{base_url}/vscode/unpkg/{{publisher}}/{{name}}/{{version}}/{{path}}"
+            ),
+            extension_url_template: format!(
+                "{base_url}/vscode/gallery/{{publisher}}/{{name}}/latest"
+            ),
+            base_url,
+            trusted_origin,
+            is_custom: true,
+        })
+    }
+
+    /// Resolve the active Open VSX configuration from env var, `settings.json`,
+    /// or the default `https://open-vsx.org`.
+    pub fn resolve(data_root: Option<&Path>) -> Self {
+        let env_override = std::env::var(OPEN_VSX_URL_ENV).ok();
+        resolve_open_vsx_config(env_override.as_deref(), data_root)
+    }
+
+    /// Serialize this configuration as the Workbench `extensionsGallery` object.
+    pub fn to_gallery_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "serviceUrl": self.service_url,
+            "itemUrl": self.item_url,
+            "resourceUrlTemplate": self.resource_url_template,
+            "extensionUrlTemplate": self.extension_url_template,
+        })
+    }
+
+    /// Whether `url` matches this registry's trusted origin.
+    pub fn is_trusted_url(&self, url: &str) -> bool {
+        is_same_origin_url(url, &self.trusted_origin)
+    }
+}
+
+/// Validate a custom Open VSX base URL.
+///
+/// Allows `https://<host>[:port][path]` or loopback
+/// `http://127.0.0.1[:port][path]`, `http://localhost[:port][path]`,
+/// `http://[::1][:port][path]`. Trailing slashes are stripped.
+pub fn validate_open_vsx_url(raw: &str) -> std::result::Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Open VSX URL is empty".to_owned());
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || ['"', '\'', '<', '>', '\\', '?', '#'].contains(&ch)
+    }) {
+        return Err("Open VSX URL contains disallowed characters".to_owned());
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err("Open VSX URL must use https:// or loopback http:// scheme".to_owned());
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!("disallowed Open VSX URL scheme: {scheme}:"));
+    }
+    let (authority_raw, path_raw) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if authority_raw.is_empty() || authority_raw.contains('@') {
+        return Err("Open VSX URL has an invalid authority".to_owned());
+    }
+    let (host, port) = parse_authority(authority_raw)?;
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+    if scheme == "http" && !is_loopback {
+        return Err("non-loopback http:// Open VSX URLs are not allowed".to_owned());
+    }
+    let authority = match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    let trusted_origin = format!("{scheme}://{authority}");
+    let trimmed_path = path_raw.trim_end_matches('/');
+    let base_url = if trimmed_path.is_empty() {
+        trusted_origin.clone()
+    } else {
+        format!("{trusted_origin}/{trimmed_path}")
+    };
+    Ok((base_url, trusted_origin))
+}
+
+fn parse_authority(authority: &str) -> std::result::Result<(String, Option<u16>), String> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ip, tail)) = after_open.split_once(']') else {
+            return Err("unclosed IPv6 host in Open VSX URL".to_owned());
+        };
+        if ip.is_empty()
+            || !ip
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err("invalid IPv6 host in Open VSX URL".to_owned());
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_raw) = tail.strip_prefix(':') {
+            Some(parse_port(port_raw)?)
+        } else {
+            return Err("invalid authority suffix in Open VSX URL".to_owned());
+        };
+        return Ok((format!("[{}]", ip.to_ascii_lowercase()), port));
+    }
+    let (host_raw, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(parse_port(p)?)),
+        None => (authority, None),
+    };
+    let host = host_raw.to_ascii_lowercase();
+    let valid_host = !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !valid_host {
+        return Err("invalid host in Open VSX URL".to_owned());
+    }
+    Ok((host, port))
+}
+
+fn parse_port(raw: &str) -> std::result::Result<u16, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid port in Open VSX URL".to_owned());
+    }
+    let port = raw
+        .parse::<u16>()
+        .map_err(|_| "port out of range in Open VSX URL".to_owned())?;
+    if port == 0 {
+        return Err("port must be greater than zero in Open VSX URL".to_owned());
+    }
+    Ok(port)
+}
+
+/// Read `<data_root>/User/settings.json` with JSONC comment/trailing-comma
+/// stripping, returning `None` if missing or unparseable.
+pub(crate) fn read_user_settings_json(data_root: &Path) -> Option<serde_json::Value> {
+    let path = data_root.join("User").join("settings.json");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let stripped = crate::devcontainer::strip_jsonc(&raw);
+    serde_json::from_str::<serde_json::Value>(&stripped)
+        .ok()
+        .or_else(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+}
+
+fn data_root_from_env() -> Option<PathBuf> {
+    std::env::var_os("VSCODE_DATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Pure priority resolver: `env_override` > `<data_root>/User/settings.json`
+/// (`nativeVscode.openVsxUrl`) > default `https://open-vsx.org`.
+pub fn resolve_open_vsx_config(
+    env_override: Option<&str>,
+    data_root: Option<&Path>,
+) -> OpenVsxConfig {
+    if let Some(raw) = env_override.map(str::trim).filter(|value| !value.is_empty()) {
+        return match OpenVsxConfig::from_base_url(raw) {
+            Ok(config) => config,
+            Err(reason) => {
+                crate::host_log!(
+                    "WARN",
+                    "ignoring invalid {OPEN_VSX_URL_ENV} ({raw}): {reason}; \
+                     falling back to {OPEN_VSX_BASE_URL}"
+                );
+                OpenVsxConfig::default()
+            }
+        };
+    }
+    if let Some(raw) = data_root
+        .and_then(read_user_settings_json)
+        .and_then(|settings| {
+            settings
+                .get(OPEN_VSX_SETTINGS_KEY)
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        })
+        .filter(|value| !value.trim().is_empty())
+    {
+        return match OpenVsxConfig::from_base_url(&raw) {
+            Ok(config) => config,
+            Err(reason) => {
+                crate::host_log!(
+                    "WARN",
+                    "ignoring invalid {OPEN_VSX_SETTINGS_KEY} ({raw}): {reason}; \
+                     falling back to {OPEN_VSX_BASE_URL}"
+                );
+                OpenVsxConfig::default()
+            }
+        };
+    }
+    OpenVsxConfig::default()
+}
+
 fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name).ok().is_some_and(|value| {
         let trimmed = value.trim();
@@ -33,25 +276,20 @@ fn env_flag_enabled(name: &str) -> bool {
     })
 }
 
-fn default_open_vsx_gallery() -> serde_json::Value {
-    serde_json::json!({
-        "serviceUrl": OPEN_VSX_SERVICE_URL,
-        "itemUrl": OPEN_VSX_ITEM_URL,
-        "resourceUrlTemplate": OPEN_VSX_RESOURCE_URL_TEMPLATE,
-        "extensionUrlTemplate": OPEN_VSX_EXTENSION_URL_TEMPLATE,
-    })
-}
-
-/// Resolve the Workbench `extensionsGallery` configuration.
+/// Resolve the Workbench `extensionsGallery` configuration using an explicit
+/// `OpenVsxConfig`.
 ///
-/// When `local_only` is true (`VSCODE_GALLERY_LOCAL=1`), the loopback `/gallery`
-/// router serves offline `.prepare/*.vsix` entries. Otherwise a configured
-/// `product["extensionsGallery"]` with a non-empty `serviceUrl` is preserved,
-/// and missing OSS gallery config falls back to Open VSX Registry.
-pub fn gallery_config_with_mode(
+/// Precedence:
+/// 1. `local_only` (`VSCODE_GALLERY_LOCAL=1`) -> loopback `/gallery`
+/// 2. Custom `open_vsx` override (env var or `settings.json`)
+/// 3. Non-empty `product["extensionsGallery"].serviceUrl`
+/// 4. Default Open VSX Registry endpoints (merging non-empty extra fields from
+///    `product["extensionsGallery"]`).
+pub fn gallery_config_with_mode_and_open_vsx(
     product: &serde_json::Value,
     authority: &str,
     local_only: bool,
+    open_vsx: &OpenVsxConfig,
 ) -> serde_json::Value {
     let mut gallery = product["extensionsGallery"].clone();
     if local_only {
@@ -63,6 +301,9 @@ pub fn gallery_config_with_mode(
         }
         return gallery;
     }
+    if open_vsx.is_custom {
+        return open_vsx.to_gallery_json();
+    }
     let has_service_url = gallery
         .get("serviceUrl")
         .and_then(|value| value.as_str())
@@ -70,7 +311,7 @@ pub fn gallery_config_with_mode(
     if has_service_url {
         return gallery;
     }
-    let mut defaults = default_open_vsx_gallery();
+    let mut defaults = open_vsx.to_gallery_json();
     if let (Some(target), Some(existing)) = (defaults.as_object_mut(), gallery.as_object()) {
         for (key, value) in existing {
             if !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty()) {
@@ -81,21 +322,37 @@ pub fn gallery_config_with_mode(
     defaults
 }
 
-fn gallery_config(product: &serde_json::Value, authority: &str) -> serde_json::Value {
-    gallery_config_with_mode(product, authority, env_flag_enabled("VSCODE_GALLERY_LOCAL"))
+/// Resolve the Workbench `extensionsGallery` configuration.
+///
+/// When `local_only` is true (`VSCODE_GALLERY_LOCAL=1`), the loopback `/gallery`
+/// router serves offline `.prepare/*.vsix` entries. Otherwise a custom Open VSX
+/// mirror (`NATIVE_VSCODE_OPENVSX_URL` / `nativeVscode.openVsxUrl`) overrides
+/// `product["extensionsGallery"]`, and missing OSS gallery config falls back to
+/// Open VSX Registry.
+pub fn gallery_config_with_mode(
+    product: &serde_json::Value,
+    authority: &str,
+    local_only: bool,
+) -> serde_json::Value {
+    let open_vsx = OpenVsxConfig::resolve(data_root_from_env().as_deref());
+    gallery_config_with_mode_and_open_vsx(product, authority, local_only, &open_vsx)
+}
+
+fn is_same_origin_url(url: &str, origin: &str) -> bool {
+    url == origin
+        || url
+            .strip_prefix(origin)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn is_open_vsx_url(url: &str) -> bool {
-    url == OPEN_VSX_TRUSTED_DOMAIN
-        || url
-            .strip_prefix(OPEN_VSX_TRUSTED_DOMAIN)
-            .is_some_and(|rest| rest.starts_with('/'))
+    is_same_origin_url(url, OPEN_VSX_TRUSTED_DOMAIN)
 }
 
 fn merge_trusted_domains(
     product_config: &mut serde_json::Value,
     source: Option<&serde_json::Value>,
-    include_open_vsx: bool,
+    trusted_gallery_origin: Option<&str>,
 ) {
     let mut domains: Vec<String> = product_config
         .get("linkProtectionTrustedDomains")
@@ -119,8 +376,8 @@ fn merge_trusted_domains(
             }
         }
     }
-    if include_open_vsx {
-        push_unique(OPEN_VSX_TRUSTED_DOMAIN);
+    if let Some(origin) = trusted_gallery_origin {
+        push_unique(origin);
     }
     if !domains.is_empty() {
         product_config["linkProtectionTrustedDomains"] = serde_json::json!(domains);
@@ -200,6 +457,28 @@ pub fn configure(
     workspace_uri: Option<&str>,
     remote: Option<&RemoteOverride>,
 ) {
+    let open_vsx = OpenVsxConfig::resolve(data_root_from_env().as_deref());
+    configure_with_open_vsx(
+        config,
+        authority,
+        product,
+        folder_uri,
+        workspace_uri,
+        remote,
+        &open_vsx,
+    );
+}
+
+/// Same as [`configure`], but takes an explicit resolved [`OpenVsxConfig`].
+pub fn configure_with_open_vsx(
+    config: &mut serde_json::Value,
+    authority: &str,
+    product: Option<&serde_json::Value>,
+    folder_uri: Option<&str>,
+    workspace_uri: Option<&str>,
+    remote: Option<&RemoteOverride>,
+    open_vsx: &OpenVsxConfig,
+) {
     config["remoteAuthority"] = remote
         .map_or(authority, |remote| remote.authority.as_str())
         .into();
@@ -212,16 +491,29 @@ pub fn configure(
     }
     if let Some(product) = product {
         let product_config = &mut config["productConfiguration"];
-        let gallery = gallery_config(product, authority);
-        let uses_open_vsx = gallery
+        let gallery = gallery_config_with_mode_and_open_vsx(
+            product,
+            authority,
+            env_flag_enabled("VSCODE_GALLERY_LOCAL"),
+            open_vsx,
+        );
+        let trusted_origin = gallery
             .get("serviceUrl")
             .and_then(|value| value.as_str())
-            .is_some_and(is_open_vsx_url);
+            .and_then(|service_url| {
+                if open_vsx.is_trusted_url(service_url) {
+                    Some(open_vsx.trusted_origin.as_str())
+                } else if is_open_vsx_url(service_url) {
+                    Some(OPEN_VSX_TRUSTED_DOMAIN)
+                } else {
+                    None
+                }
+            });
         product_config["extensionsGallery"] = gallery;
         merge_trusted_domains(
             product_config,
             product.get("linkProtectionTrustedDomains"),
-            uses_open_vsx,
+            trusted_origin,
         );
         // The About dialog and window titles should name this product, not the
         // upstream OSS build it embeds. Version stays the upstream VS Code one,
@@ -410,5 +702,150 @@ mod tests {
         assert!(!super::is_open_vsx_url(
             "https://open-vsx.org.evil.example/vscode/gallery"
         ));
+    }
+
+    #[test]
+    fn open_vsx_url_validation_accepts_https_and_loopback_http() {
+        let https = super::OpenVsxConfig::from_base_url("HTTPS://Mirror.Example.COM/open-vsx///")
+            .expect("https mirror");
+        assert_eq!(https.base_url, "https://mirror.example.com/open-vsx");
+        assert_eq!(https.trusted_origin, "https://mirror.example.com");
+        assert_eq!(
+            https.service_url,
+            "https://mirror.example.com/open-vsx/vscode/gallery"
+        );
+        assert_eq!(
+            https.item_url,
+            "https://mirror.example.com/open-vsx/vscode/item"
+        );
+        assert_eq!(
+            https.resource_url_template,
+            "https://mirror.example.com/open-vsx/vscode/unpkg/{publisher}/{name}/{version}/{path}"
+        );
+        assert_eq!(
+            https.extension_url_template,
+            "https://mirror.example.com/open-vsx/vscode/gallery/{publisher}/{name}/latest"
+        );
+        assert!(https.is_custom);
+        assert!(https.is_trusted_url(&https.service_url));
+        assert!(!https.is_trusted_url("https://mirror.example.com.evil.test/vscode/gallery"));
+
+        for raw in [
+            "http://127.0.0.1:8080/mirror/",
+            "http://localhost:9000/",
+            "http://[::1]:8123/registry",
+            "http://LOCALHOST",
+        ] {
+            let cfg = super::OpenVsxConfig::from_base_url(raw).expect("loopback http mirror");
+            assert!(cfg.base_url.starts_with("http://"));
+            assert!(!cfg.base_url.ends_with('/'));
+            assert!(cfg.is_custom);
+        }
+    }
+
+    #[test]
+    fn open_vsx_url_validation_rejects_invalid_and_non_loopback_http() {
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///C:/vsx",
+            "ftp://open-vsx.org",
+            "http://open-vsx.org",
+            "http://mirror.example.com:8080",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "https://",
+            "https://user:pass@mirror.example.com",
+            "https://mirror.example.com:0",
+            "https://mirror.example.com:99999",
+            "https://mirror.example.com?foo=bar",
+            "https://mirror.example.com#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                super::OpenVsxConfig::from_base_url(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_vsx_priority_order_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "workbench-html-openvsx-test-{}",
+            std::process::id()
+        ));
+        let user_dir = dir.join("User");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("settings.json"),
+            concat!(
+                "{\n",
+                "  // JSONC comment\n",
+                "  \"nativeVscode.openVsxUrl\": \"https://settings.example.com/vsx/\",\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let from_default = super::resolve_open_vsx_config(None, None);
+        assert_eq!(from_default, super::OpenVsxConfig::default());
+        assert!(!from_default.is_custom);
+
+        let from_settings = super::resolve_open_vsx_config(None, Some(&dir));
+        assert_eq!(from_settings.base_url, "https://settings.example.com/vsx");
+        assert!(from_settings.is_custom);
+
+        let from_env = super::resolve_open_vsx_config(Some("https://env.example.com/"), Some(&dir));
+        assert_eq!(from_env.base_url, "https://env.example.com");
+        assert!(from_env.is_custom);
+
+        let invalid_env_fallback =
+            super::resolve_open_vsx_config(Some("http://evil.example.com"), Some(&dir));
+        assert_eq!(invalid_env_fallback, super::OpenVsxConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_injects_custom_mirror_and_trusted_origin() {
+        let mirror = super::OpenVsxConfig::from_base_url("https://mirror.example.com:8443/ovsx/")
+            .expect("custom mirror");
+        let product = serde_json::json!({
+            "extensionsGallery": {
+                "serviceUrl": "https://open-vsx.org/vscode/gallery"
+            },
+            "linkProtectionTrustedDomains": ["https://existing.example.com"]
+        });
+        let mut config = serde_json::json!({ "productConfiguration": {} });
+        super::configure_with_open_vsx(
+            &mut config,
+            "localhost:8015",
+            Some(&product),
+            None,
+            None,
+            None,
+            &mirror,
+        );
+        let gallery = &config["productConfiguration"]["extensionsGallery"];
+        assert_eq!(
+            gallery["serviceUrl"],
+            "https://mirror.example.com:8443/ovsx/vscode/gallery"
+        );
+        assert_eq!(
+            gallery["itemUrl"],
+            "https://mirror.example.com:8443/ovsx/vscode/item"
+        );
+        let trusted = config["productConfiguration"]["linkProtectionTrustedDomains"]
+            .as_array()
+            .unwrap();
+        assert!(trusted.contains(&serde_json::json!("https://existing.example.com")));
+        assert!(trusted.contains(&serde_json::json!("https://mirror.example.com:8443")));
+
+        let local =
+            super::gallery_config_with_mode_and_open_vsx(&product, "localhost:8015", true, &mirror);
+        assert_eq!(local["serviceUrl"], "http://localhost:8015/gallery");
     }
 }

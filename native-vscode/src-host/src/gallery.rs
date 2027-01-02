@@ -11,6 +11,104 @@ use std::{
 };
 
 pub const VSIX_ASSET_TYPE: &str = "Microsoft.VisualStudio.Services.VSIXPackage";
+/// Environment variable specifying one or more (`;`-separated) offline VSIX directories.
+pub const OFFLINE_VSIX_DIR_ENV: &str = "NATIVE_VSCODE_OFFLINE_VSIX_DIR";
+/// User `settings.json` key specifying an offline VSIX directory (string or string array).
+pub const OFFLINE_VSIX_DIR_SETTINGS_KEY: &str = "nativeVscode.offlineVsixDir";
+
+/// Parse a single path or `;`-separated list of offline VSIX directories.
+pub fn parse_offline_vsix_dirs(raw: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+/// Resolve offline VSIX directories from `NATIVE_VSCODE_OFFLINE_VSIX_DIR`
+/// (highest priority) and `<data_root>/User/settings.json`
+/// (`nativeVscode.offlineVsixDir`, string or string array).
+pub fn resolve_offline_vsix_dirs(
+    env_override: Option<&str>,
+    data_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    if let Some(raw) = env_override {
+        for dir in parse_offline_vsix_dirs(raw) {
+            push_unique(dir);
+        }
+    }
+    if let Some(settings) = data_root.and_then(crate::workbench_html::read_user_settings_json) {
+        if let Some(value) = settings.get(OFFLINE_VSIX_DIR_SETTINGS_KEY) {
+            match value {
+                Value::String(raw) => {
+                    for dir in parse_offline_vsix_dirs(raw) {
+                        push_unique(dir);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(raw) = item.as_str() {
+                            for dir in parse_offline_vsix_dirs(raw) {
+                                push_unique(dir);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    dirs
+}
+
+fn scan_vsix_dir(dir: &Path, entries: &mut Vec<Entry>) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for file in read.flatten() {
+        let path = file.path();
+        let is_vsix = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vsix"));
+        if !is_vsix || !path.is_file() {
+            continue;
+        }
+        let Ok(manifest) = crate::vsix::manifest(&path) else {
+            continue;
+        };
+        let publisher = manifest["publisher"].as_str().unwrap_or_default();
+        let name = manifest["name"].as_str().unwrap_or_default();
+        let version = manifest["version"].as_str().unwrap_or_default();
+        if publisher.is_empty() || name.is_empty() || version.is_empty() {
+            continue;
+        }
+        entries.push(Entry {
+            publisher: publisher.to_owned(),
+            name: name.to_owned(),
+            version: version.to_owned(),
+            display_name: manifest["displayName"].as_str().unwrap_or(name).to_owned(),
+            description: manifest["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            vsix_path: path,
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -34,43 +132,23 @@ pub struct Gallery {
 
 impl Gallery {
     /// Build the catalog from the VSIX files already prepared under
-    /// `state/.prepare`, plus the pinned entry in
-    /// `vendor/runtime-manifest.json` when its VSIX is present.
+    /// `state/.prepare`, configured offline VSIX directories, and the pinned
+    /// entry in `vendor/runtime-manifest.json` when its VSIX is present.
     /// Missing pieces simply yield fewer entries.
     pub fn load(vendor: &Path, state: &Path) -> Self {
+        let env_override = std::env::var(OFFLINE_VSIX_DIR_ENV).ok();
+        let offline_dirs = resolve_offline_vsix_dirs(env_override.as_deref(), state.parent());
+        Self::load_with_offline_dirs(vendor, state, &offline_dirs)
+    }
+
+    /// Build the catalog from `state/.prepare`, the provided `offline_dirs`,
+    /// and the pinned entry in `vendor/runtime-manifest.json` when present.
+    pub fn load_with_offline_dirs(vendor: &Path, state: &Path, offline_dirs: &[PathBuf]) -> Self {
         let prepare = state.join(".prepare");
         let mut entries = Vec::new();
-        if let Ok(read) = fs::read_dir(&prepare) {
-            for file in read.flatten() {
-                let path = file.path();
-                let is_vsix = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("vsix"));
-                if !is_vsix || !path.is_file() {
-                    continue;
-                }
-                let Ok(manifest) = crate::vsix::manifest(&path) else {
-                    continue;
-                };
-                let publisher = manifest["publisher"].as_str().unwrap_or_default();
-                let name = manifest["name"].as_str().unwrap_or_default();
-                let version = manifest["version"].as_str().unwrap_or_default();
-                if publisher.is_empty() || name.is_empty() || version.is_empty() {
-                    continue;
-                }
-                entries.push(Entry {
-                    publisher: publisher.to_owned(),
-                    name: name.to_owned(),
-                    version: version.to_owned(),
-                    display_name: manifest["displayName"].as_str().unwrap_or(name).to_owned(),
-                    description: manifest["description"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    vsix_path: path,
-                });
-            }
+        scan_vsix_dir(&prepare, &mut entries);
+        for dir in offline_dirs {
+            scan_vsix_dir(dir, &mut entries);
         }
         if let Ok(raw) = fs::read_to_string(vendor.join("runtime-manifest.json")) {
             if let Ok(manifest) = serde_json::from_str::<Value>(&raw) {
@@ -461,5 +539,127 @@ mod tests {
             synthetic_uuid("esbenp.prettier-vscode"),
             synthetic_uuid("esbenp.prettier-vscode")
         );
+    }
+
+    fn write_stored_vsix(path: &Path, manifest: &str) {
+        let name = b"extension/package.json";
+        let data = manifest.as_bytes();
+        let name_len = name.len() as u16;
+        let data_len = data.len() as u32;
+        let mut buf = Vec::new();
+        // Local file header
+        buf.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unchecked by vsix::manifest)
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(data);
+        let cd_offset = buf.len() as u32;
+        // Central directory header
+        buf.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        buf.extend_from_slice(name);
+        let cd_size = (buf.len() as u32) - cd_offset;
+        // End of central directory
+        buf.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn offline_vsix_dir_parsing_and_priority() {
+        let parsed = parse_offline_vsix_dirs("  /a ; /b ; /a ; ; /c ");
+        assert_eq!(
+            parsed,
+            vec![PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")]
+        );
+
+        let temp = Temp::new();
+        let user_dir = temp.0.join("User");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("settings.json"),
+            concat!(
+                "{\n",
+                "  // JSONC comment\n",
+                "  \"nativeVscode.offlineVsixDir\": [\"/settings-a\", \"/shared\"],\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let resolved = resolve_offline_vsix_dirs(Some("/env-a;/shared"), Some(&temp.0));
+        assert_eq!(
+            resolved,
+            vec![
+                PathBuf::from("/env-a"),
+                PathBuf::from("/shared"),
+                PathBuf::from("/settings-a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn offline_vsix_discovery_and_local_vsix_lookup() {
+        let temp = Temp::new();
+        let offline_a = temp.0.join("offline-a");
+        let offline_b = temp.0.join("offline-b");
+        fs::create_dir_all(&offline_a).unwrap();
+        fs::create_dir_all(&offline_b).unwrap();
+        let vsix_v1 = offline_a.join("acme.demo-1.0.0.vsix");
+        let vsix_v2 = offline_b.join("acme.demo-2.1.0.vsix");
+        write_stored_vsix(
+            &vsix_v1,
+            r#"{"publisher":"acme","name":"demo","version":"1.0.0","displayName":"Demo"}"#,
+        );
+        write_stored_vsix(
+            &vsix_v2,
+            r#"{"publisher":"acme","name":"demo","version":"2.1.0","displayName":"Demo"}"#,
+        );
+
+        let gallery = Gallery::load_with_offline_dirs(
+            &temp.0,
+            &temp.0,
+            &[offline_a, offline_b],
+        );
+        assert_eq!(
+            gallery.local_vsix("ACME.DEMO", None),
+            Some(vsix_v2.clone())
+        );
+        assert_eq!(
+            gallery.local_vsix("acme.demo", Some("1.0.0")),
+            Some(vsix_v1)
+        );
+        assert!(gallery.local_vsix("acme.demo", Some("9.9.9")).is_none());
+
+        let latest = gallery.latest("acme", "demo", "localhost:1").unwrap();
+        assert_eq!(latest["versions"][0]["version"], "2.1.0");
     }
 }
